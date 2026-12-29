@@ -67,6 +67,10 @@ const N_OPENAT: u64 = 257
 const N_SEEK: u64 = 8
 const N_READ: u64 = 0
 const N_PREAD: u64 = 17
+const N_PREADV: u64 = 295
+const N_PREADV2: u64 = 327
+/// So many pieces of a preadv go the short way.
+const PIECES_MOST: u64 = 8
 const N_PWRITE: u64 = 18
 const S_ROADS: u64 = 79248 // bits: 1 pread, and buffers larger than what is left of the file; 2 lseek of a pipe
 const AT_PLACE: u64 = 0xffffffffffffffff
@@ -259,14 +263,16 @@ fn acts_tell(w: World, f: u64) needs { std.Unsafe } {
     for s in 1..65u64 { let a = w.procs[p].acts[s]; if a.handler | a.flags | a.restorer | a.mask == 0 { m = m | 1u64 << (s - 1) } }
     w64(q + S_PLAIN, m); w64(q + S_ACTN, w.procs[p].acts_n); w64(q + S_ACTS, id)
 }
+/// The number of the call. preadv2 without flags is a preadv; from the open file's own place (-1) it goes the long way, as every negative place does.
+@inline fn asked_near(f: u64) -> u64 needs { std.Unsafe } { let x = r64(f + X_AX) & 0xffffffff; if x == N_PREADV2 && r64(f + X_9) & 0xffffffff == 0 { N_PREADV } else { x } }
 /// The program goes on after a call that this file could have answered: what was missing is put out, for the next time.
 fn calls_tell(mut w: World) needs { K, std.Unsafe } {
     let f = w.c.frame
     if w.cards != 0 { acts_tell(w, f); opens_ready(mut w); small_tell(w); owe_tell(mut w) }
     if w.cards == 0 || r64(f + X_CALL) == 0 { return }
-    let x = r64(f + X_AX) & 0xffffffff
+    let x = asked_near(f)
     if x == N_STATAT && w.fstat_on && r64(f + X_10) & 0xfffff7ff == 0x1000 { x = N_STAT }
-    if x != N_READ && x != N_WRITE && x != N_SEEK && x != N_STAT && x != N_IOCTL && x != N_OPEN && x != N_OPENAT && x != N_STATX && (!w.pread_on || (x != N_PREAD && x != N_PWRITE)) { return }
+    if x != N_READ && x != N_WRITE && x != N_SEEK && x != N_STAT && x != N_IOCTL && x != N_OPEN && x != N_OPENAT && x != N_STATX && (!w.pread_on || (x != N_PREAD && x != N_PREADV && x != N_PWRITE)) { return }
     let p = w.tasks[w.cur].proc
     // the first word of a call that is over holds its answer: the new descriptor of an open. What was asked stands beside it
     let fd = if x == N_OPEN || x == N_OPENAT { r64(f) } else { r64(f + X_DI) & 0xffffffff }
@@ -362,7 +368,7 @@ fn calls_back(mut w: World, k: u64) needs { std.Unsafe } {
 fn near_call(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
     let who = r64(page + S_CALLS)
     if who == 0 || r64(f + X_CALL) != 1 { return false }
-    let x = r64(f + X_AX) & 0xffffffff
+    let x = asked_near(f)
     let fd = r64(f + X_DI) & 0xffffffff
     if x == N_SIGMASK || x == N_YIELD || x == N_FUTEX || x == N_CLOCK || x == N_RANDOM { return small_near(page, f, x) }
     if x == N_ACTION {
@@ -423,9 +429,9 @@ fn near_call(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
         w64(f + F_DO, 0)
         return true
     }
-    if x != N_READ && x != N_WRITE && x != N_SEEK && x != N_STAT && x != N_IOCTL && x != N_CLOSE && x != N_PREAD || fd >= C_FDS { return false }
+    if x != N_READ && x != N_WRITE && x != N_SEEK && x != N_STAT && x != N_IOCTL && x != N_CLOSE && x != N_PREAD && x != N_PREADV || fd >= C_FDS { return false }
     let more_ = r64(page + S_ROADS)
-    if x == N_PREAD && more_ & 1 == 0 { return false }
+    if (x == N_PREAD || x == N_PREADV) && more_ & 1 == 0 { return false }
     let a = r64(page + S_CARDS)
     let b = board_at(a, who - 1, fd)
     let e = r64(b)
@@ -461,10 +467,10 @@ fn near_call(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
     } else {
         // the space's lock keeps the program's pages where they are while they are copied to or from
         let s = r64(page + S_SPACE)
-        if s == 0 || (if x == N_STAT { what != 1 && what != 4 } else if x == N_PREAD { what != 1 || n == 0 || r64(f + X_10) >= MOST } else if what == 4 { true } else { n == 0 || (n > RING && (what != 1 || more_ & 1 == 0)) || (x == N_READ) == (what == 3) }) { return false }
+        if s == 0 || (if x == N_STAT { what != 1 && what != 4 } else if x == N_PREAD { what != 1 || n == 0 || r64(f + X_10) >= MOST } else if x == N_PREADV { what != 1 || n == 0 || n > PIECES_MOST || r64(f + X_SI) % 8 != 0 || r64(f + X_10) >= MOST } else if what == 4 { true } else { n == 0 || (n > RING && (what != 1 || more_ & 1 == 0)) || (x == N_READ) == (what == 3) }) { return false }
         if !K.swap32(0, 1, s) { return false }
         w64(page + S_NEAR, 1)
-        rc = if x == N_STAT { facts_near(page, a, b, e, c, s, r64(f + X_SI)) } else if what == 1 { file_near(page, a, b, e, c, s, r64(f + X_SI), n, if x == N_PREAD { r64(f + X_10) } else { AT_PLACE }) } else { pipe_near(page, a, b, e, c, s, r64(f + X_SI), n, x == N_WRITE) }
+        rc = if x == N_STAT { facts_near(page, a, b, e, c, s, r64(f + X_SI)) } else if what == 1 { file_near(page, a, b, e, c, s, r64(f + X_SI), n, if x == N_PREAD || x == N_PREADV { r64(f + X_10) } else { AT_PLACE }, x == N_PREADV) } else { pipe_near(page, a, b, e, c, s, r64(f + X_SI), n, x == N_WRITE) }
         w64(page + S_NEAR, 0)
         let _ = K.swap32(1, 0, s)
         if rc != LONG && x != N_STAT { let q = page + S_DID + (if x == N_WRITE { 16 } else { 0 }); w64(q, r64(q) + 1); w64(q + 8, r64(q + 8) + rc.to_u64()) }
@@ -508,7 +514,7 @@ fn size_near(page: u64, a: u64, key: u64, ino: u64) -> u64 needs { K, std.Unsafe
     n
 }
 /// `at_`: where to read, or AT_PLACE: where the file stands, which then moves.
-fn file_near(page: u64, a: u64, b: u64, e: u64, c: u64, s: u64, va: u64, n: u64, at_: u64) -> i64 needs { K, std.Unsafe } {
+fn file_near(page: u64, a: u64, b: u64, e: u64, c: u64, s: u64, va: u64, n: u64, at_: u64, pieces: bool) -> i64 needs { K, std.Unsafe } {
     let mine = K.swap32(0, 1, c)
     if !mine && r64(page + S_CTEASE) != 3 { return LONG }
     let rc = LONG
@@ -517,13 +523,36 @@ fn file_near(page: u64, a: u64, b: u64, e: u64, c: u64, s: u64, va: u64, n: u64,
         let q = card_pages(a, key)
         if pages_in_use(page, a, q, key, r64(c + F_INO)) {
             let pos = if at_ == AT_PLACE { r64(c + F_POS) } else { at_ }
-            rc = file_copy(page, s, key, r64(q + P_SIZE), r64(q + P_ROOM), pos, va, n)
+            rc = if pieces { pieces_copy(page, s, key, r64(q + P_SIZE), r64(q + P_ROOM), pos, va, n) } else { file_copy(page, s, key, r64(q + P_SIZE), r64(q + P_ROOM), pos, va, n) }
             pages_left_be(page)
             if rc > 0 && at_ == AT_PLACE { w64(c + F_POS, pos + rc.to_u64()) }
         }
     }
     if mine { let _ = K.swap32(1, 0, c) }
     rc
+}
+/// A preadv: into several pieces of the program's memory. The whole list is read before the first byte is copied, for a piece may lie over the list itself.
+fn pieces_copy(page: u64, s: u64, table: u64, size: u64, room: u64, pos: u64, list: u64, many: u64) -> i64 needs { K, std.Unsafe } {
+    if list >= LIMIT { return LONG }
+    let v: [u64; 16] = [0; 16]
+    let all: u64 = 0
+    for i in 0..many * 2 {
+        let h = spot_near(page + S_KEEP, s, list + i * 8, false)
+        if h == 0 { return LONG }
+        v[i] = r64(h)
+        if i % 2 == 1 { if v[i] > RING * 4 { return LONG }; all += v[i] }
+    }
+    if all == 0 || all > RING * 4 { return LONG }
+    let done: u64 = 0
+    for i in 0..many {
+        let n = v[i * 2 + 1]
+        if n == 0 { continue }
+        let rc = file_copy(page, s, table, size, room, pos + done, v[i * 2], n)
+        if rc == LONG { return LONG }
+        done += rc.to_u64()
+        if rc.to_u64() < n { break }
+    }
+    done.to_i64()
 }
 /// The 144 bytes of a stat, to the program.
 fn facts_near(page: u64, a: u64, b: u64, e: u64, c: u64, s: u64, va: u64) -> i64 needs { K, std.Unsafe } {
