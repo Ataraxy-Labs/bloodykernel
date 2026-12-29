@@ -10,7 +10,7 @@
 ///   and then computes comes back by it. That, or a pause longer than SYNC_NS, and it has to show three times again that it lies down.
 /// Off unless the command line says owed=on: with it a program can hang.
 ///
-/// The same for a private futex, when two threads take turns (off too, owedf=on). FUTEX_WAKE says how many it woke, so the seat is told beforehand who sleeps and at which word (S_OWF_VA): exactly the one
+/// The same for a private futex, when two threads take turns (on, unless the command line says owedf=off). FUTEX_WAKE says how many it woke, so the seat is told beforehand who sleeps and at which word (S_OWF_VA): exactly the one
 /// whom a wake of one would choose. The word S_OWF is 1 while the seat may do it and becomes 2 when it has; it changes only by compare and swap. Whoever has the lock and is about to do something
 /// that depends on whether this sleeper was woken asks first (`owf_in`): it takes the right back, or finds that the wake has happened and writes it down. Those places are: the seat's own next turn,
 /// asking the sleeper's call again for whatever reason (switch_half: a time that is up, a signal), choosing whom another wake gets (futex_find), and moving sleepers to another word.
