@@ -251,6 +251,7 @@ fn proc_link(mut w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
             let n = odd_no(w, id)
             return std.bytes.of_str(if f == F_READ_END || f == F_WRITE_END { "pipe:[$n]" } else if f == F_PAIR || f == F_NET || f == F_SO { "socket:[$n]" } else if f == F_HOST { "pipe:[$n]" } else if f == F_COUNT { "anon_inode:[eventfd]" } else if f == F_EPOLL { "anon_inode:[eventpoll]" } else if f == F_PERF { "anon_inode:[perf_event]" } else if f == F_TABLE { "anon_inode:bpf-map" } else if f == F_PROG || f == F_CODE { "anon_inode:bpf-prog" } else if f == F_EARS { "anon_inode:inotify" } else if f == F_SIGNAL { "anon_inode:[signalfd]" } else if f == F_URING { "anon_inode:[io_uring]" } else if f == F_UFFD { "anon_inode:[userfaultfd]" } else if f == F_FAN { "anon_inode:[fanotify]" } else if f == F_LOCK { "anon_inode:[landlock-ruleset]" } else if f == F_CAGE { "anon_inode:seccomp notify" } else if f == F_PIDFD { "pidfd:[$n]" } else { "anon_inode:[timerfd]" })
         }
+        if w.procs[i].state != 0 && (k == P_EXE || k == P_CWD || k == P_ROOTL) { return [] } // ended: it has no program and no folders any more
         if k == P_EXE {
             // the mount it was started from; when that is gone with its space, whichever shows the file now
             let m = w.procs[i].own.exe_m
@@ -290,7 +291,12 @@ fn proc_list(mut w: World, dir: u32) -> Vec<(str, u32)> needs { K, std.Unsafe } 
         if proc_index(w, full_) is .Some(i) { for f in 0..std.num.min(fds_seen(w, i), 4096) { if fd_seen(w, i, f) != 0 { out.push(("$f", pr(P_FD, pid, f.to_u32()))) } } }
         return out
     }
-    if k == P_TASKS { for t in w.tasks { if t.state != 2 && w.procs[t.proc].pid == full_ { out.push(("${pid_in(w, view, t.tid)}", pr(P_TASK, t.no, 0))) } }; return out }
+    if k == P_TASKS {
+        let all: Vec<u64> = []
+        for t in w.tasks { if t.state != 2 && w.procs[t.proc].pid == full_ { all.push(pid_in(w, view, t.tid).to_u64() << 32 | t.no.to_u64()) } }
+        for i in in_order(all.len(), { a, b => all[a] > all[b] }) { let x = all[i]; out.push(("${x >> 32}", pr(P_TASK, (x & 0xffffffff).to_u32(), 0))) }
+        return out
+    }
     if k == P_ROOT {
         let all: Vec<u64> = []
         for p in w.procs { if p.state != 2 { let n = pid_in(w, view, p.pid); if n != 0 { all.push(n.to_u64() << 32 | p.no.to_u64()) } } }
@@ -351,7 +357,7 @@ fn proc_text(mut w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
         if w.procs[i].halted != 0 { state = "T" }
         let watched: u32 = 0
         for t in w.tasks { if t.proc == i && t.state != 2 && t.by != 0 { watched = t.by; if t.stop != 0 && t.tid == (if one is .Some(o) { w.tasks[o].tid } else { w.procs[i].pid }) { state = "t" } } }
-        if dead { state = "Z" }
+        if dead { state = "Z"; comm = w.procs[i].last_name.clone() }
         let term = "0 -1"
         for y in 0..w.ttys.len() { if w.ttys[y].live && w.ttys[y].sid == w.procs[i].sid && w.ttys[y].sid != 0 { term = "${w.ttys[y].dev} ${w.ttys[y].front}" } }
         let view = w.sp.view
@@ -390,7 +396,7 @@ fn proc_text(mut w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
         if name == "stat" { return std.bytes.of_str("$tid ($comm) $state $q ${pid_in(w, view, w.procs[i].pgid)} ${pid_in(w, view, w.procs[i].sid)} $term 4194304 ${if one is .Some(t) { w.tasks[t].faults } else { w.procs[i].had[0] }} ${w.procs[i].had_kids[0]} 0 0 ${ticks_row(mut w, one, i)} ${if urgent == 6 { -101 } else if rank != 0 { -1 - rank.to_i64() } else { 20 + w.procs[i].nice.to_i64() }} ${w.procs[i].nice} $threads 0 ${w.procs[i].since.saturating_sub(w.boot) / 10000000} ${size * PG} $rss 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 $seat $rank $urgent 0 0 0 0 0 0 ${spots.0} ${spots.1} ${spots.1} ${spots.2} 0\n") }
         let long = if state == "R" { "R (running)" } else if state == "T" { "T (stopped)" } else if state == "t" { "t (tracing stop)" } else if state == "Z" { "Z (zombie)" } else { "S (sleeping)" }
         let who = mine_seen(w, i, one)
-        return std.bytes.of_str("Name:\t$comm\nUmask:\t0022\nState:\t$long\nTgid:\t$p\nNgid:\t0\nPid:\t$tid\nPPid:\t$q\nTracerPid:\t$watched\nUid:\t${uid_seen(w, who.uid)}\t${uid_seen(w, who.euid)}\t${uid_seen(w, who.suid)}\t${uid_seen(w, if who.fsu == 0xffffffff { who.euid } else { who.fsu })}\nGid:\t${gid_seen(w, who.gid)}\t${gid_seen(w, who.egid)}\t${gid_seen(w, who.sgid)}\t${gid_seen(w, if who.fsg == 0xffffffff { who.egid } else { who.fsg })}\nFDSize:\t${fd_room(w.procs[i].fds.len())}\nGroups:\t${groups_row(w, who.groups)} \nVmPeak:\t${size * 4} kB\nVmSize:\t${size * 4} kB\nVmLck:\t${if dead { 0 } else { locked(w, m) / 1024 }} kB\nVmHWM:\t${rss * 4} kB\nVmRSS:\t${rss * 4} kB\n${more_status(w, i, one, rss, threads)}${rights_text(w, i, who)}${cpus_text(w, i)}")
+        return std.bytes.of_str("Name:\t$comm\nUmask:\t0022\nState:\t$long\nTgid:\t$p\nNgid:\t0\nPid:\t$tid\nPPid:\t$q\nTracerPid:\t$watched\nUid:\t${uid_seen(w, who.uid)}\t${uid_seen(w, who.euid)}\t${uid_seen(w, who.suid)}\t${uid_seen(w, if who.fsu == 0xffffffff { who.euid } else { who.fsu })}\nGid:\t${gid_seen(w, who.gid)}\t${gid_seen(w, who.egid)}\t${gid_seen(w, who.sgid)}\t${gid_seen(w, if who.fsg == 0xffffffff { who.egid } else { who.fsg })}\nFDSize:\t${fd_room(w.procs[i].fds.len())}\nGroups:\t${groups_row(w, who.groups)} \nVmPeak:\t${size * 4} kB\nVmSize:\t${size * 4} kB\nVmLck:\t${if dead { 0 } else { locked(w, m) / 1024 }} kB\nVmHWM:\t${if dead { 0 } else { std.num.max(rss, w.mms[m].most) } * 4} kB\nVmRSS:\t${rss * 4} kB\n${more_status(w, i, one, rss, threads)}${rights_text(w, i, who)}${cpus_text(w, i)}${turns_text(w, i, one)}")
     }
     if name == "meminfo" { s = meminfo(mut w) }
     if name == "cpuinfo" { for k in 0..cpus(w) { s.push(cpu_text(w, k)) } }
@@ -442,6 +448,12 @@ fn sigs_queued(w: World, uid: u32) -> u64 {
     for p in w.procs { if p.state == 0 && p.uid == uid { n += p.infos.len() } }
     for t in w.tasks { if t.state != 2 && t.infos.len() > 0 && w.procs[t.proc].uid == uid { n += t.infos.len() } }
     n
+}
+/// How often a thread (the first one, when a process is asked about) gave its processor away: to wait, and because its turn was over.
+fn turns_text(w: World, i: u64, one: Option<u64>) -> str {
+    let t: Option<u64> = one
+    if t.is_none() { for x in 0..w.tasks.len() { if w.tasks[x].proc == i && w.tasks[x].tid == w.procs[i].pid { t = .Some(x); break } } }
+    if t is .Some(x) { "voluntary_ctxt_switches:\t${w.tasks[x].waits}\nnonvoluntary_ctxt_switches:\t${w.tasks[x].sent}\n" } else { "voluntary_ctxt_switches:\t${w.procs[i].had[1]}\nnonvoluntary_ctxt_switches:\t${w.procs[i].had[2]}\n" }
 }
 /// What /proc/PID/status says of memory and signals beyond the sums.
 fn more_status(w: World, i: u64, one: Option<u64>, rss: u64, threads: u64) -> str needs { std.Unsafe } {

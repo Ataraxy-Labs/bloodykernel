@@ -206,7 +206,8 @@ fn limit_of(w: World, p: u64, what: u64) -> (u64, u64) {
 }
 fn sys_prlimit(mut w: World, pid: u64, what: u64, new: u64, old: u64) -> i64 needs { K, std.Unsafe } {
     let m = me(w)
-    let p = if pid == 0 { m } else { proc_index(w, pid.to_u32()) ?? { return -3 } }
+    // any thread stands for its process, as in Linux
+    let p = if pid == 0 { m } else if proc_index(w, pid.to_u32()) is .Some(i) { i } else if task_named(w, pid) is .Some(t) { w.tasks[t].proc } else { return -3 }
     if what > 15 { return -22 }
     let mine = w.procs[m].uid
     let q = w.procs[p]

@@ -373,7 +373,7 @@ fn info_text(mut w: World, pid: u32, fd: u32) -> Vec<u8> needs { K, std.Unsafe }
     if f == 0 { return [] }
     let ino = w.files[f].ino
     let flags = w.files[f].flags | (if w.procs[i].fds[fd.to_u64()].cloexec { 0x80000 } else { 0 })
-    let s = "pos:\t${if w.files[f].kind == F_REG || w.files[f].kind == F_TEXT { w.pos_of(f) } else { 0 }}\nflags:\t0${octal_text(shown_flags(flags))}\nmnt_id:\t20\nino:\t${if ino != 0 { node_no(mut w, ino) } else { odd_no(w, f) }}\n"
+    let s = "pos:\t${if w.files[f].kind == F_REG || w.files[f].kind == F_TEXT { w.pos_of(f) } else { 0 }}\nflags:\t0${octal_text(shown_flags(flags))}\nmnt_id:\t${if w.files[f].m == 0 { 20 } else { w.files[f].m + 19 }}\nino:\t${if ino != 0 { node_no(mut w, ino) } else { odd_no(w, f) }}\n"
     let k = w.files[f].kind
     if k == F_COUNT { s.push("eventfd-count: ${left(hex_small(w.files[f].a), 16)}\neventfd-id: $f\neventfd-semaphore: ${if w.files[f].b != 0 { "1" } else { "0" }}\n") }
     if k == F_CODE || k == F_PROG {

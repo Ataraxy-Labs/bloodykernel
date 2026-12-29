@@ -61,8 +61,15 @@ fn first_of(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else {
 fn hundredths(t: u64) -> str { let c = t % 100; "${t / 100}.${if c < 10 { "0" } else { "" }}$c" }
 /// Thread `t` had `n` more page faults. A fault that brings in neighbours counts each page, as if the program had come for every one: Linux brings them one by one.
 @inline fn had_faults(mut w: World, t: u64, n: u64) { w.tasks[t].faults += n; let p = w.tasks[t].proc; w.procs[p].had[0] += n }
+/// The most pages a program had in memory so far. Looked at when it asks, before it lets much of it go and when it ends, not at every page.
+fn most_pages(mut w: World, m: u64) -> u64 needs { K, std.Unsafe } { let n = std.num.max(w.mms[m].most, in_use(w, m)); w.mms[m].most = n; w.mms[m].going = 0; n }
+/// Before `n` pages of it go. All of a program is gone over only once what went since the last time is an eighth of it (and more than it has mappings, which are gone over too), so little is missed.
+fn pages_go(mut w: World, m: u64, n: u64) needs { K, std.Unsafe } { w.mms[m].going += n; if w.mms[m].going >= 256 + w.mms[m].maps.len() && w.mms[m].going * 8 >= w.mms[m].most { let _ = most_pages(mut w, m) } }
+/// Program `p` leaves its memory. One that only borrowed it (vfork) does not go over all of its parent's.
+fn most_kept(mut w: World, p: u64) needs { K, std.Unsafe } { let m = w.procs[p].mm; let n = if w.mms[m].users == 1 { most_pages(mut w, m) } else { w.mms[m].most }; w.procs[p].most = std.num.max(w.procs[p].most, n) }
 fn reaped_time(mut w: World, i: u64) {
     let p = me(w)
+    w.procs[p].most_kids = std.num.max(w.procs[p].most_kids, std.num.max(w.procs[i].most, w.procs[i].most_kids))
     for k in 0..3u64 { w.procs[p].had_kids[k] += w.procs[i].had[k] + w.procs[i].had_kids[k] }
     w.procs[p].cpu_kids += w.procs[i].cpu + w.procs[i].cpu_kids
     w.procs[p].sys_kids += w.procs[i].sys + w.procs[i].sys_kids

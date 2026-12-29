@@ -308,7 +308,7 @@ fn open_node(mut w: World, ino0: u32, flags: u32) -> i64 needs { K, std.Unsafe }
         // each side waits for the other; what counts is having met, not still being there
         if w.tasks[task].done == 0 {
             if acc == 1 && flags & O_NONBLOCK != 0 && w.pipes[q].readers == 0 { return -6 }
-            let f = file_new(mut w, if acc == 0 { F_READ_END } else { F_WRITE_END }, 0, keep)
+            let f = file_new(mut w, if acc == 0 { F_READ_END } else { F_WRITE_END }, ino, keep)
             w.files[f].a = q
             if acc == 0 { w.pipes[q].readers += 1; w.pipes[q].met_r += 1 } else { w.pipes[q].writers += 1; w.pipes[q].met_w += 1 }
             w.events += 1
@@ -912,7 +912,9 @@ fn sys_getdents(mut w: World, fd: u64, va: u64, room: u64) -> i64 needs { K, std
     if pos < 2 { list.push((std.bytes.of_str(".."), ino_of(w, up, up_n), 2, 4)) }
     if dir & PROC != 0 {
         let all = proc_list(mut w, dir)
-        for i in 0..all.len() { if i + 2 >= pos { let n = w.node(all[i].1); list.push((std.bytes.of_str(all[i].0), all[i].1.to_u64(), i + 3, dtype(n.kind))) } }
+        // descriptors, processes and threads come and go between two reads: their place is their number, so that nobody is left out
+        let byno = pr_what(dir) == P_TABLE && table_at(dir).0 == "/proc/#/fdinfo" || pr_what(dir) == P_FDS || pr_what(dir) == P_ROOT || pr_what(dir) == P_TASKS
+        for i in 0..all.len() { let at_ = if byno { number_of(all[i].0, (1 << 32) + i) } else { i }; if at_ + 2 >= pos { let n = w.node(all[i].1); list.push((std.bytes.of_str(all[i].0), all[i].1.to_u64(), at_ + 3, dtype(n.kind))) } }
     } else {
         if w.rec_on && pos == 0 { note_list(mut w, dir) }
         if !self_n.loaded { load_dir(mut w, dir) }
@@ -942,6 +944,8 @@ fn sys_getdents(mut w: World, fd: u64, va: u64, room: u64) -> i64 needs { K, std
     if whole { w.pos_to(f, ALL_SEEN) }
     b.len().to_i64()
 }
+/// The number a name is, or `other` when it is none.
+fn number_of(name: str, other: u64) -> u64 { let v: u64 = 0; for c in std.bytes.of_str(name) { if c < 48 || c > 57 { return other }; v = v * 10 + (c - 48).to_u64() }; v }
 fn dtype(k: u8) -> u8 { if k == N_DIR { 4 } else if k == N_LINK { 10 } else if k == N_CHAR { 2 } else if k == N_BLOCK { 6 } else if k == N_FIFO { 1 } else if k == N_SOCK { 12 } else { 8 } }
 
 /// For making something new: the folder and name must be free and writable.

@@ -91,6 +91,7 @@ fn sys_munmap(mut w: World, a0: u64, len: u64) -> i64 needs { K, std.Unsafe } {
     if sealed(w, m, a, a + (len + PG - 1) / PG * PG) { return -1 }
     let i = range_at(w, m, a)
     if w.mms[m].maps.len() > w.map_most && i < w.mms[m].maps.len() && w.mms[m].maps[i].start < a && a + len <= w.mms[m].maps[i].end - PG { return -12 } // two where there was one
+    pages_go(mut w, m, (len + PG - 1) / PG)
     unmap(mut w, m, a, a + (len + PG - 1) / PG * PG)
     0
 }
@@ -106,7 +107,7 @@ fn sys_mremap(mut w: World, a0: u64, old0: u64, new0: u64, flags: u64) -> i64 ne
     if i == w.mms[m].maps.len() || w.mms[m].maps[i].end < a + old { return -14 }
     let v = w.mms[m].maps[i]
     if v.flags & SEALED != 0 { return -1 }
-    if new <= old { if new < old { unmap(mut w, m, a + new, a + old) }; return a.to_i64() }
+    if new <= old { if new < old { pages_go(mut w, m, (old - new) / PG); unmap(mut w, m, a + new, a + old) }; return a.to_i64() }
     if v.flags & LOCKED != 0 && !lock_fits(w, m, new - old) { return -11 }
     let room = if i + 1 < w.mms[m].maps.len() { w.mms[m].maps[i + 1].start } else { MMAP_TOP }
     if v.end == a + old && a + new <= room && a + new <= MMAP_TOP {
@@ -139,7 +140,7 @@ fn sys_brk(mut w: World, to: u64) -> i64 needs { K, std.Unsafe } {
         // the table for it, so that the first touch needs no turn
         if w.early_on && plain_pages(w) { let _ = slot(mut w, m, a) }
         return fill_new(mut w, m, a, b, false, to.to_i64())
-    } else if b < a { if sealed(w, m, b, a) { return old.to_i64() }; unmap(mut w, m, b, a) }
+    } else if b < a { if sealed(w, m, b, a) { return old.to_i64() }; pages_go(mut w, m, (a - b) / PG); unmap(mut w, m, b, a) }
     w.mms[m].brk = to
     to.to_i64()
 }
@@ -596,7 +597,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             let best: i64 = -3
             for i in 0..w.procs.len() {
                 if w.procs[i].state != 0 { continue }
-                let hit = if a == 0 { if b == 0 { i == p } else { w.procs[i].pid.to_u64() == b } } else if a == 1 { w.procs[i].pgid.to_u64() == (if b == 0 { w.procs[p].pgid.to_u64() } else { b }) } else { w.procs[i].euid.to_u64() == (if b == 0 { w.procs[p].euid.to_u64() } else { b }) }
+                let hit = if a == 0 { if b == 0 { i == p } else { w.procs[i].pid.to_u64() == b || nr == 141 && w.tasks.any({ x => x.proc == i && x.state != 2 && x.tid.to_u64() == b }) } } else if a == 1 { w.procs[i].pgid.to_u64() == (if b == 0 { w.procs[p].pgid.to_u64() } else { b }) } else { w.procs[i].euid.to_u64() == (if b == 0 { w.procs[p].euid.to_u64() } else { b }) }
                 if !hit { continue }
                 if nr == 141 { best = std.num.max(best, 20 - w.procs[i].nice.to_i64()); continue }
                 let want = std.num.min(std.num.max(c.to_i32(), -20), 19)
@@ -646,7 +647,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         163 => sys_prlimit(mut w, 0, a, 0, b),
         164 => sys_prlimit(mut w, 0, a, b, 0),
         261 => sys_prlimit(mut w, a, b, c, d),
-        165 => { let who = a.to_u32(); if who != 0 && who != 0xffffffff && who != 1 { return -22 }; split_time(mut w); let x = if who == 0 { cpu_time(mut w) } else if who == 1 { charge(mut w); w.tasks[t].cpu } else { w.procs[p].cpu_kids }; let y = if who == 0 { w.procs[p].sys } else if who == 1 { w.tasks[t].sys } else { w.procs[p].sys_kids }; let r = in_use(w, w.procs[p].mm); let h = if who == 0 { w.procs[p].had } else if who == 1 { [w.tasks[t].faults, w.tasks[t].waits, w.tasks[t].sent] } else { w.procs[p].had_kids }; if put_usage(mut w, b, x, y, r, h) { 0 } else { -14 } }
+        165 => { let who = a.to_u32(); if who != 0 && who != 0xffffffff && who != 1 { return -22 }; split_time(mut w); let x = if who == 0 { cpu_time(mut w) } else if who == 1 { charge(mut w); w.tasks[t].cpu } else { w.procs[p].cpu_kids }; let y = if who == 0 { w.procs[p].sys } else if who == 1 { w.tasks[t].sys } else { w.procs[p].sys_kids }; let r = if who == 0xffffffff { w.procs[p].most_kids } else { let m = w.procs[p].mm; std.num.max(w.procs[p].most, most_pages(mut w, m)) }; let h = if who == 0 { w.procs[p].had } else if who == 1 { [w.tasks[t].faults, w.tasks[t].waits, w.tasks[t].sent] } else { w.procs[p].had_kids }; if put_usage(mut w, b, x, y, r, h) { 0 } else { -14 } }
         166 => { let old = w.procs[p].umask; w.procs[p].umask = a.to_u32() & 511; old.to_i64() }
         167 => match a {
             15 => { let s: Vec<u8> = []; let rc = get_text(mut w, b, 15, mut s); if rc == -14 { return -14 }; w.tasks[t].name = std.text.from_utf8_lossy(s); if w.perfs.len() > 0 { perf_name(mut w, t, false) }; 0 }

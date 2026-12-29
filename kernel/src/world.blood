@@ -724,6 +724,8 @@ pub struct Proc {
     ppid: u32
     /// what its first thread shut out when it ended: /proc still tells while nobody has asked for the end
     last_mask: u64 = 0
+    /// what its first thread was called when it ended: /proc and ps still say it of a process nobody waited for
+    last_name: str = ""
     pgid: u32
     sid: u32
     mm: u64
@@ -785,6 +787,8 @@ pub struct Proc {
     cpu_kids: u64 = 0
     /// page faults, waits, and how often it was sent away though it wanted to run: its own and those of the children it has waited for
     had: [u64; 3] = [0, 0, 0], had_kids: [u64; 3] = [0, 0, 0]
+    /// the most pages it ever had in the programs before this one, and the most any child had that was waited for
+    most: u64 = 0, most_kids: u64 = 0
     sys_kids: u64 = 0
     cpu_told: u64 = 0
     /// setitimer on processor time: when and how often, for both kinds

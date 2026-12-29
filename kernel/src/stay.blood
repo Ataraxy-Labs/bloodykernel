@@ -257,6 +257,7 @@ fn sys_madvise(mut w: World, a0: u64, len0: u64, how: u64) -> i64 needs { K, std
     let .Some(x) = pages_around(a, len0) else { return -22 }
     if how == 22 || how == 23 { return fill(mut w, x.0, x.1, how - 21, 0) }
     let m = w.procs[me(w)].mm
+    if how == 4 { pages_go(mut w, m, (x.1 - a) / PG) }
     let hole = false
     let p = a
     while p < x.1 {

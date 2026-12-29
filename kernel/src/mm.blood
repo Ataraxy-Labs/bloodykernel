@@ -9,7 +9,7 @@ const STACK: u32 = 2
 
 /// One mapped range. `ino` 0 is private zeroed memory; otherwise the file (or hidden file, for shared memory) behind it. `pol`: numa.blood.
 @derive(Copy) pub struct Range { start: u64, end: u64, prot: u32, flags: u32, ino: u32, off: u64, pol: u64 = 0 }
-pub struct Mm { root: u64, asid: u64, maps: Vec<Range>, forked_: bool = false, brk0: u64 = 0, brk: u64 = 0, users: u32 = 1, card: u64 = 0, threads: bool = false, base: u64 = 0, origin: u32 = 0, row: u64 = 0, run_: u64 = 0, later: u32 = 0, full: u64 = MMAP_TOP, barriers: u32 = 0, keys: u32 = 1, run_key: u32 = 0, top: u64 = MMAP_TOP, stack: u64 = STACK_TOP, vdso: u64 = TRAMP, tables: Vec<u32> = [] } // `tables`: every table below the root that is this program's own, so that nobody has to look for them at its end; mmap looks for room from `top` downwards; nothing is free from `full` up to it
+pub struct Mm { root: u64, asid: u64, maps: Vec<Range>, most: u64 = 0, going: u64 = 0, forked_: bool = false, brk0: u64 = 0, brk: u64 = 0, users: u32 = 1, card: u64 = 0, threads: bool = false, base: u64 = 0, origin: u32 = 0, row: u64 = 0, run_: u64 = 0, later: u32 = 0, full: u64 = MMAP_TOP, barriers: u32 = 0, keys: u32 = 1, run_key: u32 = 0, top: u64 = MMAP_TOP, stack: u64 = STACK_TOP, vdso: u64 = TRAMP, tables: Vec<u32> = [] } // `tables`: every table below the root that is this program's own, so that nobody has to look for them at its end; mmap looks for room from `top` downwards; nothing is free from `full` up to it
 
 
 @inline fn frame_of(e: u64) -> u64 { ((e & 0xfffffffff000) - RAM) / PG }
