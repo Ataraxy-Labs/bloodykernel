@@ -633,8 +633,8 @@ fn spot_near(q: u64, s: u64, va: u64, write: bool) -> u64 needs { K, std.Unsafe 
     let wide = is_wide(e2)
     let e = if wide { e2 } else { r64(h + (e2 & 0xfffffffff000) + (va >> 12 & 511) * 8) }
     if e == 0 { return 1 }
-    // pages of a file several programs write have to be marked as written; keys are asked about on the long way
-    if e & 1 == 0 || e & E_USER == 0 || (!wide && e & E_MET == 0) || (write && (is_ro(e) || e & E_SHARED != 0)) || e >> 59 & 15 != 0 { return 0 }
+    // a page of a file or of shared memory is noted as written when it becomes writable, so one that is may be written here as the program itself may. Keys are asked about on the long way
+    if e & 1 == 0 || e & E_USER == 0 || (!wide && e & E_MET == 0) || (write && is_ro(e)) || e >> 59 & 15 != 0 { return 0 }
     if wide { h + (e & 0xffffffe00000) + va % 0x200000 } else { h + (e & 0xfffffffff000) + va % PG }
 }
 fn pipe_near(page: u64, a: u64, b: u64, e: u64, c: u64, s: u64, va: u64, n: u64, writes: bool) -> i64 needs { K, std.Unsafe } {
