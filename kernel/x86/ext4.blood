@@ -870,6 +870,57 @@ fn disk_names(mut w: World, dir: u32) needs { K, std.Unsafe } {
     w.disks.all[d].busy = busy
     w.dirs_loaded += 1
 }
+/// How many pages come at once for somebody who reads a file from front to back.
+const STRIDE: u64 = 64
+/// Pages `from_` to `last` of a file straight from the disk into frames of their own, without a copy, when one stretch of the disk has them all and none is here yet. More of them for somebody who reads in order.
+/// 1: done, 0: not possible like this, 2: the disk would not be read.
+fn disk_straight(mut w: World, n: Node, s: u64, k: i32, bs: u64, from_: u64, last0: u64) -> i32 needs { K, std.Unsafe } {
+    let last = last0
+    let a = from_ * PG / bs
+    let hit = false
+    let x = ext_at(w.disks.kept[s].exts, a, mut hit)
+    if !hit { return 0 }
+    let y = w.disks.kept[s].exts[x]
+    if y.raw || (last * PG + bs - 1) / bs > y.at + y.n { return 0 }
+    for p in from_..last { if pg(n, p) != 0 { return 0 } }
+    if last == from_ + 16 && from_ >= 16 && pg(n, from_ - 1) != 0 && pg(n, from_ - 16) != 0 && pages_left(w) > 16384 {
+        let most = std.num.min(std.num.min(from_ + STRIDE, pages_in(n.host_len)), (y.at + y.n) * bs / PG)
+        while last < most && pg(n, last) == 0 { last += 1 }
+    }
+    let got: Vec<u64> = []
+    let runs: u64 = 1
+    for p in from_..last {
+        let f = file_frame(mut w)
+        if f == 0 { for g in got { drop_frame(mut w, g) }; return 0 }
+        if got.len() > 0 && f != got[got.len() - 1] + 1 { runs += 1 }
+        got.push(f)
+    }
+    let disk = (y.to + a - y.at) * bs
+    let fine = true
+    let many = got.len()
+    // frames that lie scattered cost a request each, and then a copy is cheaper
+    let straight = runs * 4 <= many + 3
+    let j: u64 = 0
+    while j < many && fine {
+        let e = j + 1
+        while e < many && (if straight { got[e] == got[e - 1] + 1 } else { e < j + 16 }) { e += 1 }
+        let to = if straight { at(w, got[j]) } else { through(w) }
+        if disk_go(mut w, k, 0, disk + j * PG, to, (e - j) * PG) != 0 { fine = false; break }
+        if !straight { for q in j..e { let _ = K.copy(at(w, got[q]), to + (q - j) * PG, PG) } }
+        j = e
+    }
+    if !fine { say_disk("${disk_word(k)} would not be read"); for g in got { drop_frame(mut w, g) }; return 2 }
+    for q in 0..many {
+        let p = from_ + q
+        // behind the end of the file the disk may have anything
+        let have = std.num.min(n.host_len - p * PG, PG)
+        if have < PG { let _ = K.fill(at(w, got[q]) + have, 0, PG - have) }
+        pg_put(mut w, n, p, got[q].to_u32())
+        listed(mut w, s, p)
+    }
+    w.host_reads += 1
+    1
+}
 /// Page `i` of a file that is still only on the disk, with its neighbours.
 fn disk_in(mut w: World, ino: u32, i: u64) -> u64 needs { K, std.Unsafe } { let f = trip_now(mut w, ino, i); if f != 0 { f } else { disk_page_in(mut w, ino, i) } }
 fn disk_page_in(mut w: World, ino: u32, i: u64) -> u64 needs { K, std.Unsafe } {
@@ -882,6 +933,7 @@ fn disk_page_in(mut w: World, ino: u32, i: u64) -> u64 needs { K, std.Unsafe } {
     let bs = w.disks.all[d].bs
     let from_ = i / 16 * 16
     let last = std.num.min(from_ + 16, pages_in(n.host_len))
+    if k < 64 { let r = disk_straight(mut w, n, s, k, bs, from_, last); if r == 2 { return 0 }; if r == 1 { return pg(n, i).to_u64() } }
     let buf = if k < 64 { through(w) } else { K.blk_get(65536) } // see file_out
     let _ = K.fill(buf, 0, 65536)
     let fine = true
