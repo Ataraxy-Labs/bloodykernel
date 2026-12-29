@@ -1870,7 +1870,28 @@ fn disk_call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             r = front_plain(mut w, nr)
         }
         81 => { let _ = disk_all(mut w, false); return 0 }
-        82 | 83 | 267 => { let f = open_of(w, a); if f == 0 { return -9 }; let k = disk_of(w, w.files[f].ino); if k == 0 { return if nr == 267 { 0 } else { front_plain(mut w, nr) } }; return disk_sync(mut w, k - 1) }
+        82 | 83 | 267 => {
+            let f = open_of(w, a)
+            if f == 0 || w.files[f].flags & O_PATH != 0 { return -9 }
+            let k = disk_of(w, w.files[f].ino)
+            if k == 0 { return if nr == 267 { 0 } else { front_plain(mut w, nr) } }
+            // fdatasync asks for its file alone, as O_DSYNC does. fsync asks for everything: a new name of the file must be there too
+            if nr == 83 && w.files[f].kind == F_REG && w.disks.all[k - 1].us == 0 { return put_down(mut w, f, 0, 0, w.pos_of(f)) }
+            return disk_sync(mut w, k - 1)
+        }
+        227 => {
+            r = front_plain(mut w, nr)
+            // MS_SYNC: what programs wrote into files they map is on the disk when this is over, also when a part of the range is not mapped (-12)
+            if (r == 0 || r == -12) && c & 4 != 0 && pages_around(untag(a), b) is .Some(x) {
+                let list: Vec<u32> = []
+                for v in w.mms[w.procs[me(w)].mm].maps { if v.start < x.1 && x.0 < v.end && v.flags & SHARED != 0 && v.ino != 0 && disk_of(w, v.ino) != 0 && !list.contains(v.ino) { list.push(v.ino) } }
+                for i in list {
+                    let e = disk_of(w, i) - 1
+                    let y = if w.disks.all[e].us != 0 { disk_sync(mut w, e) } else { disk_sync_of(mut w, e, [w.nodes.get(i.to_u64()).disk.to_u64() - 1], true) }
+                    if y < 0 { return y }
+                }
+            }
+        }
         43 | 44 => {
             r = front_plain(mut w, nr)
             let i: u32 = 0
