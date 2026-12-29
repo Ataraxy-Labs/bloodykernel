@@ -85,7 +85,7 @@ fn lands_do(mut w: World, send: bool) needs { K, std.Unsafe } {
         if list.contains(SQ_NONE) { list = [] }
         w.disks.owes = false
         w.disks.lone = if send && w.disks.all[d].k < 64 { d + 1 } else { 0 }
-        if w.disks.lone != 0 && some_rest(w, 1) { K.blk_late(w.disks.all[d].k, 1) }
+        if w.disks.lone != 0 && some_rest(w, 1) && some_else(w) { K.blk_late(w.disks.all[d].k, 1) }
         let r = disk_sync_of(mut w, d, list, light)
         if w.disks.lone != 0 { K.blk_late(w.disks.all[d].k, 0) }
         w.disks.lone = 0
@@ -130,7 +130,7 @@ fn flight_ends(mut w: World, stay: bool) needs { K, std.Unsafe } {
     let r: i64 = 1
     while r == 1 {
         if K.blk_came(if stay { 1 } else { 0 }) == 0 { return }
-        r = if K.blk_flush_said() != 0 { -5 } else if w.disks.ice.step == 0 { 0 } else { if some_rest(w, 0) { K.blk_late(w.disks.all[d].k, 1) }; let x = ice_next(mut w, d); K.blk_late(w.disks.all[d].k, 0); x }
+        r = if K.blk_flush_said() != 0 { -5 } else if w.disks.ice.step == 0 { 0 } else { if some_rest(w, 0) && some_else(w) { K.blk_late(w.disks.all[d].k, 1) }; let x = ice_next(mut w, d); K.blk_late(w.disks.all[d].k, 0); x }
         if r == 1 && K.blk_flush_send(w.disks.all[d].k) == 0 { r = ice_through(mut w, d) }
     }
     w.disks.flight = 0
@@ -143,6 +143,12 @@ fn flight_ends(mut w: World, stay: bool) needs { K, std.Unsafe } {
 /// Whether a processor has nothing to run once `less_` programs lie down. It sees at once when the disk has answered; where all are busy that is seen a while later, and
 /// each time an update waits for one more answer it takes longer: there its writes are waited for.
 fn some_rest(w: World, less_: u64) -> bool { let n: u64 = 0; for t in w.tasks { if t.state == 0 && !t.frozen { n += 1 } }; n < w.seats.len() + less_ }
+/// Whether anybody but one saver has something to do: only then is it worth the longer way that leaves the lock free while the disk writes.
+fn some_else(w: World) -> bool {
+    let n: u64 = 0
+    for x in w.disks.lands { if !x.over { n += 1 } }
+    n > 1 || w.tasks.any({ t => t.state == 0 && !t.frozen && !w.disks.lands.any({ x => !x.over && x.tid == t.tid }) })
+}
 @inline fn lands_hold(w: World) -> bool needs { K } { w.disks.landing < w.disks.hold_n && K.blk_since() < w.disks.hold_to }
 @inline fn lands_turn(mut w: World) needs { K, std.Unsafe } {
     if w.disks.flight != 0 { flight_ends(mut w, false) }
