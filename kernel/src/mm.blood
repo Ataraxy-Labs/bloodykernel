@@ -324,28 +324,7 @@ fn plain_pages(w: World) -> bool { w.many && !w.lean && !w.counting && !w.rec_on
 /// anyway. A short part that it may write (32 KB) gets pages of its own at once: the loader writes to nearly every one. Of a very long part only the piece around `near_`.
 fn show_early(mut w: World, m: u64, v: Range, near_: u64) needs { K, std.Unsafe } {
     if !w.early_on || v.ino == 0 || v.ino & PROC != 0 || v.flags != 0 || v.pol != 0 || v.prot & (R | X) == 0 || w.around <= 65536 || !plain_pages(w) { return }
-    if v.prot & W != 0 {
-        if v.end - v.start > 8 * PG { return }
-        let n = w.nodes.get(v.ino.to_u64())
-        let last = if n.pages == 0 { 0 } else { std.num.min(n.room, pages_in(n.size)) }
-        let p = v.start
-        while p < v.end {
-            let k = (p - v.start + v.off) / PG
-            let f = if k < last { pg(n, k).to_u64() } else { 0 }
-            if f != 0 {
-                let s = slot(mut w, m, p)
-                if r64(s) == 0 {
-                    let new = frame_dirty(mut w)
-                    let _ = K.copy(at(w, new), at(w, f), PG)
-                    if v.prot & X != 0 { K.code_changed(at(w, new), PG) }
-                    if w.many { std.sync.fence(.Release) }
-                    w64(s, entry(new, v.prot, true, false))
-                }
-            }
-            p += PG
-        }
-        return
-    }
+    if v.prot & W != 0 && v.end - v.start > 8 * PG { return }
     let a = v.start; let b = v.end
     if b - a > 2 * w.around { if near_ < a || near_ >= b { return }; a = std.num.max(a, near_ / w.around * w.around); b = std.num.min(b, near_ / w.around * w.around + w.around) }
     while a < b { let s = slot(mut w, m, a); show_piece(mut w, v, a, s, 1, w.around, false); a = (a / w.around + 1) * w.around }
