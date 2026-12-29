@@ -498,6 +498,7 @@ fn set_size(mut w: World, ino: u32, size: u64) -> bool needs { K, std.Unsafe } {
         }
         if w.holed.len() > 0 { holes_away(mut w, ino, pages_in(size), 1 << 51) }
         if w.asides.len() > 0 { aside_cut(mut w, ino, pages_in(size), 1 << 51) }
+        n = w.node(ino) // the page above may have come in just now, with neighbours that lie behind the new end
         if n.pages != 0 {
             n = own_pages(mut w, ino, n.room)
             let next_ = pages_in(size); let last_ = if n.sb != 0 { n.room } else { std.num.min(pages_in(n.size), n.room) }; while true { let i = pg_next(n, next_, last_); if i >= last_ { break }; next_ = i + 1;
