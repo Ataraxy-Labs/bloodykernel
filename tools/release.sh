@@ -13,9 +13,9 @@ readme = f'''Bloody Kernel {v}, for x86-64 (Intel Haswell, AMD Zen or newer). Ea
 It is an ordinary kernel file for Firecracker: point kernel_image_path at `bloodykernel`.
 To try it you need /dev/kvm, Firecracker on the PATH, Python 3 and Docker:
     tools/disk.sh tools/shell shell.ext4 && python3 tools/machine.py
-More: https://github.com/Ataraxy-Labs/bloodykernel. License: Apache-2.0 (LICENSE, NOTICE, THIRD-PARTY.md, licenses).
+More: https://github.com/Ataraxy-Labs/bloodykernel. License: MIT (LICENSE, THIRD-PARTY.md, licenses).
 '''
-files = [('bloodykernel', 'out/bloodykernel', 0o755), *((f, f, 0o755) for f in ('tools/machine.py', 'tools/start', 'tools/disk.sh')), ('tools/shell/Dockerfile',) * 2 + (0o644,), *((f, f, 0o644) for f in ('LICENSE', 'NOTICE', 'THIRD-PARTY.md')),
+files = [('bloodykernel', 'out/bloodykernel', 0o755), *((f, f, 0o755) for f in ('tools/machine.py', 'tools/start', 'tools/disk.sh')), ('tools/shell/Dockerfile',) * 2 + (0o644,), *((f, f, 0o644) for f in ('LICENSE', 'THIRD-PARTY.md')),
          *((f'licenses/blood-{f}', f'{blood}/{f}', 0o644) for f in ('THIRD-PARTY-NOTICES.md', 'UNICODE-LICENSE.txt'))]
 out = io.BytesIO() # owners and times are left out, so that the same files give the same archive
 with tarfile.open(fileobj=out, mode='w', format=tarfile.USTAR_FORMAT) as t:

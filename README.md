@@ -120,4 +120,4 @@ Known faults, all being worked on:
 
 Does a program behave differently than on Linux? [Open an issue](https://github.com/Ataraxy-Labs/bloodykernel/issues) with the smallest command that shows it. More in [CONTRIBUTING](CONTRIBUTING.md), and a map of the source in [docs](docs/README.md).
 
-Apache 2.0. Linux is a trademark of Linus Torvalds, and this project has no connection to him.
+MIT License. Linux is a trademark of Linus Torvalds, and this project has no connection to him.
