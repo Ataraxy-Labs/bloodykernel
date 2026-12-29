@@ -505,8 +505,8 @@ pub struct World {
     /// with code of its own may be on it (made=off). How many areas were put out for others. x86/main.blood turns them on
     child_on: bool = false, idle_on: bool = false, made_on: bool = false, put_out: u64 = 0,
     /// `early=off`: a program's parts come into view only as it touches them. `hot=off`: a fork copies no page. `waits=all`: who waits for a child is asked again after every wide event.
-    /// `ends=wide`: closing an end of a pipe is such an event. `reaps`: how many children were fetched so far
-    early_on: bool = true, hot_on: bool = true, waits_on: bool = true, ends_on: bool = true, reaps: u64 = 0,
+    /// `ends=wide`: closing an end of a pipe is such an event. `reaps`: how many children were fetched so far, `kid_news`: how often one ended, stopped, went on or got another parent
+    early_on: bool = true, hot_on: bool = true, waits_on: bool = true, ends_on: bool = true, reaps: u64 = 0, kid_news: u64 = 0,
     /// Faults without the lock: a change to a program's areas leaves the others on its card (areas=off), and a seat's pages are filled up long before the last (fill=off)
     /// Who gave pages back that nobody else had (`giving`: just now who): others, the end or the replacing of a program, munmap and brk, madvise; and pages of files. With `ahead=say` also pages that were brought in with a
     /// neighbour: how many, and how many of them the processor had never used when they went
@@ -594,6 +594,8 @@ pub struct Task {
     named: bool = false
     /// waits for a child: `reaps` when it lay down, plus 1
     kids_at: u64 = 0
+    /// `kid_news` at that time
+    kids_new: u64 = 0
     short_at: u64 = 0 // `stir` when nothing rare was going on for this task (only used on x86, x86.blood)
     short_not: u64 = 0 // `stir` when something was
     /// how often in a row this task woke somebody and lay down itself within SYNC_NS (at most 3), and when it last woke somebody and has not lain down since

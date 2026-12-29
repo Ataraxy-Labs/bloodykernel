@@ -271,7 +271,7 @@ fn trace_over(mut w: World, pid: u32) needs { K, std.Unsafe } {
 fn note_done(mut w: World, k: u64) needs { K, std.Unsafe } {
     let x = w.leftovers[k]
     let _ = w.leftovers.try_remove(k)
-    if x.first { for q in 1..w.procs.len() { if w.procs[q].pid == x.tid && w.procs[q].state == 1 && w.procs[q].held { w.procs[q].held = false; tell_end(mut w, q); w.events += 1 } } }
+    if x.first { for q in 1..w.procs.len() { if w.procs[q].pid == x.tid && w.procs[q].state == 1 && w.procs[q].held { w.procs[q].held = false; w.kid_news += 1; tell_end(mut w, q); w.events += 1 } } }
 }
 /// What a watcher's wait finds: (number, status, still alive). `any` is set when there is something to wait for.
 fn trace_wait(mut w: World, which: i64, peek: bool, exits: bool, mut any: bool) -> Option<(u32, u32, bool)> needs { K, std.Unsafe } {

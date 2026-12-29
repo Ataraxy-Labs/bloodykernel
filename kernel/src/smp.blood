@@ -578,7 +578,7 @@ fn seat_turn(mut w: World, k: u64, back: u64, why: u64, heard: bool, c: Cpu, bel
         tick_take(mut w)
         // a spared turn always gets its alarm: some things are only looked at when a turn ends
         let pal = owe_may(w)
-        let on = w.seats[k].spared || pal || needs_alarm(w)
+        let on = w.seats[k].spared || pal || needs_alarm(mut w)
         let far = if on && !w.seats[k].spared && !pal { far_off(mut w) } else { 0 }
         w.seats[k].far = far != 0 && set_far(mut w, far)
         if !w.seats[k].far { set_alarm(mut w, on) }
@@ -617,10 +617,11 @@ fn seat_told(mut w: World, t: u64, k: u64) needs { K, std.Unsafe } {
     let _ = put32(mut w, va, k.to_u32()); let _ = put32(mut w, va + 4, k.to_u32())
     if w.tasks[t].rs_len >= 24 { let _ = put32(mut w, va + 20, k.to_u32()) }
 }
-fn needs_alarm(w: World) -> bool needs { K } {
+fn needs_alarm(mut w: World) -> bool needs { K } {
     if w.cpu_on || w.capped || w.sampling || w.disks.flight != 0 || w.disks.landing > 0 && w.disks.hold_n > 0 { return true }
-    let few = near_holds(w, 0)
     let now = turn_clock(w)
+    if w.tasks.len() > 16 { near_look(mut w, now) }
+    let few = near_holds(w, 0)
     for k in 0..(if few { w.near.len() } else { w.tasks.len() }) { let i = if few { w.near[k].to_u64() } else { k }; if w.tasks[i].on == 0 && !w.tasks[i].frozen && may_run(w, i, w.who) && (w.tasks[i].state == 0 || (w.tasks[i].state == 1 && stirred(w, i, 0))) && !sync_kept(w, i, now) { return true } }
     if w.poller != 0 { return false }
     if w.wants || w.ops.len() > 0 { return true }

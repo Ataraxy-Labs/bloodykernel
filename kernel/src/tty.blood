@@ -30,12 +30,14 @@ fn hold_proc(mut w: World, p: u64, s: u32) {
     w.procs[p].halted = s
     if before != 0 || mine { return }
     w.procs[p].news = s << 8 | 0x7f
+    w.kid_news += 1
     tell_parent(mut w, p, 5, s)
 }
 fn thaw(mut w: World, p: u64, say: bool) {
     if w.procs[p].halted == 0 { return }
     w.procs[p].halted = 0
     w.procs[p].news = if say { 0xffff } else { 0 }
+    w.kid_news += 1
     for i in 0..w.tasks.len() { if w.tasks[i].proc == p { w.tasks[i].frozen = w.tasks[i].stop != 0 } }
     w.events += 1
     if say { tell_parent(mut w, p, 6, 18) }

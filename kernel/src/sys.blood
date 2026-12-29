@@ -949,6 +949,7 @@ fn alarms(mut w: World) -> u64 needs { K, std.Unsafe } {
 fn child_calm(w: World, i: u64) -> bool {
     let t = w.tasks[i]
     if t.kids_at == 0 || t.narrow != 1 || w.tracing || t.kids_at != w.reaps + 1 { return false }
+    if t.kids_new == w.kid_news { return true }
     let me_ = w.procs[t.proc].pid
     let some = false
     for k in 1..w.procs.len() { if w.procs[k].ppid == me_ && w.procs[k].state != 2 { if w.procs[k].state == 1 || w.procs[k].news != 0 { return false }; some = true } }

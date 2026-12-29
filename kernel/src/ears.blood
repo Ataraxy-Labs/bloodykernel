@@ -58,6 +58,7 @@ fn ears_open(mut w: World, t: u64, nr: u64) needs { K, std.Unsafe } {
     let asks_ = w.tasks[t].asking != 0
     w.names_all = w.named_on && !asks_
     w.tasks[t].kids_at = if w.waits_on && !asks_ && (nr == 260 || nr == 95) { w.reaps + 1 } else { 0 }
+    w.tasks[t].kids_new = w.kid_news
     let e: Option<u64> = if asks_ { .None } else { ears_for(mut w, nr) }
     w.tasks[t].narrow = if e is .Some(m) { if m == NO_EARS { 2 } else { 1 } } else { 0 }
     w.tasks[t].ears = if e is .Some(m) { m } else { 0 }
@@ -283,6 +284,7 @@ fn sleeps_on(mut w: World, i: u64, now: u64) -> bool needs { K, std.Unsafe } {
     w.tasks[i].seen = w.events
     w.tasks[i].held = 0
     w.tasks[i].kids_at = if w.waits_on && (nr == 260 || nr == 95) { w.reaps + 1 } else { 0 }
+    w.tasks[i].kids_new = w.kid_news
     held_part(mut w, 11, from_)
     true
 }
