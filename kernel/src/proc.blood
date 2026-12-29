@@ -324,6 +324,8 @@ fn in_use(w: World, m: u64) -> u64 needs { K, std.Unsafe } {
         // a table at a time: programs ask for this all the time (node before every large piece of work)
         while va < v.end {
             let stop = std.num.min(v.end, (va >> 21) + 1 << 21)
+            // a wide page is always there in full
+            if WIDE && w.wides > 0 { let p = wide_at(w, m, va); if p != 0 && is_wide(r64(p)) { n += (stop - va + PG - 1) / PG; va = stop; continue } }
             let q = look(w, m, va)
             if q == 0 { va = past_empty(w, m, va); continue }
             if w.sums_on { n += here_in(q, (stop - va + PG - 1) / PG); va = stop; continue }

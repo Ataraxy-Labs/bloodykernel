@@ -648,6 +648,10 @@ u kern_since(void) { return since(); }
 u kern_lives(int k) { if (k == 2) return lazy_live; u all = 0; for (int r = 0; r < 256; r++) for (u *p = spare[r]; p; p = (u *)p[2]) all += row_size(r); for (struct run *r = runs; r; r = r->next) all += r->n; all += lazy_spares * 4096; return k ? all : used - all; }
 // how many of n table entries have a page, two at a time
 u kern_here(const u *q, u n) { v16 s = {0, 0}, one = {1, 1}; u i = 0; for (; i + 2 <= n; i += 2) s += *(const v16 *)(q + i) & one; u all = s[0] + s[1]; if (i < n) all += q[i] & 1; return all; }
+// the 512 counts of a wide page, four at a time: one more each, or one less each if none of them is on its last. Whether that was done
+typedef U v4u __attribute__((vector_size(16), aligned(1), may_alias));
+void kern_all_more(U *r) { v4u one = {1, 1, 1, 1}; for (int i = 0; i < 512; i += 4) *(v4u *)(r + i) += one; }
+int kern_all_less(U *r) { v4u one = {1, 1, 1, 1}, two = {2, 2, 2, 2}, low = {0, 0, 0, 0}; for (int i = 0; i < 512; i += 4) low |= *(v4u *)(r + i) - two; if ((low[0] | low[1] | low[2] | low[3]) >> 31) return 0; for (int i = 0; i < 512; i += 4) *(v4u *)(r + i) -= one; return 1; }
 u kern_heap(void) { return heap_size; } u kern_used(void) { return used; }
 // descriptor 0 is the serial line, those from SOCK on are sockets of ip.blood, which also says when it next has to be asked
 #define SOCK 0x1000000
