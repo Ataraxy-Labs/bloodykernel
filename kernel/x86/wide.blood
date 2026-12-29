@@ -1,0 +1,237 @@
+/// The processor's wide registers and memory keys. Which parts there are, how long they are and where they lie comes from the processor itself
+/// at the start (wide_start); a part that is not carried from one program to the next stays switched off, and then programs see it as absent.
+namespace kern
+
+/// Rights by memory key, two bits each. Kept apart from the other registers, because every program has it in use.
+const F_PKRU: u64 = 0x1f8
+const PKRU_FIRST: u64 = 0x55555554
+/// Parts of the state: 0 and 1 the old registers, 2 AVX, 3 and 4 bounds, 5 to 7 AVX-512, 9 keys. AMX (17, 18) is left off: 8 KB more for every program.
+const WIDE_PARTS: u64 = 10
+pub struct Wide { mask: u64 = 3, bytes: u64 = 576, room: u64 = 0x540, keys: bool = false, at_: [u64; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], n: [u64; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+
+fn leaf(l: u64, sub: u64, r: u16) -> u64 needs { K } { let v: u64 = 0; let _ = K.get_sys(l | sub << 32, r, mut v); v }
+/// boot.s has switched on what is there and wanted; 0xfff5 gives that back.
+fn wide_start(mut w: World) needs { K, std.Unsafe } {
+    let x = Wide {}
+    x.mask = leaf(0xfff5, 0, 0)
+    x.bytes = leaf(13, 0, 1)
+    x.keys = x.mask >> 9 & 1 != 0
+    let end: u64 = 576
+    for i in 2..WIDE_PARTS {
+        if x.mask >> i & 1 == 0 { continue }
+        x.n[i] = leaf(13, i, 0); x.at_[i] = leaf(13, i, 1)
+        if i != 9 { end = std.num.max(end, x.at_[i] + x.n[i]) }
+    }
+    x.room = (F_FP + std.num.max(end, 832) + 7) / 8 * 8
+    if x.room > PG { let _ = stop(mut w, "this processor's registers need ${x.room} bytes, more than there is room for") }
+    w.wide = x
+}
+@inline fn frame_room(w: World) -> u64 { w.wide.room }
+/// How much of the frame says something: the parts behind AVX are only copied while a program uses one.
+@inline fn frame_used(w: World) -> u64 needs { std.Unsafe } { if r64(w.c.frame + F_FP + 512) & ~7u64 != 0 { w.wide.room } else { F_BYTES } }
+@inline fn regs_used(w: World, b: Vec<u64>) -> u64 { if b[(F_FP + 512) / 8] & ~7u64 != 0 { w.wide.room } else { F_BYTES } }
+const LOW_HALF: u64 = F_FP
+/// While sleepers are asked (switch_ask) the vector registers in the frame may be another's than the program's whose turn it is: `wide_with` is that task + 1, ALL for nobody's,
+/// 0 when both halves belong together. They go to their owner.
+fn vectors_out(mut w: World) needs { K, std.Unsafe } {
+    let o = w.wide_with
+    if o == 0 || o == ALL || o > w.tasks.len() || w.tasks[o - 1].state == 2 { return }
+    let n = frame_used(w) - F_FP
+    let b: Vec<u64> = std.mem.take(mut w.tasks[o - 1].regs)
+    let _ = K.words_at(mut b, F_FP, w.c.frame + F_FP, n)
+    w.tasks[o - 1].regs = move b
+}
+/// Afterwards the frame holds all registers of the program whose turn it is.
+fn vectors_home(mut w: World) needs { K, std.Unsafe } {
+    if w.wide_with == 0 { return }
+    vectors_out(mut w)
+    w.wide_with = 0
+    let t = w.cur
+    if !w.loaded || t >= w.tasks.len() || w.tasks[t].state == 2 { return }
+    let b: Vec<u64> = std.mem.take(mut w.tasks[t].regs)
+    let _ = K.words_from(w.c.frame + F_FP, b, F_FP, regs_used(w, b) - F_FP)
+    w.tasks[t].regs = move b
+}
+
+/// The state as programs know it, from the registers in the frame at `f`. A part not in use is shown as it starts, whatever lies there.
+fn wide_show(w: World, f: u64, to: u64) needs { K, std.Unsafe } {
+    let from_ = f + F_FP
+    let on = r64(from_ + 512) & w.wide.mask
+    let _ = K.fill(to, 0, w.wide.bytes)
+    let _ = K.copy(to, from_, 416)
+    if on & 1 == 0 { let _ = K.fill(to, 0, 24); let _ = K.fill(to + 32, 0, 128); w16(to, 0x37f) }
+    if on & 2 == 0 { let _ = K.fill(to + 160, 0, 256) }
+    for i in 2..9u64 { if on >> i & 1 != 0 { let _ = K.copy(to + w.wide.at_[i], from_ + w.wide.at_[i], w.wide.n[i]) } }
+    if w.wide.keys { let v = r64(f + F_PKRU); w64(to + w.wide.at_[9], v); if v != 0 { on = on | 0x200 } }
+    w64(to + 512, on)
+}
+/// The other way: a state a program wrote itself, only what the processor will take without a trap.
+fn wide_take(w: World, f: u64, v: u64, whole: bool) needs { K, std.Unsafe } {
+    let to = f + F_FP
+    let _ = K.copy(to, v, 416)
+    let _ = K.fill(to + 416, 0, 160)
+    w32(to + 24, r32(v + 24) & 0xffff)
+    let on: u64 = 3
+    if whole {
+        on = r64(v + 512) & w.wide.mask
+        for i in 2..9u64 { if on >> i & 1 != 0 { let _ = K.copy(to + w.wide.at_[i], v + w.wide.at_[i], w.wide.n[i]) } }
+        if w.wide.keys { w64(f + F_PKRU, if on & 0x200 != 0 { r32(v + w.wide.at_[9]).to_u64() } else { 0 }) }
+    } else { w64(f + F_PKRU, PKRU_FIRST) }
+    w64(to + 512, on & ~0x200u64)
+}
+fn fp_fresh(f: u64) needs { K, std.Unsafe } { let _ = K.fill(f + F_FP, 0, 576); w32(f + F_FP + 24, 0x1f80); w16(f + F_FP, 0x37f); w64(f + F_PKRU, PKRU_FIRST) }
+
+/// The vector registers of a stopped task, to or from `b`. The whole of them, or the 512 bytes of old. The task's frame is laid out behind them.
+fn fp_out(w: World, i: u64, b: u64, whole: bool) needs { K, std.Unsafe } {
+    let f = b + 16384
+    let _ = K.words_in(f, w.tasks[i].regs, w.wide.room)
+    wide_show(w, f, b)
+    if whole { w64(b + 464, w.wide.mask) }
+}
+fn fp_back(mut w: World, i: u64, b: u64, whole: bool) -> i64 needs { K, std.Unsafe } {
+    vectors_home(mut w)
+    if r32(b + 24) & 0xffff0000 != 0 || (whole && (r64(b + 512) & ~w.wide.mask != 0 || r64(b + 520) != 0)) { return -22 }
+    let f = b + 16384
+    let r: Vec<u64> = std.mem.take(mut w.tasks[i].regs)
+    let _ = K.words_in(f, r, w.wide.room)
+    if whole { wide_take(w, f, b, true) } else {
+        // the old registers alone: what else there is stays
+        let _ = K.copy(f + F_FP, b, 416)
+        w64(f + F_FP + 512, r64(f + F_FP + 512) | 3)
+    }
+    let _ = K.copy_words(mut r, f, w.wide.room)
+    w.tasks[i].regs = move r
+    0
+}
+
+// ---- memory keys: bits 24 to 27 of a mapping's rights, bits 59 to 62 of a page's entry
+const NO_KEY: u32 = 16
+@inline fn pkey_bits(prot: u32) -> u64 { (prot >> 24 & 15).to_u64() << 59 }
+/// The rights a changed mapping gets: with the key that was asked for, else with the one it had. A key given only for "may be run" goes with that.
+fn keyed(w: World, m: u64, old: u32, new: u32) -> u32 {
+    if !w.wide.keys { return new }
+    if w.key_ask != 0 { return new | w.key_ask - 1 << 24 }
+    let k = old >> 24 & 15
+    if k == w.mms[m].run_key { new } else { new | k << 24 }
+}
+fn pkeys_fork(mut w: World, m: u64, n: u64) { w.mms[n].keys = w.mms[m].keys; w.mms[n].run_key = w.mms[m].run_key }
+/// Whether the running program has shut itself out of a page.
+@inline fn pkey_shut(w: World, e: u64, write: bool) -> bool needs { std.Unsafe } {
+    let k = e >> 59 & 15
+    if k == 0 || !w.wide.keys { return false }
+    let v = r64(w.c.frame + F_PKRU) >> (k * 2)
+    v & 1 != 0 || (write && v & 2 != 0)
+}
+fn pkey_rights(w: World, k: u32, v: u64) needs { std.Unsafe } { let f = w.c.frame; let s = k.to_u64() * 2; w64(f + F_PKRU, r64(f + F_PKRU) & ~(3u64 << s) | v << s) }
+fn pkey_new(mut w: World, m: u64) -> u32 { for k in 1..16u32 { if w.mms[m].keys >> k & 1 == 0 { w.mms[m].keys = w.mms[m].keys | 1u32 << k; return k } }; NO_KEY }
+/// Memory that may be run and not read has a key of its own, as Linux does it.
+fn run_only(mut w: World, m: u64) -> u32 needs { std.Unsafe } {
+    if w.mms[m].run_key == 0 { let k = pkey_new(mut w, m); if k == NO_KEY { return 0 }; w.mms[m].run_key = k }
+    let k = w.mms[m].run_key
+    pkey_rights(w, k, 1)
+    k
+}
+/// mmap, mprotect and the three calls for keys, with the shared kernel's numbers.
+fn pkey_call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
+    let a = arg(w, 0); let b = arg(w, 1); let c = arg(w, 2); let d = arg(w, 3)
+    let m = w.procs[me(w)].mm
+    match nr {
+        222 => {
+            let rc = any_call(mut w, 222)
+            if rc > 0 && w.wide.keys && c & 7 == 4 { let k = run_only(mut w, m); w.key_ask = k + 1; let _ = protect(mut w, m, rc.to_u64(), rc.to_u64() + (b + PG - 1) / PG * PG, 4); w.key_ask = 0 }
+            rc
+        }
+        226 => {
+            if w.wide.keys && c == 4 { w.key_ask = run_only(mut w, m) + 1 }
+            let rc = any_call(mut w, 226)
+            w.key_ask = 0
+            rc
+        }
+        288 => {
+            let k = (d & 0xffffffff).to_u32()
+            if k == 0xffffffff { return pkey_call(mut w, 226) }
+            if k > 15 || (k == 0 && w.mms[m].keys & 1 == 0) || w.mms[m].keys >> k & 1 == 0 || (k != 0 && k == w.mms[m].run_key) { return -22 }
+            w.key_ask = k + 1
+            let rc = any_call(mut w, 226)
+            w.key_ask = 0
+            rc
+        }
+        289 => {
+            if a != 0 || b & ~3u64 != 0 { return -22 }
+            if !w.wide.keys { return -28 }
+            let k = pkey_new(mut w, m)
+            if k == NO_KEY { return -28 }
+            pkey_rights(w, k, b)
+            k.to_i64()
+        }
+        _ => {
+            let k = a & 0xffffffff
+            if k > 15 || w.mms[m].keys >> k.to_u32() & 1 == 0 || (k != 0 && k == w.mms[m].run_key.to_u64()) { return -22 }
+            w.mms[m].keys = w.mms[m].keys & ~(1u32 << k.to_u32())
+            0
+        }
+    }
+}
+/// The same for a page that is not there yet: Linux asks the mapping's key before it fetches anything.
+fn pkey_early(mut w: World, m: u64, va: u64, esr: u64) -> bool needs { K, std.Unsafe } {
+    if !w.wide.keys || w.mms[m].keys == 1 || esr >> 26 & 63 == 0x20 { return false }
+    let i = range_at(w, m, va)
+    if i >= w.mms[m].maps.len() || w.mms[m].maps[i].start > va || !pkey_shut(w, pkey_bits(w.mms[m].maps[i].prot), esr & 0x40 != 0) { return false }
+    pkey_fault(mut w)
+    true
+}
+/// A program touched memory that its keys forbid.
+fn pkey_fault(mut w: World) needs { K, std.Unsafe } {
+    let va = r64(w.c.frame + F_FAR)
+    let t = w.cur
+    let m = w.procs[w.tasks[t].proc].mm
+    let i = range_at(w, m, va)
+    let k = if i < w.mms[m].maps.len() { w.mms[m].maps[i].prot >> 24 & 15 } else { 0 }
+    force(mut w, 11, 4, va)
+    let n = w.tasks[t].infos.len()
+    if n > 0 { w.tasks[t].infos[n - 1].value = k.to_u64() }
+}
+
+// ---- /proc/cpuinfo
+/// Linux's names for the processor's bits: leaf, part, register (0 to 3: a, b, c, d), then the names from bit 0 on. Left out is what only a kernel can use
+/// and this one does not (virtual machines, shadow stacks, AMX, user interrupts), so nobody is told of something that is not there.
+const FLAGS: [(u64, u64, u16, str); 8] = [
+    (1, 0, 3, "fpu - - - tsc msr pae - cx8 apic - sep mtrr - - cmov pat pse36 pn clflush - - - mmx fxsr sse sse2 ss ht - ia64 -"),
+    (0x80000001, 0, 3, "- - - - - - - - - - - syscall - - - - - - - mp nx - mmxext - - fxsr_opt pdpe1gb rdtscp - lm 3dnowext 3dnow"),
+    (1, 0, 2, "pni pclmulqdq - - - - - - - ssse3 - sdbg fma cx16 - - - - - sse4_1 sse4_2 x2apic movbe popcnt - aes xsave - avx f16c rdrand hypervisor"),
+    (0x80000001, 0, 2, "lahf_lm - - extapic cr8_legacy abm sse4a misalignsse 3dnowprefetch - - xop - - - - fma4 tce - - - tbm - - - - - - - mwaitx - -"),
+    (7, 0, 1, "fsgsbase - sgx bmi1 hle avx2 - - bmi2 erms invpcid rtm - - mpx - avx512f avx512dq rdseed adx - avx512ifma - clflushopt clwb - avx512pf avx512er avx512cd sha_ni avx512bw avx512vl"),
+    (13, 1, 0, "xsaveopt xsavec xgetbv1 - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"),
+    (7, 1, 0, "sha512 sm3 sm4 - avx_vnni avx512_bf16 - cmpccxadd - - fzrm fsrs fsrc - - - - - - - - - - avx_ifma - - - - - - - -"),
+    (7, 0, 2, "- avx512vbmi - pku ospke waitpkg avx512_vbmi2 - gfni vaes vpclmulqdq avx512_vnni avx512_bitalg - avx512_vpopcntdq - - - - - - - rdpid - - cldemote - movdiri movdir64b - - -"),
+]
+fn cpu_text(w: World, k_: u64) -> str needs { K } {
+    let name = ""
+    for l in [0x80000002u64, 0x80000003, 0x80000004] { for r in 0..4u16 { let v = leaf(l, 0, r); for k in 0..4u64 { let c = (v >> (k * 8) & 255).to_u8(); if c != 0 { name.push(std.text.from_utf8_lossy([c])) } } } }
+    let maker = ""
+    for r in [1u16, 3, 2] { let v = leaf(0, 0, r); for k in 0..4u64 { maker.push(std.text.from_utf8_lossy([(v >> (k * 8) & 255).to_u8()])) } }
+    let sig = leaf(1, 0, 0)
+    let family = sig >> 8 & 15
+    let model = sig >> 4 & 15
+    if family == 6 || family == 15 { model += (sig >> 16 & 15) << 4 }
+    if family == 15 { family += sig >> 20 & 255 }
+    let words = ""
+    let most = leaf(0, 0, 0)
+    for x in FLAGS {
+        if x.0 < 0x80000000 && x.0 > most { continue }
+        let v = leaf(x.0, x.1, x.2)
+        let i: u64 = 0
+        for n in x.3.split(" ") {
+            let there = v >> i & 1 != 0 && n != "-"
+            if n.starts_with("avx512") && w.wide.mask >> 5 & 7 != 7 { there = false }
+            if n == "mpx" && w.wide.mask >> 3 & 3 != 3 { there = false }
+            if there { words.push(" "); words.push(n) }
+            i += 1
+        }
+    }
+    let speed = leaf(0xfff5, 0, 1) // thousands of turns of the counter a second
+    let mhz = speed / 1000
+    let rest = "${speed % 1000 + 1000}"
+    let bogo = "${speed / 5 % 100 + 100}"
+    "processor\t: $k_\nvendor_id\t: $maker\ncpu family\t: $family\nmodel\t\t: $model\nmodel name\t: ${name.trim()}\nstepping\t: ${sig & 15}\ncpu MHz\t\t: $mhz.${rest[1..4]}\nphysical id\t: 0\nsiblings\t: ${cpus(w)}\ncore id\t\t: $k_\ncpu cores\t: ${cpus(w)}\napicid\t\t: $k_\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: $most\nwp\t\t: yes\nflags\t\t:$words constant_tsc nopl cpuid\nbogomips\t: ${speed / 500}.${bogo[1..3]}\nclflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: ${leaf(0x80000008, 0, 0) & 255} bits physical, ${leaf(0x80000008, 0, 0) >> 8 & 255} bits virtual\npower management:\n\n"
+}

@@ -1,0 +1,951 @@
+/// FUSE: file systems that a program of the machine serves. The program opens /dev/fuse, mounts with that descriptor, and from then on reads
+/// what others want of its files and writes the answers.
+/// A call that needs an answer puts its question into the queue and waits (BLOCK). When the answer is there the call is asked again from its
+/// beginning, and finds what it asked before under the same question; so nothing here has to be kept halfway. All of it goes when the call ends.
+namespace kern
+
+/// One question: `tid` waits for it, 0 when nobody does. `bytes` are what the program reads, `back` what it answered.
+pub struct Wish { id: u64, tid: u32, key: u64, op: u32, bytes: Vec<u8>, sent: bool, done: bool, err: i64, back: Vec<u8>, least: u64 = 0, most: u64 = 0 }
+pub struct Served { d: u64, inited: bool, dead: bool, most: u64, uid: u32, gid: u32, all: bool, checks: bool, wishes: Vec<Wish>, next: u64, nos: u64, since: u64, masks: bool }
+
+// kept of a file in Kept.tree: its number there, until when its facts are good, its blocks, whether its contents are in memory, until when its name is good
+const US_ID: u64 = 0
+const US_FACTS: u64 = 1
+const US_BLOCKS: u64 = 2
+const US_WHOLE: u64 = 3
+const US_NAME: u64 = 4
+const US_CHUNK: u64 = 131072
+
+fn u4(b: Vec<u8>, i: u64) -> u32 { nl_get(b, i) }
+fn u8_(b: Vec<u8>, i: u64) -> u64 { nl_get(b, i).to_u64() | nl_get(b, i + 4).to_u64() << 32 }
+/// Which served file system a node belongs to, counted from 1; 0 for none.
+fn us_of(w: World, ino: u32) -> u64 needs { std.Unsafe } {
+    if ino == 0 || ino & PROC != 0 { return 0 }
+    let s = w.nodes.get(ino.to_u64()).disk
+    if s == 0 { 0 } else { w.disks.all[w.disks.kept[s.to_u64() - 1].fs].us }
+}
+fn us_file_of(w: World, f: u64) -> bool needs { std.Unsafe } { w.disks.served.len() > 0 && w.files[f].kind == F_REG && us_of(w, w.files[f].ino) != 0 }
+/// All of a served file into memory, for a copy: 0, an error, or BLOCK while it is on its way.
+fn us_fetch(mut w: World, ino: u32) -> i64 needs { K, std.Unsafe } { if w.disks.user { us_whole(mut w, ino, 0) } else { -5 } }
+/// Whether a program serves this file and we don't have all of it.
+fn us_not_here(w: World, ino: u32) -> bool needs { std.Unsafe } { w.disks.served.len() > 0 && us_of(w, ino) != 0 && w.nodes.get(ino.to_u64()).size > 0 && w.disks.kept[us_kept(w, ino)].tree[US_WHOLE] != 1 }
+fn us_kept(w: World, ino: u32) -> u64 needs { std.Unsafe } { w.nodes.get(ino.to_u64()).disk.to_u64() - 1 }
+fn us_id(w: World, ino: u32) -> u64 needs { std.Unsafe } { w.disks.kept[us_kept(w, ino)].tree[US_ID] }
+fn us_allowed(w: World, u: u64) -> bool { if w.disks.served[u].all { return true }; let p = w.procs[me(w)]; p.uid == w.disks.served[u].uid && p.euid == w.disks.served[u].uid && p.suid == w.disks.served[u].uid && p.egid == w.disks.served[u].gid && p.gid == w.disks.served[u].gid }
+
+// ---- questions
+
+/// Puts a question. The number of its answer among the wishes, a negative error, or BLOCK while there is none.
+fn us_ask(mut w: World, u: u64, op: u32, id: u64, body: Vec<u8>) -> i64 {
+    if op < 64 && w.disks.served[u].nos >> op.to_u8() & 1 != 0 { return -38 }
+    let tid = w.tasks[w.cur].tid
+    let h: u64 = 0xcbf29ce484222325
+    h = (h ^ op.to_u64()).wrapping_mul(0x100000001b3)
+    h = (h ^ id).wrapping_mul(0x100000001b3)
+    for c in body { h = (h ^ c.to_u64()).wrapping_mul(0x100000001b3) }
+    for i in 0..w.disks.served[u].wishes.len() {
+        if w.disks.served[u].wishes[i].tid != tid || w.disks.served[u].wishes[i].key != h || w.disks.served[u].wishes[i].op != op { continue }
+        if !w.disks.served[u].wishes[i].done { return BLOCK }
+        let e = w.disks.served[u].wishes[i].err
+        // these are asked once: who does not know them never will
+        if e == -38 && (op == 14 || op == 16 || op == 20 || op == 21 || op == 22 || op == 23 || op == 24 || op == 25 || op == 27 || op == 30 || op == 34 || op == 35 || op == 45) && op != 16 { w.disks.served[u].nos = w.disks.served[u].nos | 1u64 << op.to_u8() }
+        return if e != 0 { e } else { i.to_i64() }
+    }
+    if w.disks.served[u].dead { return -107 }
+    us_put(mut w, u, op, id, tid, h, body)
+    BLOCK
+}
+/// How long the answer to a question may be, without its head: exactly so much, or up to what was asked for.
+fn us_length(op: u32, body: Vec<u8>) -> (u64, u64) {
+    match op {
+        1 | 6 | 8 | 9 | 13 => (128, 128), 35 => (144, 144), 3 | 4 => (104, 104), 14 | 27 => (16, 16), 16 => (8, 8), 17 => (80, 80),
+        5 => (0, 4095), 15 | 28 => (0, u4(body, 16).to_u64()), 22 | 23 => if u4(body, 0) == 0 { (8, 8) } else { (0, u4(body, 0).to_u64()) },
+        26 => (8, 64), _ => (0, 0)
+    }
+}
+fn us_put(mut w: World, u: u64, op: u32, id: u64, tid: u32, key: u64, body: Vec<u8>) {
+    let n = w.disks.served[u].next
+    w.disks.served[u].next = n + 2
+    let p = if w.tasks.len() > 0 { me(w) } else { 0 }
+    let long = us_length(op, body)
+    let b = le32((40 + body.len()).to_u32())
+    b.push_bytes(le32(op)); put_le(mut b, n, 8); put_le(mut b, id, 8)
+    b.push_bytes(le32(fs_user(w.procs[p]))); b.push_bytes(le32(fs_group(w.procs[p]))); b.push_bytes(le32(w.procs[p].pid)); b.push_bytes(le32(0))
+    b.push_bytes(body)
+    w.disks.served[u].wishes.push(Wish { id: n, tid, key, op, bytes: move b, sent: false, done: false, err: 0, back: [], least: long.0, most: long.1 })
+    w.events += 1
+}
+/// A call begins: what its thread asked before belongs to calls that are over.
+fn us_begin(mut w: World) needs { K, std.Unsafe } {
+    let tid = w.tasks[w.cur].tid
+    if w.disks.walks.len() > 0 {
+        let gone: Vec<u32> = []
+        for x in w.disks.walks { if x.tid == tid || !w.tasks.any({ t => t.state != 2 && t.tid == x.tid }) { if x.to.ino != 0 { gone.push(x.to.ino) }; if x.to.dir != 0 { gone.push(x.to.dir) } } }
+        let live: Vec<u32> = []
+        for t in w.tasks { if t.state != 2 && t.tid != tid { live.push(t.tid) } }
+        w.disks.walks.retain({ x => live.contains(x.tid) })
+        for i in gone { release_ino(mut w, i) }
+    }
+    for u in 0..w.disks.served.len() {
+        if w.disks.served[u].wishes.len() == 0 { continue }
+        for i in 0..w.disks.served[u].wishes.len() { if w.disks.served[u].wishes[i].tid == tid && w.disks.served[u].wishes[i].sent && !w.disks.served[u].wishes[i].done { w.disks.served[u].wishes[i].tid = 0 } }
+        w.disks.served[u].wishes.retain({ x => x.tid != tid })
+    }
+}
+/// Whether a thread waits for an answer that is on its way. Then only what ends it cuts the wait short.
+fn waits_for_user(w: World, t: u64) -> bool {
+    if w.disks.served.len() == 0 { return false }
+    let tid = w.tasks[t].tid
+    let hit = false
+    for s in w.disks.served { for x in s.wishes { if x.tid == tid && x.sent && !x.done { hit = true } } }
+    if !hit { return false }
+    let all = due(w, t)
+    let p = w.tasks[t].proc
+    for s in 1..65u32 { if all & bit(s) != 0 && (s == 9 || w.procs[p].acts[s.to_u64()].handler < 2) { return false } }
+    true
+}
+
+// ---- /dev/fuse
+
+fn us_device(w: World, f: u64) -> bool needs { std.Unsafe } { f != 0 && w.files[f].kind == F_NULL && w.files[f].ino != 0 && w.files[f].ino & PROC == 0 && w.nodes.get(w.files[f].ino.to_u64()).rdev == 0xae5 }
+fn us_next(w: World, u: u64) -> Option<u64> { for i in 0..w.disks.served[u].wishes.len() { let op = w.disks.served[u].wishes[i].op; if !w.disks.served[u].wishes[i].sent && (w.disks.served[u].inited || op == 26) { return .Some(i) } }; .None }
+/// What poll finds there; -1 when it is another file.
+fn user_ready(w: World, f: u64) -> i64 needs { std.Unsafe } {
+    if !w.disks.user || !us_device(w, f) { return -1 }
+    let u = w.files[f].a
+    if u == 0 || w.disks.served[u - 1].dead { return 8 }
+    if us_next(w, u - 1).is_some() { 5 } else { 4 }
+}
+fn us_pieces(mut w: World, nr: u64, b: u64, c: u64, mut out: Vec<(u64, u64)>) -> i64 needs { K, std.Unsafe } {
+    if nr & 1 == 1 && (nr == 63 || nr == 67) || nr == 64 || nr == 68 { out.push((b, std.num.min(c, 0x7ffff000))); return 0 }
+    if c > 1024 { return -22 }
+    for i in 0..c { let .Some(p) = get64(mut w, b.wrapping_add(i * 16)) else { return -14 }; let .Some(n) = get64(mut w, b.wrapping_add(i * 16 + 8)) else { return -14 }; if n >> 63 != 0 { return -22 }; out.push((p, n)) }
+    for x in out { if x.1 > 0x7ffffffff000 || x.0 > 0x7ffffffff000 - x.1 { return -14 } }
+    0
+}
+/// Bytes to the program's pieces, from the place `at_` in them on; and the other way.
+fn us_give(mut w: World, list: Vec<(u64, u64)>, at_: u64, data: Vec<u8>) -> bool needs { K, std.Unsafe } {
+    let skip = at_; let i: u64 = 0
+    for x in list {
+        if skip >= x.1 { skip -= x.1; continue }
+        let n = std.num.min(x.1 - skip, data.len() - i)
+        if n == 0 { break }
+        if !put_bytes(mut w, x.0 + skip, data[i..i + n]) { return false }
+        i += n; skip = 0
+    }
+    true
+}
+fn us_take(mut w: World, list: Vec<(u64, u64)>, at_: u64, n: u64) -> Option<Vec<u8>> needs { K, std.Unsafe } {
+    let out: Vec<u8> = []
+    let skip = at_
+    for x in list {
+        if skip >= x.1 { skip -= x.1; continue }
+        let left_ = std.num.min(x.1 - skip, n - out.len())
+        let from_ = x.0 + skip
+        skip = 0
+        while left_ > 0 { let k = std.num.min(left_, 65536); if !from_user(mut w, w.bounce, from_, k) { return .None }; out.push_bytes(raw_bytes(w.bounce, k)); from_ += k; left_ -= k }
+        if out.len() == n { break }
+    }
+    .Some(out)
+}
+/// Questions and answers that go through a pipe without being copied by the program.
+fn us_splice(mut w: World, x: u64, y: u64, n: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    if us_device(w, y) {
+        if w.files[x].kind != F_READ_END && w.files[x].kind != F_BOTH { return -22 }
+        if w.files[y].a == 0 { return -1 }
+        let p = w.files[x].a
+        if waiting(w, p) < n || n < 16 { return -22 }
+        let q: Vec<u8> = []
+        while q.len() < n { let part = pipe_out(mut w, p, n - q.len()); if part.len() == 0 { return -22 }; q.push_bytes(part) }
+        w.events += 1
+        // Linux's pipes hold the program's own memory, and libfuse writes the length into its header only after lending it; ours hold a copy.
+        // What the call moves is one whole answer, so its length is known here.
+        let z = le32(n.to_u32()); for i in 0..4u64 { q[i] = z[i] }
+        return us_answer(mut w, w.files[y].a - 1, q)
+    }
+    if w.files[y].kind != F_WRITE_END && w.files[y].kind != F_BOTH { return -22 }
+    if w.files[x].a == 0 { return -1 }
+    let u = w.files[x].a - 1
+    if w.disks.served[u].dead { return -19 }
+    let .Some(i) = us_next(w, u) else { return if w.files[x].flags & O_NONBLOCK != 0 || flags & 2 != 0 { -11 } else { BLOCK } }
+    let p = w.files[y].a
+    pipe_shut(mut w, p)
+    let size = w.disks.served[u].wishes[i].bytes.len()
+    if n < size || w.pipes[p].room < size { return -22 }
+    if less(w.pipes[p].room, waiting(w, p)) < size { return if flags & 2 != 0 { -11 } else { BLOCK } }
+    let q = w.disks.served[u].wishes[i].bytes.clone()
+    w.disks.served[u].wishes[i].sent = true
+    w.disks.served[u].wishes[i].bytes = []
+    w.pipes[p].data.push_bytes(q)
+    pipe_pays(mut w, p)
+    w.pipes[p].total += size
+    w.events += 1
+    size.to_i64()
+}
+fn us_serve(mut w: World, nr: u64, f: u64, a: u64, b: u64, c: u64) -> i64 needs { K, std.Unsafe } {
+    if nr == 57 || nr == 25 { return NOT_MINE }
+    if nr == 62 { return -29 }
+    if nr == 29 {
+        if b & 0xffffffff == 0x5421 || b & 0xffffffff == 0x5450 || b & 0xffffffff == 0x5451 { return NOT_MINE } // not to wait, to close at exec: as with every file
+        if b & 0xffffffff != 0x8004e500 { return -25 }
+        let .Some(fd) = get32(mut w, c) else { return -14 }
+        let g = open_of(w, fd.to_u64())
+        if g == 0 { return -9 }
+        if !us_device(w, g) || w.files[g].a == 0 || w.files[f].a != 0 { return -22 }
+        w.files[f].a = w.files[g].a
+        return 0
+    }
+    if nr < 63 || nr > 66 { return -22 }
+    if w.files[f].a == 0 { return -1 }
+    let u = w.files[f].a - 1
+    let list: Vec<(u64, u64)> = []
+    let rc = us_pieces(mut w, nr, b, c, mut list)
+    if rc < 0 { return rc }
+    let room: u64 = 0
+    for x in list { room = room.saturating_add(x.1) }
+    if nr & 1 == 1 {
+        while true {
+            if w.disks.served[u].dead { return -19 }
+            let .Some(i) = us_next(w, u) else { return if w.files[f].flags & O_NONBLOCK != 0 { -11 } else { BLOCK } }
+            if room < 8192 { return -22 }
+            let n = w.disks.served[u].wishes[i].bytes.len()
+            if n > room { w.disks.served[u].wishes[i].sent = true; w.disks.served[u].wishes[i].done = true; w.disks.served[u].wishes[i].err = -5; w.events += 1; continue }
+            let q = w.disks.served[u].wishes[i].bytes.clone()
+            if !us_give(mut w, list, 0, q) { return -14 }
+            w.disks.served[u].wishes[i].sent = true
+            w.disks.served[u].wishes[i].bytes = []
+            return n.to_i64()
+        }
+    }
+    if w.disks.served[u].dead { return -1 }
+    // an answer says how long it is, and none is longer than what we ask for
+    if room < 16 || room > 2097152 { return -22 }
+    let .Some(q) = us_take(mut w, list, 0, room) else { return -14 }
+    us_answer(mut w, u, q)
+}
+/// One answer, or news, from the program.
+fn us_answer(mut w: World, u: u64, q: Vec<u8>) -> i64 needs { K, std.Unsafe } {
+    let room = q.len()
+    if w.disks.served[u].dead { return -1 }
+    if room < 16 || u4(q, 0).to_u64() != room { return -22 }
+    let e = u4(q, 4).to_i32().to_i64()
+    let id = u8_(q, 8)
+    if id == 0 {
+        // news from the program: what we know of names and files is not good any more
+        if e < 1 || e > 6 || e == 1 && room != 24 || e == 2 && room != 40 || e == 3 && room != 33 + u4(q, 24).to_u64() { return -22 }
+        w.disks.served[u].since = quiet_clock(w)
+        for s in 0..w.disks.kept.len() { if w.disks.kept[s].fs == w.disks.served[u].d && w.disks.kept[s].tree.len() > 0 { w.disks.kept[s].tree[US_FACTS] = 0; w.disks.kept[s].tree[US_NAME] = 0; w.disks.kept[s].tree[US_WHOLE] = 0 } }
+        return room.to_i64()
+    }
+    if e > 0 || e <= -1000 { return -22 }
+    for i in 0..w.disks.served[u].wishes.len() {
+        if w.disks.served[u].wishes[i].id != id || !w.disks.served[u].wishes[i].sent || w.disks.served[u].wishes[i].done { continue }
+        // an answer of another length is refused, and who asked hears of an error, as with Linux
+        let n = room - 16
+        if (if e != 0 { n != 0 } else { n < w.disks.served[u].wishes[i].least || n > w.disks.served[u].wishes[i].most }) {
+            if w.disks.served[u].wishes[i].op == 26 { us_dead(mut w, u) }
+            else if w.disks.served[u].wishes[i].tid == 0 { let _ = w.disks.served[u].wishes.try_remove(i) }
+            else { w.disks.served[u].wishes[i].done = true; w.disks.served[u].wishes[i].err = -5 }
+            w.events += 1
+            return -22
+        }
+        if w.disks.served[u].wishes[i].op == 26 {
+            let _ = w.disks.served[u].wishes.try_remove(i)
+            if e != 0 || u4(q, 16) != 7 { us_dead(mut w, u); return room.to_i64() }
+            let most = if q.len() >= 40 { u4(q, 36).to_u64() } else { 4096 }
+            w.disks.served[u].most = std.num.max(std.num.min(most, US_CHUNK), 4096)
+            // it takes the umask off itself
+            w.disks.served[u].masks = q.len() >= 32 && u4(q, 28) & 0x40 != 0
+            w.disks.served[u].inited = true
+        } else if w.disks.served[u].wishes[i].tid == 0 { let _ = w.disks.served[u].wishes.try_remove(i) }
+        else { w.disks.served[u].wishes[i].done = true; w.disks.served[u].wishes[i].err = e; w.disks.served[u].wishes[i].back = q[16..].to_vec() }
+        w.events += 1
+        return room.to_i64()
+    }
+    -2
+}
+/// The program went away, or nothing shows its files any more.
+fn us_dead(mut w: World, u: u64) {
+    w.disks.served[u].dead = true
+    w.disks.served[u].wishes.retain({ x => x.tid != 0 })
+    for i in 0..w.disks.served[u].wishes.len() { if !w.disks.served[u].wishes[i].done { w.disks.served[u].wishes[i].done = true; w.disks.served[u].wishes[i].err = -103 } }
+    w.events += 1
+}
+fn us_off(mut w: World, d: u64) { let u = w.disks.all[d].us - 1; w.disks.all[d].on = false; us_dead(mut w, u) }
+/// The last descriptor of an open file is gone.
+fn file_left(mut w: World, f: u64) needs { std.Unsafe } {
+    if !w.disks.user { return }
+    if us_device(w, f) {
+        let u = w.files[f].a
+        if u != 0 { let more = false; for i in 1..w.files.len() { if i != f && w.files[i].refs > 0 && w.files[i].a == u && us_device(w, i) { more = true } }; if !more { us_dead(mut w, u - 1) } }
+        return
+    }
+    let k = w.files[f].kind
+    if k != F_REG && k != F_DIR { return }
+    let ino = w.files[f].ino
+    let u = us_of(w, ino)
+    if u == 0 || w.disks.served[u - 1].dead { return }
+    let b: Vec<u8> = []
+    put_le(mut b, w.files[f].a, 8); b.push_bytes(le32(w.files[f].flags & 0xffffffff)); b.push_bytes(le32(0)); put_le(mut b, 0, 8)
+    let id = us_id(w, ino)
+    us_put(mut w, u - 1, if k == F_DIR { 29 } else { 18 }, id, 0, 0, b)
+}
+
+// ---- mounting
+
+/// The mount itself: the file system behind the descriptor the options name.
+fn us_mount(mut w: World, kind: str, src: str, opts: str) -> i64 needs { K, std.Unsafe } {
+    let fd: u64 = NEVER; let mode: u64 = 0; let uid: u32 = 0xffffffff; let gid: u32 = 0xffffffff; let all = false; let checks = false
+    for o in opts.split(",") {
+        let kv = o.split("=")
+        if o == "" { continue }
+        if kv.len() == 2 && kv[0] == "fd" { fd = plain_number(kv[1]) }
+        else if kv.len() == 2 && kv[0] == "rootmode" { for c in std.bytes.of_str(kv[1]) { if c >= '0' && c < '8' { mode = (mode * 8 + (c - '0').to_u64()) & 0xffffffff } } }
+        else if kv.len() == 2 && kv[0] == "user_id" { uid = uid_real(w, plain_number(kv[1]).to_u32()) }
+        else if kv.len() == 2 && kv[0] == "group_id" { gid = gid_real(w, plain_number(kv[1]).to_u32()) }
+        else if kv.len() == 2 && (kv[0] == "max_read" || kv[0] == "blksize" || kv[0] == "subtype") {}
+        else if o == "allow_other" { all = true } else if o == "default_permissions" { checks = true } else { return -22 }
+    }
+    if fd == NEVER || mode >> 12 != 4 || uid == 0xffffffff || gid == 0xffffffff { return -22 }
+    let f = open_of(w, fd)
+    if f == 0 || !us_device(w, f) || w.files[f].a != 0 { return -22 }
+    let d = w.disks.all.len()
+    let u = w.disks.served.len()
+    w.disks.all.push(Disk { k: -9, on: true, raw: false, fixed: true, bs: 4096, blocks: 0, groups: 0, per: 0, iper: 1, isz: 128, first: 0, dsz: 32, sbb: 0, sbo: 0, sums: false, gsum: false, seed: 0,
+        root: 0, free: 0, ifree: 0, dirties: 0, late: false, broken: false, cache: std.Map.new<u64, u64>(), hot: [], groups_hot: std.Map.new<u64, u64>(), held: [], nodes: std.Map.new<u64, u32>(),
+        log: [], logs: false, seq: 1, jfirst: 1, j64: false, jseed: 0, jsb: 0, goal: 0, sq: 0, us: u + 1 })
+    w.disks.served.push(Served { d, inited: false, dead: false, most: 4096, uid, gid, all, checks, wishes: [], next: 2, nos: 0, since: 0, masks: false })
+    w.files[f].a = u + 1
+    let a = zeros(88); a[0] = 1
+    let m = le32((mode & 0xffff).to_u32()); for i in 0..4u64 { a[60 + i] = m[i] }
+    a[64] = 1
+    let x = le32(uid); for i in 0..4u64 { a[68 + i] = x[i] }
+    let y = le32(gid); for i in 0..4u64 { a[72 + i] = y[i] }
+    let r = us_node(mut w, u, 1, a, 0, 0)
+    w.disks.all[d].root = r
+    let b = le32(7); b.push_bytes(le32(31)); b.push_bytes(le32(131072)); b.push_bytes(le32(0x400061))
+    us_put(mut w, u, 26, 0, 0, 0, b)
+    let show = "user_id=$uid,group_id=$gid"
+    if checks { show.push(",default_permissions") }
+    if all { show.push(",allow_other") }
+    sb_new(mut w, kind, src, show, r).to_i64()
+}
+
+// ---- files
+
+fn us_until(b: Vec<u8>, s: u64, n: u64, now: u64) -> u64 { let v = u8_(b, s); if v > 1000000000 { NEVER } else { now + v * 1000000000 + u4(b, n).to_u64() } }
+/// The node for file `id`, with the facts that begin at `o` in `b` and are good until `until`.
+fn us_node(mut w: World, u: u64, id: u64, b: Vec<u8>, o: u64, until: u64) -> u32 needs { K, std.Unsafe } {
+    let mode = u4(b, o + 60)
+    let kind = match mode >> 12 { 4 => N_DIR, 8 => N_FILE, 10 => N_LINK, 1 => N_FIFO, 12 => N_SOCK, 2 => N_CHAR, 6 => N_BLOCK, _ => 0 }
+    if kind == 0 || u8_(b, o + 8) >> 63 != 0 { return 0 }
+    let d = w.disks.served[u].d
+    let i = w.disks.all[d].nodes.lookup(id) ?? 0
+    if i != 0 && (w.nodes.get(i.to_u64()).kind != kind || w.nodes.get(i.to_u64()).disk == 0) { i = 0 }
+    let t = [(24u64, 48u64), (32, 52), (40, 56)]
+    let when: [u64; 3] = [0, 0, 0]
+    for k in 0..3u64 { when[k] = std.num.min(u8_(b, o + t[k].0), 9000000000) * 1000000000 + (u4(b, o + t[k].1) % 1000000000).to_u64() }
+    let rdev = u4(b, o + 76)
+    if i == 0 {
+        w.disks.kept.push(Kept { fs: d, node: 0, ino: 1, hot: true, up: 0, known: true, exts: [], tree: [id, 0, 0, 0, 0], dirty: [], ndirty: 0, listed: [], attrs: [], attrs_known: true, attrs_hot: false })
+        i = node_new(mut w, Node { kind, loaded: true, disk: w.disks.kept.len().to_u32() })
+        w.disks.kept[w.disks.kept.len() - 1].node = i
+        let _ = w.disks.all[d].nodes.insert(id, i)
+    }
+    let n = w.node(i)
+    let size = u8_(b, o + 8)
+    let s = n.disk.to_u64() - 1
+    if n.size != size || n.mtime != when[1] { w.disks.kept[s].tree[US_WHOLE] = 0 }
+    if kind == N_FILE && size < n.size { us_forget(mut w, i); n = w.node(i) }
+    n.mode = mode & 0xfff; n.uid = u4(b, o + 68); n.gid = u4(b, o + 72); n.nlink = std.num.max(u4(b, o + 64), 1); n.atime = when[0]; n.mtime = when[1]; n.ctime = when[2]
+    if kind == N_CHAR || kind == N_BLOCK { n.rdev = rdev >> 8 & 0xfff << 8 | rdev & 255 }
+    if kind != N_LINK { n.size = std.num.min(size, MOST) }
+    n.host_len = 0
+    w.set_node(i, n)
+    w.disks.kept[s].tree[US_BLOCKS] = u8_(b, o + 16)
+    w.disks.kept[s].tree[US_FACTS] = until
+    i
+}
+/// Contents that were in memory go, unless somebody has them mapped.
+fn us_forget(mut w: World, ino: u32) needs { K, std.Unsafe } {
+    let n = w.node(ino)
+    if n.kind != N_FILE || n.pages == 0 { return }
+    for m in w.mms { if m.users > 0 { for v in m.maps { if v.ino == ino { return } } } }
+    for i in 0..std.num.min(pages_in(n.size), n.room) { let f = pg(n, i); if f != 0 { pg_put(mut w, n, i, 0); drop_frame(mut w, f.to_u64()) } }
+    let s = us_kept(w, ino)
+    w.disks.kept[s].tree[US_WHOLE] = 0
+}
+fn us_word(name: [u8]) -> Vec<u8> { let b = name.to_vec(); b.push(0); b }
+/// The answer to a question that makes or finds a file becomes its node. For a link its text is asked too: 0 and `bad` while that is not there.
+fn us_entry(mut w: World, u: u64, r: u64, mut bad: i64) -> u32 needs { K, std.Unsafe } {
+    let b = w.disks.served[u].wishes[r].back.clone()
+    if b.len() < 128 { bad = -5; return 0 }
+    let id = u8_(b, 0)
+    if id == 0 { bad = -2; return 0 }
+    if id == 1 { bad = -5; return 0 } // the top folder has no name
+    let now = quiet_clock(w)
+    let link: Vec<u8> = []
+    let told = false
+    if u4(b, 100) >> 12 == 10 {
+        let had = w.disks.all[w.disks.served[u].d].nodes.lookup(id) ?? 0
+        if had == 0 || w.nodes.get(had.to_u64()).link == 0 {
+            let q = us_ask(mut w, u, 5, id, [])
+            if q < 0 { bad = q; return 0 }
+            link = w.disks.served[u].wishes[q.to_u64()].back.clone()
+            told = true
+            for k in 0..link.len() { if link[k] == 0 { link.truncate(k); break } }
+        }
+    }
+    let i = us_node(mut w, u, id, b, 40, us_until(b, 24, 36, now))
+    if i == 0 { bad = -5; return 0 }
+    if told { let n = w.node(i); let a = w.heap.alloc(link.len() + 1); if link.len() > 0 { let _ = K.copy_in(a, link, link.len()) }; w8(a + link.len(), 0); n.link = a; n.size = link.len(); w.set_node(i, n) }
+    let s = us_kept(w, i)
+    w.disks.kept[s].tree[US_NAME] = us_until(b, 16, 32, now)
+    i
+}
+fn us_enter(mut w: World, dir: u32, name: [u8], i: u32) -> i64 needs { K, std.Unsafe } {
+    let d = dent_of(mut w, dir, name)
+    if d != 0 && w.dents.get(d.to_u64()).ino == i { return 0 }
+    if w.nodes.get(i.to_u64()).kind == N_DIR {
+        // a folder has one name: it moves to where the program says it is now, but never into itself
+        let k = dir
+        let steps: u64 = 0
+        while steps < 100000 { if k == i { return -40 }; let n = w.nodes.get(k.to_u64()); if n.dent == 0 || n.parent == k { break }; k = n.parent; steps += 1 }
+        let was = w.nodes.get(i.to_u64()).dent
+        if was != 0 { let t = w.dents.get(was.to_u64()); if t.ino == i { let old = raw_bytes(t.name, t.len.to_u64()); leave(mut w, t.parent, old) } }
+    }
+    d = dent_of(mut w, dir, name)
+    if d != 0 { leave(mut w, dir, name) }
+    enter(mut w, dir, name, i)
+    0
+}
+/// A name in a folder that is served: None when the folder is not. What can't be answered now is left in `look_bad`.
+fn user_lookup(mut w: World, dir: u32, name: [u8], had: u32) -> Option<u32> needs { K, std.Unsafe } {
+    if w.disks.served.len() == 0 { return .None }
+    let u1 = us_of(w, dir)
+    if u1 == 0 { return .None }
+    let u = u1 - 1
+    if !us_allowed(w, u) { w.disks.look_bad = -13; return .Some(0) }
+    if had != 0 { let i = w.dents.get(had.to_u64()).ino; if w.disks.kept[us_kept(w, i)].tree[US_NAME] > quiet_clock(w) { return .Some(i) } }
+    let id = us_id(w, dir)
+    let r = us_ask(mut w, u, 1, id, us_word(name))
+    let bad: i64 = 0
+    let i: u32 = 0
+    if r < 0 { bad = r } else { i = us_entry(mut w, u, r.to_u64(), mut bad) }
+    if i == 0 {
+        if bad == -2 { if had != 0 { leave(mut w, dir, name) } } else { w.disks.look_bad = bad }
+        return .Some(0)
+    }
+    let z = us_enter(mut w, dir, name, i)
+    if z < 0 { w.disks.look_bad = z; return .Some(0) }
+    .Some(i)
+}
+@inline fn look_rc(mut w: World) -> i64 { let r = w.disks.look_bad; if r != 0 { w.disks.look_bad = 0 }; r }
+/// Whether the program that serves the files decides itself who may do what.
+fn user_lets(w: World, ino: u32) -> bool needs { std.Unsafe } { if w.disks.served.len() == 0 { return false }; let u = us_of(w, ino); u != 0 && !w.disks.served[u - 1].checks }
+/// Before the facts of a file are shown: asked again when they are too old.
+fn user_fresh(mut w: World, ino: u32) -> i64 needs { K, std.Unsafe } {
+    if w.disks.served.len() == 0 { return 0 }
+    let u1 = us_of(w, ino)
+    if u1 == 0 { return 0 }
+    if !us_allowed(w, u1 - 1) { return -13 }
+    let s = us_kept(w, ino)
+    if w.disks.kept[s].tree[US_FACTS] > quiet_clock(w) { return 0 }
+    let id = us_id(w, ino)
+    let r = us_ask(mut w, u1 - 1, 3, id, zeros(16))
+    if r < 0 { return r }
+    let kind_ = u4(w.disks.served[u1 - 1].wishes[r.to_u64()].back, 76) & 0xf000
+    if kind_ != kind_bits(w.node(ino).kind) { return -5 } // a file does not turn into another kind
+    us_facts(mut w, u1 - 1, id, r.to_u64())
+}
+/// The answer to getattr and setattr.
+fn us_facts(mut w: World, u: u64, id: u64, r: u64) -> i64 needs { K, std.Unsafe } {
+    let b = w.disks.served[u].wishes[r].back.clone()
+    if b.len() < 104 { return -5 }
+    let until = us_until(b, 0, 8, quiet_clock(w))
+    if us_node(mut w, u, id, b, 16, until) == 0 { -5 } else { 0 }
+}
+
+/// A file is too long to be had whole: what came of it goes, or it would lie there until the file is forgotten, and who serves it hears that we let go of it.
+fn us_no_room(mut w: World, u: u64, ino: u32, id: u64, fh: u64, f: u64) -> i64 needs { K, std.Unsafe } {
+    if f == 0 { let b: Vec<u8> = []; put_le(mut b, fh, 8); b.push_bytes(zeros(16)); us_put(mut w, u, 18, id, 0, 0, b) }
+    us_forget(mut w, ino)
+    -12
+}
+/// The whole contents into memory, for programs that are run and for files that are mapped.
+fn us_whole(mut w: World, ino: u32, f: u64) -> i64 needs { K, std.Unsafe } {
+    let u = us_of(w, ino) - 1
+    let s = us_kept(w, ino)
+    if w.disks.kept[s].tree[US_WHOLE] == 1 { return 0 }
+    let id = us_id(w, ino)
+    let fh = if f != 0 { w.files[f].a } else { 0 }
+    if f == 0 {
+        let b = le32(0); b.push_bytes(le32(0))
+        let r = us_ask(mut w, u, 14, id, b)
+        if r < 0 && r != -38 { return r }
+        if r >= 0 { fh = u8_(w.disks.served[u].wishes[r.to_u64()].back, 0) }
+    }
+    let size = w.node(ino).size
+    if !roomy(pages_in(size) * 4) { return us_no_room(mut w, u, ino, id, fh, f) }
+    // US_WHOLE holds how far it got, and one
+    let at_ = less(w.disks.kept[s].tree[US_WHOLE], 1)
+    // asked before anything is read: its pages can't be thrown out again, and other programs would have to go for them
+    if pages_in(less(size, at_)) > 64 && !room_for(mut w, pages_in(less(size, at_))) { return us_no_room(mut w, u, ino, id, fh, f) }
+    while at_ < size {
+        let n = std.num.min(US_CHUNK, size - at_)
+        let r = us_ask(mut w, u, 15, id, us_place(fh, at_, n))
+        if r < 0 { return r }
+        let b = w.disks.served[u].wishes[r.to_u64()].back.clone()
+        w.disks.served[u].wishes[r.to_u64()].back = []
+        let _ = w.disks.served[u].wishes.try_remove(r.to_u64())
+        if b.len() > n { return -5 }
+        room_ask(mut w)
+        if room_tight(w) { return us_no_room(mut w, u, ino, id, fh, f) }
+        let q = own_pages(mut w, ino, pages_in(size))
+        for k in 0..pages_in(n) {
+            let g = pg(q, at_ / PG + k).to_u64()
+            if g == 0 { g = file_frame(mut w); if g == 0 { return -12 }; pg_put(mut w, q, at_ / PG + k, g.to_u32()) }
+            let _ = K.fill(at(w, g), 0, PG)
+            if k * PG < b.len() { let e = std.num.min(b.len(), k * PG + PG); let _ = K.copy_in(at(w, g), b[k * PG..e], e - k * PG) }
+        }
+        at_ += n
+        w.disks.kept[s].tree[US_WHOLE] = at_ + 1
+        if b.len() < n { break }
+    }
+    if f == 0 { let b: Vec<u8> = []; put_le(mut b, fh, 8); b.push_bytes(zeros(16)); us_put(mut w, u, 18, id, 0, 0, b) }
+    w.disks.kept[s].tree[US_WHOLE] = 1
+    0
+}
+fn us_place(fh: u64, at_: u64, n: u64) -> Vec<u8> { let b: Vec<u8> = []; put_le(mut b, fh, 8); put_le(mut b, at_, 8); b.push_bytes(le32(n.to_u32())); b.push_bytes(zeros(20)); b }
+/// The question that changes facts: which of them, and their values.
+fn us_change(mut w: World, ino: u32, valid: u32, fh: u64, size: u64, times: ((u64, u32), (u64, u32)), mode: u32, uid: u32, gid: u32) -> i64 needs { K, std.Unsafe } {
+    let u = us_of(w, ino) - 1
+    let b = le32(valid); b.push_bytes(le32(0)); put_le(mut b, fh, 8); put_le(mut b, size, 8); put_le(mut b, 0, 8)
+    put_le(mut b, times.0.0, 8); put_le(mut b, times.1.0, 8); put_le(mut b, 0, 8); b.push_bytes(le32(times.0.1)); b.push_bytes(le32(times.1.1)); b.push_bytes(le32(0))
+    b.push_bytes(le32(mode)); b.push_bytes(le32(0)); b.push_bytes(le32(uid)); b.push_bytes(le32(gid)); b.push_bytes(le32(0))
+    let id = us_id(w, ino)
+    let r = us_ask(mut w, u, 4, id, b)
+    if r < 0 { return r }
+    us_facts(mut w, u, id, r.to_u64())
+}
+const NO_TIMES: ((u64, u32), (u64, u32)) = ((0, 0), (0, 0))
+
+// ---- calls
+
+/// Where a path led, the first time this call followed it. A call that is asked again must not follow it again: the names may have changed by what
+/// the call itself did.
+pub struct Went { tid: u32, slot: u32, to: Walked, m: u32 }
+fn us_find(mut w: World, slot: u32, fd: u64, va: u64, follow: bool, mut out: Walked) -> i64 needs { K, std.Unsafe } {
+    let tid = w.tasks[w.cur].tid
+    for i in 0..w.disks.walks.len() { if w.disks.walks[i].tid == tid && w.disks.walks[i].slot == slot { out = w.disks.walks[i].to.clone(); w.at_m = w.disks.walks[i].m; return 0 } }
+    let rc = find(mut w, fd, va, follow, mut out)
+    if rc < 0 || (us_of(w, out.dir) == 0 && us_of(w, out.ino) == 0) { return rc }
+    if out.ino != 0 { hold_ino(mut w, out.ino) }
+    if out.dir != 0 { hold_ino(mut w, out.dir) }
+    w.disks.walks.push(Went { tid, slot, to: out.clone(), m: w.at_m })
+    rc
+}
+
+/// Looked at first while something is served or its device is open. NOT_MINE for calls that have nothing to do with it.
+fn user_call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
+    if w.tasks[w.cur].state == 0 { us_begin(mut w) }
+    let a = arg(w, 0); let b = arg(w, 1); let c = arg(w, 2); let d = arg(w, 3); let e = arg(w, 4)
+    match nr {
+        62 | 63 | 64 | 65 | 66 | 67 | 68 | 69 | 70 | 286 | 287 | 61 | 82 | 83 | 46 | 47 | 57 | 222 | 71 | 76 | 285 | 44 | 52 | 55 | 7 | 10 | 13 | 16 | 25 | 29 => {
+            let f = open_of(w, if nr == 222 { e } else { a })
+            if f == 0 { return NOT_MINE }
+            if nr == 76 { let g = open_of(w, c); if g != 0 && (us_device(w, f) || us_device(w, g)) { return us_splice(mut w, f, g, e, arg(w, 5)) } }
+            if us_device(w, f) { return if nr == 286 || nr == 287 { NOT_MINE } else { us_serve(mut w, nr, f, a, b, c) } }
+            if nr == 71 || nr == 76 || nr == 285 {
+                // copies inside the kernel are left to the program: it reads and writes instead
+                let g = open_of(w, if nr == 71 { b } else { c })
+                let us1 = us_of(w, w.files[f].ino) != 0
+                let us2 = g != 0 && us_of(w, w.files[g].ino) != 0
+                return if us1 || us2 { if nr == 285 { -18 } else { -22 } } else { NOT_MINE }
+            }
+            let ino = w.files[f].ino
+            if w.disks.served.len() == 0 || us_of(w, ino) == 0 || w.files[f].kind == F_PATH { return NOT_MINE }
+            if nr == 286 || nr == 287 {
+                // preadv2 and pwritev2: the same with words of their own. Without this they saw zeros, and what they wrote stayed with us
+                let how = arg(w, 5)
+                if how & ~0x3fu64 != 0 || how & 8 != 0 { return -95 }
+                if how & 0x30 == 0x30 { return -22 }
+                if d.to_i64() < -1 { return -22 }
+                let was = w.files[f].flags
+                if nr == 287 && how & 0x10 != 0 { w.files[f].flags = was | O_APPEND } else if nr == 287 && how & 0x20 != 0 { w.files[f].flags = was & ~O_APPEND }
+                if nr == 287 { w.files[f].flags = w.files[f].flags | flags_said(how) }
+                let r = us_file(mut w, if d.to_i64() == -1 { nr - 221 } else { nr - 217 }, f, ino)
+                w.files[f].flags = was
+                return r
+            }
+            us_file(mut w, nr, f, ino)
+        }
+        _ => if w.disks.served.len() == 0 { NOT_MINE } else { us_path(mut w, nr) }
+    }
+}
+fn us_file(mut w: World, nr: u64, f: u64, ino: u32) -> i64 needs { K, std.Unsafe } {
+    let b = arg(w, 1); let c = arg(w, 2); let d = arg(w, 3)
+    let u = us_of(w, ino) - 1
+    let id = us_id(w, ino)
+    let fh = w.files[f].a
+    let folder = w.files[f].kind == F_DIR
+    let t = w.cur
+    match nr {
+        63 | 64 | 65 | 66 | 67 | 68 | 69 | 70 => {
+            let write = nr & 1 == 0
+            if folder { return if write { -9 } else { -21 } }
+            let acc = w.files[f].flags & 3
+            if write && acc == 0 || !write && acc == 1 { return -9 }
+            let list: Vec<(u64, u64)> = []
+            let rc = us_pieces(mut w, nr, b, c, mut list)
+            if rc < 0 { return rc }
+            let len: u64 = 0
+            for x in list { len = len.saturating_add(x.1) }
+            len = std.num.min(len, 0x7ffff000)
+            let own_ = nr >= 67
+            let done = w.tasks[t].done
+            let add = write && w.files[f].flags & O_APPEND != 0
+            if add && done == 0 { let s = us_kept(w, ino); w.disks.kept[s].tree[US_FACTS] = 0; let r = user_fresh(mut w, ino); if r < 0 { return r }; if !own_ { w.pos_to(f, w.node(ino).size) } }
+            let from_ = if add && own_ { less(w.node(ino).size, done) } else if own_ { d } else { less(w.pos_of(f), done) }
+            if from_ >> 63 != 0 { return -22 }
+            if write && len > 0 { if from_ >= MOST { return -27 }; len = std.num.min(len, done + (MOST - from_)) }
+            let most = if write { w.disks.served[u].most } else { US_CHUNK }
+            let told = write && w.files[f].flags & 0x1000 != 0
+            while done < len {
+                let n = std.num.min(most, len - done)
+                let q = us_place(fh, from_ + done, n)
+                if write { let .Some(z) = us_take(mut w, list, done, n) else { return -14 }; q.push_bytes(z) }
+                let r = us_ask(mut w, u, if write { 16 } else { 15 }, id, q)
+                if r == BLOCK { return BLOCK }
+                if r < 0 { if done > 0 { break }; return r }
+                let back = w.disks.served[u].wishes[r.to_u64()].back.clone()
+                let _ = w.disks.served[u].wishes.try_remove(r.to_u64())
+                let got = if write { u4(back, 0).to_u64() } else { back.len() }
+                if got > n { return -5 }
+                if !write && !us_give(mut w, list, done, back) { return -14 }
+                done += got
+                w.tasks[t].done = done
+                if !own_ { w.pos_to(f, from_ + done) } // a signal may end the call before the next piece: the file stands where the program is told it does
+                if got < n { break }
+            }
+            if !own_ { w.pos_to(f, from_ + done) }
+            if write && done > 0 {
+                let n = w.node(ino); if from_ + done > n.size { n.size = from_ + done }; n.mtime = wall_clock(w); w.set_node(ino, n)
+                let s = us_kept(w, ino); w.disks.kept[s].tree[US_WHOLE] = 0; w.disks.kept[s].tree[US_FACTS] = 0
+            }
+            if told && done > 0 {
+                // the last word means nothing to the server. Here it keeps two writes of one ring apart: the answer to the first may be older than the second one's bytes
+                let q: Vec<u8> = []; put_le(mut q, fh, 8); q.push_bytes(le32(if w.files[f].flags & 0x100000 != 0 { 0 } else { 1 })); q.push_bytes(le32(low32(from_ + done)))
+                let r = us_ask(mut w, u, 20, id, q)
+                if r == BLOCK { return BLOCK }
+                if r >= 0 { let _ = w.disks.served[u].wishes.try_remove(r.to_u64()) } else if r != -38 { return r }
+            }
+            done.to_i64()
+        }
+        61 => {
+            if !folder { return -20 }
+            let r = us_ask(mut w, u, 28, id, us_place(fh, w.pos_of(f), std.num.min(c, 32768)))
+            if r < 0 { return r }
+            let q = w.disks.served[u].wishes[r.to_u64()].back.clone()
+            let o: Vec<u8> = []
+            let i: u64 = 0
+            let pos = w.pos_of(f)
+            while i + 24 <= q.len() {
+                let n = u4(q, i + 16).to_u64()
+                if n == 0 || n > 1024 || i + 24 + n > q.len() { break }
+                if raw_slash(q, i + 24, n) { if o.len() == 0 { return -5 }; break }
+                let size = (19 + n + 1 + 7) / 8 * 8
+                if o.len() + size > c { if o.len() == 0 { return -22 }; break }
+                let start = o.len()
+                put_le(mut o, u8_(q, i), 8); pos = u8_(q, i + 8); put_le(mut o, pos, 8); put_le(mut o, size, 2); o.push((u4(q, i + 20) & 15).to_u8()); o.push_bytes(q[i + 24..i + 24 + n])
+                while o.len() < start + size { o.push(0) }
+                i += (24 + n + 7) / 8 * 8
+            }
+            if o.len() > 0 && !put_bytes(mut w, b, o) { return -14 }
+            w.pos_to(f, pos)
+            o.len().to_i64()
+        }
+        62 => { if c == 2 && !folder { let r = user_fresh(mut w, ino); if r < 0 { return r } }; NOT_MINE }
+        82 | 83 => { let q: Vec<u8> = []; put_le(mut q, fh, 8); q.push_bytes(le32(if nr == 83 { 1 } else { 0 })); q.push_bytes(le32(0)); let r = us_ask(mut w, u, if folder { 30 } else { 20 }, id, q); if r >= 0 || r == -38 { 0 } else { r } }
+        46 => { if folder || w.files[f].flags & 3 == 0 || b >> 63 != 0 { return -22 }; us_change(mut w, ino, 72, fh, b, NO_TIMES, 0, 0, 0) }
+        47 => -95,
+        57 => {
+            if folder { return NOT_MINE }
+            let q: Vec<u8> = []; put_le(mut q, fh, 8); q.push_bytes(zeros(16))
+            let r = us_ask(mut w, u, 25, id, q)
+            if r == BLOCK { return BLOCK }
+            if r < 0 && r != -38 && r != -107 && r != -103 { let _ = front_plain(mut w, nr); return r }
+            NOT_MINE
+        }
+        222 => { if d & 3 != 2 && c & 2 != 0 { return -19 }; if folder { return -19 }; let r = us_whole(mut w, ino, f); if r < 0 { r } else { NOT_MINE } }
+        44 => us_statfs(mut w, u, b, w.files[f].m),
+        52 => us_mode(mut w, ino, b.to_u32()),
+        55 => us_owner(mut w, ino, b.to_u32(), c.to_u32()),
+        7 | 10 | 13 | 16 => us_attr(mut w, nr, ino),
+        _ => NOT_MINE
+    }
+}
+fn us_mode(mut w: World, ino: u32, mode: u32) -> i64 needs { K, std.Unsafe } { let n = w.node(ino); if w.disks.served[us_of(w, ino) - 1].checks && !power(w, n) && fs_user(w.procs[me(w)]) != n.uid { return -1 }; us_change(mut w, ino, 1, 0, 0, NO_TIMES, mode & 0xfff | kind_bits(n.kind), 0, 0) }
+fn us_owner(mut w: World, ino: u32, uid: u32, gid: u32) -> i64 needs { K, std.Unsafe } {
+    let n = w.node(ino)
+    if w.disks.served[us_of(w, ino) - 1].checks && !power(w, n) && (uid != 0xffffffff && uid != n.uid || fs_user(w.procs[me(w)]) != n.uid) { return -1 }
+    let x = uid_real(w, uid); let y = gid_real(w, gid)
+    if uid != 0xffffffff && x == 0xffffffff || gid != 0xffffffff && y == 0xffffffff { return -22 }
+    let v = (if uid != 0xffffffff { 2u32 } else { 0 }) | (if gid != 0xffffffff { 4 } else { 0 })
+    if v == 0 { 0 } else { us_change(mut w, ino, v, 0, 0, NO_TIMES, 0, if v & 2 != 0 { x } else { 0 }, if v & 4 != 0 { y } else { 0 }) }
+}
+fn us_statfs(mut w: World, u: u64, va: u64, m: u32) -> i64 needs { K, std.Unsafe } {
+    let r = us_ask(mut w, u, 17, 1, [])
+    if r < 0 { return r }
+    let q = w.disks.served[u].wishes[r.to_u64()].back.clone()
+    let o: Vec<u8> = []
+    put_le(mut o, 0x65735546, 8); put_le(mut o, u4(q, 40).to_u64(), 8); for i in 0..5u64 { put_le(mut o, u8_(q, i * 8), 8) }
+    put_le(mut o, w.disks.served[u].d, 8); put_le(mut o, u4(q, 44).to_u64(), 8); put_le(mut o, if u4(q, 48) != 0 { u4(q, 48).to_u64() } else { u4(q, 40).to_u64() }, 8)
+    put_le(mut o, 0x20 | (if m == 0 { 0 } else { (w.mnts[m.to_u64()].flags & 15).to_u64() }), 8); o.push_bytes(zeros(32))
+    if put_bytes(mut w, va, o) { 0 } else { -14 }
+}
+/// Attributes: 5 to 16, by path or descriptor.
+fn us_attr(mut w: World, nr: u64, ino: u32) -> i64 needs { K, std.Unsafe } {
+    let u = us_of(w, ino) - 1
+    let id = us_id(w, ino)
+    let name: Vec<u8> = []
+    if nr < 11 || nr > 13 { let rc = get_text(mut w, arg(w, 1), 256, mut name); if rc < 0 { return rc }; if name.len() == 0 || name.len() > 255 { return -34 } }
+    let c = arg(w, 2); let d = arg(w, 3); let e = arg(w, 4)
+    if nr < 8 {
+        if d > 65536 { return -7 }
+        let v: Vec<u8> = []
+        if d > 0 { if !from_user(mut w, w.bounce, c, d) { return -14 }; v = raw_bytes(w.bounce, d) }
+        let q = le32(d.to_u32()); q.push_bytes(le32(e.to_u32())); q.push_bytes(us_word(name)); q.push_bytes(v)
+        let r = us_ask(mut w, u, 21, id, q)
+        return if r == -38 { -95 } else if r < 0 { r } else { 0 }
+    }
+    if nr > 13 { let r = us_ask(mut w, u, 24, id, us_word(name)); return if r == -38 { -95 } else if r < 0 { r } else { 0 } }
+    let list = nr > 10
+    let va = if list { arg(w, 1) } else { c }
+    let room = std.num.min(if list { c } else { d }, 65536)
+    let q = le32(room.to_u32()); q.push_bytes(le32(0))
+    if !list { q.push_bytes(us_word(name)) }
+    let r = us_ask(mut w, u, if list { 23 } else { 22 }, id, q)
+    if r < 0 { return if r == -38 { if list { 0 } else { -95 } } else { r } }
+    let back = w.disks.served[u].wishes[r.to_u64()].back.clone()
+    if room == 0 { return u4(back, 0).to_i64() }
+    if back.len() > room { return -34 }
+    if put_bytes(mut w, va, back) { back.len().to_i64() } else { -14 }
+}
+fn us_path(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
+    let a = arg(w, 0); let b = arg(w, 1); let c = arg(w, 2); let d = arg(w, 3); let e = arg(w, 4)
+    let mask = w.procs[me(w)].umask
+    let t = nowhere()
+    match nr {
+        56 | 437 => {
+            let flags = c.to_u32(); let mode = d.to_u32()
+            if nr == 437 { let .Some(x) = get64(mut w, c) else { return -14 }; let .Some(y) = get64(mut w, c.wrapping_add(8)) else { return -14 }; let .Some(z) = get64(mut w, c.wrapping_add(16)) else { return -14 }; if z != 0 { return NOT_MINE }; flags = oflag(x).to_u32(); mode = y.to_u32() }
+            if flags & (O_PATH | O_TMPFILE) != 0 { return NOT_MINE }
+            let make = flags & O_CREAT != 0; let only = make && flags & O_EXCL != 0
+            t.keep = make
+            let rc = us_find(mut w, 0, a, b, flags & O_NOFOLLOW == 0 && !only, mut t)
+            if rc < 0 { return rc }
+            if us_of(w, if t.ino != 0 { t.ino } else { t.dir }) == 0 { return NOT_MINE }
+            us_open(mut w, t, flags, mode, make, only)
+        }
+        33 | 34 | 36 => {
+            t.keep = true
+            let rc = if nr == 36 { us_find(mut w, 0, b, c, false, mut t) } else { us_find(mut w, 0, a, b, false, mut t) }
+            if rc < 0 { return rc }
+            let u = us_of(w, t.dir)
+            if u == 0 { return NOT_MINE }
+            if t.ino != 0 { return -17 }
+            if read_only(w, t.dm) { return -30 }
+            if w.disks.served[u - 1].checks && !may(w, w.node(t.dir), 3) { return -13 }
+            let q: Vec<u8> = []
+            let op: u32 = 9
+            let cut_ = if w.disks.served[u - 1].masks { 0u32 } else { mask }
+            let to: Vec<u8> = []
+            if nr == 34 { q = le32(c.to_u32() & 0xfff & ~cut_); q.push_bytes(le32(mask)); q.push_bytes(us_word(t.name)) }
+            else if nr == 33 { op = 8; let m = c.to_u32(); if m & 0xf000 == 0 { m = m | 0x8000 }; q = le32(m & ~cut_); q.push_bytes(le32(d.to_u32())); q.push_bytes(le32(mask)); q.push_bytes(le32(0)); q.push_bytes(us_word(t.name)) }
+            else { op = 6; let r = get_text(mut w, a, 4096, mut to); if r < 0 { return r }; if to.len() == 0 { return -2 }; q = us_word(t.name); q.push_bytes(us_word(to)) }
+            let id = us_id(w, t.dir)
+            let r = us_ask(mut w, u - 1, op, id, q)
+            if r < 0 { return if r == -38 { -1 } else { r } }
+            us_made(mut w, u - 1, r.to_u64(), t.dir, t.name)
+        }
+        35 => {
+            t.keep = true
+            let rc = us_find(mut w, 0, a, b, false, mut t)
+            if rc < 0 { return rc }
+            let u = us_of(w, t.dir)
+            if u == 0 || t.name.len() == 0 { return NOT_MINE }
+            if t.ino == 0 { return -2 }
+            if t.m != t.dm { return -16 }
+            let folder = w.node(t.ino).kind == N_DIR
+            if c & 0x200 != 0 && !folder { return -20 }
+            if c & 0x200 == 0 && folder { return -21 }
+            if read_only(w, t.dm) { return -30 }
+            if w.disks.served[u - 1].checks && !may_take(mut w, t.dm, t.dir, t.ino) { return -13 }
+            let id = us_id(w, t.dir)
+            let r = us_ask(mut w, u - 1, if folder { 11 } else { 10 }, id, us_word(t.name))
+            if r < 0 { return r }
+            us_lost(mut w, t.dir, t.name, t.ino)
+            0
+        }
+        38 | 276 => {
+            let s = nowhere(); t.keep = true; s.keep = true
+            let rc = us_find(mut w, 0, a, b, false, mut t)
+            if rc < 0 { return rc }
+            rc = us_find(mut w, 1, c, d, false, mut s)
+            if rc < 0 { return rc }
+            let u = us_of(w, t.dir)
+            if u != us_of(w, s.dir) { return -18 }
+            if u == 0 { return NOT_MINE }
+            if t.ino == 0 { return -2 }
+            if read_only(w, t.dm) { return -30 }
+            let how = if nr == 276 { e.to_u32() } else { 0 }
+            if how & 1 != 0 && s.ino != 0 { return -17 }
+            if t.ino == s.ino { return 0 }
+            if w.disks.served[u - 1].checks && (!may_take(mut w, t.dm, t.dir, t.ino) || !may(w, w.node(s.dir), 3)) { return -13 }
+            let q: Vec<u8> = []; put_le(mut q, us_id(w, s.dir), 8)
+            if how != 0 { q.push_bytes(le32(how)); q.push_bytes(le32(0)) }
+            q.push_bytes(us_word(t.name)); q.push_bytes(us_word(s.name))
+            let id = us_id(w, t.dir)
+            let r = us_ask(mut w, u - 1, if how != 0 { 45 } else { 12 }, id, q)
+            if r < 0 { return if r == -38 { -22 } else { r } }
+            if s.ino != 0 { if how & 2 != 0 { leave(mut w, s.dir, s.name); leave(mut w, t.dir, t.name); enter(mut w, t.dir, t.name, s.ino); enter(mut w, s.dir, s.name, t.ino); return 0 }; us_lost(mut w, s.dir, s.name, s.ino) }
+            leave(mut w, t.dir, t.name)
+            let z = us_enter(mut w, s.dir, s.name, t.ino); if z < 0 { return z }
+            0
+        }
+        37 => {
+            let s = nowhere(); s.keep = true
+            let rc = us_find(mut w, 0, a, b, e & 0x400 != 0, mut t)
+            if rc < 0 { return if rc == -2 && e & 0x1000 != 0 { NOT_MINE } else { rc } }
+            rc = us_find(mut w, 1, c, d, false, mut s)
+            if rc < 0 { return rc }
+            let u = us_of(w, s.dir)
+            if t.ino == 0 { return -2 }
+            if u != us_of(w, t.ino) { return -18 }
+            if u == 0 { return NOT_MINE }
+            if s.ino != 0 { return -17 }
+            let q: Vec<u8> = []; put_le(mut q, us_id(w, t.ino), 8); q.push_bytes(us_word(s.name))
+            let id = us_id(w, s.dir)
+            let r = us_ask(mut w, u - 1, 13, id, q)
+            if r < 0 { return if r == -38 { -1 } else { r } }
+            us_made(mut w, u - 1, r.to_u64(), s.dir, s.name)
+        }
+        45 | 43 | 48 | 439 | 53 | 452 | 54 | 88 | 5 | 6 | 8 | 9 | 11 | 12 | 14 | 15 | 221 | 281 | 49 => {
+            let far = nr >= 48 && nr != 221 && nr != 49 && nr != 281 || nr == 281
+            let va = if far { b } else { a }
+            if nr == 88 && b == 0 { let f = open_of(w, a); if f == 0 || us_of(w, w.files[f].ino) == 0 { return NOT_MINE }; t.ino = w.files[f].ino; t.m = w.files[f].m }
+            else {
+                let stay = (nr == 54 && e & 0x100 != 0) || (nr == 88 && d & 0x100 != 0) || (nr == 452 && d & 0x100 != 0) || (nr == 439 && d & 0x100 != 0) || nr == 6 || nr == 9 || nr == 12 || nr == 15
+                let rc = us_find(mut w, 0, if far { a } else { 0xffffff9c }, va, !stay, mut t)
+                if rc < 0 { return if rc == -2 || rc == -14 { NOT_MINE } else { rc } }
+            }
+            let u = us_of(w, t.ino)
+            if u == 0 { return NOT_MINE }
+            let ino = t.ino
+            if nr == 43 { return us_statfs(mut w, u - 1, b, t.m) }
+            if nr >= 5 && nr <= 15 { return us_attr(mut w, nr, ino) }
+            if nr == 221 || nr == 281 { if w.node(ino).kind != N_FILE { return NOT_MINE }; let r = user_fresh(mut w, ino); if r < 0 { return r }; r = us_whole(mut w, ino, 0); return if r < 0 { r } else { NOT_MINE } }
+            if nr == 48 || nr == 439 || nr == 49 {
+                if w.disks.served[u - 1].checks { return NOT_MINE }
+                let want = if nr == 49 { 1 } else { c.to_u32() & 7 }
+                if want & 2 != 0 && read_only(w, t.m) { return -30 }
+                let n = w.node(ino)
+                if want & 1 != 0 && n.kind == N_FILE && n.mode & 0x49 == 0 { return -13 }
+                if want != 0 { let q = le32(want); q.push_bytes(le32(0)); let id = us_id(w, ino); let r = us_ask(mut w, u - 1, 34, id, q); if r < 0 && r != -38 { return r } }
+                return if nr == 49 { NOT_MINE } else { 0 }
+            }
+            if read_only(w, t.m) { return -30 }
+            if nr == 45 { if w.node(ino).kind == N_DIR { return -21 }; if b >> 63 != 0 { return -22 }; if w.disks.served[u - 1].checks && !may(w, w.node(ino), 2) { return -13 }; return us_change(mut w, ino, 8, 0, b, NO_TIMES, 0, 0, 0) }
+            if nr == 53 || nr == 452 { return us_mode(mut w, ino, c.to_u32()) }
+            if nr == 54 { return us_owner(mut w, ino, c.to_u32(), d.to_u32()) }
+            // utimensat
+            let v: u32 = 0; let when = NO_TIMES
+            if c == 0 { v = 16 | 32 | 128 | 256 } else {
+                let x: [u64; 4] = [0, 0, 0, 0]
+                for i in 0..4u64 { let .Some(y) = get64(mut w, c.wrapping_add(i * 8)) else { return -14 }; x[i] = y }
+                if x[1] == 0x3fffffff { v = v | 16 | 128 } else if x[1] != 0x3ffffffe { if x[1] >= 1000000000 { return -22 }; v = v | 16 }
+                if x[3] == 0x3fffffff { v = v | 32 | 256 } else if x[3] != 0x3ffffffe { if x[3] >= 1000000000 { return -22 }; v = v | 32 }
+                when = ((x[0], (x[1] & 0x3fffffff).to_u32()), (x[2], (x[3] & 0x3fffffff).to_u32()))
+            }
+            if v == 0 { return 0 }
+            us_change(mut w, ino, v, 0, 0, when, 0, 0, 0)
+        }
+        _ => NOT_MINE
+    }
+}
+/// The answer of what makes a name: its node goes into the folder.
+fn us_made(mut w: World, u: u64, r: u64, dir: u32, name: Vec<u8>) -> i64 needs { K, std.Unsafe } {
+    let bad: i64 = 0
+    let i = us_entry(mut w, u, r, mut bad)
+    if i == 0 { return if bad == -2 { -5 } else { bad } }
+    let z = us_enter(mut w, dir, name, i); if z < 0 { return z }
+    let s = us_kept(w, dir); w.disks.kept[s].tree[US_FACTS] = 0
+    0
+}
+/// A name is gone, and with the last one the file, once nobody has it open.
+fn us_lost(mut w: World, dir: u32, name: Vec<u8>, ino: u32) needs { K, std.Unsafe } {
+    leave(mut w, dir, name)
+    let s = us_kept(w, dir); w.disks.kept[s].tree[US_FACTS] = 0
+    let k = us_kept(w, ino); w.disks.kept[k].tree[US_FACTS] = 0; w.disks.kept[k].tree[US_NAME] = 0
+    let n = w.node(ino)
+    if n.nlink < 2 || n.kind == N_DIR { let id = us_id(w, ino); let d = w.disks.kept[k].fs; let _ = w.disks.all[d].nodes.remove(id); us_forget(mut w, ino) }
+}
+fn us_open(mut w: World, t: Walked, flags: u32, mode: u32, make: bool, only: bool) -> i64 needs { K, std.Unsafe } {
+    let u = us_of(w, if t.ino != 0 { t.ino } else { t.dir }) - 1
+    let x86 = oflag(flags.to_u64()).to_u32()
+    let acc = flags & 3
+    let ino = t.ino
+    let fh: u64 = 0
+    let mask = w.procs[me(w)].umask
+    let cut_ = if w.disks.served[u].masks { 0u32 } else { mask }
+    if ino == 0 {
+        if !make { return -2 }
+        if t.slash { return -21 }
+        if read_only(w, t.dm) { return -30 }
+        if w.disks.served[u].checks && !may(w, w.node(t.dir), 3) { return -13 }
+        let id = us_id(w, t.dir)
+        let q = le32(x86 & ~0x100u32); q.push_bytes(le32(mode & 0xfff & ~cut_ | 0x8000)); q.push_bytes(le32(mask)); q.push_bytes(le32(0)); q.push_bytes(us_word(t.name))
+        let r = us_ask(mut w, u, 35, id, q)
+        let bad: i64 = 0
+        if r == -38 {
+            // it makes the file and opens it in two steps
+            q = le32(mode & 0xfff & ~cut_ | 0x8000); q.push_bytes(le32(0)); q.push_bytes(le32(mask)); q.push_bytes(le32(0)); q.push_bytes(us_word(t.name))
+            r = us_ask(mut w, u, 8, id, q)
+            if r < 0 { return if r == -38 { -1 } else { r } }
+            let nid = u8_(w.disks.served[u].wishes[r.to_u64()].back, 0)
+            q = le32(x86 & ~0x3c0u32); q.push_bytes(le32(0))
+            let z = us_ask(mut w, u, 14, nid, q)
+            if z < 0 && z != -38 { return z }
+            if z >= 0 { fh = u8_(w.disks.served[u].wishes[z.to_u64()].back, 0) }
+        } else if r < 0 { return r } else { fh = u8_(w.disks.served[u].wishes[r.to_u64()].back, 128) }
+        ino = us_entry(mut w, u, r.to_u64(), mut bad)
+        if ino == 0 { return bad }
+        let z = us_enter(mut w, t.dir, t.name, ino); if z < 0 { return z }
+        let s = us_kept(w, t.dir); w.disks.kept[s].tree[US_FACTS] = 0
+    } else {
+        let n = w.node(ino)
+        if only { return -17 }
+        if n.kind == N_LINK { return -40 }
+        if n.kind != N_FILE && n.kind != N_DIR { return NOT_MINE }
+        if flags & O_DIRECTORY != 0 && n.kind != N_DIR { return -20 }
+        if n.kind == N_DIR && (acc != 0 || make) { return -21 }
+        if !us_allowed(w, u) { return -13 }
+        if (acc != 0 || flags & O_TRUNC != 0) && read_only(w, t.m) { return -30 }
+        let want = (if acc != 1 { 4u32 } else { 0 }) | (if acc != 0 || flags & O_TRUNC != 0 { 2 } else { 0 })
+        if w.disks.served[u].checks && !may(w, n, want) { return -13 }
+        let id = us_id(w, ino)
+        let q = le32(x86 & ~0x3c0u32); q.push_bytes(le32(0))
+        let r = us_ask(mut w, u, if n.kind == N_DIR { 27 } else { 14 }, id, q)
+        if r < 0 && r != -38 { return r }
+        if r >= 0 { fh = u8_(w.disks.served[u].wishes[r.to_u64()].back, 0) }
+        if flags & O_TRUNC != 0 && n.kind == N_FILE { let z = us_change(mut w, ino, 72, fh, 0, NO_TIMES, 0, 0, 0); if z < 0 { return z } }
+        // what is read after an open is what the file holds then
+        if n.kind == N_FILE { let s = us_kept(w, ino); w.disks.kept[s].tree[US_FACTS] = 0; w.disks.kept[s].tree[US_WHOLE] = 0 }
+    }
+    w.at_m = if t.m != 0 { t.m } else { t.dm }
+    let f = file_new(mut w, if w.node(ino).kind == N_DIR { F_DIR } else { F_REG }, ino, acc | flags & O_KEPT)
+    w.files[f].a = fh
+    fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
+}
+fn raw_slash(b: Vec<u8>, from_: u64, n: u64) -> bool { for i in from_..from_ + n { if b[i] == '/' { return true } }; false }

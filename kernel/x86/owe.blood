@@ -1,0 +1,135 @@
+/// A write into a pipe over which somebody sleeps, without the one lock. Such a write used to need two turns: one for the writer, who wakes the reader, and one when the writer lies down.
+/// Linux wakes a pipe's reader with a hint that the writer is about to sleep, and then lets the reader wait for the writer's processor. The same here, for a program that did just that the
+/// last three times (`soon`, smp.blood): the pipe's card goes out although somebody sleeps over it, the bytes go into it, and the reader is owed the news. The seat pays at the beginning of its next
+/// turn, whatever that turn is for. In a ping-pong that is the turn in which the writer lies down, so there is one turn for each direction.
+///
+/// Why no wakeup is lost:
+/// - Such a card says whose it is (Q_OWE, written before the card is out, under the card's lock). Only that seat's roads may use it; everybody else goes the long way, which takes it back.
+/// - Whoever takes a pipe back (`pipe_shut`, the one place for that) rings the bell if anything was written, before the lock is open again.
+/// - The seat takes it back itself at every turn (`owe_home`), before anything else is looked at. And it has an alarm: the card only goes out while one is set, so a program that writes
+///   and then computes comes back by it. That, or a pause longer than SYNC_NS, and it has to show three times again that it lies down.
+/// Off unless the command line says owed=on: with it a program can hang.
+///
+/// The same for a private futex, when two threads take turns (off too, owedf=on). FUTEX_WAKE says how many it woke, so the seat is told beforehand who sleeps and at which word (S_OWF_VA): exactly the one
+/// whom a wake of one would choose. The word S_OWF is 1 while the seat may do it and becomes 2 when it has; it changes only by compare and swap. Whoever has the lock and is about to do something
+/// that depends on whether this sleeper was woken asks first (`owf_in`): it takes the right back, or finds that the wake has happened and writes it down. Those places are: the seat's own next turn,
+/// asking the sleeper's call again for whatever reason (switch_half: a time that is up, a signal), choosing whom another wake gets (futex_find), and moving sleepers to another word.
+/// So a wake that a program was told of always counts, and never twice. A sleeper that dies takes its wake along, as in Linux.
+namespace kern
+
+const Q_OWE: u64 = 48 // the seat + 1 that may write although somebody sleeps, 0: nobody sleeps
+const S_OWE: u64 = 80152 // the pipe + 1 whose card this seat has like that, 0: none
+const S_OWE_AT: u64 = 80160 // when it wrote there first, in ticks; 0: it did not
+
+const S_OWF: u64 = 80176 // 0, 1: the program may wake that one without the lock, 2: it did
+const S_OWF_VA: u64 = 80184 // the word he sleeps at
+const S_OWF_AT: u64 = 80192 // when it woke him, in ticks
+
+// ---- with the one lock
+
+/// Whether the program of this seat gets such a card at the end of the turn; then the seat needs an alarm.
+@inline fn owe_may(w: World) -> bool { (w.owe_on || w.owf_on) && w.many && w.cards != 0 && w.loaded && !w.ranks && w.cur < w.tasks.len() && (w.tasks[w.cur].pal | w.tasks[w.cur].pal_t) != 0 && w.tasks[w.cur].soon >= 3 && w.tasks[w.cur].state == 0 }
+/// Somebody sleeps over pipe `p`, into which the running program has just written the long way: next time it may be quicker.
+@inline fn owe_note(mut w: World, p: u64) { if w.owe_on && w.many && w.tasks[w.cur].pal != p.to_u32() + 1 { let t = w.cur; w.tasks[t].pal = p.to_u32() + 1; w.tasks[t].pal_t = 0; w.tasks[t].pal_idle = 0 } }
+/// The running program has woken task `i` at a futex.
+@inline fn owf_note(mut w: World, i: u64) { if w.owf_on && w.many && w.loaded { let t = w.cur; w.tasks[t].pal_t = i.to_u32() + 1; w.tasks[t].pal = 0 } }
+fn owe_tell(mut w: World) needs { K, std.Unsafe } {
+    if !owe_may(w) || !w.timer_on { return }
+    if w.tasks[w.cur].pal_t != 0 { owf_tell(mut w); return }
+    let page = w.seats[w.who].page
+    let p = w.tasks[w.cur].pal.to_u64() - 1
+    if r64(page + S_OWE) != 0 || p >= C_PIPES || p >= w.pipes.len() || r64(card_pipe(w.cards, p) + C_OUT) != 0 { return }
+    w64(page + S_OWE_AT, 0)
+    if pipe_goes(mut w, p, w.who + 1) { w64(page + S_OWE, p + 1) }
+}
+/// The beginning of a turn of seat `k`: what it owes is paid. True if anybody has news.
+fn owe_home(mut w: World, k: u64) -> bool needs { K, std.Unsafe } {
+    let page = w.seats[k].page
+    if page != 0 && r32(page + S_OWF) != 0 { return owf_home(mut w, k) }
+    if page == 0 || r64(page + S_OWE) == 0 { return false }
+    let p = r64(page + S_OWE) - 1
+    let at_ = r64(page + S_OWE_AT)
+    w64(page + S_OWE, 0); w64(page + S_OWE_AT, 0)
+    // somebody else may have taken it back meanwhile, and rung the bell
+    if r64(card_pipe(w.cards, p) + Q_OWE) == k + 1 { pipe_shut(mut w, p) }
+    if !w.loaded || w.cur >= w.tasks.len() || w.tasks[w.cur].state == 2 { return at_ != 0 }
+    let t = w.cur
+    if at_ == 0 {
+        // it does something else now: after a while the card stays in, until the next long write
+        w.tasks[t].pal_idle += 1
+        if w.tasks[t].pal_idle >= 8 { w.tasks[t].pal = 0; w.tasks[t].pal_idle = 0 }
+        return false
+    }
+    w.tasks[t].pal_idle = 0
+    w.owe_n += 1
+    if w.by_timer { w.owe_late += 1 } // the alarm paid: only when the program did not lie down after all
+    if ns(K.ticks().saturating_sub(at_)) > SYNC_NS { w.tasks[t].soon = 0 }
+    let s = if p < w.pipes.len() { w.pipes[p].sleeper.to_u64() } else { ALL }
+    if cares(w, s, p) { w.seats[k].partner = s + 1 }
+    true
+}
+fn owf_tell(mut w: World) needs { K, std.Unsafe } {
+    let page = w.seats[w.who].page
+    let i = w.tasks[w.cur].pal_t.to_u64() - 1
+    let m = w.procs[w.tasks[w.cur].proc].mm
+    if i >= w.tasks.len() || i == w.cur || r32(page + S_OWF) != 0 || w.ops.len() > 0 || w.urings.len() > 0 { return }
+    let t = w.tasks[i]
+    if t.state != 1 || t.on != 0 || t.frozen || t.tr || t.woken || t.lent != 0 || t.pi != 0 || t.many.len() > 0 || t.futex_bits != 0xffffffff || t.futex_mm != m || t.futex & 3 != 0 || t.futex >= LIMIT { return }
+    let va = t.futex; let since = t.since
+    // he has to be the one a wake would choose: the one that has waited longest
+    let j = if w.futs_on { fut_next(mut w, 0) } else { 0 }
+    while j < w.tasks.len() {
+        if j != i && w.tasks[j].state == 1 && (w.tasks[j].many.len() > 0 || (w.tasks[j].futex_bits != 0 && w.tasks[j].futex_mm == m && w.tasks[j].futex == va && w.tasks[j].since <= since)) { return }
+        j = if w.futs_on { fut_next(mut w, j + 1) } else { j + 1 }
+    }
+    w64(page + S_OWF_VA, va); w64(page + S_OWF_AT, 0)
+    w.tasks[i].lent = w.who.to_u32() + 1
+    w.seats[w.who].lent_to = i
+    let _ = K.swap32(0, 1, page + S_OWF)
+}
+/// Sleeper `i` is about to be asked, woken or moved: from here on no road wakes him, and if one did, that is written down. True if so.
+fn owf_in(mut w: World, i: u64) -> bool needs { K, std.Unsafe } {
+    let k = w.tasks[i].lent.to_u64()
+    if k == 0 { return false }
+    w.tasks[i].lent = 0
+    let page = w.seats[k - 1].page
+    if w.seats[k - 1].lent_to != i || K.swap32(1, 0, page + S_OWF) { return false }
+    if !K.swap32(2, 0, page + S_OWF) { return false }
+    if w.tasks[i].state != 1 || w.tasks[i].futex_bits == 0 || w.tasks[i].woken { return false }
+    w.tasks[i].woken = true
+    woke_one(mut w, i)
+    true
+}
+fn owf_all(mut w: World) needs { K, std.Unsafe } { if w.owf_on && w.many { for k in 0..w.seats.len() { if w.seats[k].page != 0 && r32(w.seats[k].page + S_OWF) != 0 { let i = w.seats[k].lent_to; if i < w.tasks.len() && w.tasks[i].lent.to_u64() == k + 1 { let _ = owf_in(mut w, i) } } } } }
+fn owf_home(mut w: World, k: u64) -> bool needs { K, std.Unsafe } {
+    let page = w.seats[k].page
+    let i = w.seats[k].lent_to
+    let at_ = r64(page + S_OWF_AT)
+    let paid = i < w.tasks.len() && w.tasks[i].lent.to_u64() == k + 1 && owf_in(mut w, i)
+    // whoever he was, he is gone
+    w32(page + S_OWF, 0)
+    if !w.loaded || w.cur >= w.tasks.len() || w.tasks[w.cur].state == 2 { return paid }
+    let t = w.cur
+    if at_ == 0 {
+        w.tasks[t].pal_idle += 1
+        if w.tasks[t].pal_idle >= 8 { w.tasks[t].pal_t = 0; w.tasks[t].pal_idle = 0 }
+        return paid
+    }
+    w.tasks[t].pal_idle = 0
+    w.owf_n += 1
+    if w.by_timer { w.owe_late += 1 }
+    if ns(K.ticks().saturating_sub(at_)) > SYNC_NS { w.tasks[t].soon = 0 }
+    if paid { w.seats[k].partner = i + 1 }
+    paid
+}
+
+// ---- without the one lock
+
+/// FUTEX_WAKE of one, private: whether it is the wake this seat may do by itself.
+@inline fn owf_near(page: u64, va: u64, most: u64) -> bool needs { K, std.Unsafe } {
+    if most != 1 || r64(page + S_OWF_VA) != va || r32(page + S_OWF) != 1 { return false }
+    let at_ = K.ticks()
+    if !K.swap32(1, 2, page + S_OWF) { return false }
+    w64(page + S_OWF_AT, at_)
+    true
+}

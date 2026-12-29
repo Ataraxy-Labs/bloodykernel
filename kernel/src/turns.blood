@@ -1,0 +1,136 @@
+/// Who runs next once anybody asked for more, or less, than others have: SCHED_FIFO and SCHED_RR come first and by rank, and all others share the
+/// processor by how nice they are. Until somebody asks (`ranks`), `choose` and `choose_seat` go in turn and nothing here is looked at.
+namespace kern
+
+const TURN_RR: u64 = 100000000
+/// What a second is worth to a program of each nice value, from -20 to 19: every step is a tenth of the processor between two.
+const WORTH: [u64; 40] = [88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916, 9548, 7620, 6100, 4904, 3906, 3121, 2501, 1991, 1586, 1277,
+    1024, 820, 655, 526, 423, 335, 272, 215, 172, 137, 110, 87, 70, 56, 45, 36, 29, 23, 18, 15]
+
+/// 0 for everybody who shares; 1 to 99 as asked for; those with a deadline are above all.
+fn level(w: World, i: u64) -> u32 { let h = w.tasks[i].plan; if h == 1 || h == 2 { w.tasks[i].rank } else if h == 6 { 100 } else { 0 } }
+fn worth(w: World, i: u64) -> u64 { if w.tasks[i].plan == 5 { 3 } else { WORTH[(std.num.min(std.num.max(w.procs[w.tasks[i].proc].nice, -20), 19) + 20).to_u64()] } }
+/// Somebody asked for something else than others have. From here on it counts what everybody gets.
+fn ranks_on(mut w: World) needs { K } {
+    if w.ranks { return }
+    if w.many { charge_others(mut w) } // or a stretch from before counts for the shares
+    w.ranks = true
+    for i in 0..w.tasks.len() { w.tasks[i].seen_cpu = w.tasks[i].cpu; w.tasks[i].got = w.least }
+    while w.rests.len() < 128 { w.rests.push(0) }
+}
+/// Its place among those of the same rank: behind them, or before them when it came down from a higher one.
+fn queue_rank(mut w: World, i: u64, front: bool) { if front { w.front -= 1; w.tasks[i].place = w.front } else { w.back += 1; w.tasks[i].place = w.back } }
+/// What ran since the last look is counted: for the share, and for the tenth of a second SCHED_RR has. When nobody asks for anything any more, that ends.
+fn ranks_count(mut w: World) needs { K } {
+    let some = w.weighs
+    if w.weighs { let now = quiet_clock(w); shares_look(mut w, now) }
+    for i in 0..w.tasks.len() {
+        if w.tasks[i].state == 2 || w.tasks[i].proc == 0 { continue }
+        if w.tasks[i].plan != 0 && w.tasks[i].plan != 3 || w.procs[w.tasks[i].proc].nice != 0 { some = true }
+        let d = w.tasks[i].cpu - std.num.min(w.tasks[i].seen_cpu, w.tasks[i].cpu)
+        if d == 0 { continue }
+        w.tasks[i].seen_cpu = w.tasks[i].cpu
+        w.tasks[i].got += if w.weighs { weighed(w, i, d) } else { d * 1024 / worth(w, i) }
+        w.tasks[i].used += d
+        if w.tasks[i].used >= TURN_RR { w.tasks[i].used = 0; if w.tasks[i].plan == 2 { queue_rank(mut w, i, false) } }
+    }
+    if !some { w.ranks = false }
+}
+/// Whether this task could go on here now.
+fn could_run(w: World, i: u64, now: u64) -> bool {
+    let t = w.tasks[i]
+    if t.frozen || t.state == 2 || (t.on != 0 && t.on.to_u64() != w.who + 1) || !may_run(w, i, w.who) { return false }
+    t.state == 0 || stirred(w, i, now)
+}
+/// Finds the task that runs next: 1 found, 0 nobody, 2 the world has ended, 3 something happened, look again.
+fn by_rank(mut w: World, seat: bool) -> u64 needs { K, std.Unsafe } {
+    ranks_count(mut w)
+    let now = quiet_clock(w)
+    let last = w.passed; w.passed = 0
+    let tried: Vec<u32> = []
+    let progress = false
+    let k = w.who * 2
+    while true {
+        near_look(mut w, now)
+        let best: Option<u64> = .None; let shares: Option<u64> = .None; let least: u64 = 0xffffffffffffffff
+        for x in w.near.clone() {
+            let i = x.to_u64()
+            if tried.contains(x) || !could_run(w, i, now) { continue }
+            // who slept doesn't get what it missed, and owes nothing for a short turn before; it goes ahead of those who ran all the time
+            if w.tasks[i].state == 1 && !w.tasks[i].lined { w.tasks[i].lined = true; queue_rank(mut w, i, false); if w.tasks[i].got < w.least + 1500000 { w.tasks[i].got = w.least - std.num.min(w.least, 1000) } }
+            if w.tasks[i].got < w.least && w.tasks[i].seen_cpu == 0 { w.tasks[i].got = w.least }
+            let l = level(w, i)
+            if l == 0 {
+                least = std.num.min(least, w.tasks[i].got)
+                if shares is .Some(b) { if i + 1 != last && (b + 1 == last || w.tasks[i].got < w.tasks[b].got || (w.tasks[i].got == w.tasks[b].got && w.tasks[i].place < w.tasks[b].place)) { shares = .Some(i) } } else { shares = .Some(i) }
+            } else if best is .Some(b) { let m = level(w, b); if l > m || (l == m && w.tasks[i].place < w.tasks[b].place) { best = .Some(i) } } else { best = .Some(i) }
+        }
+        if least != 0xffffffffffffffff && least > w.least { w.least = least }
+        // a rank that never stops leaves a twentieth of every second to all others
+        if best.is_some() && shares.is_some() {
+            if w.rests[k] == 0 { w.rests[k] = now }
+            if w.rests[k + 1] == 0 && now >= w.rests[k] + 950000000 { w.rests[k + 1] = now + 50000000 }
+            if w.rests[k + 1] != 0 { if now < w.rests[k + 1] { best = shares } else { w.rests[k] = now; w.rests[k + 1] = 0 } }
+        } else if best.is_none() { best = shares; if tried.len() == 0 { w.rests[k] = 0; w.rests[k + 1] = 0 } }
+        let .Some(i) = best else { return if progress { 3 } else { 0 } }
+        w.tasks[i].lined = false
+        if w.tasks[i].state == 0 { if seat { took_turn(mut w, i) }; switch_to(mut w, i); return 1 }
+        tried.push(i.to_u32())
+        switch_to(mut w, i)
+        if w.tasks[i].paged { w.tasks[i].paged = false; w.tasks[i].state = 0; w.uf_waits.retain({ x => x.task != i }); return 1 }
+        let before = w.events
+        let nr = r64(w.c.frame + 64)
+        step(mut w)
+        if w.ended || w.stopped.len() > 0 { return 2 }
+        if w.tasks[i].state == 0 { if seat { took_turn(mut w, i) }; return 1 }
+        if seat { watch_news(mut w, i, nr) }
+        if w.events != before || w.tasks[i].state == 2 { progress = true }
+        now = quiet_clock(w)
+    }
+    0
+}
+/// After a call: whether somebody of a higher rank waits for this processor, and no other one is free for it.
+fn outranked(mut w: World) -> bool needs { K, std.Unsafe } {
+    let k = w.who * 2
+    if w.cur >= w.tasks.len() || w.rests.len() == 0 || w.rests[k + 1] != 0 { return false }
+    let mine = level(w, w.cur)
+    let now = quiet_clock(w)
+    near_look(mut w, now)
+    for x in w.near {
+        let i = x.to_u64()
+        if i == w.cur || level(w, i) <= mine || w.tasks[i].on != 0 || !could_run(w, i, now) { continue }
+        let free = false
+        if w.many { for s in 0..w.seats.len() { if s != w.who && w.seats[s].idle && !w.seats[s].woken && may_run(w, i, s) { free = true } } }
+        if !free { return true }
+    }
+    false
+}
+/// A seat with a lower rank on it is called back for each that waits with a higher one.
+fn rouse_ranks(mut w: World) needs { K, std.Unsafe } {
+    let now = quiet_clock(w)
+    near_look(mut w, now)
+    let called: u64 = 0
+    for x in w.near {
+        let i = x.to_u64()
+        let l = level(w, i)
+        if l == 0 || w.tasks[i].on != 0 || w.tasks[i].frozen || w.tasks[i].state == 2 || (w.tasks[i].state == 1 && !stirred(w, i, now)) { continue }
+        let to: Option<u64> = .None; let low = l; let free = false
+        for k in 0..w.seats.len() {
+            if !may_run(w, i, k) { continue }
+            if w.seats[k].idle { free = true; break }
+            if k == w.who || !w.seats[k].loaded || called >> k & 1 != 0 || w.rests[k * 2 + 1] != 0 { continue }
+            let m = level(w, w.seats[k].cur)
+            if m < low { low = m; to = .Some(k) }
+        }
+        if !free { if to is .Some(k) { called = called | 1u64 << k; pull(w, k) } }
+    }
+}
+/// When the next sleeper wants to wake up, so that this turn ends then: in ticks from now, at most `all`.
+fn until_wake(w: World, all: u64) -> u64 needs { K } {
+    let next = w.near_next
+    for x in w.near { let i = x.to_u64(); let d = w.tasks[i].deadline; if d != 0 && w.tasks[i].state == 1 && i != w.cur && (next == 0 || d < next) { next = d } }
+    if next == 0 { return all }
+    let now = turn_clock(w)
+    // a sleeper may ask for hundreds of years: only what lies within a second matters, and the sum has no room for more
+    if next <= now { all } else { std.num.min(all, std.num.min(next - now, 1000000000) * 3 / 125 + 24) }
+}

@@ -1,0 +1,311 @@
+/// Raw sockets and ping sockets: whole IP packets by hand, and the echoes the kernel answers. Packets go the way UDP goes: over the loopback, and
+/// through pairs, bridges and rules to other networks of this machine.
+namespace kern
+
+const RAW: u32 = 3
+fn is_ping(w: World, s: u64) -> bool { w.socks[s].typ == 2 && (w.socks[s].proto == 1 || w.socks[s].proto == 58) }
+/// The sum the Internet's headers carry, over `b` and what was summed before.
+fn net_sum(b: [u8], before: u64) -> u64 {
+    let t = before; let i: u64 = 0; let n = b.len()
+    while i + 1 < n { t += b[i].to_u64() << 8 | b[i + 1].to_u64(); i += 2 }
+    if i < n { t += b[i].to_u64() << 8 }
+    while t >> 16 != 0 { t = (t & 0xffff) + (t >> 16) }
+    t
+}
+fn sum_in(mut b: Vec<u8>, at_: u64, before: u64) { b[at_] = 0; b[at_ + 1] = 0; let v = ~net_sum(b, before) & 0xffff; b[at_] = (v >> 8).to_u8(); b[at_ + 1] = (v & 255).to_u8() }
+/// What ICMP for IPv6 sums beside its own bytes.
+fn six_sum(src: Ad, dst: Ad, n: u64) -> u64 { let h = bytes_of(src); h.push_bytes(bytes_of(dst)); put_be(mut h, n, 4); put_be(mut h, 58, 4); net_sum(h, 0) }
+fn ip_head(src: Ad, dst: Ad, proto: u32, ttl: u64, tos: u64, id: u64, whole: bool, n: u64) -> Vec<u8> {
+    let h: Vec<u8> = [0x45, tos.to_u8()]
+    put_be(mut h, 20 + n, 2); put_be(mut h, id, 2); put_be(mut h, if whole { 0x4000 } else { 0 }, 2)
+    h.push(ttl.to_u8()); h.push(proto.to_u8()); put_be(mut h, 0, 2)
+    h.push_bytes(bytes_of(src)); h.push_bytes(bytes_of(dst))
+    sum_in(mut h, 10, 0)
+    h
+}
+
+fn raw_new(mut w: World, fam: u32, proto: u32) -> i64 needs { K, std.Unsafe } {
+    if proto == 0 { return -93 }
+    if proto > 262 { return -22 }
+    let n = my_net(w).to_u64()
+    if !right_in(w, w.sp.nets[n].owner, 13) { return -1 }
+    let s = so_new(mut w, fam, RAW, proto)
+    let any = any_of(fam)
+    w.socks[s].me = Ad { port: proto, ..any }
+    if proto == 255 { opt_put(mut w, s, 0, 3, 1, 0) }
+    s.to_i64()
+}
+/// A setting of one network as it was written, none when nobody has.
+fn net_knob(w: World, net: u32, path: str) -> Option<Vec<u8>> {
+    if w.knobs.len() == 0 { return .None }
+    if net == 0 { for k in w.knobs { if pr_what(k.0) == P_TABLE && table_at(k.0).0 == path { return .Some(k.1.clone()) } }; return .None }
+    for i in 0..w.places.len() { if w.places[i].0 == net && w.places[i].1 == path { let no = pr(P_SYS, 0, i.to_u32() + 3); for k in w.knobs { if k.0 == no { return .Some(k.1.clone()) } } } }
+    .None
+}
+/// Whether the caller's groups may ask for echoes without rights. Docker lets every group; a new network lets none.
+fn may_ping(w: World) -> bool {
+    let n = my_net(w)
+    let lo: u64 = if n == 0 { 0 } else { 1 }; let hi: u64 = if n == 0 { 0x7fffffff } else { 0 }
+    if net_knob(w, n, "/proc/sys/net/ipv4/ping_group_range") is .Some(b) {
+        let v: Vec<u64> = [0]; let gap_ = true
+        for c in b { if c >= '0' && c <= '9' { let k = v.len() - 1; v[k] = v[k] * 10 + (c - '0').to_u64(); gap_ = false } else if !gap_ { v.push(0); gap_ = true } }
+        if v.len() >= 2 { lo = v[0]; hi = v[1] }
+    }
+    let p = w.procs[me(w)]
+    if p.egid.to_u64() >= lo && p.egid.to_u64() <= hi { return true }
+    for g in p.groups { if g.to_u64() >= lo && g.to_u64() <= hi { return true } }
+    false
+}
+
+/// send on a raw or a ping socket.
+fn raw_send(mut w: World, s: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, flags: u64, dest: [u8], sum: u64) -> i64 needs { K, std.Unsafe } {
+    let ping = is_ping(w, s); let fam = w.socks[s].fam; let proto = w.socks[s].proto
+    if sum > 65535 { return -90 }
+    if flags & 1 != 0 { return -95 }
+    if ping && sum < 8 { return -22 }
+    if w.socks[s].err != 0 { return so_error(mut w, s) }
+    if w.socks[s].wr { return pipe_broke(mut w, flags) }
+    let to = w.socks[s].to
+    if dest.len() > 0 { let rc = ad_in(w, s, dest, mut to); if rc < 0 { return rc }; if rc == 1 { return -97 } } else if w.socks[s].st != 2 { return -89 }
+    if is_v4(to) != (fam == 2) { return -22 }
+    if is_any(to) { to = Ad { port: to.port, ..near(to) } }
+    let .Some(d) = so_bytes(mut w, parts, own, 0, sum) else { return -14 }
+    let ns = w.socks[s].ns
+    if ping {
+        if d[0] != (if fam == 2 { 8 } else { 128 }) || d[1] != 0 { return -22 }
+        if !w.socks[s].bound { let any = any_of(fam); let p = any_port(mut w, s, any); w.socks[s].me = Ad { port: p, ..any }; w.socks[s].bound = true }
+        d[4] = (w.socks[s].me.port >> 8).to_u8(); d[5] = (w.socks[s].me.port & 255).to_u8()
+        if fam == 2 { sum_in(mut d, 2, 0) }
+    }
+    let src = Ad { hi: w.socks[s].me.hi, lo: w.socks[s].me.lo }
+    let head: Vec<u8> = []
+    if fam == 2 && !ping && opt_on(w, s, 0, 3) {
+        // its own header: the kernel fills in the length, the sum, and what was left empty
+        if d.len() < 20 { return -22 }
+        let n = (d[0] & 15).to_u64() * 4
+        if n < 20 || n > d.len() { return -22 }
+        if be(d, 12, 4) != 0 { src = Ad { lo: V4 | be(d, 12, 4) } }
+        head = d[..n].to_vec(); d = d[n..].to_vec()
+        proto = head[9].to_u32()
+    } else if d.len() > 65515 { return -90 }
+    let ttl: u64 = if head.len() > 0 { head[8].to_u64() } else { (opt_get(w, s, if fam == 2 { 0 } else { 41 }, if fam == 2 { 2 } else { 16 }) ?? (64u64, 0u64)).0 }
+    let tos: u64 = (opt_get(w, s, 0, 1) ?? (0u64, 0u64)).0
+    w.pk_left = 4096
+    let rc = ip_out(mut w, ns, src, to, proto, ttl, tos, true, head, d)
+    if rc < 0 { rc } else { sum.to_i64() }
+}
+/// A packet leaves network `ns`. It is there at once, or lost without a word, as the real ones are.
+fn ip_out(mut w: World, ns: u32, src: Ad, dst: Ad, proto: u32, ttl: u64, tos: u64, whole: bool, head: Vec<u8>, move d: Vec<u8>) -> i64 needs { K, std.Unsafe } {
+    let p = Pkt { proto, src, dst: Ad { hi: dst.hi, lo: dst.lo } }
+    p.dice = quiet_clock(w); p.sock = true; p.uid = w.procs[me(w)].euid; p.gid = w.procs[me(w)].egid
+    let there = net_pass(w, ns, mut p)
+    nth_keep(mut w, p)
+    if there == -110 || there == -111 || there == -113 { return 0 }
+    if there == OUTSIDE || (there == -101 && ns == 0 && w.net) { return echo_outside(mut w, ns, src, dst, proto, ttl, d) }
+    if there < 0 { return there }
+    let from_ = Ad { hi: p.src.hi, lo: p.src.lo }; let to = Ad { hi: p.dst.hi, lo: p.dst.lo }
+    if proto == 58 && !is_v4(to) && d.len() >= 4 { let b = six_sum(from_, to, d.len()); sum_in(mut d, 2, b) }
+    let h = head.clone()
+    if is_v4(to) {
+        if h.len() == 0 { h = ip_head(from_, to, proto, ttl, tos, if whole { 0 } else { random_word(mut w) & 0xffff }, whole, d.len()) } else {
+            let n = h.len() + d.len()
+            h[2] = (n >> 8).to_u8(); h[3] = (n & 255).to_u8()
+            let a = bytes_of(from_); let b = bytes_of(to)
+            for i in 0..4u64 { h[12 + i] = a[i]; h[16 + i] = b[i] }
+            sum_in(mut h, 10, 0)
+        }
+    }
+    if there >= INTO { let p = if is_v4(to) { h } else { six_head(from_, to, proto, ttl, d.len()) }; p.push_bytes(d); dev_out(mut w, there, to, p); return 0 }
+    ip_here(mut w, there.to_u32(), from_, to, proto, h, d)
+    0
+}
+fn raw_wants(w: World, i: u64, src: Ad, dst: Ad, d: [u8]) -> bool {
+    let k = w.socks[i]
+    if !is_any(k.me) && !same_ad(Ad { hi: k.me.hi, lo: k.me.lo }, dst) { return false }
+    if k.st == 2 && !same_ad(Ad { hi: k.to.hi, lo: k.to.lo }, src) { return false }
+    if k.proto == 1 && d.len() > 0 && d[0] < 32 { if opt_get(w, i, 255, 1) is .Some(f) { if f.0 >> d[0].to_u64() & 1 != 0 { return false } } }
+    if k.proto == 58 && d.len() > 0 { let t = d[0].to_u64(); if opt_get(w, i, 58, if t < 128 { 1 } else { 0x1001 }) is .Some(f) { if (if t & 127 < 64 { f.0 } else { f.1 }) >> (t & 63) & 1 != 0 { return false } } }
+    true
+}
+fn give_packet(mut w: World, q: u64, from_: Ad, to: Ad, move d: Vec<u8>) needs { K, std.Unsafe } {
+    let most: u64 = if w.socks[q].rcv != 0 { w.socks[q].rcv } else { 212992 }
+    if w.socks[q].rd || w.socks[q].have + w.socks[q].list.len() * 768 + d.len() > most { return }
+    if !sift(mut w, q, [], [], mut d, (0, 0, 0, 0), 0) { return }
+    so_push(mut w, q, Msg { data: move d, ad: from_, dst: to, name: [], gifts: [], time: quiet_clock(w) })
+}
+/// A packet arrived in network `ns`: a copy for every raw socket that wants it, then whoever it is for.
+fn ip_here(mut w: World, ns: u32, src: Ad, dst: Ad, proto: u32, head: Vec<u8>, d: Vec<u8>) needs { K, std.Unsafe } {
+    let four = is_v4(dst)
+    let heard = false
+    for i in 0..w.socks.len() {
+        if !w.socks[i].live || w.socks[i].typ != RAW || w.socks[i].ns != ns || w.socks[i].fam != (if four { 2 } else { 10 }) || w.socks[i].proto != proto || proto == 255 { continue }
+        heard = true
+        if !raw_wants(w, i, src, dst, d) { continue }
+        let all = head.clone(); all.push_bytes(d)
+        give_packet(mut w, i, src, dst, all)
+    }
+    if proto == (if four { 1 } else { 58 }) { echo_in(mut w, ns, src, dst, head, d); return }
+    if proto == 17 {
+        if d.len() < 8 { return }
+        let n = be(d, 4, 2)
+        if n < 8 || n > d.len() { return }
+        let from_ = Ad { port: be(d, 0, 2).to_u32(), ..src }; let to = Ad { port: be(d, 2, 2).to_u32(), ..dst }
+        if vx_take(mut w, ns, from_, to, d[8..n]) { return }
+        if who_hears(w, ns, 2, to, from_) is .Some(q) { give_packet(mut w, q, from_, to, d[8..n].to_vec()) } else { unreachable(mut w, ns, src, dst, 3, head, d) }
+        return
+    }
+    if !heard && proto != 6 { unreachable(mut w, ns, src, dst, 2, head, d) }
+}
+fn echo_in(mut w: World, ns: u32, src: Ad, dst: Ad, head: Vec<u8>, d: Vec<u8>) needs { K, std.Unsafe } {
+    let four = is_v4(dst)
+    if d.len() < 8 || net_sum(d, if four { 0 } else { six_sum(src, dst, d.len()) }) != 0xffff { return }
+    if d[0] == (if four { 8 } else { 128 }) {
+        let path = if four { "/proc/sys/net/ipv4/icmp_echo_ignore_all" } else { "/proc/sys/net/ipv6/icmp/echo_ignore_all" }
+        if net_knob(w, ns, path) is .Some(v) { if v.len() > 0 && v[0] != '0' { return } }
+        let r = d.clone()
+        r[0] = if four { 0 } else { 129 }
+        if four { sum_in(mut r, 2, 0) }
+        let _ = ip_out(mut w, ns, dst, src, if four { 1 } else { 58 }, 64, if four { head[1].to_u64() } else { 0 }, false, [], r)
+        return
+    }
+    if (four && d[0] == 3 || !four && d[0] == 1) && d.len() >= 36 { told_closed(mut w, ns, d); return }
+    if d[0] != (if four { 0 } else { 129 }) { return }
+    let id = be(d, 4, 2).to_u32()
+    for i in 0..w.socks.len() {
+        if !w.socks[i].live || w.socks[i].ns != ns || !is_ping(w, i) || !w.socks[i].bound || w.socks[i].me.port != id || w.socks[i].fam != (if four { 2 } else { 10 }) { continue }
+        if !is_any(w.socks[i].me) && !same_ad(Ad { hi: w.socks[i].me.hi, lo: w.socks[i].me.lo }, dst) { continue }
+        give_packet(mut w, i, src, dst, d.clone())
+        return
+    }
+}
+/// Tells the sender that nobody is there: code 2 for the protocol, 3 for the port. The start of what it sent goes back with it.
+fn unreachable(mut w: World, ns: u32, src: Ad, dst: Ad, code: u8, head: Vec<u8>, d: Vec<u8>) needs { K, std.Unsafe } {
+    let four = is_v4(dst)
+    let b: Vec<u8> = if four { [3, code, 0, 0, 0, 0, 0, 0] } else { [1, 4, 0, 0, 0, 0, 0, 0] }
+    if !four { if code != 3 { return }; let h: Vec<u8> = [0x60, 0, 0, 0]; put_be(mut h, d.len(), 2); h.push(17); h.push(64); h.push_bytes(bytes_of(src)); h.push_bytes(bytes_of(dst)); b.push_bytes(h) }
+    b.push_bytes(head); b.push_bytes(d)
+    b.truncate(if four { 556 } else { 1240 })
+    if four { sum_in(mut b, 2, 0) }
+    let _ = ip_out(mut w, ns, dst, src, if four { 1 } else { 58 }, 64, if four { 0xc0 | (head[1] & 0x1e).to_u64() } else { 0 }, false, [], b)
+}
+/// The same for a datagram that never was a packet: only made when somebody listens to such news.
+fn port_closed(mut w: World, far: u32, src: Ad, dst: Ad, d: Vec<u8>) needs { K, std.Unsafe } {
+    let any = false
+    for k in w.socks { if k.live && k.typ == RAW && (k.proto == 1 || k.proto == 58) { any = true } }
+    if !any { return }
+    let u: Vec<u8> = []; put_be(mut u, src.port.to_u64(), 2); put_be(mut u, dst.port.to_u64(), 2); put_be(mut u, d.len() + 8, 2); put_be(mut u, 0, 2); u.push_bytes(d)
+    let a = Ad { hi: src.hi, lo: src.lo }; let b = Ad { hi: dst.hi, lo: dst.lo }
+    unreachable(mut w, far, a, b, 3, if is_v4(dst) { ip_head(a, b, 17, 64, 0, 0, true, u.len()) } else { [] }, u)
+}
+/// ICMP_FILTER and its sister for IPv6. None: not a matter of raw sockets.
+fn raw_set(mut w: World, s: u64, level: u64, name: u64, va: u64, n: u64) -> Option<i64> needs { K, std.Unsafe } {
+    let k = w.socks[s].proto
+    if level == 255 {
+        if k != 1 { return .Some(-95) }
+        if name != 1 { return .Some(-92) }
+        let b: Vec<u8> = []; let rc = raw_in(mut w, va, std.num.min(n, 4), mut b)
+        if rc < 0 { return .Some(rc) }
+        let v = (opt_get(w, s, 255, 1) ?? (0u64, 0u64)).0
+        for i in 0..b.len() { v = v & ~(255u64 << i * 8) | b[i].to_u64() << i * 8 }
+        opt_put(mut w, s, 255, 1, v, 0)
+        return .Some(0)
+    }
+    if level == 58 && k == 58 {
+        if name != 1 { return .Some(-92) }
+        let b: Vec<u8> = []; let rc = raw_in(mut w, va, std.num.min(n, 32), mut b)
+        if rc < 0 { return .Some(rc) }
+        while b.len() < 32 { b.push(0) }
+        opt_put(mut w, s, 58, 1, r_le(b, 0, 8), r_le(b, 8, 8)); opt_put(mut w, s, 58, 0x1001, r_le(b, 16, 8), r_le(b, 24, 8))
+        return .Some(0)
+    }
+    .None
+}
+fn raw_get(w: World, s: u64, level: u64, name: u64) -> Option<Vec<u8>> {
+    let o: Vec<u8> = []
+    if level == 255 && name == 1 && w.socks[s].proto == 1 { put_le(mut o, (opt_get(w, s, 255, 1) ?? (0u64, 0u64)).0, 4); return .Some(o) }
+    if level == 58 && name == 1 && w.socks[s].proto == 58 { for k in [1u64, 0x1001] { let x = opt_get(w, s, 58, k) ?? (0u64, 0u64); put_le(mut o, x.0, 8); put_le(mut o, x.1, 8) }; return .Some(o) }
+    .None
+}
+
+// ---- echoes that leave this machine (--net)
+
+@derive(Copy) pub struct Echo { out: u32, ns: u32, src: Ad, id: u32, since: u64 }
+/// The Mac lets anybody send echo requests and hear the answers, and nothing else: so that is what goes out.
+fn echo_outside(mut w: World, ns: u32, src0: Ad, dst: Ad, proto: u32, ttl: u64, move d: Vec<u8>) -> i64 needs { K, std.Unsafe } {
+    if proto != 1 || !is_v4(dst) || d.len() < 8 || d[0] != 8 { return -101 }
+    if w.echo_file == 0 {
+        let h = K.socket(2, 2, 1)
+        if h < 0 { return host_error() }
+        let _ = K.fcntl(h, 4, 4); let _ = K.fcntl(h, 2, 1)
+        let f = file_new(mut w, F_NET, 0, 2)
+        w.files[f].a = h.to_u64(); w.files[f].b = 2; w.files[f].netns = 0
+        w.echo_file = f
+    }
+    let src = src0
+    if is_any(src) { let _ = net_reach(w, ns, dst, mut src) }
+    let id = be(d, 4, 2).to_u32(); let now = quiet_clock(w)
+    w.echoes.retain({ x => now < x.since + 30000000000 })
+    let out: u32 = 0
+    for i in 0..w.echoes.len() { if w.echoes[i].ns == ns && w.echoes[i].id == id && same_ad(w.echoes[i].src, src) { out = w.echoes[i].out; w.echoes[i].since = now } }
+    if out == 0 {
+        if w.echo_last == 0 { w.echo_last = (random_word(mut w) & 0xffff).to_u32() }
+        w.echo_last = w.echo_last % 65535 + 1
+        out = w.echo_last
+        w.echoes.push(Echo { out, ns, src: Ad { hi: src.hi, lo: src.lo }, id, since: now })
+    }
+    d[4] = (out >> 8).to_u8(); d[5] = (out & 255).to_u8(); sum_in(mut d, 2, 0)
+    let h = w.files[w.echo_file].a.to_i32()
+    w32(w.small + 1500, ttl.to_u32()); let _ = K.setsockopt(h, 0, 4, w.small + 1500, 4)
+    let a = w.small + 1024
+    let _ = K.fill(a, 0, 16); w8(a, 16); w8(a + 1, 2)
+    let b = bytes_of(dst); for i in 0..4u64 { w8(a + 4 + i, b[i]) }
+    let _ = K.copy_in(w.bounce, d, d.len())
+    let r = K.sendto(h, w.bounce, d.len(), 0, a, 16)
+    let e = if r < 0 { host_error() } else { 0 }
+    echo_listen(mut w)
+    if e == -11 || e == -105 { 0 } else { e }
+}
+fn echo_listen(mut w: World) { let f = w.echo_file; if f != 0 && w.echoes.len() > 0 { net_want(mut w, f, IN) } }
+/// What the Mac heard: answers to our echoes, and word of those that got lost, go back to whoever sent them, under their own number.
+fn echo_back(mut w: World) needs { K, std.Unsafe } {
+    if w.echo_file == 0 { return }
+    let h = w.files[w.echo_file].a.to_i32()
+    for _ in 0..64 {
+        let r = K.recvfrom(h, w.bounce, 65536, 0x80, 0, 0)
+        if r < 28 { break }
+        let b = raw_bytes(w.bounce, r.to_u64())
+        let n = (b[0] & 15).to_u64() * 4
+        if b.len() < n + 8 || b[9] != 1 { continue }
+        let d: Vec<u8> = b[n..].to_vec()
+        // an error carries the packet it is about: its number is the one inside
+        let at_: u64 = if d[0] == 0 { 4 } else if (d[0] == 3 || d[0] == 11) && d.len() >= 36 && d[8] >> 4 == 4 && d[17] == 1 { 8 + (d[8] & 15).to_u64() * 4 + 4 } else { continue }
+        if at_ + 2 > d.len() { continue }
+        let out = be(d, at_, 2).to_u32()
+        let from_ = Ad { lo: V4 | be(b, 12, 4) }
+        for x in w.echoes.clone() { if x.out == out {
+            d[at_] = (x.id >> 8).to_u8(); d[at_ + 1] = (x.id & 255).to_u8()
+            if at_ != 4 { let q = bytes_of(x.src); for i in 0..4u64 { d[20 + i] = q[i] } }
+            sum_in(mut d, 2, 0)
+            let head = ip_head(from_, x.src, 1, b[8].to_u64(), b[1].to_u64(), be(b, 4, 2), false, d.len())
+            ip_here(mut w, x.ns, from_, x.src, 1, head, d)
+            break
+        } }
+    }
+    let now = quiet_clock(w)
+    w.echoes.retain({ x => now < x.since + 30000000000 })
+    echo_listen(mut w)
+}
+
+/// "Nobody is there" came for something of ours: a connected UDP socket hears of it.
+fn told_closed(mut w: World, ns: u32, d: Vec<u8>) {
+    let four = d[8] >> 4 == 4
+    let h: u64 = if four { (d[8] & 15).to_u64() * 4 } else { 40 }
+    if d.len() < 8 + h + 8 || (if four { d[17] } else { d[14] }) != 17 { return }
+    let to = Ad { port: be(d, 8 + h + 2, 2).to_u32(), ..(if four { Ad { lo: V4 | be(d, 24, 4) } } else { Ad { hi: be(d, 32, 8), lo: be(d, 40, 8) } }) }
+    let port = be(d, 8 + h, 2).to_u32()
+    for s in 0..w.socks.len() { if w.socks[s].live && w.socks[s].ns == ns && w.socks[s].typ == 2 && w.socks[s].proto == 17 && w.socks[s].st == 2 && w.socks[s].me.port == port && same_ad(w.socks[s].to, to) {
+        w.socks[s].err = if d[1] == (if four { 3 } else { 4 }) { 111 } else { 113 }
+        so_stir(mut w, s)
+        return
+    } }
+}

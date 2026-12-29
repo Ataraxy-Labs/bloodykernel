@@ -1,0 +1,244 @@
+/// Where memory should lie, for a machine with one memory: node 0. Programs may say what they want, are told when it makes no sense, and can
+/// ask what was said; nothing ever has to move. Written from mbind(2), set_mempolicy(2), get_mempolicy(2), migrate_pages(2), move_pages(2),
+/// set_mempolicy_home_node(2) and numa(7). A policy on shared memory is kept with the area, not with the memory for all who share it.
+namespace kern
+
+/// A policy in one word, 0 for none: how (1 to 6), the flags as they were given, whether a home was named, and the nodes as they were named.
+const POL_PREFER: u64 = 1
+const POL_BIND: u64 = 2
+const POL_INTER: u64 = 3
+const POL_LOCAL: u64 = 4
+const POL_MANY: u64 = 5
+const POL_WEIGHT: u64 = 6
+const POL_STATIC: u64 = 0x8000
+const POL_RELATIVE: u64 = 0x4000
+const POL_BALANCE: u64 = 0x2000
+const POL_HOME: u64 = 0x10000
+/// Node numbers this kernel knows; only 0 is there.
+const NODES: u64 = 16
+
+/// Reads a set of nodes. An empty one when there is none to read.
+fn nodes_in(mut w: World, va: u64, most: u64, mut out: u64) -> i64 needs { K, std.Unsafe } {
+    out = 0
+    if va == 0 || most == 1 { return 0 }
+    let n = most.wrapping_sub(1)
+    if n > PG * 8 { return -22 }
+    for i in 0..(n + 63) / 64 {
+        let .Some(v) = get64(mut w, va.wrapping_add(i * 8)) else { return -14 }
+        if i == n / 64 { v = v & ((1u64 << (n % 64)) - 1) }
+        if i == 0 { out = v; v = v >> NODES }
+        if v != 0 { return -22 }
+    }
+    0
+}
+fn nodes_out(mut w: World, va: u64, most: u64, v: u64) -> i64 needs { K, std.Unsafe } {
+    let n = (most - 1 + 63) / 64 * 8
+    if n == 0 { return 0 }
+    if n > PG { return -22 }
+    let b: Vec<u8> = []
+    put_le(mut b, v, 8)
+    b.push_bytes(zeros(n - 8))
+    if put_bytes(mut w, va, b) { 0 } else { -14 }
+}
+/// The policy somebody describes, or why it is none.
+fn policy_of(mut w: World, how: u64, va: u64, most: u64, mut out: u64) -> i64 needs { K, std.Unsafe } {
+    let flags = how & (POL_STATIC | POL_RELATIVE | POL_BALANCE)
+    let mode = how & 0xffffffff & ~flags
+    if mode > POL_WEIGHT || flags & POL_STATIC != 0 && flags & POL_RELATIVE != 0 { return -22 }
+    if flags & POL_BALANCE != 0 && mode != POL_BIND && mode != POL_MANY { return -22 }
+    let nodes: u64 = 0
+    let rc = nodes_in(mut w, va, most, mut nodes)
+    if rc < 0 { return rc }
+    out = 0
+    if mode == 0 { return if nodes != 0 { -22 } else { 0 } }
+    if nodes == 0 && mode == POL_PREFER || mode == POL_LOCAL {
+        if nodes != 0 || flags != 0 { return -22 }
+        out = POL_LOCAL
+        return 0
+    }
+    // relative numbers are counted round among the nodes that are there; others have to name one that is
+    if nodes == 0 || (flags & POL_RELATIVE == 0 && nodes & 1 == 0) { return -22 }
+    out = mode | flags | nodes << 32
+    0
+}
+fn policy_text(p: u64) -> str {
+    let mode = p & 7
+    let s = if mode == POL_PREFER { "prefer" } else if mode == POL_BIND { "bind" } else if mode == POL_INTER { "interleave" } else if mode == POL_LOCAL { "local" } else if mode == POL_MANY { "prefer (many)" } else if mode == POL_WEIGHT { "weighted interleave" } else { "default" }
+    let more = if p & POL_STATIC != 0 { "static" } else if p & POL_RELATIVE != 0 { "relative" } else { "" }
+    if p & POL_BALANCE != 0 { more = if more == "" { "balancing" } else { "$more|balancing" } }
+    "$s${if more == "" { "" } else { "=$more" }}${if mode == 0 || mode == POL_LOCAL { "" } else { ":0" }}"
+}
+/// Gives every area in [a, b) a policy; with `home` only a home, for those that have one.
+fn policy_put(mut w: World, m: u64, a: u64, b: u64, new: u64, home: bool) -> i64 needs { K, std.Unsafe } {
+    let p = a
+    let rc: i64 = if home { -2 } else { 0 }
+    while p < b {
+        let i = range_from(w, m, p)
+        if i == w.mms[m].maps.len() || w.mms[m].maps[i].start >= b { break }
+        let v = w.mms[m].maps[i]
+        p = std.num.max(p, v.start)
+        let end = std.num.min(b, v.end)
+        let pol = if home { v.pol | POL_HOME } else { new }
+        if home && v.pol == 0 { p = end; continue }
+        if home && v.pol & 7 != POL_BIND && v.pol & 7 != POL_MANY { return -95 }
+        rc = 0
+        if pol != v.pol {
+            if v.ino != 0 { hold_ino(mut w, v.ino) }
+            cut(mut w, m, p, end)
+            add(mut w, m, Range { start: p, end, off: v.off + (p - v.start), pol, ..v })
+        }
+        p = end
+    }
+    rc
+}
+/// Whose memory it is: the process, or why it may not be asked about.
+fn numa_whom(w: World, pid: u64, mut q: u64) -> i64 {
+    q = me(w)
+    if pid & 0xffffffff == 0 { return 0 }
+    let real = pid_real_in(w, w.procs[me(w)].own.pid, pid.to_u32())
+    if proc_index(w, real) is .Some(i) { q = i } else { let .Some(t) = task_named(w, real.to_u64()) else { return -3 }; q = w.tasks[t].proc }
+    if w.procs[q].state != 0 { return -3 }
+    if may_watch(w, q, true) { 0 } else { -1 }
+}
+/// Where one page of a process lies: 0, or why nobody can say.
+fn page_node(w: World, m: u64, va: u64) -> i64 needs { std.Unsafe } {
+    let a = untag(va)
+    if a >= LIMIT || range_at(w, m, a) == w.mms[m].maps.len() { return -14 }
+    let q = look(w, m, a / PG * PG)
+    if q == 0 { return -2 }
+    let e = r64(q)
+    if e & 1 == 0 { return -2 }
+    0
+}
+fn numa_call(mut w: World, nr: u64, a0: u64, b: u64, c: u64, d: u64, e: u64, g: u64) -> i64 needs { K, std.Unsafe } {
+    let t = w.cur
+    let m = w.procs[me(w)].mm
+    match nr {
+        // mbind: from, length, how, nodes, how many, flags
+        235 => {
+            let new: u64 = 0
+            let rc = policy_of(mut w, c, d, e, mut new)
+            if rc < 0 { return rc }
+            let a = untag(a0)
+            if g & 0xffffffff & ~7u64 != 0 { return -22 }
+            if g & 4 != 0 && !right_in(w, 0, 23) { return -1 }
+            if a % PG != 0 { return -22 }
+            let end = a.wrapping_add(b.wrapping_add(PG - 1) / PG * PG)
+            if end < a { return -22 }
+            if end == a { return 0 }
+            // no hole may lie in it; going back to the default takes some
+            let p = a; let some = false
+            while p < end {
+                let i = range_from(w, m, p)
+                if i == w.mms[m].maps.len() || w.mms[m].maps[i].start >= end { break }
+                if w.mms[m].maps[i].start > p && new != 0 { return -14 }
+                some = true
+                p = w.mms[m].maps[i].end
+            }
+            if !some || (p < end && new != 0) { return -14 }
+            policy_put(mut w, m, a, end, new, false)
+        }
+        // get_mempolicy: where the mode goes, where the nodes go, how many, address, flags
+        236 => {
+            let a = untag(d)
+            if b != 0 && c < 1 { return -22 }
+            if e & ~7u64 != 0 { return -22 }
+            let pol = w.tasks[t].pol
+            let mode: u64 = 0; let nodes: u64 = 0
+            if e & 4 != 0 { if e & 3 != 0 { return -22 }; nodes = 1 } else {
+                if e & 2 != 0 {
+                    let i = if a >= LIMIT { w.mms[m].maps.len() } else { range_at(w, m, a) }
+                    if i == w.mms[m].maps.len() { return -14 }
+                    pol = w.mms[m].maps[i].pol
+                } else if d != 0 { return -22 }
+                mode = pol & 7 | pol & (POL_STATIC | POL_RELATIVE | POL_BALANCE)
+                if e & 1 != 0 {
+                    if e & 2 != 0 { if user(mut w, a, false) == 0 { return -14 } } else if mode & 7 != POL_INTER && mode & 7 != POL_WEIGHT { return -22 }
+                    mode = 0
+                }
+                if pol != 0 && pol & 7 != POL_LOCAL { nodes = if pol & (POL_STATIC | POL_RELATIVE) != 0 { pol >> 32 } else { 1 } }
+            }
+            if a0 != 0 && !put32(mut w, a0, mode.to_u32()) { return -14 }
+            if b != 0 { nodes_out(mut w, b, c, nodes) } else { 0 }
+        }
+        237 => {
+            let new: u64 = 0
+            let rc = policy_of(mut w, a0, b, c, mut new)
+            if rc < 0 { return rc }
+            w.tasks[t].pol = new
+            0
+        }
+        // migrate_pages: whose, how many nodes, from which, to which
+        238 => {
+            let old: u64 = 0; let new: u64 = 0
+            let rc = nodes_in(mut w, c, b, mut old)
+            if rc < 0 { return rc }
+            rc = nodes_in(mut w, d, b, mut new)
+            if rc < 0 { return rc }
+            let q: u64 = 0
+            rc = numa_whom(w, a0, mut q)
+            if rc < 0 { return rc }
+            if new & ~1u64 != 0 && !right_in(w, 0, 23) { return -1 }
+            if new & 1 == 0 { -22 } else { 0 }
+        }
+        // move_pages: whose, how many, which, to which nodes, what became of each, flags
+        239 => {
+            if g & 0xffffffff & ~6u64 != 0 { return -22 }
+            if g & 4 != 0 && !right_in(w, 0, 23) { return -1 }
+            let q: u64 = 0
+            let rc = numa_whom(w, a0, mut q)
+            if rc < 0 { return rc }
+            let there = w.procs[q].mm
+            for i in 0..b {
+                let .Some(p) = get64(mut w, c.wrapping_add(i * 8)) else { return -14 }
+                if d != 0 { let .Some(n) = get32(mut w, d.wrapping_add(i * 4)) else { return -14 }; if n != 0 { return -19 } }
+                if w.many { space_take(mut w, there) }
+                let r = page_node(w, there, p)
+                if !put32(mut w, e.wrapping_add(i * 4), r.to_i32().to_u32()) { return -14 }
+            }
+            0
+        }
+        // set_mempolicy_home_node: from, length, node, flags
+        450 => {
+            let a = untag(a0)
+            if a % PG != 0 || d != 0 || c != 0 { return -22 }
+            let end = a.wrapping_add(b.wrapping_add(PG - 1) / PG * PG)
+            if end < a { return -22 }
+            if end == a { return 0 }
+            policy_put(mut w, m, a, end, 0, true)
+        }
+        _ => NOT_MINE
+    }
+}
+/// /proc/PID/numa_maps: each area, its policy and how many of its pages are there.
+fn numa_maps(mut w: World, i: u64) -> str needs { K, std.Unsafe } {
+    let s = ""
+    let m = w.procs[i].mm
+    if w.many { space_take(mut w, m) }
+    let own_: u64 = 0
+    for t in w.tasks { if t.proc == i && t.tid == w.procs[i].pid { own_ = t.pol } }
+    for v in w.mms[m].maps.clone() {
+        s.push("${hex8(v.start)} ${policy_text(if v.pol != 0 { v.pol } else { own_ })}")
+        if !is_code(w, v.ino) {
+            let name = map_name(mut w, m, v)
+            if v.ino != 0 { s.push(" file=$name") } else if name == "[heap]" { s.push(" heap") } else if name == "[stack]" { s.push(" stack") }
+        }
+        let mine: u64 = 0; let all: u64 = 0; let most: u32 = 1
+        let va = v.start
+        while va < v.end {
+            let q = look(w, m, va)
+            if q == 0 { va = past_empty(w, m, va); continue }
+            let e = r64(q)
+            if e & 1 != 0 { all += 1; if own(w, frame_of(e)) && v.flags & SHARED == 0 { mine += 1; most = std.num.max(most, users(w, frame_of(e))) } }
+            va += PG
+        }
+        if all > 0 {
+            if mine > 0 { s.push(" anon=$mine dirty=$mine") }
+            if all != mine { s.push(" mapped=$all") }
+            if most > 1 { s.push(" mapmax=$most") }
+            s.push(" N0=$all kernelpagesize_kB=4")
+        }
+        s.push("\n")
+    }
+    s
+}

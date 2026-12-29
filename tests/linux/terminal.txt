@@ -1,0 +1,9 @@
+stop (4991, 'T', (0, 0), 65535, (0, 0), (5, 19), 9)
+sleep through a stop b'slept'
+terminal [True, True, True, b'ab\x08 \x08c\r\n', b'ac\n', b'x\r\ny\tz\r\n', b'one two\x08 \x08\x08 \x08\x08 \x08w\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08k^A\r\n', b'k\x01\n', b'a\n', b'b', b'\n', b'', b'pa', b'\x03\n', ['0x500', '0x5', '0xbf', '0x8a3b'], [b'\x03', b'\x1c', b'\x7f', b'\x15', b'\x04', b'\x00', b'\x01', b'\x00', b'\x11', b'\x13', b'\x1a', b'\x00', b'\x12', b'\x0f', b'\x17', b'\x16', b'\x00'], b'\x03\r\n', b'', b'r\n', 'EAGAIN', b'', True, os.terminal_size(columns=80, lines=24), (b'', 'EIO')]
+other side closed (b'', 'EIO', False)
+ctrl c (b'True True True\r\n', 2, (b'^C', 'EIO'))
+hang up 44
+resize b'size os.terminal_size(columns=9, lines=7)\r\n'
+jobs (b'stopped by 21\r\n', b'^Zthen 20\r\n', (b'go\r\nended 5\r\n', 'EIO'))
+bash ([b'$ ', b'echo hi\r\nhi\r\n$ ', b'sleep 7\r\n', b'^Z\r\n[1]+  Stopped                 sleep 7\r\n$ ', b'jobs\r\n[1]+  Stopped                 sleep 7\r\n$ ', b'fg\r\nsleep 7\r\n', b'^C\r\n$ ', b'echo $?\r\n130\r\n$ ', b'tty | cut -c1-9\r\n/dev/pts/\r\n$ ', b'stty size\r\n0 0\r\n$ ', (b'exit\r\nexit\r\n', 'EIO')], 0)

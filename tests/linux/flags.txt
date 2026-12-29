@@ -1,0 +1,17 @@
+none ['0', '0', 'ENOTTY', 'ENOTTY', 'ENOTTY', 'ENOTTY', 'ENOTTY', 'ENOTTY', 'ENOTTY'] [('0x1fff', 4096, '0x2000', '0x203070', True), ('0x17ff', 1024, '0x2000', '0x203000', 0), ('0x17ff', 1024, '0x0', '0x203000', 0)] ['0x173f', '0x17ff', '0x17ff', '0x1f3f', '0x473f'] 1024
+set 0x40 40 40 80 0x40
+set 0x80 80 80 40 0x0
+set 0x20 20 20 10 0x20
+set 0x10 10 10 08 0x10
+set 0x1 ENOTSUP 10 08 0x10
+set 0x800 ENOTSUP 10 08 0x10
+set 0xf0 f0 f0 d8 0x70
+set 0x0 0 0 0 0x0
+setx 0x8 08 10 setx 0x10 10 20 setx 0x40 40 80 setx 0x80 80 40 setx 0xd8 d8 f0 setx 0x20 ENOTSUP f0 setx 0x1 ENOTSUP f0 setx 0x0 0 0 ENOTSUP ENOTSUP
+who ['40', 'EPERM', 'EPERM', '0'] ['EPERM', 'EPERM']
+file 0x10 ['ok', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM'] ['EBADF'] ok
+file 0x20 ['ok', 'EPERM', 'EPERM', 'ok', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'ok', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 0] ['ok'] ok
+folder 0x10 ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'ENOENT', 'EPERM', 'EPERM'] ['other'] 
+folder 0x20 ['ok', 'ok', 'ok', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM'] ['m', 'n', 'other', 's'] 
+handed on c0 c0
+by name (0, '') (0, '880000000000000000000000000000000000000000000000') (0, '88000000000000000000000000000000000000000000000000000000000000000000000000000000') ('EINVAL', '') ('E2BIG', '') ('EINVAL', '') (0, '880000000000000000000000000000000000000000000000') ('ENOENT', '') ('EBADF', '') ('ENOENT', '') ('E2BIG', '') (0, '') ('EINVAL', '') (0, '') ('EPERM', '')

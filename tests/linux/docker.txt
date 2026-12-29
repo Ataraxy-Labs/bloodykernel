@@ -1,0 +1,15 @@
+modes by descriptor ([(0, '0o100640', 'ENOENT', 0, '0o100604'), (0, '0o20640', 'ENOENT', 0, '0o20604'), (0, '0o120777', 'ENOENT', 'ENOTSUP', '0o120777'), (0, '0o40640', 'ENOENT', 0, '0o40604')], 'EINVAL', 'EBADF')
+named pipe [[], [], b'', [], [], [1], [1], b'0', [], [16], [16], b'', []]
+strict paths [1, True, 1, 1, 'EINVAL', (0, [True, True, True, False, False]), (1, [True, True, True, 'EXDEV', 'EXDEV']), (2, [True, True, True, 'ELOOP', 'ELOOP']), (4, [True, True, True, 'ELOOP', 'ELOOP']), (8, [True, 'EXDEV', True, 'EXDEV', 'EXDEV']), (16, [True, True, True, 'EXDEV', 'EXDEV']), (7, [True, True, True, 'ELOOP', 'ELOOP'])]
+clone with a descriptor (True, 7, True, False, 'EINVAL', 'EINVAL')
+threads apart ([(0, 0, 0, 'inthread', ['uts', 'net', 'mnt', 'ipc'], ['x'], 'ENETUNREACH'), ('inthread', ['x'])], [True, True, True, []])
+entering from a thread ('EINVAL', (0, 0, '/'), (0, 0, True), ('EINVAL', 'EINVAL'))
+what a thread passes on (('above', "'above'", 'later'), True)
+another user with its rights [0, 0, 0, (1000, 1000, 1000), [225, 0, 0], 0, [1, 1, 0], 0, 'EPERM', 'EPERM']
+without [0, 0, [0, 0, 0], 'EPERM', 'EPERM']
+no right to change [0, 'EPERM', 'EPERM', 0, [33, 33, 0]]
+only for a while [0, 0, [225, 0, 0], 0, [225, 225, 0]]
+a program after ['CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapAmb:\t0000000000000000\n', 0]
+terminals of its own [0, [('ptmx', 2)], 1, 0, True, 3, '0o20620', 5, 34816, 0, 34816, b'x', ['ptmx'], ['rw,relatime,gid=5,mode=620,ptmxmode=666'], 0, [('ptmx', 2)], 1, 0, True, 3, '0o20600', 0, 34816, 0, 34816, b'x', ['ptmx'], ['rw,relatime,mode=600,ptmxmode=000']]
+ends in a zero (2, '7\n')
+parent "(0, b'\\x00\\x00\\x00\\x00')"

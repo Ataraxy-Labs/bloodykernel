@@ -1,0 +1,15 @@
+a page given back ['signal 11', 'signal 11', 'signal 11']
+thrown away and read again 0
+the heap smaller and bigger code 0
+written by the kernel while shared 0
+a mask lent for a look [(1, 0, 0, 0, True), (0, 0, 0, 0, True), 1]
+and given back at once [True, 0, 1, True, 0, 1, True, 0, 1]
+a clock that rings among them [14]
+SIGIO when the other end is closed [29]
+two that give way to each other True
+one that was woken gets its turn True
+locked in signal 9
+somebody else code 7
+folders of two mounts in turn (0, [(3, 7, 3, True, True)], False)
+stopped, let go and ended from outside ('0x137f', '0xffff', 9)
+one that only computes after it woke somebody [1, 1, 1]

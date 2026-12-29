@@ -1,0 +1,92 @@
+shm 0o600 owner ['ok', 'ok', 'ok', 'ok', 'EACCES', 'ok', 'ok', 'EACCES', 'ok'] set ok end ok again EINVAL
+shm 0o600 group ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+shm 0o600 other ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+shm 0o600 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+sem 0o600 owner ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'EAGAIN', 'ok'] set ok end ok again EINVAL
+sem 0o600 group ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+sem 0o600 other ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+sem 0o600 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'EAGAIN', 'ok'] set ok end ok again EINVAL
+msg 0o600 owner ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+msg 0o600 group ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+msg 0o600 other ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+msg 0o600 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+shm 0o660 owner ['ok', 'ok', 'ok', 'ok', 'EACCES', 'ok', 'ok', 'EACCES', 'ok'] set ok end ok again EINVAL
+shm 0o660 group ['ok', 'ok', 'ok', 'ok', 'EACCES', 'ok', 'ok', 'EACCES', 'ok'] set EPERM end EPERM again ok
+shm 0o660 other ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+shm 0o660 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+sem 0o660 owner ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'EAGAIN', 'ok'] set ok end ok again EINVAL
+sem 0o660 group ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'EAGAIN', 'ok'] set EPERM end EPERM again ok
+sem 0o660 other ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+sem 0o660 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'EAGAIN', 'ok'] set ok end ok again EINVAL
+msg 0o660 owner ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+msg 0o660 group ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set EPERM end EPERM again ok
+msg 0o660 other ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+msg 0o660 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+shm 0o666 owner ['ok', 'ok', 'ok', 'ok', 'EACCES', 'ok', 'ok', 'EACCES', 'ok'] set ok end ok again EINVAL
+shm 0o666 group ['ok', 'ok', 'ok', 'ok', 'EACCES', 'ok', 'ok', 'EACCES', 'ok'] set EPERM end EPERM again ok
+shm 0o666 other ['ok', 'ok', 'ok', 'ok', 'EACCES', 'ok', 'ok', 'EACCES', 'ok'] set EPERM end EPERM again ok
+shm 0o666 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+sem 0o666 owner ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'EAGAIN', 'ok'] set ok end ok again EINVAL
+sem 0o666 group ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'EAGAIN', 'ok'] set EPERM end EPERM again ok
+sem 0o666 other ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'EAGAIN', 'ok'] set EPERM end EPERM again ok
+sem 0o666 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'EAGAIN', 'ok'] set ok end ok again EINVAL
+msg 0o666 owner ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+msg 0o666 group ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set EPERM end EPERM again ok
+msg 0o666 other ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set EPERM end EPERM again ok
+msg 0o666 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+shm 0o640 owner ['ok', 'ok', 'ok', 'ok', 'EACCES', 'ok', 'ok', 'EACCES', 'ok'] set ok end ok again EINVAL
+shm 0o640 group ['ok', 'ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'ok', 'EACCES', 'ok'] set EPERM end EPERM again ok
+shm 0o640 other ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+shm 0o640 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+sem 0o640 owner ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'EAGAIN', 'ok'] set ok end ok again EINVAL
+sem 0o640 group ['ok', 'ok', 'EACCES', 'ok', 'ok', 'ok', 'ok', 'EACCES', 'ok', 'EACCES', 'ok', 'EACCES', 'ok', 'EACCES'] set EPERM end EPERM again ok
+sem 0o640 other ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+sem 0o640 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'EAGAIN', 'ok'] set ok end ok again EINVAL
+msg 0o640 owner ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+msg 0o640 group ['ok', 'ok', 'EACCES', 'EACCES', 'ENOMSG', 'ok'] set EPERM end EPERM again ok
+msg 0o640 other ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+msg 0o640 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+shm 0o444 owner ['ok', 'ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'ok', 'EACCES', 'ok'] set ok end ok again EINVAL
+shm 0o444 group ['ok', 'ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'ok', 'EACCES', 'ok'] set EPERM end EPERM again ok
+shm 0o444 other ['ok', 'ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'ok', 'EACCES', 'ok'] set EPERM end EPERM again ok
+shm 0o444 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+sem 0o444 owner ['ok', 'ok', 'EACCES', 'ok', 'ok', 'ok', 'ok', 'EACCES', 'ok', 'EACCES', 'ok', 'EACCES', 'ok', 'EACCES'] set ok end ok again EINVAL
+sem 0o444 group ['ok', 'ok', 'EACCES', 'ok', 'ok', 'ok', 'ok', 'EACCES', 'ok', 'EACCES', 'ok', 'EACCES', 'ok', 'EACCES'] set EPERM end EPERM again ok
+sem 0o444 other ['ok', 'ok', 'EACCES', 'ok', 'ok', 'ok', 'ok', 'EACCES', 'ok', 'EACCES', 'ok', 'EACCES', 'ok', 'EACCES'] set EPERM end EPERM again ok
+sem 0o444 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'EAGAIN', 'ok'] set ok end ok again EINVAL
+msg 0o444 owner ['ok', 'ok', 'EACCES', 'EACCES', 'ENOMSG', 'ok'] set ok end ok again EINVAL
+msg 0o444 group ['ok', 'ok', 'EACCES', 'EACCES', 'ENOMSG', 'ok'] set EPERM end EPERM again ok
+msg 0o444 other ['ok', 'ok', 'EACCES', 'EACCES', 'ENOMSG', 'ok'] set EPERM end EPERM again ok
+msg 0o444 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+shm 0o200 owner ['ok', 'EACCES', 'EACCES', 'ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end ok again EINVAL
+shm 0o200 group ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+shm 0o200 other ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+shm 0o200 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+sem 0o200 owner ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'ok', 'EACCES', 'ok', 'EACCES', 'ok', 'EACCES', 'ok'] set EACCES end ok again EINVAL
+sem 0o200 group ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+sem 0o200 other ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+sem 0o200 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'EAGAIN', 'ok'] set ok end ok again EINVAL
+msg 0o200 owner ['ok', 'EACCES', 'EACCES', 'ok', 'EACCES', 'EACCES'] set EACCES end ok again EINVAL
+msg 0o200 group ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+msg 0o200 other ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+msg 0o200 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+shm 0o0 owner ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end ok again EINVAL
+shm 0o0 group ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+shm 0o0 other ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+shm 0o0 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+sem 0o0 owner ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end ok again EINVAL
+sem 0o0 group ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+sem 0o0 other ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+sem 0o0 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'EAGAIN', 'ok'] set ok end ok again EINVAL
+msg 0o0 owner ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end ok again EINVAL
+msg 0o0 group ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+msg 0o0 other ['ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES'] set EACCES end EPERM again ok
+msg 0o0 root ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'] set ok end ok again EINVAL
+given away ('EACCES', 'ok', 'ok', (2000, 2000, 0, 0, 384), 'ok')
+queue 0o600 ok {'owner': ['ok', 'ok', 'ok', 'ok', 'EEXIST'], 'group': ['EACCES', 'EACCES', 'EACCES', 'EACCES', 'EEXIST'], 'other': ['EACCES', 'EACCES', 'EACCES', 'EACCES', 'EEXIST'], 'root': ['ok', 'ok', 'ok', 'ok', 'EEXIST']} end EPERM ok
+queue 0o660 ok {'owner': ['ok', 'ok', 'ok', 'ok', 'EEXIST'], 'group': ['ok', 'ok', 'ok', 'ok', 'EEXIST'], 'other': ['EACCES', 'EACCES', 'EACCES', 'EACCES', 'EEXIST'], 'root': ['ok', 'ok', 'ok', 'ok', 'EEXIST']} end EPERM ok
+queue 0o644 ok {'owner': ['ok', 'ok', 'ok', 'ok', 'EEXIST'], 'group': ['ok', 'EACCES', 'EACCES', 'EACCES', 'EEXIST'], 'other': ['ok', 'EACCES', 'EACCES', 'EACCES', 'EEXIST'], 'root': ['ok', 'ok', 'ok', 'ok', 'EEXIST']} end EPERM ok
+queue 0o622 ok {'owner': ['ok', 'ok', 'ok', 'ok', 'EEXIST'], 'group': ['EACCES', 'ok', 'EACCES', 'EACCES', 'EEXIST'], 'other': ['EACCES', 'ok', 'EACCES', 'EACCES', 'EEXIST'], 'root': ['ok', 'ok', 'ok', 'ok', 'EEXIST']} end EPERM ok
+queue 0o0 ok {'owner': ['EACCES', 'EACCES', 'EACCES', 'EACCES', 'EEXIST'], 'group': ['EACCES', 'EACCES', 'EACCES', 'EACCES', 'EEXIST'], 'other': ['EACCES', 'EACCES', 'EACCES', 'EACCES', 'EEXIST'], 'root': ['ok', 'ok', 'ok', 'ok', 'EEXIST']} end EPERM ok
+umask ok EACCES ok
+sizes [[('ok', 'ok'), ('EINVAL', 'ENOENT'), ('EINVAL', 'ENOENT')], [('ok', 'ok'), ('ok', 'ok'), ('ok', 'ok')]]

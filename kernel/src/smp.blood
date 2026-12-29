@@ -1,0 +1,677 @@
+/// Several processors. Programs run side by side; the kernel itself is one at a time, under one lock.
+///
+/// Each processor has a thread and a seat. The thread takes the lock, sits down (what the kernel calls "the current task", its frame
+/// page, its timer), does what its program asked for, finds the next one to run, stands up, lets go of the lock and runs it.
+/// What the processor itself has to offer for this is in x86/x86.blood, x86/machine.c and x86/boot.S.
+namespace kern
+
+pub struct Chair {
+    c: Cpu
+    cur: u64 = 0
+    /// a program of its own is in the processor, or on its way there
+    loaded: bool = false
+    idle: bool = false
+    /// told to get up, and not up yet
+    woken: bool = false
+    /// its program was ended from another seat
+    hit: bool = false
+    one: bool = false
+    /// the call of its program waits while the seat copies for it
+    pouring: bool = false
+    fresh: bool = false, far: bool = false, calm_ev: u64 = 0, calm_mask: u64 = 0, calm_until: u64 = 0
+    /// where its round among those that ran here last begins, how many of those it took in a row, when its program began this turn, whom it ran last (plus one), and that this turn was not cut short
+    own_at: u64 = 0, own_n: u64 = 0, since_: u64 = 0, last_ran: u64 = 0, spared: bool = false
+    turn_at: u64 = 0
+    timer_on: bool = false
+    timer_at: u64 = 0
+    timer_masked: bool = false
+    alarm_at: u64 = 0
+    /// a page of words that are read without the lock
+    page: u64 = 0
+    bell_out: i32 = -1
+    /// where this seat looks next for somebody to run, once programs are tied to processors
+    rota: u64 = 0
+    /// the task this seat's program woke and nobody was called for, plus one; since when; and how often in a row such a one went first
+    partner: u64 = 0
+    lent_to: u64 = 0 // the sleeper its program may wake without the lock (owe.blood)
+    held_at: u64 = 0
+    favours: u64 = 0
+    /// `events` and `stir` when it last looked whom its program had woken while no seat was free
+    seen_ev: u64 = 0
+}
+/// Words of a seat's page, each in a line of its own.
+const S_INSIDE: u64 = 0 // the program may be running
+const S_BELL: u64 = 128 // somebody wants this seat to get up
+const S_ASLEEP: u64 = 256
+const S_CPU: u64 = 384 // the processor's number, as hv_vcpus_exit wants it
+const S_PIPE: u64 = 392
+const S_HEARD: u64 = 400 // when this seat last looked for input between two short naps, in ticks
+const S_POLLS: u64 = 4096
+
+const S_BYTES: u64 = 81920
+
+@derive(Copy) enum Next { Run, Sleep { ns: u64, polls: u64 }, Over }
+
+fn chair(page: u64) -> Chair { Chair { c: Cpu { id: 0, exit: 0, frame: 0 }, page } }
+fn sit(mut w: World, k: u64) {
+    let s = w.seats[k]
+    w.who = k; w.c = s.c; w.cur = s.cur; w.loaded = s.loaded; w.turn_at = s.turn_at
+    w.timer_on = s.timer_on; w.timer_at = s.timer_at; w.timer_masked = s.timer_masked; w.alarm_at = s.alarm_at
+    w.yielded = false
+}
+fn stand(mut w: World, one: bool, fresh_: bool) {
+    let k = w.who
+    w.seats[k].cur = w.cur; w.seats[k].loaded = w.loaded; w.seats[k].turn_at = w.turn_at
+    w.seats[k].timer_on = w.timer_on; w.seats[k].timer_at = w.timer_at; w.seats[k].timer_masked = w.timer_masked; w.seats[k].alarm_at = w.alarm_at
+    w.seats[k].one = one; w.seats[k].fresh = fresh_
+}
+
+// The processor itself is in arm.blood and x86.blood.
+
+// ---- memory seen by several processors
+
+/// Makes sure every processor has forgotten what other seats asked it to, and gives the frames of pages that are gone back for use.
+/// With `mine`, also what this seat has written down.
+fn forgotten(mut w: World, mine: bool) needs { K, std.Unsafe } {
+    if w.late { if mine && !w.seats[w.who].hit { rested_all(mut w) } else { rested(mut w) }; return }
+    let late = false
+    for k in 0..w.seats.len() {
+        if k == w.who || w.seats[k].c.frame == 0 { continue }
+        let p = w.seats[k].c.frame + F_DONE
+        if r64(p) == 0 { continue }
+        let n: u64 = 0
+        while K.add(0, p) != 0 && n < 200 { n += 1 }
+        // its thread is held up on its way in: do it here, a second time does no harm
+        if K.add(0, p) != 0 { late = true; w64(p, 0) }
+    }
+    if late { forget_all(w) }
+    if late || mine || r64(w.c.frame + F_DO) & 14 != 0 { forget_now(mut w) }
+    if w.limbo.len() == 0 { return }
+    let list: Vec<u32> = std.mem.take(mut w.limbo)
+    if WIDE && w.limbo_wide > 0 { for f in list { if f >> 31 == 1 { w.pool.wide.push(f & 0x7fffffff) } else { w.free.push(f) } }; w.limbo_wide = 0; list.clear() }
+    for f in list { if lasting(w, f.to_u64()) { w.free2.push(f) } else { w.free.push(f) } }
+    list.clear()
+    w.limbo = move list
+}
+/// Before a page is copied: a processor that still thinks it may write there must not.
+fn nobody_writes(mut w: World) needs { K, std.Unsafe } { if w.late { settle(mut w, r64(w.c.frame + F_TTBR) >> 48) }; if r64(w.c.frame + F_DO) & 14 != 0 { forget_now(mut w) } }
+/// Whether another seat runs a thread of this program right now.
+fn elsewhere(w: World, m: u64) -> bool { for k in 0..w.seats.len() { if k != w.who && w.seats[k].loaded && w.procs[w.tasks[w.seats[k].cur].proc].mm == m { return true } }; false }
+/// A page is about to be shown in another frame: no processor may ever see both at once.
+fn page_away(mut w: World, m: u64, va: u64, s: u64) needs { K, std.Unsafe } { if elsewhere(w, m) { w64(s, 0); if w.late { settle(mut w, w.mms[m].asid) }; forget(w, m, va); forget_now(mut w) } }
+/// Changes a word of the program unless somebody else did first. 1, 0, or -14.
+fn put_if(mut w: World, va: u64, old: u32, new: u32) -> i64 needs { K, std.Unsafe } {
+    let h = user(mut w, va, true)
+    if h == 0 || va % PG > PG - 4 { return -14 }
+    if !w.many { w32(h, new); return 1 }
+    if K.swap32(old, new, h) { 1 } else { 0 }
+}
+/// A word that programs keep changing under our hands. After some tries all other programs come out of their processors, and stay out until we are done.
+fn stand_back(mut w: World, mut tries: u64) needs { K } { tries += 1; if tries % 64 == 0 { for k in 0..w.seats.len() { if k != w.who && w.seats[k].loaded { pull(w, k) } } } }
+/// Marks a lock whose holder is gone, keeping the note that others wait.
+fn left_behind(mut w: World, va: u64, v0: u32) needs { K, std.Unsafe } {
+    let v = v0
+    let tries: u64 = 0
+    for i in 0..1000u32 { if i > 0 { stand_back(mut w, mut tries) }; if put_if(mut w, va, v, v & 0x80000000 | 0x40000000) != 0 { return }; v = get32(mut w, va) ?? 0 }
+}
+
+// ---- what programs ask about processors
+
+fn cpus(w: World) -> u64 { std.num.max(w.seats.len(), 1) }
+fn cpu_mask(w: World) -> u64 { (1u64 << cpus(w).to_u8()) - 1 }
+fn running(w: World) -> u64 { let n: u64 = 0; for i in 0..w.tasks.len() { if w.tasks[i].on != 0 { n += 1 } }; std.num.max(n, 1) }
+fn cpus_text(w: World, p: u64) -> str {
+    let m = cpu_mask(w)
+    for t in w.tasks { if t.proc == p && t.state != 2 && t.tid == w.procs[p].pid { m = m & t.cpus } }
+    "Cpus_allowed:\t${hex_small(m)}\nCpus_allowed_list:\t${list_text(m)}\n"
+}
+fn list_text(m: u64) -> str {
+    let s = ""
+    let k: u64 = 0
+    while k < 64 {
+        if m >> k & 1 == 0 { k += 1; continue }
+        let e = k
+        while e < 63 && m >> (e + 1) & 1 != 0 { e += 1 }
+        s.push(if s.len() == 0 { "" } else { "," })
+        s.push(if e == k { "$k" } else { "$k-$e" })
+        k = e + 1
+    }
+    s
+}
+fn task_named(w: World, tid: u64) -> Option<u64> { if tid == 0 { return .Some(w.cur) }; for i in 0..w.tasks.len() { if w.tasks[i].tid.to_u64() == tid && w.tasks[i].state != 2 { return .Some(i) } }; .None }
+/// Whether the current program may say where, when and how urgently program `q` runs.
+fn may_steer(w: World, q: u64) -> bool { let e = w.procs[me(w)].euid; q == me(w) || e == w.procs[q].uid || e == w.procs[q].euid || right_in(w, w.procs[q].own.user, 23) }
+fn set_cpus(mut w: World, tid: u64, len: u64, va: u64) -> i64 needs { K, std.Unsafe } {
+    let .Some(i) = task_named(w, tid) else { return -3 }
+    if len == 0 { return -22 }
+    let m: u64 = 0
+    if len >= 8 { let .Some(x) = get64(mut w, va) else { return -14 }; m = x } else { for k in 0..len { let h = user(mut w, va + k, false); if h == 0 { return -14 }; m = m | r8(h).to_u64() << (k * 8).to_u8() } }
+    m = m & cpu_mask(w)
+    if !may_steer(w, w.tasks[i].proc) { return -1 }
+    let have = if w.sp.cut { group_cpus(w, w.procs[w.tasks[i].proc].own.group) } else { m }
+    if m & have == 0 { return -22 }
+    w.tasks[i].asked = m
+    w.tasks[i].cpus = m & have
+    if w.many { w.poke = true; w.pinned = true }
+    0
+}
+/// membarrier: every other processor that runs a program (this one, with `mine`) leaves it once, and that settles all its reads and writes.
+fn everyone_agrees(mut w: World, mine: bool) needs { K } {
+    let m = w.procs[w.tasks[w.cur].proc].mm
+    for k in 0..w.seats.len() { if k != w.who && w.seats[k].loaded && (!mine || w.procs[w.tasks[w.seats[k].cur].proc].mm == m) { pull(w, k) } }
+}
+
+// ---- seats and programs
+
+/// A task that runs on another seat is about to end.
+fn evict(mut w: World, t: u64) needs { K, std.Unsafe } {
+    let on = w.tasks[t].on.to_u64()
+    if on == 0 || on == w.who + 1 { return }
+    pull(w, on - 1)
+    charge_others(mut w)
+    if w.split { let road = road_ns(mut w, on - 1); was_ours(mut w, t, road) }
+    w.seats[on - 1].hit = true
+    w.seats[on - 1].loaded = false
+    w.tasks[t].on = 0; w.loosed += 1
+}
+/// The time the programs on the other seats have used so far.
+fn charge_others(mut w: World) needs { K } {
+    let n = cpu_now(w)
+    for k in 0..w.seats.len() {
+        let from_ = w.seats[k].turn_at
+        if k == w.who || from_ == 0 || !w.seats[k].loaded || n <= from_ { continue }
+        let t = w.seats[k].cur
+        let p = w.tasks[t].proc
+        w.tasks[t].cpu += n - from_; w.procs[p].cpu += n - from_; w.spent += n - from_
+        if w.counting { let g = w.procs[p].own.group; pay_time(mut w, g, n - from_) }
+        w.seats[k].turn_at = n
+    }
+}
+@inline fn may_run(w: World, i: u64, k: u64) -> bool { w.tasks[i].cpus >> k & 1 != 0 && !(w.held != 0 && w.tasks[i].proc == w.held_proc) && !(w.capped && benched(w, i)) }
+/// Programs on other seats that have to look up are stopped, so that they do.
+fn attention(mut w: World) needs { K } {
+    if !w.poke { return }
+    w.poke = false
+    for k in 0..w.seats.len() {
+        if k == w.who || !w.seats[k].loaded { continue }
+        let t = w.seats[k].cur
+        if w.tasks[t].frozen || w.tasks[t].trap || !may_run(w, t, k) { pull(w, k) } else if due(w, t) != 0 { w.seats[k].fresh = true; nudge(w, k) } // for a signal it only has to look up: nobody waits for that with the lock in hand
+    }
+}
+fn ring(mut w: World, k: u64) needs { K, std.Unsafe } {
+    let page = w.seats[k].page
+    if w.seats[k].idle { w.seats[k].woken = true }
+    let _ = K.add(1, page + S_BELL)
+    if K.add(0, page + S_ASLEEP) != 0 { let _ = K.write(w.seats[k].bell_out, page + S_BELL, 1) }
+}
+/// Gets as many sleeping seats up as there are programs that could go on. When there are more of those, a seat whose program was alone so far has to share:
+/// it has no alarm, and a program that only computes would never let go.
+/// Who is nudged while already on its way in does not feel it (its program is out): `fresh` makes its next turn a whole one, with a look at the alarm.
+fn rouse(mut w: World) needs { K, std.Unsafe } {
+    if w.ranks { rouse_ranks(mut w) }
+    let free: u64 = 0
+    let calm: u64 = 0
+    for k in 0..w.seats.len() { if k == w.who { continue }; if w.seats[k].idle { if !w.seats[k].woken { free = free | 1u64 << k } } else if w.seats[k].loaded && !w.seats[k].timer_on && (!w.seats[k].far || w.by_timer) { calm = calm | 1u64 << k } }
+    if w.poller != 0 && w.poller != w.who + 1 && (w.repoll || w.asked) { let k = w.poller - 1; if !w.seats[k].woken { ring(mut w, k); free = free & ~(1u64 << k) } }
+    w.repoll = false
+    if !w.timer_on && !w.pinned { calm = 0 } // this seat would have an alarm if anybody waited
+    if free | calm == 0 { sync_full(mut w); return }
+    // when this seat looked last, nobody was ready, and since then nothing happened, nobody changed places, the same seats are free, and nobody's time has come: nobody is ready now
+    let me_ = w.who
+    let ev = w.events + w.stir + w.wakes + w.switches + w.loosed
+    let mask = free | calm << 32
+    let keeps = w.lean_quiet && w.loaded && !w.pinned && !w.tracing && !w.ranks
+    if keeps && w.seats[me_].calm_ev == ev && w.seats[me_].calm_mask == mask {
+        if w.seats[me_].calm_until == 0 { return }
+        tick_take(mut w)
+        if turn_clock(w) < w.seats[me_].calm_until { return }
+    }
+    // or another processor found that out, when at least these were free
+    if keeps && w.none_on && w.none_ev == ev && (free | calm) & ~w.none_mask == 0 {
+        if w.none_until == 0 { return }
+        tick_take(mut w)
+        if turn_clock(w) < w.none_until { return }
+    }
+    let until: u64 = 0
+    tick_take(mut w)
+    let now = turn_clock(w)
+    near_look(mut w, now)
+    let skip = sync_may(mut w)
+    // nothing in here makes `near` anew, so it needs no copy
+    let copy: Vec<u32> = if w.lean_rouse { [] } else { w.near.clone() }
+    for q in 0..w.near.len() {
+        let i = if w.lean_rouse { w.near[q].to_u64() } else { copy[q].to_u64() }
+        if w.tasks[i].state == 2 || w.tasks[i].on != 0 || w.tasks[i].frozen || w.tasks[i].cpus & (free | calm) == 0 { continue }
+        if w.tasks[i].state == 1 && !stirred(w, i, now) { until = first_of(until, w.tasks[i].deadline); continue }
+        if w.place_on && w.tasks[i].state == 1 && !sync_kept(w, i, now) && sleeps_on(mut w, i, now) { until = first_of(until, w.tasks[i].deadline); continue }
+        keeps = false
+        if sync_kept(w, i, now) { continue }
+        if skip && may_run(w, i, w.who) { skip = false; sync_hold(mut w, i, now); continue }
+        let found = false
+        // the processor it ran on last is free: that one is called, and for a moment (SYNC_KEEP) the others leave it alone. If somebody else is called, he has to be let in
+        if w.back_on {
+            let h = w.tasks[i].seat.to_u64()
+            if free >> h & 1 != 0 && may_run(w, i, h) { w.tasks[i].held = now; w.tasks[i].held_on = h.to_u32(); ring(mut w, h); free = free & ~(1u64 << h); found = true } else { w.tasks[i].held = 0 }
+        }
+        if !found { for k in 0..w.seats.len() { if free >> k & 1 != 0 && may_run(w, i, k) { ring(mut w, k); free = free & ~(1u64 << k); found = true; break } } }
+        if found && w.loaded && w.tasks[w.cur].state == 0 { sync_woke(mut w, now) }
+        if !found { for k in 0..w.seats.len() { if calm >> k & 1 != 0 && may_run(w, i, k) { w.seats[k].fresh = true; nudge(w, k); calm = calm & ~(1u64 << k); break } } }
+        if free | calm == 0 { return }
+    }
+    if keeps { w.seats[me_].calm_ev = ev; w.seats[me_].calm_mask = mask; w.seats[me_].calm_until = first_of(until, w.near_next); w.none_ev = ev; w.none_mask = free | calm; w.none_until = first_of(until, w.near_next) }
+}
+/// How long who wakes another may still compute before it lies down itself, for the other to wait for this processor, in nanoseconds of the program's own time: the interrupt for
+/// another processor and the wait at the gate say nothing about the program. And how long the others leave the woken one alone.
+const SYNC_NS: u64 = 50000
+const SYNC_KEEP: u64 = 300000
+/// Linux's sync wakeup. Two programs that take turns are better off on one processor: getting another one up takes an interrupt and its way out of its sleep, and by then who
+/// woke lies down. Linux is told so by the kind of call; here it is seen from what the task did the last two times. The one who was woken is not lost if it goes otherwise this
+/// time: he counts as ready, this seat's alarm is set (`timer_on`, at most 1.5 ms), the seat calls another at its next whole turn once its program ran for SYNC_NS, and after
+/// SYNC_KEEP any seat that looks for work takes him, or calls somebody for him.
+fn sync_may(mut w: World) -> bool needs { K, std.Unsafe } {
+    if !w.sync_on || !w.loaded || !w.timer_on || w.ranks || w.tasks[w.cur].state != 0 || w.tasks[w.cur].soon < 2 { return false }
+    if w.seats[w.who].held_at != 0 && sync_ran(w) > SYNC_NS { let t = w.cur; w.tasks[t].soon = 0; return false }
+    true
+}
+fn sync_hold(mut w: World, i: u64, now: u64) needs { std.Unsafe } {
+    let k = w.who
+    if w.seats[k].held_at == 0 { w.seats[k].held_at = now; sync_woke(mut w, now) }
+    w.seats[k].partner = i + 1
+    if w.tasks[i].held == 0 { w.tasks[i].held = now; w.sync_n += 1 }
+    w.tasks[i].held_on = k.to_u32()
+}
+/// Every seat has work, so nobody is called; but whom this program woke still belongs here, or another seat takes him as soon as it lies down, and the pair is torn apart.
+fn sync_full(mut w: World) needs { K, std.Unsafe } {
+    let k = w.who
+    let ev = w.events + w.stir + w.wakes
+    if !w.sync_on || !w.loaded || !w.timer_on || w.ranks || w.seats[k].seen_ev == ev || w.tasks[w.cur].state != 0 { return }
+    w.seats[k].seen_ev = ev
+    tick_take(mut w)
+    let now = turn_clock(w)
+    near_look(mut w, now)
+    for x in w.near {
+        let i = x.to_u64()
+        if w.tasks[i].state != 1 || w.tasks[i].on != 0 || w.tasks[i].frozen || w.tasks[i].held != 0 || !may_run(w, i, k) || !stirred(w, i, now) { continue }
+        if sync_may(mut w) { sync_hold(mut w, i, now) } else { sync_woke(mut w, now) }
+        return
+    }
+}
+/// The program of this seat woke somebody: from here on its own time counts.
+fn sync_woke(mut w: World, now: u64) needs { std.Unsafe } { let t = w.cur; w.tasks[t].woke_at = now; sync_zero(w) }
+/// Whether task `i` waits for another seat, whose program is about to lie down.
+@inline fn sync_kept(w: World, i: u64, now: u64) -> bool { w.tasks[i].held != 0 && w.tasks[i].held_on.to_u64() != w.who && now - std.num.min(w.tasks[i].held, now) < SYNC_KEEP }
+/// Task `t` leaves its processor: was it soon after it woke somebody?
+fn sync_learn(mut w: World, t: u64) needs { K, std.Unsafe } {
+    let k = w.who
+    w.seats[k].held_at = 0
+    if w.tasks[t].woke_at == 0 { return }
+    w.tasks[t].woke_at = 0
+    w.tasks[t].soon = if w.tasks[t].state == 1 && sync_ran(w) < SYNC_NS { std.num.min(w.tasks[t].soon + 1, 3) } else { 0 }
+}
+/// Where this seat begins to look for somebody: at the one its last program woke, but not more than eight times in a row, or two who take turns would keep everybody else out.
+fn sync_first(mut w: World, from_: u64) -> u64 {
+    let k = w.who
+    let i = w.seats[k].partner
+    w.seats[k].partner = 0
+    if i == 0 || w.seats[k].favours >= 8 { w.seats[k].favours = 0; return from_ }
+    w.seats[k].favours += 1
+    i - 1
+}
+/// A call began to wait: whether the seat that watches the clock and the input has to know.
+fn watch_news(mut w: World, i: u64, nr: u64) needs { K, std.Unsafe } {
+    if w.poller == 0 || i >= w.tasks.len() { return }
+    if nr == 103 || nr == 107 || nr == 110 || nr == 1037 || w.ops.len() > 0 { w.repoll = true; return }
+    if w.tasks[i].state != 1 { return }
+    let d = w.tasks[i].deadline
+    if d != 0 && (w.poll_next == 0 || d < w.poll_next) { w.repoll = true }
+    if !w.poll_input && w.tasks[i].hears { w.repoll = true }
+}
+
+/// Asked before `switch_to`, which writes down the new processor.
+@inline fn took_turn(mut w: World, i: u64) needs { K } { let here = w.tasks[i].seat.to_u64() == w.who; turn_counted(mut w, i, here) }
+/// `here`: it ran on this processor last. Then the round of all does not move on: who stands next in it stays next, and after OWN_MOST in a row it is his turn.
+fn turn_counted(mut w: World, i: u64, here: bool) needs { K } {
+    let k = w.who
+    let from_ = held_from(w)
+    if w.seats[k].last_ran != i + 1 { held_part(mut w, 13, from_); if !here { held_part(mut w, 12, from_) } }
+    w.seats[k].last_ran = i + 1; w.seats[k].since_ = K.ticks(); w.seats[k].spared = false
+    w.seats[k].own_at = i + 1
+    if here && w.back_on && w.many && !w.ranks && w.seats[k].own_n < OWN_MOST { w.seats[k].own_n += 1; return }
+    w.seats[k].own_n = 0
+    w.rota = i + 1; w.seats[k].rota = i + 1
+}
+const OWN_MOST: u64 = 8
+/// Whoever ran on this processor last and can go on, plus one: its memory is still in the caches here. The program that is on it now is not meant. 0: nobody, or it is time for the others.
+fn own_first(w: World, now: u64) -> u64 needs { K } {
+    let k = w.who
+    if !w.back_on || !w.many || w.ranks || w.fixed || w.seats[k].own_n >= OWN_MOST { return 0 }
+    let n = w.near.len()
+    let p = near_at(w, w.seats[k].own_at)
+    let left = n
+    while left > 0 {
+        if p >= n { p = 0 }
+        let i = w.near[p].to_u64()
+        p += 1; left -= 1
+        if w.tasks[i].seat.to_u64() != k || w.tasks[i].on != 0 || w.tasks[i].frozen || w.tasks[i].state == 2 || !may_run(w, i, k) || sync_kept(w, i, now) { continue }
+        if w.tasks[i].state == 0 || stirred(w, i, now) { return i + 1 }
+    }
+    0
+}
+/// A turn that nothing but a sleeper's time or a call from another processor would end lasts at least this long (1 ms).
+const FAIR: u64 = 24000
+/// What is left of that for the program of this seat, in ticks.
+@inline fn fair_left(w: World) -> u64 needs { K } {
+    if !w.many { return 0 } // with one processor there are no seats to look at
+    let from_ = w.seats[w.who].since_
+    if !w.fair_on || w.ranks || w.fixed || w.capped || w.cpu_on || from_ == 0 { return 0 }
+    FAIR - std.num.min(K.ticks().saturating_sub(from_), FAIR)
+}
+/// Finds a task for this seat: 1, or 0 when there is none, or 2 when the world has ended. `next` is when something will happen by itself.
+fn choose_seat(mut w: World, mut next: u64) -> u64 needs { K, std.Unsafe } {
+    net_turn(mut w)
+    if w.wants && w.poller == 0 { let _ = net_listen(mut w, false, 0) }
+    while true {
+        if w.ended || w.stopped.len() > 0 { return 2 }
+        let part0 = held_from(w)
+        next = alarms(mut w)
+        held_part(mut w, 0, part0)
+        if w.desk != 0 { w.desk_at = turn_clock(w); console(mut w); w.tick_ = 0 }
+        vx_turn(mut w)
+        if w.ops.len() > 0 { next = ops_turn(mut w, next); w.tick_ = 0 }
+        if w.capped { let q = quiet_clock(w); next = new_periods(mut w, q, next) }
+        let n = w.tasks.len()
+        // one rota for all seats, or some would get many turns and others few. But with programs tied to seats, two seats in step would always start behind the same waiting one
+        let from_ = if w.pinned { w.seats[w.who].rota } else { w.rota }
+        let plain = from_
+        from_ = sync_first(mut w, from_)
+        if from_ == plain { tick_take(mut w); let o = own_first(w, turn_clock(w)); if o != 0 { from_ = o - 1 } }
+        let progress = false
+        if w.ranks { let r = by_rank(mut w, true); if r == 3 { continue }; return r }
+        let start = from_ % n
+        let p = near_at(w, start)
+        let left = w.near.len()
+        let made = w.near_made
+        let last_: u64 = 0
+        tick_take(mut w)
+        let now_ = turn_clock(w)
+        while left > 0 && w.near.len() > 0 {
+            if w.near_made != made { left = near_left(w, start, last_); p = near_at(w, last_ + 1); made = w.near_made; if left == 0 { break } }
+            if p >= w.near.len() { p = 0 }
+            let i = w.near[p].to_u64()
+            p += 1; left -= 1; last_ = i
+            if w.tasks[i].frozen || w.tasks[i].state == 2 || (w.tasks[i].on != 0 && w.tasks[i].on.to_u64() != w.who + 1) || !may_run(w, i, w.who) || sync_kept(w, i, now_) { continue }
+            if w.tasks[i].state == 0 { took_turn(mut w, i); switch_to(mut w, i); return 1 }
+            if stirred(w, i, now_) {
+                if w.place_on { let was = w.events; if sleeps_on(mut w, i, now_) { if w.events != was { progress = true }; continue } }
+                let here = w.tasks[i].seat.to_u64() == w.who
+                switch_ask(mut w, i)
+                if w.tasks[i].paged { w.tasks[i].paged = false; w.tasks[i].state = 0; w.uf_waits.retain({ x => x.task != i }); return 1 }
+                let before = w.events
+                let nr = r64(w.c.frame + 64)
+                w.tick_ = 0
+                let part2 = held_from(w)
+                let deaf_ = w.tasks[i].narrow == 0
+                step(mut w)
+                held_part(mut w, 2, part2)
+                long_note(mut w, i, nr)
+                if deaf_ { held_part(mut w, 10, part2) }
+                w.tick_ = 0
+                if w.ended || w.stopped.len() > 0 { return 2 }
+                if w.tasks[i].state == 0 || w.pour_ { turn_counted(mut w, i, here); return 1 }
+                watch_news(mut w, i, nr)
+                if w.events != before || w.tasks[i].state == 2 { progress = true }
+                tick_take(mut w)
+                now_ = turn_clock(w)
+                near_look(mut w, now_)
+            }
+        }
+        if !progress { if fill_hurry(mut w) { w.tick_ = 0; next = alarms(mut w) }; return 0 }
+    }
+    0
+}
+/// Nobody to run: writes down what to listen for while asleep.
+fn lie_down(mut w: World, next: u64) -> Next needs { K, std.Unsafe } {
+    let k = w.who
+    if w.loaded { all_away(mut w); let t = w.cur; w.tasks[t].on = 0; w.loosed += 1; w.loaded = false }
+    set_alarm(mut w, false)
+    if !w.late { forget_now(mut w) } // or on its way to sleep, once the lock is open (turn_told)
+    let input = w.desk != 0 || wants_input(mut w)
+    let left = false
+    for i in 0..w.tasks.len() { if w.tasks[i].proc != 0 && (w.tasks[i].state == 1 || w.tasks[i].frozen) || w.tasks[i].state == 0 { left = true; break } }
+    if !left { let _ = halt(mut w, "no program is left to run"); return .Over }
+    let alone = true
+    for i in 0..w.seats.len() { if i != k && w.seats[i].c.frame != 0 && (!w.seats[i].idle || w.seats[i].woken) { alone = false } }
+    // somebody who may only run elsewhere has something to do: `rouse` gets that seat up
+    if alone { tick_take(mut w); let now = turn_clock(w); near_look(mut w, now); for x in w.near { let i = x.to_u64(); if w.tasks[i].state == 1 && stirred(w, i, now) { alone = false; break } } }
+    // nobody runs: free pages are cleared and put in order meanwhile
+    let then_ = next
+    if alone { let now = turn_clock(w); let at_ = tidy_turn(mut w, now, w.poller == 0); w.tick_ = 0; then_ = first_of(next, at_) }
+    w.seats[k].idle = true
+    w.seats[k].woken = false
+    w64(w.seats[k].page + S_BELL, 0)
+    let q = w.seats[k].page + S_POLLS
+    w32(q, r32(w.seats[k].page + S_PIPE)); w32(q + 4, 1)
+    if w.poller != 0 {
+        if (then_ != 0 && (w.poll_next == 0 || then_ < w.poll_next)) || (input && !w.poll_input) { w.repoll = true }
+        return .Sleep { ns: 0, polls: 1 }
+    }
+    let n: u64 = 1
+    if input { w32(q + 8, 0); w32(q + 12, 1); n = 2 }
+    if w.net_one || w.net_walk { for f in w.files { if f.kind == F_NET && f.refs > 0 && f.want != 0 && n < 8000 { w32(q + n * 8, f.a.to_u32()); w32(q + n * 8 + 4, f.want); n += 1 } } }
+    w.poller = k + 1
+    w.poll_next = then_
+    w.poll_input = input
+    w.asked = false
+    let now = quiet_clock(w)
+    .Sleep { ns: if then_ == 0 { 0 } else if then_ > now { then_ - now } else { 1 }, polls: n }
+}
+
+/// One turn under the lock: `back` says how the seat's thread comes: 0 for the first time, 1 out of its sleep, 2 out of its program for the reason `why`.
+fn seat_turn(mut w: World, k: u64, back: u64, why: u64, heard: bool, c: Cpu, bell_out: i32) -> Next needs { K, std.Unsafe } fails { Halt } {
+    if back == 0 { w.seats[k].c = c; w.seats[k].bell_out = bell_out }
+    w.tick_ = 0; w.by_timer = back == 2 && why == 1; w.rang_calm = false
+    let part6 = held_from(w)
+    sit(mut w, k)
+    if back == 1 {
+        w.seats[k].idle = false; w.seats[k].woken = false
+        if w.poller == k + 1 {
+            w.poller = 0
+            if heard { net_heard(mut w) }
+        }
+    }
+    let f = w.c.frame
+    if w.loaded { let m = w.procs[w.tasks[w.cur].proc].mm; space_sit(mut w, m); opens_due(mut w, m) }
+    opens_in(mut w, k)
+    // a call that nobody else has to hear of is answered here and now
+    let pours_ = w.seats[k].pouring
+    w.seats[k].pouring = false
+    let owed = owe_home(mut w, k)
+    let quick = if back == 2 && why == 0 && !pours_ && !w.seats[k].hit && !w.seats[k].one && !w.seats[k].fresh { seat_short(mut w, k) } else { 1 }
+    if quick == 0 && owed { rouse(mut w) } // whoever has news is ready, and this turn did not go to him
+    if quick == 0 { let _ = K.add(1, w.seats[k].page + S_INSIDE); return .Run }
+    let fresh_ = w.seats[k].fresh || back != 2
+    let cut_ = false
+    if back == 2 && w.seats[k].one { step_off(w) }
+    if w.ended || w.stopped.len() > 0 { return all_over(mut w) }
+    if w.seats[k].hit {
+        // the program is gone, and with it whatever it wanted
+        w.seats[k].hit = false
+        near_back(mut w, k)
+        if pours_ { pour_off(mut w) }
+        if why == 1 { timer_quiet(mut w) }
+        back_at_start(w)
+        forgotten(mut w, true)
+    } else if pours_ {
+        user_done(mut w)
+        near_back(mut w, k)
+        forgotten(mut w, false)
+        poured(mut w)
+    } else if back == 2 {
+        if quick == 1 { user_done(mut w) }
+        let r = if quick == 1 { came_back(mut w, why)? } else { 1 }
+        near_back(mut w, k) // after a quick answer what the seat did without the lock stays written down: its program is still the same
+        if w.sampling && r != 0 { sample_time(mut w) }
+        forgotten(mut w, false)
+        if r == 1 { let t = w.cur; if quick & 1 != 0 { let part8 = held_from(w); trapped(mut w)?; held_part(mut w, 8, part8) }; let nr = r64(f + 64); watch_news(mut w, t, nr) } // the number is only there once the call has been looked at
+        else if r == 2 { w.preempted += 1; if w.tasks[w.cur].rs != 0 { rseq_break(mut w) } }
+        // the timer ends a turn; a call from another processor (somebody waits, and this one had no alarm) does so only after a fair time, and else the alarm is set for the rest of it
+        if why != 0 { if why != 1 && w.loaded && w.tasks[w.cur].state == 0 && fair_left(w) > 0 { w.seats[k].spared = true; fresh_ = true } else { cut_ = true } }
+        if r == 1 && w.ranks && !w.ended && w.loaded && outranked(mut w) { cut_ = true }
+    } else { forgotten(mut w, false) }
+    if cut_ { w.yielded = true }
+    w.tick_ = 0 // the call is done
+    // the timer rang, and the rest of what happens by itself was looked at within the last millisecond: only the next program is due. Else `choose_seat` looks at everything
+    if w.by_timer && w.lean_rang && back == 2 { tick_take(mut w); w.rang_calm = w.held == 0 && w.holding == 0 && !w.blocks3 && cold_still(w) }
+    held_part(mut w, 6, part6)
+    while true {
+        if w.ended || w.stopped.len() > 0 { return all_over(mut w) }
+        let t = w.cur
+        if w.pour_ {
+            if w.loaded && w.tasks[t].state == 1 && !w.yielded && !w.tasks[t].frozen && !w.tasks[t].tr && may_run(w, t, k) && due(w, t) == 0 { pour_on(mut w, k); break }
+            pour_off(mut w)
+        }
+        if !w.loaded || w.tasks[t].state != 0 || w.yielded || w.tasks[t].frozen || !may_run(w, t, k) {
+            w.yielded = false
+            if w.loaded {
+                charge_left(mut w)
+                sync_learn(mut w, t)
+                if w.tasks[t].state == 0 && w.poller != k + 1 { tick_take(mut w); let r = next_ready(w, if w.pinned { w.seats[k].rota } else { w.rota }); if r != 0 { took_turn(mut w, r - 1); switch_to(mut w, r - 1); continue } }
+            }
+            w.turn_at = 0
+            let next: u64 = 0
+            let part7 = held_from(w)
+            let got = choose_seat(mut w, mut next)
+            if got != 0 { vectors_home(mut w) }
+            held_part(mut w, 7, part7)
+            if got == 2 { return all_over(mut w) }
+            if got == 0 {
+                wide_back(mut w)
+                let to = lie_down(mut w, next)
+                if w.stopped.len() > 0 { return all_over(mut w) }
+                attention(mut w)
+                rouse(mut w)
+                who_shut(mut w) // whoever ended here may have been the parent of one that runs elsewhere
+                stand(mut w, false, true)
+                if w.late { turn_told(mut w, false) }
+                return to
+            }
+            w.turn_at = turn_cpu(mut w)
+            fresh_ = true
+            continue
+        }
+        if w.tasks[t].tr && trace_go(mut w) { continue }
+        deliver(mut w)
+        if w.ended || w.stopped.len() > 0 || !w.loaded || w.tasks[w.cur].state != 0 || w.tasks[w.cur].frozen { w.tick_ = 0; continue } // a signal ended or stopped it, and that took its time
+        if w.tasks[t].restart { w.tasks[t].restart = false; call_again(w, t) }
+        if w.tasks[t].rs != 0 && w.tasks[t].rs_cpu != k.to_u32() + 1 { seat_told(mut w, t, k); continue }
+        break
+    }
+    net_turn(mut w)
+    if fresh_ || !w.timer_on {
+        let part4 = held_from(w)
+        tick_take(mut w)
+        // a spared turn always gets its alarm: some things are only looked at when a turn ends
+        let pal = owe_may(w)
+        let on = w.seats[k].spared || pal || needs_alarm(w)
+        let far = if on && !w.seats[k].spared && !pal { far_off(mut w) } else { 0 }
+        w.seats[k].far = far != 0 && set_far(mut w, far)
+        if !w.seats[k].far { set_alarm(mut w, on) }
+        held_part(mut w, 4, part4)
+    }
+    let t = w.cur
+    let one = w.tasks[t].tr && trace_start(mut w)
+    attention(mut w)
+    let part3 = held_from(w)
+    rouse(mut w)
+    held_part(mut w, 3, part3)
+    if w.tasks[t].frozen || due(w, t) != 0 { w.yielded = true }
+    if w.late { turn_told(mut w, true) } else if r64(f + F_DO) & 14 != 0 { w64(f + F_DONE, 1) }
+    let part5 = held_from(w)
+    who_card(mut w, f, t)
+    who_shut(mut w)
+    call_done(mut w)
+    if one { w64(w.seats[k].page + S_SPACE, 0); w64(w.seats[k].page + S_CALLS, 0) } else { near_open(mut w, k); calls_open(mut w, k) }
+    wash_open(mut w, k)
+    wide_open(mut w, k)
+    held_part(mut w, 5, part5)
+    stand(mut w, one, false)
+    let _ = K.add(1, w.seats[k].page + S_INSIDE)
+    .Run
+}
+fn take_turn(mut w: World, k: u64, back: u64, why: u64, heard: bool, c: Cpu, bell_out: i32) -> Next needs { K, std.Unsafe } {
+    try { seat_turn(mut w, k, back, why, heard, c, bell_out)? } catch { Halt { why: said } => { let _ = halt(mut w, said); all_over(mut w) } }
+}
+/// The program reads its processor's number from its own memory.
+fn seat_told(mut w: World, t: u64, k: u64) needs { K, std.Unsafe } {
+    let va = w.tasks[t].rs
+    if w.tasks[t].rs_cpu != 0 { rseq_break(mut w) }
+    w.tasks[t].rs_cpu = k.to_u32() + 1
+    let _ = put32(mut w, va, k.to_u32()); let _ = put32(mut w, va + 4, k.to_u32())
+    if w.tasks[t].rs_len >= 24 { let _ = put32(mut w, va + 20, k.to_u32()) }
+}
+fn needs_alarm(w: World) -> bool needs { K } {
+    if w.cpu_on || w.capped || w.sampling { return true }
+    let few = near_holds(w, 0)
+    let now = turn_clock(w)
+    for k in 0..(if few { w.near.len() } else { w.tasks.len() }) { let i = if few { w.near[k].to_u64() } else { k }; if w.tasks[i].on == 0 && !w.tasks[i].frozen && may_run(w, i, w.who) && (w.tasks[i].state == 0 || (w.tasks[i].state == 1 && stirred(w, i, 0))) && !sync_kept(w, i, now) { return true } }
+    if w.poller != 0 { return false }
+    if w.wants || w.ops.len() > 0 { return true }
+    for i in 0..w.tasks.len() { if w.tasks[i].state == 1 && w.tasks[i].deadline != 0 { return true } }
+    for p in w.procs { if p.state != 0 { continue }; if p.alarm != 0 { return true }; for x in p.timers { if x.at != 0 && !is_cpu(x.clock) { return true } } }
+    false
+}
+/// The seat needs an alarm, but not because anybody waits for a processor: only because no seat sleeps, and somebody's time comes. How long until then, in nanoseconds; 0: the usual
+/// alarm, that ends the program's turn. Whoever becomes ready later has the alarm of the seat that woke it; when that rings and somebody still waits, `rouse` calls such a seat, too.
+const FAR_MOST: u64 = 50000000
+fn far_off(mut w: World) -> u64 needs { K } {
+    if !w.lean_alarm || w.cpu_on || w.capped || w.sampling || w.ranks || w.weighs || w.pinned || w.wants || w.fixed || w.ops.len() > 0 || w.held != 0 || w.holding > 0 || w.blocks3 || timed(mut w) { return 0 }
+    let now = turn_clock(w)
+    if !near_holds(w, now) { return 0 }
+    let next = w.near_next
+    for x in w.near {
+        let i = x.to_u64()
+        if i == w.cur || w.tasks[i].on != 0 || w.tasks[i].frozen || w.tasks[i].state == 2 { continue }
+        if w.tasks[i].state == 0 || w.tasks[i].held != 0 || stirred(w, i, now) { return 0 }
+        let d = w.tasks[i].deadline
+        if d != 0 && (next == 0 || d < next) { next = d }
+    }
+    if next == 0 || next <= now + ns(w.turn_ticks) { return 0 }
+    std.num.min(next - now + 1000, FAR_MOST)
+}
+/// The world has ended: everybody gets up and goes.
+fn all_over(mut w: World) -> Next needs { K, std.Unsafe } {
+    for k in 0..w.seats.len() { if k != w.who && w.seats[k].page != 0 { ring(mut w, k); if w.seats[k].c.frame != 0 { pull(w, k) } } }
+    w.loaded = false
+    stand(mut w, false, true)
+    .Over
+}
+
+/// Why this exists: a shell only says "Terminated" when it was already waiting as its child ended, and on another processor a killed child was gone
+/// within twenty microseconds, before the shell had got from its kill to its wait; Linux takes 77 to 262. So a child killed by its parent ends as
+/// soon as the parent sleeps in any call at all, or after KILL_HOLD. Not when memory is short, and not when somebody could be waiting for what
+/// the child holds: a lock, or an end of a pipe or socket that nobody else has.
+fn hold_killed(mut w: World, pid: i64, s: u32) needs { K, std.Unsafe } {
+    if KILL_HOLD == 0 || pid <= 0 || s == 0 || s >= 32 || (s >= 18 && s <= 22) { return }
+    let .Some(i) = proc_index(w, pid.to_u32()) else { return }
+    if w.procs[i].ppid != w.procs[me(w)].pid || i == me(w) || w.procs[i].state != 0 || w.procs[i].acts[s.to_u64()].handler != 0 || ignored(w, i, s) || w.procs[i].pending & bit(s) == 0 { return }
+    for t in w.tasks {
+        if t.state == 2 { continue }
+        if t.proc == i { if (s != 9 && t.mask & bit(s) != 0 && w.procs[i].execed) || t.by != 0 { return } }
+        else if t.state == 1 && t.futex_bits != 0 && t.futex != 0 && t.futex_mm >> 63 != 0 { return } // waits for a word it shares with others: the child may be the one to change it
+    }
+    if (w.chunks.len() + w.chunks2.len()) * CHUNK * 4 > (mem_total(w) >> 10) / 8 * 7 { return }
+    let g = w.procs[i].own.group
+    while g != 0 { let k = g.to_u64(); if w.sp.groups[k].mem[0] != NO_END && w.sp.groups[k].used * PG > w.sp.groups[k].mem[0] / 8 * 7 { return }; g = w.sp.groups[k].up }
+    for l in w.locks { if l.owner == i { return } }
+    for x in w.procs[i].fds { if x.file != 0 {
+        let f = x.file.to_u64(); let k = w.files[f].kind
+        if w.files[f].refs != 1 { continue }
+        if k != F_REG && k != F_DIR && k != F_NULL && k != F_TEXT { return }
+        for l in w.locks { if l.owner == 1 << 63 | f { return } }
+    } }
+    w.held = quiet_clock(w) + KILL_HOLD; w.held_proc = i; w.held_by = w.cur
+    w.poke = true
+    // somebody has to watch the clock for it
+    if w.poller != 0 { if w.poll_next == 0 || w.held < w.poll_next { w.repoll = true }; return }
+    for k in 0..w.seats.len() { if k != w.who && w.seats[k].idle { if !w.seats[k].woken { ring(mut w, k) }; return } }
+}

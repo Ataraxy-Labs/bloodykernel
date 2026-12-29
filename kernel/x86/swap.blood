@@ -1,0 +1,378 @@
+/// Files and disks to swap to. When memory runs low, or a group reaches its limit, pages of programs that nobody touched for a while are written there, and
+/// are read again when somebody comes by for them.
+///
+/// Where such a page was, the table keeps its number instead (`swp`): not present, so the processor stops there and `fault` brings it back. After a fork
+/// both sides hold the number, and each that comes by gets a page of its own. Only private pages go out: shared memory, files in memory
+/// and locked pages stay. A page that programs share after a fork goes when all of them have it at the same address, from all at once.
+///
+/// Pages leave only where a program could also be ended for want of memory (look_for_room), between calls or before a missing page: inside a call
+/// somebody may hold the address of a page. A page is out of every processor's sight before it is copied, and its frame is only given up once
+/// the disk has it.
+namespace kern
+
+/// `refs`: how many tables hold each page's number, NO_SLOT where none can be; `grp`: the group that pays for it. `runs`: first page, how many, where on disk `k`.
+pub struct Swap { ino: u32, path: Vec<u8>, kb: u64, prio: i64, disk: bool, id: u64 = 0, k: i32 = 0, runs: Vec<(u64, u64, u64)> = [], refs: Vec<u32> = [], grp: Vec<u32> = [], next: u64 = 1, used: u64 = 0, cap: u64 = 0, shut: bool = false }
+/// An entry that was taken out. `more`: another table's, of the page before it in the list.
+@derive(Copy) pub struct Leaving { q: u64, e: u64, i: u64, slot: u64, more: bool = false }
+const SWAP_MOST: u64 = 23
+const NO_SLOT: u32 = 0xffffffff
+const SWP: u64 = 0x400
+/// Whether an entry is the number of a page that was written out.
+@inline fn is_swp(e: u64) -> bool { e & 1 == 0 && e & SWP != 0 }
+@inline fn swp(id: u64, slot: u64) -> u64 { SWP | id << 2 | slot << 12 }
+fn swp_area(w: World, e: u64) -> u64 { let id = e >> 2 & 31; for i in 0..w.swaps.len() { if w.swaps[i].id == id { return i } }; w.swaps.len() }
+@inline fn swp_slot(e: u64) -> u64 { e >> 12 & 0xffffffffff }
+fn swp_hold(mut w: World, e: u64) { let i = swp_area(w, e); let s = swp_slot(e); w.swaps[i].refs[s] += 1 }
+/// One table less has the number; the last one gives the place back.
+fn swp_free(mut w: World, e: u64) {
+    let i = swp_area(w, e)
+    let s = swp_slot(e)
+    if w.swaps[i].refs[s] > 1 { w.swaps[i].refs[s] -= 1; return }
+    slot_back(mut w, i, s, 0)
+}
+fn slot_back(mut w: World, i: u64, s: u64, refs: u32) {
+    w.swaps[i].refs[s] = refs
+    w.swaps[i].used -= 1
+    let g = w.swaps[i].grp[s]
+    w.swaps[i].grp[s] = 0
+    while g != 0 { let k = g.to_u64(); if k >= w.sp.groups.len() { return }; if w.sp.groups[k].swap > 0 { w.sp.groups[k].swap -= 1 }; g = w.sp.groups[k].up }
+}
+/// Whether there is an area with room.
+fn swap_ready(w: World) -> bool { for x in w.swaps { if !x.shut && x.used < x.cap { return true } }; false }
+/// Whether a group, and those around it, may have one more page written out.
+fn swap_may(w: World, g0: u32) -> bool { let g = g0; while g != 0 { let k = g.to_u64(); if w.sp.groups[k].swap_max != NO_END && (w.sp.groups[k].swap + 1) * PG > w.sp.groups[k].swap_max { return false }; g = w.sp.groups[k].up }; true }
+/// A place for a page of group `g`: which area, and which page of it. Page 0 is none.
+fn slot_take(mut w: World, g0: u32) -> (u64, u64) {
+    let i = w.swaps.len()
+    for j in 0..w.swaps.len() { if !w.swaps[j].shut && w.swaps[j].used < w.swaps[j].cap && (i == w.swaps.len() || w.swaps[j].prio > w.swaps[i].prio) { i = j } }
+    if i == w.swaps.len() { return (0, 0) }
+    let n = w.swaps[i].refs.len()
+    let s = w.swaps[i].next
+    let seen: u64 = 0
+    while seen < n { if s >= n { s = 1 }; if w.swaps[i].refs[s] == 0 { break }; s += 1; seen += 1 }
+    if seen >= n { w.swaps[i].cap = w.swaps[i].used; return (0, 0) }
+    w.swaps[i].refs[s] = 1; w.swaps[i].grp[s] = g0; w.swaps[i].used += 1; w.swaps[i].next = s + 1
+    let g = g0
+    while g != 0 { let k = g.to_u64(); w.sp.groups[k].swap += 1; g = w.sp.groups[k].up }
+    (i, s)
+}
+/// Where page `s` of an area lies on its disk, in bytes.
+fn slot_byte(w: World, i: u64, s: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = w.swaps[i].runs.len()
+    while lo + 1 < hi { let mid = (lo + hi) / 2; if w.swaps[i].runs[mid].0 <= s { lo = mid } else { hi = mid } }
+    w.swaps[i].runs[lo].2 + (s - w.swaps[i].runs[lo].0) * PG
+}
+/// Reads back the page whose number is at `q`. False when the disk would not give it: then the number stays.
+fn swap_in(mut w: World, q: u64, prot: u32) -> bool needs { K, std.Unsafe } {
+    let e = r64(q)
+    let i = swp_area(w, e)
+    if i == w.swaps.len() { return false }
+    let s = swp_slot(e)
+    let f = frame_dirty(mut w)
+    if f == 0 { return false }
+    if swap_go(w.swaps[i].k, 0, slot_byte(w, i, s), at(w, f), PG) != 0 { drop_frame(mut w, f); return false }
+    if w.counting { let g = w.swaps[i].grp[s]; if g != 0 && g.to_u64() < w.sp.groups.len() && w.sp.groups[g.to_u64()].live { pay_as(mut w, f, false, g) } else { pay(mut w, f, false) } }
+    if prot & X != 0 { K.code_changed(at(w, f), PG) }
+    w64(q, entry(f, prot, true, false))
+    swp_free(mut w, e)
+    w.swap_ins += 1
+    true
+}
+/// The same for the page at `va` that somebody waits for, and with it those behind it that lie behind it in the area as well: one read brings up to sixteen.
+/// Only for who walks along: a page that is asked for where the last read ended doubles what the next one brings; anybody else gets the one page.
+/// The ones taken along carry no mark of use, so they are the first to go again when nobody comes for them.
+fn swap_near(mut w: World, q: u64, v: Range, va: u64) -> bool needs { K, std.Unsafe } {
+    let e = r64(q)
+    let i = swp_area(w, e)
+    if i == w.swaps.len() { return false }
+    let s = swp_slot(e)
+    let first = slot_byte(w, i, s)
+    let most = std.num.min(std.num.min((v.end - va) / PG, 512 - (va >> 12 & 511)), if w.uf_ranges.len() > 0 || pages_left(w) < reserve(w) * 2 { 1 } else { 16 })
+    let who = (q & 0xfffffffff000) / PG
+    let win: u64 = 1
+    let line = w.swap_turn
+    for j in 0..w.swap_ends.len() { if w.swap_ends[j].0 == va && w.swap_ends[j].1 == who { win = std.num.min(w.swap_ends[j].2 * 2, 16); line = j } }
+    if line == w.swap_turn { w.swap_turn = (w.swap_turn + 1) % 8 }
+    while w.swap_ends.len() <= line { w.swap_ends.push((0, 0, 1)) }
+    let n: u64 = 1
+    while n < std.num.min(most, win) && r64(q + n * 8) == e + (n << 12) && slot_byte(w, i, s + n) == first + n * PG && !(w.counting && afford_near(w, n)) { n += 1 }
+    w.swap_ends[line] = (va + n * PG, (q + n * 8 & 0xfffffffff000) / PG, win)
+    if n == 1 || w.swap_buf == 0 { return swap_in(mut w, q, v.prot) }
+    if swap_go(w.swaps[i].k, 0, first, w.swap_buf, n * PG) != 0 { return swap_in(mut w, q, v.prot) }
+    for k in 0..n {
+        let f = frame_dirty(mut w)
+        if f == 0 { return k > 0 }
+        let _ = K.copy(at(w, f), w.swap_buf + k * PG, PG)
+        if w.counting { let g = w.swaps[i].grp[s + k]; if g != 0 && g.to_u64() < w.sp.groups.len() && w.sp.groups[g.to_u64()].live { pay_as(mut w, f, false, g) } else { pay(mut w, f, false) } }
+        if v.prot & X != 0 { K.code_changed(at(w, f), PG) }
+        let new = entry(f, v.prot, true, false)
+        w64(q + k * 8, if k == 0 { new } else { new & ~E_AGE })
+        swp_free(mut w, e + (k << 12))
+        w.swap_ins += 1
+    }
+    true
+}
+/// Whether the running program's group would be over its limit with `n` more pages after this one.
+fn afford_near(w: World, n: u64) -> bool { let g = w.procs[me(w)].own.group; while g != 0 { let k = g.to_u64(); if w.sp.groups[k].mem[0] != NO_END && (w.sp.groups[k].used + n + 1) * PG > w.sp.groups[k].mem[0] { return true }; g = w.sp.groups[k].up }; false }
+/// The pages in `list` have left the tables: once no processor sees them any more they are written, and their frames given up. Returns how many.
+fn swap_write(mut w: World, mut list: Vec<Leaving>) -> u64 needs { K, std.Unsafe } {
+    if list.len() == 0 { return 0 }
+    settle(mut w, 0)
+    forget_all(w)
+    forget_now(mut w)
+    let got: u64 = 0
+    let a: u64 = 0
+    let twins: Vec<Leaving> = []
+    for x in list { if x.more { twins.push(x) } }
+    if twins.len() > 0 { list.retain({ x => !x.more }) }
+    while a < list.len() {
+        let i = list[a].i
+        let from_ = slot_byte(w, i, list[a].slot)
+        let n: u64 = 0
+        while a + n < list.len() && n < 16 && list[a + n].i == i && slot_byte(w, i, list[a + n].slot) == from_ + n * PG { let _ = K.copy(w.swap_buf + n * PG, at(w, frame_of(list[a + n].e)), PG); n += 1 }
+        let fine = swap_go(w.swaps[i].k, 1, from_, w.swap_buf, n * PG) == 0
+        for j in a..a + n {
+            let x = list[j]
+            if fine { drop_frame(mut w, frame_of(x.e)); got += 1; w.swap_outs += 1; continue }
+            // the disk would not take it: the page is where it was, and this place is not tried again
+            w64(x.q, x.e)
+            slot_back(mut w, i, x.slot, NO_SLOT)
+            w.swaps[i].cap = down_by(w.swaps[i].cap, 1)
+        }
+        a += n
+    }
+    // the others who had a page follow what became of it
+    for x in twins { if w.swaps[x.i].refs[x.slot] == NO_SLOT { w64(x.q, x.e) } else { drop_frame(mut w, frame_of(x.e)) } }
+    list.clear()
+    got
+}
+/// The entries of all others who have the page `f` at `va`, as after a fork. False when it is not known where all `n` are, or one of them must keep it.
+fn swap_others(mut w: World, m: u64, va: u64, f: u64, n: u32, any_age: bool, mut out: Vec<u64>) -> bool needs { K, std.Unsafe } {
+    let q0 = look(w, m, va)
+    let old = true
+    for k in 0..w.mms.len() {
+        if k == m || w.mms[k].users == 0 { continue }
+        let p = wide_at(w, k, va)
+        if p != 0 && is_wide(r64(p)) { if frame_of(r64(p)) + (va >> 12 & 511) != f { continue }; let _ = slot(mut w, k, va) }
+        let q = look(w, k, va)
+        if q == 0 || q == q0 { continue }
+        let e = r64(q)
+        if e & 1 == 0 || frame_of(e) != f { continue }
+        let i = range_at(w, k, va)
+        if i == w.mms[k].maps.len() || w.mms[k].maps[i].flags & (SHARED | LOCKED | LOCK_LATER | GUARDED) != 0 || e & (E_SHARED | E_GUARD) != 0 { return false }
+        if e & E_AGE != 0 { old = false; if !any_age { w64(q, e & ~E_AGE) } }
+        out.push(q)
+    }
+    out.len() + 1 == n.to_u64() && (old || any_age)
+}
+/// Takes pages of one range out, from `va` on: those of group `g`, or of anybody when that is 0. With `any_age` also what was just used.
+/// `va` is where it stopped. False when nothing more can be written out.
+fn swap_range(mut w: World, m: u64, v: Range, mut va: u64, end: u64, g: u32, any_age: bool, want: u64, mut got: u64, mut list: Vec<Leaving>) -> bool needs { K, std.Unsafe } {
+    if v.flags & (SHARED | LOCKED | LOCK_LATER | GUARDED) != 0 { va = end; return true }
+    while va < end && got + list.len() < want {
+        let p2 = wide_at(w, m, va)
+        if p2 != 0 && is_wide(r64(p2)) {
+            // 2 MB in one: they stay while they are used, and else become small pages, of which each goes for itself
+            if !any_age && r64(p2) & E_AGE != 0 { w64(p2, r64(p2) & ~E_AGE); va = (va >> 21) + 1 << 21; continue }
+            let _ = slot(mut w, m, va)
+        }
+        let q = look(w, m, va)
+        if q == 0 { va = past_empty(w, m, va); continue }
+        let e = r64(q)
+        let p = va
+        va += PG
+        if e & 1 == 0 || e & (E_SHARED | E_GUARD) != 0 || e & E_MET == 0 { continue }
+        let f = frame_of(e)
+        if !own(w, f) || lasting(w, f) || f == w.zeros { continue } // the page of zeros is every hole's
+        // a page of the file itself is not ours to write out
+        if v.ino != 0 && page_ready(w, v.ino, (p - v.start + v.off) / PG) == f { continue }
+        let its: u32 = if w.counting { r32(grp_at(w, f)) } else { 0 }
+        if its >> 31 != 0 || g != 0 && (its == 0 || !group_within(w, its, g)) { continue }
+        if !any_age && e & E_AGE != 0 { w64(q, e & ~E_AGE); continue }
+        if its != 0 && !swap_may(w, its) { continue }
+        let others: Vec<u64> = []
+        if users(w, f) != 1 && !swap_others(mut w, m, p, f, users(w, f), any_age, mut others) { continue }
+        let x = slot_take(mut w, its)
+        if x.1 == 0 { return false }
+        list.push(Leaving { q, e, i: x.0, slot: x.1 })
+        w64(q, swp(w.swaps[x.0].id, x.1))
+        for y in others { list.push(Leaving { q: y, e: r64(y), i: x.0, slot: x.1, more: true }); w64(y, swp(w.swaps[x.0].id, x.1)); w.swaps[x.0].refs[x.1] += 1 }
+        if list.len() >= 64 { got += swap_write(mut w, mut list) }
+    }
+    true
+}
+/// Whether pages may be written out at all: not while somebody records memory or watches for missing pages.
+fn swap_on(w: World) -> bool { w.swaps.len() > 0 && !w.rec_on && w.saves.len() == 0 && w.uf_ranges.len() == 0 && swap_ready(w) }
+/// Writes about `want` pages out, of group `g` or of anybody. It goes on where it stopped the last time: a page that was used since it came by
+/// the last time is only marked, so two rounds at most.
+fn swap_out(mut w: World, want: u64, g: u32) -> u64 needs { K, std.Unsafe } {
+    if !swap_on(w) { return 0 }
+    let n = w.mms.len()
+    let asked: Vec<bool> = Vec.filled(n, g == 0)
+    if g != 0 { for p in w.procs { if p.state == 0 && p.has_mm && group_within(w, p.own.group, g) { asked[p.mm] = true } } }
+    let got: u64 = 0
+    let list: Vec<Leaving> = []
+    let m = w.swap_mm
+    let va = w.swap_va
+    if m >= n { m = 0; va = 0 }
+    let steps: u64 = 0
+    let more = true
+    while more && steps <= n * 2 && got + list.len() < want {
+        if w.mms[m].users > 0 && asked[m] {
+            let i = range_from(w, m, va)
+            while more && i < w.mms[m].maps.len() && got + list.len() < want {
+                let v = w.mms[m].maps[i]
+                va = std.num.max(va, v.start)
+                more = swap_range(mut w, m, v, mut va, v.end, g, false, want, mut got, mut list)
+                if va >= v.end { i += 1 }
+            }
+            if i < w.mms[m].maps.len() { break }
+        }
+        m += 1; va = 0
+        if m >= n { m = 0 }
+        steps += 1
+        // the marks that were taken away only come back once the processors look at the tables again
+        if steps == n { got += swap_write(mut w, mut list); settle(mut w, 0); forget_all(w); forget_now(mut w) }
+    }
+    got += swap_write(mut w, mut list)
+    w.swap_mm = m; w.swap_va = va
+    got
+}
+/// A group is at its limit. True when pages of it can be written out: that is done before the next call or missing page, and until then it may have a few more.
+fn swap_soon(mut w: World, g: u32) -> bool needs { K, std.Unsafe } {
+    let k = g.to_u64()
+    if w.swaps.len() == 0 || w.frames_made < w.sp.groups[k].stuck || !swap_on(w) || !swap_may(w, g) { return false }
+    if w.sp.groups[k].mem[0] != NO_END && w.sp.groups[k].used > w.sp.groups[k].mem[0] / PG + 8192 { return false }
+    if !w.swap_due.contains(g) { w.swap_due.push(g) }
+    true
+}
+/// Does what swap_soon promised.
+fn swap_groups(mut w: World) needs { K, std.Unsafe } {
+    while w.swap_due.try_pop() is .Some(g) {
+        let k = g.to_u64()
+        let most = std.num.min(w.sp.groups[k].mem[0], w.sp.groups[k].mem[1])
+        if !w.sp.groups[k].live || most == NO_END { continue }
+        let goal = most / PG
+        goal -= std.num.min(goal / 16, 64)
+        if w.sp.groups[k].used <= goal { continue }
+        let much = w.sp.groups[k].used - goal
+        let got = swap_out(mut w, much, g)
+        if got < much { w.sp.groups[k].stuck = w.frames_made + 1024 }
+        if w.sp.groups[k].mem[0] != NO_END && w.sp.groups[k].used > w.sp.groups[k].mem[0] / PG { shrink_now(mut w, g) }
+    }
+}
+/// MADV_PAGEOUT: these pages go now, used or not. The call holds no address of a page here.
+fn swap_away(mut w: World, m: u64, v: Range, a: u64, b: u64) needs { K, std.Unsafe } {
+    if !swap_on(w) { return }
+    let va = a
+    let got: u64 = 0
+    let list: Vec<Leaving> = []
+    let _ = swap_range(mut w, m, v, mut va, b, 0, true, NO_END, mut got, mut list)
+    let _ = swap_write(mut w, mut list)
+}
+/// Pages of a program that are written out.
+fn swap_count(w: World, m: u64, a: u64, b: u64) -> u64 needs { std.Unsafe } {
+    let n: u64 = 0
+    if swap_used(w) == 0 { return 0 }
+    for v in w.mms[m].maps {
+        let va = std.num.max(v.start, a)
+        let end = std.num.min(v.end, b)
+        while va < end { let q = look(w, m, va); if q == 0 { va = past_empty(w, m, va); continue }; if is_swp(r64(q)) { n += 1 }; va += PG }
+    }
+    n
+}
+fn swap_kb(w: World) -> u64 { let n: u64 = 0; for x in w.swaps { n += x.kb }; n }
+fn swap_used(w: World) -> u64 { let n: u64 = 0; for x in w.swaps { n += x.used * 4 }; n }
+fn swap_text(w: World) -> str {
+    let s = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+    for x in w.swaps {
+        let p = std.text.from_utf8_lossy(x.path)
+        s.push(p)
+        let k = p.len
+        s.push(" ")
+        while k + 1 < 40 { s.push(" "); k += 1 }
+        s.push("${if x.disk { "partition" } else { "file\t" }}\t${x.kb}\t${if x.kb < 10000000 { "\t" } else { "" }}${x.used * 4}\t${if x.used * 4 < 10000000 { "\t" } else { "" }}${x.prio}\n")
+    }
+    s
+}
+fn swap_at(w: World, ino: u32) -> i64 { for i in 0..w.swaps.len() { if w.swaps[i].ino == ino { return i.to_i64() } }; -1 }
+fn sys_swapon(mut w: World, at_: u64, flags0: u64) -> i64 needs { K, std.Unsafe } {
+    let flags = flags0 & 0xffffffff
+    if flags & ~0x7ffffu64 != 0 { return -22 }
+    if !right_in(w, 0, 21) { return -1 }
+    if w.swaps.len() >= SWAP_MOST { return -1 }
+    let t = nowhere()
+    let r = find(mut w, 0xffffff9c, at_, true, mut t)
+    if r < 0 { return r }
+    if t.ino == 0 { return -2 }
+    if t.ino & PROC != 0 { return -22 }
+    if swap_at(w, t.ino) >= 0 { return -16 }
+    let n = w.node(t.ino)
+    if n.kind == N_DIR { return -21 }
+    if n.kind != N_FILE && n.kind != N_BLOCK { return -22 }
+    let disk = n.kind == N_BLOCK
+    let size = if disk { swap_disk_size(w, n) } else { n.size }
+    // a file system in memory can't be swapped to
+    if !disk && n.sb != 0 { return -22 }
+    if size < 2 * PG { return -22 }
+    let head_ = if disk { swap_disk_head(mut w, n) } else { read_bytes(mut w, t.ino, 0, PG) }
+    if head_.len() != PG || head_[PG - 10..PG] != b"SWAPSPACE2" { return -22 }
+    let last = f32(head_, 1028); let bad = f32(head_, 1032)
+    if f32(head_, 1024) != 1 || last == 0 || last + 1 > size / PG || bad > 637 || bad != 0 && !disk || bad >= last { return -22 }
+    if !disk && !swap_solid(mut w, t.ino, (last + 1) * PG) { return -22 }
+    let prio = if flags & 0x8000 != 0 { (flags & 0x7fff).to_i64() } else { let k: i64 = -1; for x in w.swaps { if x.prio < k { k = x.prio } }; k - 1 }
+    if disk && swap_mounted(w, n) { return -16 }
+    // the books: eight bytes for each page
+    if !room_for(mut w, (last + 1) * 8 / PG + 64) { return -12 }
+    let x = swap_runs(mut w, n, t.ino, last)
+    let refs: Vec<u32> = Vec.filled(last + 1, NO_SLOT)
+    let cap: u64 = 0
+    for y in x.1 { for s in y.0..y.0 + y.1 { if s > 0 && s <= last { refs[s] = 0; cap += 1 } } }
+    for i in 0..bad { let s = f32(head_, 1536 + i * 4); if s <= last && refs[s] == 0 { refs[s] = NO_SLOT; cap -= 1 } }
+    if cap == 0 { say("swap: an area behind a loop device is listed, but nothing is written there") }
+    if w.swap_buf == 0 { w.swap_buf = fresh(65536) }
+    let id: u64 = 0
+    while w.swaps.any({ y => y.id == id }) { id += 1 }
+    hold_ino(mut w, t.ino)
+    if disk && flags & 0x10000 != 0 && flags & 0x60000 != 0x40000 { swap_discard(mut w, n, PG, (last + 1) * PG) }
+    let path = path_m(w, t.m, t.ino)
+    w.swaps.push(Swap { ino: t.ino, path, kb: (last - bad) * 4, prio, disk, id, k: x.0, runs: x.1, refs, grp: Vec.filled(last + 1, 0u32), cap })
+    0
+}
+fn sys_swapoff(mut w: World, at_: u64) -> i64 needs { K, std.Unsafe } {
+    if !right_in(w, 0, 21) { return -1 }
+    let t = nowhere()
+    let r = find(mut w, 0xffffff9c, at_, true, mut t)
+    if r < 0 { return r }
+    if t.ino == 0 { return -2 }
+    let i = swap_at(w, t.ino)
+    if i < 0 { return -22 }
+    // everything comes back first, or nothing changes
+    let a = i.to_u64()
+    let id = w.swaps[a].id
+    let need = w.swaps[a].used
+    w.swaps[a].shut = true
+    if need > 0 && !room_for(mut w, need) { w.swaps[a].shut = false; return -12 }
+    for m in 0..w.mms.len() {
+        if need == 0 || w.mms[m].users == 0 { continue }
+        for j in 0..w.mms[m].maps.len() {
+            let v = w.mms[m].maps[j]
+            let va = v.start
+            while va < v.end {
+                let q = look(w, m, va)
+                if q == 0 { va = past_empty(w, m, va); continue }
+                let e = r64(q)
+                if is_swp(e) && e >> 2 & 31 == id { if !swap_in(mut w, q, v.prot) { w.swaps[a].shut = false; return if pages_left(w) == 0 { -12 } else { -5 } } }
+                va += PG
+            }
+        }
+    }
+    if w.swaps[a].used != 0 { w.swaps[a].shut = false; say("swapoff: ${w.swaps[a].used} pages belong to nobody"); return -16 }
+    let _ = w.swaps.try_remove(a)
+    swap_left(mut w, t.ino)
+    release_ino(mut w, t.ino)
+    0
+}
+/// What may not happen to a file that is swapped to: 0, or the error. For a write and a cut, and for taking its name away.
+fn swap_held(w: World, ino: u32, name: bool) -> i64 { if w.swaps.len() == 0 || swap_at(w, ino) < 0 { 0 } else if name { -1 } else { -26 } }

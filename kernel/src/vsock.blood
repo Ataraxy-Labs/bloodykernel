@@ -1,0 +1,321 @@
+/// AF_VSOCK: between two programs here by the number 1, and with the host by the number 2 where the machine has a card for it.
+/// The packets are those of the virtio specification, 5.10. What a packet says is believed only after it was checked: lengths, both numbers, how much room was promised.
+namespace kern
+
+const VSOCK: u32 = 40
+const VS_ANY: u64 = 0xffffffff
+const VS_DEV: u32 = 0xa79 // /dev/vsock, 10:121
+const VS_ALLOC: u64 = 262144
+/// A connection with somebody beyond this machine. st: 0 asked, 1 open. sent, freed, room: as the specification counts credit, modulo 2^32.
+pub struct VsFar { sock: u64, st: u8 = 0, task: u64 = 0, room: u64 = 0, freed: u64 = 0, sent: u64 = 0, came: u64 = 0, told: u64 = 0, asked: bool = false, part: Vec<u8>, until: u64 = 0 }
+/// late: packets the card had no room for, in their order
+pub struct Vsk { cid: u64 = 0, seq: bool = false, full: bool = false, far: Vec<VsFar>, late: Vec<(Vec<u8>, Vec<u8>)> = [] }
+
+fn vs_far(w: World, s: u64) -> Option<u64> { for i in 0..w.vs.far.len() { if w.vs.far[i].sock == s { return .Some(i) } }; .None }
+fn vs_forget(mut w: World, s: u64) { w.vs.far.retain({ x => x.sock != s }) }
+fn vs_bytes(a: Ad) -> Vec<u8> { let o: Vec<u8> = [40, 0, 0, 0]; put_le(mut o, a.port.to_u64(), 4); put_le(mut o, a.lo, 4); put_le(mut o, 0, 4); o }
+/// An address as a program writes it. `flags`: the byte that says how, which only connect looks at further.
+fn vs_ad(b: [u8], mut a: Ad, mut flags: u8) -> bool {
+    if b.len() < 16 || b[0] != 40 || b[1] != 0 || b[12] & 0xfe != 0 { return false }
+    a = Ad { lo: rt_le(b, 8, 4), port: rt_le(b, 4, 4).to_u32() }; flags = b[12]
+    true
+}
+fn vs_taken(w: World, a: Ad) -> bool {
+    for k in w.socks { if k.live && k.fam == VSOCK && k.bound && k.me.port == a.port && (k.me.lo == a.lo || k.me.lo == VS_ANY || a.lo == VS_ANY) { return true } }
+    false
+}
+fn vs_port(mut w: World, lo: u64) -> Option<u32> needs { K, std.Unsafe } {
+    let from_ = random_word(mut w) % 0xfffff000
+    for i in 0..65536u64 { let p = 1024 + (from_ + i) % 0xfffff000; if !vs_taken(w, Ad { lo, port: p.to_u32() }) { return .Some(p.to_u32()) } }
+    .None
+}
+fn vs_bind(mut w: World, s: u64, a0: Ad) -> i64 needs { K, std.Unsafe } {
+    let a = a0
+    if w.socks[s].bound { return -22 }
+    if a.lo != VS_ANY && a.lo != 1 && !(w.vs.cid != 0 && a.lo == w.vs.cid) { return -99 }
+    if a.port.to_u64() == VS_ANY { let .Some(p) = vs_port(mut w, a.lo) else { return -99 }; a.port = p }
+    else { if a.port < 1024 && !has_right(w, 10) { return -13 }; if vs_taken(w, a) { return -98 } }
+    w.socks[s].me = a; w.socks[s].bound = true
+    0
+}
+
+// ---- packets
+
+/// The 44 bytes before what is sent. How much room we have goes with every one.
+fn vs_head(w: World, me_: Ad, to: Ad, n: u64, typ: u32, op: u64, flags: u64, freed: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    put_le(mut o, w.vs.cid, 8); put_le(mut o, to.lo, 8); put_le(mut o, me_.port.to_u64(), 4); put_le(mut o, to.port.to_u64(), 4); put_le(mut o, n, 4)
+    put_le(mut o, if typ == 5 { 2 } else { 1 }, 2); put_le(mut o, op, 2); put_le(mut o, flags, 4); put_le(mut o, VS_ALLOC, 4); put_le(mut o, freed & 0xffffffff, 4)
+    o
+}
+/// What the program has taken out of the socket so far.
+fn vs_freed(w: World, i: u64) -> u64 { let x = w.vs.far[i]; x.came - std.num.min(x.came, w.socks[x.sock].have + x.part.len()) }
+fn vs_say(mut w: World, i: u64, op: u64, flags: u64, data: [u8]) needs { K } {
+    let s = w.vs.far[i].sock
+    let freed = vs_freed(w, i)
+    w.vs.far[i].told = freed
+    let h = vs_head(w, w.socks[s].me, w.socks[s].to, data.len(), w.socks[s].typ, op, flags, freed)
+    vs_emit(mut w, h, data)
+}
+/// The other side has gone: what came stays readable, nothing can be sent.
+fn vs_over(mut w: World, s: u64) { vs_forget(mut w, s); w.socks[s].rd = true; w.socks[s].wr = true; w.socks[s].gone = true; so_stir(mut w, s) }
+/// Every connection beyond this machine ends: the machine is a copy, or was saved and woken, and the host does not know them.
+fn vs_reset(mut w: World) {
+    for x in w.vs.far.clone() { if x.st == 0 { vs_forget(mut w, x.sock); w.socks[x.sock].err = 104; so_stir(mut w, x.sock) } else {
+        // no orderly end: what was not read yet is gone, and nobody may take it for all there was
+        let s = x.sock
+        vs_forget(mut w, s)
+        w.socks[s].lost = true; w.socks[s].err = 104; w.socks[s].list = []; w.socks[s].have = 0; sock_pays(mut w, s)
+        so_stir(mut w, s)
+    } }
+}
+/// What taking and giving say on such a connection: who waited hears of the reset, who comes later that there is none.
+fn vs_lost(mut w: World) -> i64 { let t = w.cur; w.tasks[t].done = 0; if w.tasks[t].state == 1 { -104 } else { -107 } }
+/// One packet from the host: `h` is its 44 bytes, `data` what truly came with it.
+fn vs_heard(mut w: World, h: [u8], data: [u8]) needs { K, std.Unsafe } {
+    if h.len() < 44 || w.vs.cid == 0 { return }
+    let from_ = Ad { lo: rt_le(h, 0, 8), port: rt_le(h, 16, 4).to_u32() }
+    let to = Ad { lo: rt_le(h, 8, 8), port: rt_le(h, 20, 4).to_u32() }
+    let n = rt_le(h, 24, 4); let typ = rt_le(h, 28, 2); let op = rt_le(h, 30, 2); let flags = rt_le(h, 32, 4)
+    let room = rt_le(h, 36, 4); let freed = rt_le(h, 40, 4)
+    if to.lo != w.vs.cid || from_.lo == w.vs.cid || from_.lo == 1 || n != data.len() { return } // nobody outside may look like somebody in here
+    let kind: u32 = if typ == 1 { 1 } else if typ == 2 { 5 } else { 0 }
+    let at_: Option<u64> = .None
+    for i in 0..w.vs.far.len() { let s = w.vs.far[i].sock; if w.socks[s].me.port == to.port && w.socks[s].to.port == from_.port && w.socks[s].to.lo == from_.lo && w.socks[s].typ == kind { at_ = .Some(i) } }
+    let .Some(i) = at_ else {
+        if op == 3 { return }
+        if op == 1 && kind != 0 && n == 0 && (kind == 1 || w.vs.seq) {
+            for l in 0..w.socks.len() {
+                if !w.socks[l].live || w.socks[l].fam != VSOCK || w.socks[l].st != 1 || w.socks[l].typ != kind || w.socks[l].me.port != to.port || (w.socks[l].me.lo != VS_ANY && w.socks[l].me.lo != to.lo) || w.socks[l].came.len() > w.socks[l].backlog { continue }
+                let x = so_new(mut w, VSOCK, kind, 0)
+                w.socks[x].me = to; w.socks[x].to = from_; w.socks[x].st = 2; w.socks[x].ns = w.socks[l].ns; w.socks[x].by = w.socks[l].by; w.socks[x].uid = w.socks[l].uid; w.socks[x].gid = w.socks[l].gid; w.socks[x].opts = w.socks[l].opts.clone()
+                w.vs.far.push(VsFar { sock: x, st: 1, room, freed, part: [] })
+                let k = w.vs.far.len() - 1
+                vs_say(mut w, k, 2, 0, [])
+                w.socks[l].came.push(x)
+                so_stir(mut w, l)
+                return
+            }
+        }
+        let r = vs_head(w, to, from_, 0, kind, 3, 0, 0)
+        vs_emit(mut w, r, [])
+        return
+    }
+    let s = w.vs.far[i].sock
+    if w.vs.far[i].st == 0 {
+        if op != 2 {
+            if op != 3 { vs_say(mut w, i, 3, 0, []) }
+            vs_forget(mut w, s); w.socks[s].err = if op == 3 { 104 } else { 71 }; so_stir(mut w, s)
+            return
+        }
+        w.vs.far[i].st = 1; w.vs.far[i].room = room; w.vs.far[i].freed = freed
+        w.socks[s].st = 2
+        so_stir(mut w, s)
+        return
+    }
+    w.vs.far[i].room = room; w.vs.far[i].freed = freed; w.vs.far[i].asked = false
+    match op {
+        5 => {
+            // more than we said there is room for: not somebody to go on with
+            if w.socks[s].have + w.vs.far[i].part.len() + n > VS_ALLOC { vs_say(mut w, i, 3, 0, []); vs_over(mut w, s); return }
+            w.vs.far[i].came += n
+            if kind == 1 { if n > 0 && !w.socks[s].rd { so_push(mut w, s, Msg { data: data.to_vec(), name: [], gifts: [] }) } }
+            else {
+                w.vs.far[i].part.push_bytes(data)
+                if flags & 1 != 0 { let all = std.mem.take(mut w.vs.far[i].part); if !w.socks[s].rd { so_push(mut w, s, Msg { data: move all, name: [], gifts: [], ad: Ad { port: (flags >> 1 & 1).to_u32() } }) } }
+            }
+        }
+        3 => { vs_over(mut w, s); return }
+        4 => {
+            if flags & 1 != 0 { w.socks[s].wr = true }
+            if flags & 2 != 0 { w.socks[s].rd = true }
+            if flags & 3 == 3 { vs_say(mut w, i, 3, 0, []); vs_over(mut w, s); return }
+        }
+        6 => { }
+        7 => vs_say(mut w, i, 6, 0, []),
+        _ => { vs_say(mut w, i, 3, 0, []); vs_over(mut w, s); return }
+    }
+    so_stir(mut w, s)
+}
+/// The program took bytes out: the other side is told before it runs out of room.
+fn vs_ate(mut w: World, s: u64) needs { K } {
+    let .Some(i) = vs_far(w, s) else { return }
+    if w.vs.far[i].st == 1 && vs_freed(w, i) - w.vs.far[i].told >= VS_ALLOC / 4 { vs_say(mut w, i, 6, 0, []) }
+}
+fn vs_credit(w: World, i: u64) -> u64 { let x = w.vs.far[i]; let out = x.sent.wrapping_sub(x.freed) & 0xffffffff; x.room - std.num.min(x.room, out) }
+fn vs_send(mut w: World, s: u64, i0: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, sum: u64, flags: u64, nb: bool) -> i64 needs { K, std.Unsafe } {
+    let i = i0
+    let t = w.cur
+    let flow = w.socks[s].typ == 1
+    if !flow && sum > std.num.min(w.vs.far[i].room, VS_ALLOC) { return -90 }
+    while true {
+        let done = w.tasks[t].done
+        if done >= sum && (flow || done > 0) { w.tasks[t].done = 0; return done.to_i64() }
+        let can = std.num.min(vs_credit(w, i), vs_room(mut w))
+        if can == 0 && sum > 0 || !flow && can < sum {
+            if vs_credit(w, i) < sum - done && !w.vs.far[i].asked { w.vs.far[i].asked = true; vs_say(mut w, i, 7, 0, []) }
+            if nb { w.tasks[t].done = 0; return if done > 0 { done.to_i64() } else { -11 } }
+            let r = so_wait(mut w, w.socks[s].out_time, false)
+            if r == -11 && done > 0 { w.tasks[t].done = 0; return done.to_i64() }
+            return r
+        }
+        if flow {
+            let .Some(d) = so_bytes(mut w, parts, own, done, std.num.min(can, 65536)) else { w.tasks[t].done = 0; return if done > 0 { done.to_i64() } else { -14 } }
+            let n = d.len()
+            if n == 0 { w.tasks[t].done = 0; return done.to_i64() }
+            w.vs.far[i].sent += n
+            vs_say(mut w, i, 5, 0, d)
+            w.tasks[t].done = done + n
+        } else {
+            let .Some(d) = so_bytes(mut w, parts, own, 0, sum) else { return -14 }
+            if d.len() < sum { return -14 }
+            w.vs.far[i].sent += sum
+            vs_say(mut w, i, 5, 1 | (if flags & 0x80 != 0 { 2 } else { 0 }), d)
+            return sum.to_i64()
+        }
+    }
+    0
+}
+
+// ---- calls
+
+fn vs_time(w: World, s: u64) -> u64 { (opt_get(w, s, 40, 6) ?? (2000000000u64, 0u64)).0 }
+fn vs_connect(mut w: World, f: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
+    let s = w.files[f].a
+    let nb = w.files[f].flags & O_NONBLOCK != 0
+    if w.tasks[w.cur].limit != 0 || w.tasks[w.cur].state == 1 {
+        // this call asked already and waits for the answer
+        if vs_far(w, s) is .Some(i) {
+            if w.vs.far[i].st == 1 { return 0 }
+            if w.vs.far[i].task == w.cur + 1 {
+                if !time_up(w) { return hold_on(mut w, .Some(vs_time(w, s)), 0) }
+                vs_say(mut w, i, 3, 0, []); vs_forget(mut w, s)
+                return -110
+            }
+        } else if w.socks[s].st == 2 { return 0 } else if w.socks[s].err != 0 { return so_error(mut w, s) }
+    }
+    if w.socks[s].st == 2 { return -106 }
+    if w.socks[s].st == 1 { return -22 }
+    if vs_far(w, s) is .Some(i) { if quiet_clock(w) < w.vs.far[i].until { return -114 }; vs_forget(mut w, s) }
+    let a = Ad {}; let how: u8 = 0
+    if !vs_ad(b, mut a, mut how) { return -22 }
+    let here = how == 0 && (a.lo == 1 || (w.vs.cid != 0 && a.lo == w.vs.cid))
+    if !here && how == 1 { return -101 }
+    if !here && (w.vs.cid == 0 || a.lo == VS_ANY) { return -19 }
+    if !here && w.socks[s].typ == 5 && !w.vs.seq { return -94 }
+    w.socks[s].err = 0; w.socks[s].rd = false; w.socks[s].wr = false; w.socks[s].gone = false; w.socks[s].asked = 0
+    if !w.socks[s].bound { let rc = vs_bind(mut w, s, Ad { lo: VS_ANY, port: 0xffffffff }); if rc < 0 { return rc } }
+    if here {
+        let l: Option<u64> = .None
+        for k in 0..w.socks.len() { if w.socks[k].live && w.socks[k].fam == VSOCK && w.socks[k].st == 1 && w.socks[k].me.port == a.port && (w.socks[k].me.lo == VS_ANY || w.socks[k].me.lo == a.lo) { l = .Some(k) } }
+        let ok = false
+        if l is .Some(q) { ok = w.socks[q].typ == w.socks[s].typ && !w.socks[q].rd && w.socks[q].came.len() <= w.socks[q].backlog }
+        if !ok { if nb { w.socks[s].err = 104; so_stir(mut w, s); return -115 }; return -104 }
+        w.socks[s].to = a
+        so_join(mut w, s, l ?? 0)
+        let x = w.socks[s].peer - 1
+        w.socks[x].bound = false // the port stays the listener's
+        w.socks[x].me = a; w.socks[x].to = Ad { lo: a.lo, port: w.socks[s].me.port }
+        return if nb { -115 } else { 0 }
+    }
+    w.socks[s].to = a
+    w.vs.far.push(VsFar { sock: s, task: w.cur + 1, part: [], until: quiet_clock(w).saturating_add(vs_time(w, s)) })
+    let i = w.vs.far.len() - 1
+    vs_say(mut w, i, 1, 0, [])
+    if nb { return -115 }
+    hold_on(mut w, .Some(vs_time(w, s)), 0)
+}
+/// The last descriptor is closed; so_close does the rest.
+fn vs_close(mut w: World, s: u64) needs { K } {
+    let .Some(i) = vs_far(w, s) else { return }
+    if w.vs.far[i].st == 0 { vs_say(mut w, i, 3, 0, []) } else { vs_say(mut w, i, 4, 3, []) }
+    vs_forget(mut w, s)
+}
+fn vs_ready(w: World, s: u64) -> u32 {
+    if w.socks[s].st == 1 { return if w.socks[s].came.len() > 0 { 1 } else { 0 } }
+    let r: u32 = if w.socks[s].list.len() > 0 { 1 } else { 0 }
+    if w.socks[s].err != 0 { r = r | 8 }
+    if w.socks[s].lost { return r | 4 }
+    if w.socks[s].st == 0 { return if vs_far(w, s).is_some() { r } else { r | 4 } }
+    // asked: what this end shut itself, 1 taking and 2 giving. The other end's going alone is no hang-up, and writing seems possible then
+    let own_ = w.socks[s].asked
+    if w.socks[s].rd { r = r | 1 | SHUT }
+    if own_ == 3 || (own_ & 2 != 0 && w.socks[s].rd) { r = r | 16 }
+    if own_ & 2 != 0 { return r }
+    if w.socks[s].wr { return r | 4 }
+    if vs_far(w, s) is .Some(i) { return if vs_credit(w, i) > 0 { r | 4 } else { r } }
+    let o = w.socks[s].peer
+    if o == 0 || so_room(w, s, o - 1) > 0 { r = r | 4 }
+    r
+}
+/// The calls that are its own. None: as any other socket's.
+fn vs_call(mut w: World, nr: u64, f: u64, s: u64, b: u64, c: u64, d: u64, e: u64) -> Option<i64> needs { K, std.Unsafe } {
+    match nr {
+        200 | 203 => {
+            let x: Vec<u8> = []
+            let rc = raw_in(mut w, b, c & 0xffffffff, mut x)
+            if rc < 0 { return .Some(rc) }
+            if nr == 203 { return .Some(vs_connect(mut w, f, x)) }
+            let a = Ad {}; let how: u8 = 0
+            .Some(if vs_ad(x, mut a, mut how) { vs_bind(mut w, s, a) } else { -22 })
+        }
+        201 => {
+            if w.socks[s].st == 2 || vs_far(w, s).is_some() || !w.socks[s].bound { return .Some(-22) }
+            w.socks[s].st = 1; w.socks[s].backlog = std.num.min(b & 0xffffffff, 4096)
+            .Some(0)
+        }
+        205 => { if w.socks[s].st != 2 { return .Some(-107) }; let x = vs_bytes(w.socks[s].to); .Some(ad_out(mut w, x, b, c)) }
+        208 => {
+            let level = b & 0xffffffff; let name = c & 0xffffffff
+            if level == 1 { return .None }
+            if level != 40 { return .Some(-92) }
+            if name <= 2 {
+                if e < 8 { return .Some(-22) }
+                let .Some(v) = get64(mut w, d) else { return .Some(-14) }
+                opt_put(mut w, s, 40, name, v, 0)
+                // the least and the most hold the size between them
+                let low = vs_opt(w, s, 1); let high = vs_opt(w, s, 2); let now = vs_opt(w, s, 0)
+                opt_put(mut w, s, 40, 0, std.num.max(std.num.min(now, high), low), 0)
+                return .Some(0)
+            }
+            if name == 6 || name == 8 {
+                if e < 16 { return .Some(-22) }
+                let .Some(x) = get64(mut w, d) else { return .Some(-14) }
+                let .Some(y) = get64(mut w, d.wrapping_add(8)) else { return .Some(-14) }
+                if y >= 1000000 || x > 9000000000 { return .Some(-33) }
+                opt_put(mut w, s, 40, 6, if x | y == 0 { 2000000000 } else { x * 1000000000 + y * 1000 }, 0)
+                return .Some(0)
+            }
+            .Some(-92)
+        }
+        209 => {
+            let level = b & 0xffffffff; let name = c & 0xffffffff
+            if level == 1 { return .None }
+            if level != 40 { return .Some(-92) }
+            let .Some(room) = get32(mut w, e) else { return .Some(-14) }
+            let o: Vec<u8> = []
+            if name <= 2 { put_le(mut o, vs_opt(w, s, name), 8) } else if name == 6 || name == 8 { let v = vs_time(w, s); put_le(mut o, v / 1000000000, 8); put_le(mut o, v % 1000000000 / 1000, 8) } else { return .Some(-92) }
+            if room.to_u64() < o.len() { return .Some(-22) }
+            .Some(if put_bytes(mut w, d, o) && put32(mut w, e, o.len().to_u32()) { 0 } else { -14 })
+        }
+        210 => {
+            if b > 2 { return .Some(-22) }
+            if w.socks[s].st != 2 { return .Some(-107) }
+            w.socks[s].asked = w.socks[s].asked | (b + 1).to_u8()
+            if vs_far(w, s) is .Some(i) { vs_say(mut w, i, 4, b + 1, []); if b != 1 { w.socks[s].rd = true }; if b != 0 { w.socks[s].wr = true }; so_stir(mut w, s); return .Some(0) }
+            .None
+        }
+        _ => .None
+    }
+}
+fn vs_opt(w: World, s: u64, name: u64) -> u64 { (opt_get(w, s, 40, name) ?? (if name == 1 { 128u64 } else { VS_ALLOC }, 0u64)).0 }
+fn vs_new(mut w: World, typ: u64, proto: u64, pair: bool) -> i64 {
+    if typ == 0 || typ > 10 { return -22 }
+    if proto != 0 && proto != 40 { return -93 }
+    if typ != 1 && typ != 2 && typ != 5 { return -94 }
+    if typ == 2 { return -19 } // no way of ours carries datagrams
+    if pair { return -95 }
+    let s = so_new(mut w, VSOCK, typ.to_u32(), proto.to_u32())
+    w.socks[s].me = Ad { lo: VS_ANY, port: 0xffffffff }; w.socks[s].to = Ad { lo: VS_ANY, port: 0xffffffff }
+    s.to_i64()
+}

@@ -1,0 +1,857 @@
+/// Small programs for sockets, in the kernel's own instruction set (eBPF), and the tables they share with whoever loaded them.
+/// A program is walked through on every path before it is taken, the way Linux does it, and what it does is checked once more while it
+/// runs: a pointer here is a tag and a distance, so no mistake in the first check can lead outside the table or the stack it belongs to.
+/// Tables: hash and array. Programs: filters for sockets. (Those for devices of a group are in device.blood.)
+namespace kern
+
+const F_TABLE: u8 = 50
+const F_PROG: u8 = 51
+const NONE32: u32 = 0xffffffff
+
+pub struct Chart { live: bool = true, kind: u32, key: u64, val: u64, most: u64, flags: u32 = 0, name: Vec<u8>, id: u32, salt: (u64, u64),
+    /// the values one after the other; for a hash also the keys, which places are taken, and chains of places
+    vals: Vec<u8>, keys: Vec<u8>, used: Vec<bool>, heads: Vec<u32>, next: Vec<u32>, spare: Vec<u32>, count: u64 = 0 }
+pub struct Prog { live: bool = true, code: Vec<u64>, tables: Vec<u32>, name: Vec<u8>, id: u32 }
+
+// ---- tables
+
+/// SipHash-1-3 with a secret of the table's own: nobody can choose keys that all fall into one chain.
+fn tb_hash(s: (u64, u64), k: [u8]) -> u64 {
+    let (a, b, c, d) = (s.0 ^ 0x736f6d6570736575, s.1 ^ 0x646f72616e646f6d, s.0 ^ 0x6c7967656e657261, s.1 ^ 0x7465646279746573)
+    let n = k.len()
+    let words = n / 8 + 1
+    for i in 0..words + 3 {
+        let m: u64 = 0
+        if i < words { for j in i * 8..std.num.min(i * 8 + 8, n) { m = m | k[j].to_u64() << (j % 8 * 8) }; if i == words - 1 { m = m | n << 56 } } else if i == words { c = c ^ 255 }
+        d = d ^ m
+        a = a.wrapping_add(b); b = (b << 13 | b >> 51) ^ a; a = a << 32 | a >> 32
+        c = c.wrapping_add(d); d = (d << 16 | d >> 48) ^ c
+        a = a.wrapping_add(d); d = (d << 21 | d >> 43) ^ a
+        c = c.wrapping_add(b); b = (b << 17 | b >> 47) ^ c; c = c << 32 | c >> 32
+        a = a ^ m
+    }
+    a ^ b ^ c ^ d
+}
+fn tb_same(t: Chart, i: u64, k: [u8]) -> bool { for j in 0..t.key { if t.keys[i * t.key + j] != k[j] { return false } }; true }
+fn tb_find(w: World, t: u64, k: [u8]) -> u32 {
+    if w.sp.tables[t].kind == 2 { let i = rt_le(k, 0, 4); return if i < w.sp.tables[t].most { i.to_u32() } else { NONE32 } }
+    if w.sp.tables[t].heads.len() == 0 { return NONE32 }
+    let i = w.sp.tables[t].heads[tb_hash(w.sp.tables[t].salt, k) % w.sp.tables[t].heads.len()]
+    while i != NONE32 { if tb_same(w.sp.tables[t], i.to_u64(), k) { return i }; i = w.sp.tables[t].next[i.to_u64()] }
+    NONE32
+}
+fn tb_grow(mut w: World, t: u64) {
+    let n = std.num.max(w.sp.tables[t].heads.len() * 2, 16)
+    let heads: Vec<u32> = Vec.filled(n, NONE32)
+    let kl = w.sp.tables[t].key
+    for i in 0..w.sp.tables[t].used.len() { if w.sp.tables[t].used[i] { let k: Vec<u8> = w.sp.tables[t].keys[i * kl..i * kl + kl].to_vec(); let h = tb_hash(w.sp.tables[t].salt, k) % n; w.sp.tables[t].next[i] = heads[h]; heads[h] = i.to_u32() } }
+    w.sp.tables[t].heads = heads
+}
+/// What all tables and programs may hold together.
+const TB_ALL: u64 = 512 << 20
+fn tb_put(mut w: World, t: u64, k: [u8], v: [u8], flags: u64) -> i64 {
+    if flags > 2 { return -22 }
+    let i = tb_find(w, t, k)
+    let vl = w.sp.tables[t].val
+    if w.sp.tables[t].kind == 2 { if i == NONE32 { return -7 }; if flags == 1 { return -17 } }
+    else {
+        if i != NONE32 && flags == 1 { return -17 }
+        if i == NONE32 && flags == 2 { return -2 }
+        if i == NONE32 {
+            if w.sp.tables[t].count >= w.sp.tables[t].most { return -7 }
+            if w.sp.tables[t].spare.len() == 0 { let more = k.len() + vl + 16; if w.sp.tb_held + more > TB_ALL { return -12 }; w.sp.tb_held += more }
+            if w.sp.tables[t].count >= w.sp.tables[t].heads.len() { tb_grow(mut w, t) }
+            if w.sp.tables[t].spare.try_pop() is .Some(x) { i = x } else { i = w.sp.tables[t].used.len().to_u32(); w.sp.tables[t].used.push(false); w.sp.tables[t].next.push(NONE32); for _ in 0..k.len() { w.sp.tables[t].keys.push(0) }; for _ in 0..vl { w.sp.tables[t].vals.push(0) } }
+            let p = i.to_u64()
+            for j in 0..k.len() { w.sp.tables[t].keys[p * k.len() + j] = k[j] }
+            let h = tb_hash(w.sp.tables[t].salt, k) % w.sp.tables[t].heads.len()
+            w.sp.tables[t].next[p] = w.sp.tables[t].heads[h]; w.sp.tables[t].heads[h] = i; w.sp.tables[t].used[p] = true; w.sp.tables[t].count += 1
+        }
+    }
+    for j in 0..vl { w.sp.tables[t].vals[i.to_u64() * vl + j] = v[j] }
+    0
+}
+fn tb_drop(mut w: World, t: u64, k: [u8]) -> i64 {
+    if w.sp.tables[t].kind == 2 { return -22 }
+    let i = tb_find(w, t, k)
+    if i == NONE32 { return -2 }
+    let h = tb_hash(w.sp.tables[t].salt, k) % w.sp.tables[t].heads.len()
+    let p = i.to_u64()
+    if w.sp.tables[t].heads[h] == i { w.sp.tables[t].heads[h] = w.sp.tables[t].next[p] } else {
+        let q = w.sp.tables[t].heads[h].to_u64()
+        while w.sp.tables[t].next[q] != i { q = w.sp.tables[t].next[q].to_u64() }
+        w.sp.tables[t].next[q] = w.sp.tables[t].next[p]
+    }
+    w.sp.tables[t].used[p] = false; w.sp.tables[t].spare.push(i); w.sp.tables[t].count -= 1
+    0
+}
+/// Forgets the tables and programs nobody holds any more, before new ones are made.
+fn bpf_tidy(mut w: World) {
+    let progs: Vec<bool> = Vec.filled(w.sp.progs.len(), false)
+    let tables: Vec<bool> = Vec.filled(w.sp.tables.len(), false)
+    for x in w.files { if x.refs > 0 { if x.kind == F_PROG { progs[x.a] = true }; if x.kind == F_TABLE { tables[x.a] = true } } }
+    for x in w.socks { if x.live && x.prog != 0 { progs[x.prog.to_u64() - 1] = true } }
+    for i in 0..progs.len() { if progs[i] { for t in w.sp.progs[i].tables { tables[t.to_u64()] = true } } else { w.sp.progs[i].live = false; w.sp.progs[i].code = []; w.sp.progs[i].tables = [] } }
+    w.sp.tb_held = 0
+    for i in 0..progs.len() { w.sp.tb_held += w.sp.progs[i].code.len() * 8 }
+    for i in 0..tables.len() { if tables[i] { w.sp.tb_held += w.sp.tables[i].vals.len() + w.sp.tables[i].keys.len() + w.sp.tables[i].used.len() * 16 } else { w.sp.tables[i].live = false; w.sp.tables[i].vals = []; w.sp.tables[i].keys = []; w.sp.tables[i].used = []; w.sp.tables[i].heads = []; w.sp.tables[i].next = []; w.sp.tables[i].spare = [] } }
+}
+fn bpf_long(q: Vec<u8>, at_: u64) -> u64 { nl_get(q, at_).to_u64() | nl_get(q, at_ + 4).to_u64() << 32 }
+fn bpf_rest(q: Vec<u8>, from_: u64) -> bool { for i in from_..q.len() { if q[i] != 0 { return false } }; true }
+fn bpf_name(q: Vec<u8>, at_: u64, mut out: Vec<u8>) -> bool {
+    let end = false
+    for i in 0..16u64 {
+        let c = q[at_ + i]
+        if c == 0 { end = true } else if end { return false } else if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.' { out.push(c) } else { return false }
+    }
+    end
+}
+fn user_in(mut w: World, va: u64, n: u64, mut out: Vec<u8>) -> bool needs { K, std.Unsafe } {
+    out = []
+    while out.len() < n { let k = std.num.min(n - out.len(), 1024); if !from_user(mut w, w.small + 1024, va.wrapping_add(out.len()), k) { return false }; let b = raw_bytes(w.small + 1024, k); out.push_bytes(b) }
+    true
+}
+fn bpf_file(mut w: World, kind: u8, i: u64) -> i64 needs { K, std.Unsafe } { let f = file_new(mut w, kind, 0, 2); w.files[f].a = i; fd_new(mut w, f, true, 0) }
+
+/// The part of bpf(2) that is about tables and filters for sockets. None: device.blood knows it.
+fn bpf_call(mut w: World, cmd: u64, q: Vec<u8>, va: u64) -> Option<i64> needs { K, std.Unsafe } {
+    if cmd == 5 { if nl_get(q, 0) != 1 { return .None }; return .Some(bpf_load(mut w, q)) }
+    if cmd == 0 { return .Some(tb_new(mut w, q)) }
+    if cmd == 15 {
+        let f = open_of(w, nl_get(q, 0).to_u64())
+        if f == 0 { return .Some(-9) }
+        if w.files[f].kind != F_TABLE && w.files[f].kind != F_PROG { return if w.files[f].kind == F_CODE { .None } else { .Some(-22) } }
+        let i = w.files[f].a
+        let o: Vec<u8> = []
+        if w.files[f].kind == F_TABLE {
+            let t = w.sp.tables[i]
+            put_le(mut o, t.kind.to_u64(), 4); put_le(mut o, t.id.to_u64(), 4); put_le(mut o, t.key, 4); put_le(mut o, t.val, 4); put_le(mut o, t.most, 4); put_le(mut o, t.flags.to_u64(), 4)
+            o.push_bytes(t.name)
+            while o.len() < 40 { o.push(0) }
+        } else { put_le(mut o, 1, 4); put_le(mut o, w.sp.progs[i].id.to_u64(), 4) }
+        let n = std.num.min(nl_get(q, 4).to_u64(), o.len())
+        let part: Vec<u8> = o[..n].to_vec()
+        return .Some(if put_bytes(mut w, bpf_long(q, 8), part) && put32(mut w, va + 4, n.to_u32()) { 0 } else { -14 })
+    }
+    if cmd < 1 || cmd > 4 { return .None }
+    if !bpf_rest(q, if cmd == 1 || cmd == 2 { 32 } else if cmd == 3 { 16 } else { 24 }) { return .Some(-22) }
+    let f = open_of(w, nl_get(q, 0).to_u64())
+    if f == 0 { return .Some(-9) }
+    if w.files[f].kind != F_TABLE { return .Some(-22) }
+    let t = w.files[f].a
+    let flags = bpf_long(q, 24)
+    if cmd == 1 && flags & ~4u64 != 0 { return .Some(-22) }
+    if (cmd == 1 || cmd == 2) && flags & 4 != 0 { return .Some(-22) }
+    let (kl, vl) = (w.sp.tables[t].key, w.sp.tables[t].val)
+    let k: Vec<u8> = []
+    let at_ = bpf_long(q, 8)
+    if cmd == 4 && at_ == 0 { return .Some(tb_after(mut w, t, .None, bpf_long(q, 16))) }
+    if !user_in(mut w, at_, kl, mut k) { return .Some(-14) }
+    .Some(match cmd {
+        1 => {
+            let i = tb_find(w, t, k)
+            if i == NONE32 { return .Some(-2) }
+            let v: Vec<u8> = w.sp.tables[t].vals[i.to_u64() * vl..i.to_u64() * vl + vl].to_vec()
+            if put_bytes(mut w, bpf_long(q, 16), v) { 0 } else { -14 }
+        }
+        2 => { let v: Vec<u8> = []; if !user_in(mut w, bpf_long(q, 16), vl, mut v) { -14 } else { if w.sp.tb_held + kl + vl + 16 > TB_ALL { bpf_tidy(mut w) }; tb_put(mut w, t, k, v, flags) } }
+        3 => tb_drop(mut w, t, k),
+        _ => tb_after(mut w, t, .Some(k), bpf_long(q, 16))
+    })
+}
+fn tb_after(mut w: World, t: u64, k: Option<Vec<u8>>, to: u64) -> i64 needs { K, std.Unsafe } {
+    let i: u64 = 0
+    if k is .Some(b) { let j = tb_find(w, t, b); if j != NONE32 { i = j.to_u64() + 1 } }
+    let o: Vec<u8> = []
+    if w.sp.tables[t].kind == 2 { if i >= w.sp.tables[t].most { return -2 }; put_le(mut o, i, 4) } else {
+        while i < w.sp.tables[t].used.len() && !w.sp.tables[t].used[i] { i += 1 }
+        if i >= w.sp.tables[t].used.len() { return -2 }
+        let kl = w.sp.tables[t].key
+        o = w.sp.tables[t].keys[i * kl..i * kl + kl].to_vec()
+    }
+    if put_bytes(mut w, to, o) { 0 } else { -14 }
+}
+fn tb_new(mut w: World, q: Vec<u8>) -> i64 needs { K, std.Unsafe } {
+    let (kind, key, val, most, flags) = (nl_get(q, 0), nl_get(q, 4).to_u64(), nl_get(q, 8).to_u64(), nl_get(q, 12).to_u64(), nl_get(q, 16))
+    // who may not make any is told so first
+    if !right_in(w, 0, 39) && !right_in(w, 0, 21) && setting(w, "/proc/sys/kernel/unprivileged_bpf_disabled", 2) != 0 { return -1 }
+    let name: Vec<u8> = []
+    if !bpf_name(q, 28, mut name) || !bpf_rest(q, 44) { return -22 }
+    if kind != 1 && kind != 2 { return -22 }
+    if most == 0 || key == 0 || val == 0 { return -22 }
+    if kind == 2 { if key != 4 || flags != 0 { return -22 }; if val > 0x7fffffff { return -7 } } else { if flags & ~1u32 != 0 { return -22 }; if key > 512 && key + val > 4 << 20 || val > 4 << 20 { return -7 } }
+    let room = if kind == 2 { (val + 7) / 8 * 8 * most } else { 0 }
+    if room > 256 << 20 || (room > 0 && no_room(w, room, true)) || (kind == 1 && (key + val) * most > 1 << 32) { return -12 }
+    bpf_tidy(mut w)
+    if w.sp.tb_held + room > TB_ALL { return -12 }
+    w.sp.bpf_ids += 1
+    let salt = (random_word(mut w), random_word(mut w))
+    let t = Chart { kind, key, val, most, flags, name, id: w.sp.bpf_ids, salt, vals: if kind == 2 { zeros(val * most) } else { [] }, keys: [], used: [], heads: [], next: [], spare: [] }
+    let i: u64 = 0
+    while i < w.sp.tables.len() && w.sp.tables[i].live { i += 1 }
+    if i < w.sp.tables.len() { w.sp.tables[i] = move t } else { w.sp.tables.push(move t) }
+    let r = bpf_file(mut w, F_TABLE, i)
+    if r < 0 { w.sp.tables[i].live = false }
+    r
+}
+
+// ---- the check before a program is taken
+
+/// What is known of a register or of eight bytes of the stack: 0 nothing was written, 1 a number between lo and hi, 2 the packet's data block,
+/// 3 the stack, 4 a table, 5 a value in a table, 6 the same or nothing. A pointer lies `off` from its start, and a value's also lo to hi further.
+@derive(Copy) pub struct Abs { k: u8 = 0, id: u32 = 0, off: i64 = 0, lo: u64 = 0, hi: u64 = 0, tie: u32 = 0 }
+/// A state met on the way: `under` counts the paths from it that aren't at their end yet, `up` is the one met before it.
+pub struct Met { key: Vec<u64>, mark: u64, up: u32, under: u32 }
+pub struct Walk { pc: u64, last: u32 = NONE32, r: Vec<Abs>, slots: Vec<Abs>, by: Vec<u8> }
+fn any_num() -> Abs { Abs { k: 1, lo: 0, hi: 0xffffffffffffffff } }
+fn num(v: u64) -> Abs { Abs { k: 1, lo: v, hi: v } }
+fn up_to(v: u64) -> Abs { Abs { k: 1, lo: 0, hi: v } }
+fn low_half(a: Abs) -> Abs { if a.hi <= 0xffffffff { a } else if a.lo == a.hi { num(a.lo & 0xffffffff) } else { up_to(0xffffffff) } }
+fn full_bits(v: u64) -> u64 { let m = v; for s in [1u32, 2, 4, 8, 16, 32] { m = m | m >> s }; m }
+fn ins_len(c: u64) -> u64 { if c & 255 == 0x18 { 2 } else { 1 } }
+/// One step of arithmetic on two numbers. `small`: on their lower halves.
+fn step_of(op: u64, a: u64, b: u64, small: bool) -> u64 {
+    let x = if small { a & 0xffffffff } else { a }
+    let y = if small { b & 0xffffffff } else { b }
+    let s = if small { y & 31 } else { y & 63 }
+    let o = match op {
+        0 => x.wrapping_add(y), 1 => x.wrapping_sub(y), 2 => x.wrapping_mul(y), 3 => if y == 0 { 0 } else { x / y }, 4 => x | y, 5 => x & y, 6 => x << s, 7 => x >> s,
+        8 => 0u64.wrapping_sub(x), 9 => if y == 0 { x } else { x % y }, 10 => x ^ y, 11 => y,
+        _ => if small { (x.to_u32().to_i32() >> s.to_i32()).to_u32().to_u64() } else { (x.to_i64() >> s.to_i64()).to_u64() }
+    }
+    if small { o & 0xffffffff } else { o }
+}
+fn swap_of(v: u64, bits: u64, turn: bool) -> u64 { let n = bits / 8; let o: u64 = 0; for i in 0..n { o = o | (v >> (i * 8) & 255) << ((if turn { n - 1 - i } else { i }) * 8) }; o }
+fn abs_sum(op: u64, a0: Abs, b0: Abs, small: bool) -> Abs {
+    let a = if small { low_half(a0) } else { a0 }
+    let b = if small { low_half(b0) } else { b0 }
+    if op == 11 { return b }
+    if a.lo == a.hi && (b.lo == b.hi || op == 8) { return num(step_of(op, a.lo, b.lo, small)) }
+    let most: u64 = if small { 0xffffffff } else { 0xffffffffffffffff }
+    let one = b.lo == b.hi
+    let s = b.lo & (if small { 31 } else { 63 })
+    match op {
+        0 => if b.hi <= most - a.hi { Abs { k: 1, lo: a.lo + b.lo, hi: a.hi + b.hi } } else { up_to(most) },
+        1 => if a.lo >= b.hi { Abs { k: 1, lo: a.lo - b.hi, hi: a.hi - b.lo } } else { up_to(most) },
+        2 => if b.hi == 0 || a.hi <= most / b.hi { Abs { k: 1, lo: a.lo * b.lo, hi: a.hi * b.hi } } else { up_to(most) },
+        3 => if one && b.lo != 0 { Abs { k: 1, lo: a.lo / b.lo, hi: a.hi / b.lo } } else { up_to(a.hi) },
+        4 | 10 => up_to(full_bits(a.hi | b.hi)),
+        5 => up_to(std.num.min(a.hi, b.hi)),
+        6 => if one && a.hi <= most >> s { Abs { k: 1, lo: a.lo << s, hi: a.hi << s } } else { up_to(most) },
+        7 => if one { Abs { k: 1, lo: a.lo >> s, hi: a.hi >> s } } else { up_to(a.hi) },
+        9 => if one && b.lo != 0 { up_to(std.num.min(a.hi, b.lo - 1)) } else { up_to(a.hi) },
+        _ => up_to(most)
+    }
+}
+/// What a number can be when `a op b` came out as `yes`, with b known. None: it can't come out like that.
+fn when(op: u64, a: Abs, b: u64, yes: bool) -> Option<Abs> {
+    let (lo, hi) = (a.lo, a.hi)
+    let o = if yes { op } else { match op { 1 => 5, 5 => 1, 2 => 11, 11 => 2, 3 => 10, 10 => 3, 4 => 20, 6 => 13, 13 => 6, 7 => 12, 12 => 7, _ => 21 } }
+    let top: u64 = 0x7fffffffffffffff
+    if o >= 6 && o <= 13 && o != 10 && o != 11 { // with signs: as without, when nothing here is below zero
+        if a.lo == a.hi { let (x, y) = (a.lo.to_i64(), b.to_i64()); return if match o { 6 => x > y, 7 => x >= y, 12 => x < y, _ => x <= y } { .Some(a) } else { .None } }
+        if hi > top && b <= top && (o == 6 || o == 7) { hi = top; if lo > hi { return .None } }
+        if hi > top || b > top { return .Some(a) }
+        o = match o { 6 => 2, 7 => 3, 12 => 10, _ => 11 }
+    }
+    match o {
+        1 => { if b < lo || b > hi { return .None }; lo = b; hi = b }
+        5 => { if lo == hi && lo == b { return .None }; if lo == b { lo += 1 }; if hi == b { hi -= 1 } }
+        2 => { if hi <= b { return .None }; lo = std.num.max(lo, b + 1) }
+        3 => { if hi < b { return .None }; lo = std.num.max(lo, b) }
+        10 => { if lo >= b { return .None }; hi = std.num.min(hi, b - 1) }
+        11 => { if lo > b { return .None }; hi = std.num.min(hi, b) }
+        4 => { if lo == hi && lo & b == 0 { return .None } }
+        _ => { if o == 20 && lo == hi && lo & b != 0 { return .None } }
+    }
+    .Some(Abs { k: 1, lo, hi })
+}
+/// Whether there is such an instruction at all, also where the program never gets to.
+fn op_known(c: u64) -> bool {
+    let (kind, o, size) = (c & 7, c >> 4, c >> 3 & 3)
+    match kind {
+        0 => c == 0x18 || ((c >> 5 == 1 || c >> 5 == 2) && size != 3),
+        1 => c >> 5 == 3 || (c >> 5 == 4 && size != 3),
+        2 => c >> 5 == 3,
+        3 => c >> 5 == 3 || c >> 5 == 6,
+        4 | 7 => o < 8 || (o == 8 && c & 8 == 0) || (o >= 9 && o <= 12) || (o == 13 && c != 0xdf),
+        5 => o != 14 && o != 15 && c != 0x0d && c != 0x9d,
+        _ => o != 14 && o != 15 && c != 0x0e && o != 8 && o != 9
+    }
+}
+fn size_of_ins(c: u64) -> u64 { match c >> 3 & 3 { 0 => 4, 1 => 2, 2 => 1, _ => 8 } }
+/// Whether so many bytes at `at_` of the block about the packet can be read, or written.
+fn sk_ok(at_: i64, n: u64, writing: bool) -> bool {
+    if at_ < 0 || at_ >= 192 || n > 8 || at_.to_u64() % n != 0 { return false }
+    let a = at_.to_u64()
+    if a >= 48 && a + n <= 68 { return true }
+    if writing || n == 8 { return false }
+    a + n <= 48 || (a >= 68 && a < 72) || (a >= 84 && a < 88)
+}
+
+pub struct Check { code: Vec<u64>, says: str, tables: Vec<u32>, steps: u64 = 0, ties: u32 = 0,
+    /// the loader may see what is in the kernel (CAP_PERFMON): pointers may be compared and kept, and the stack read before it is written.
+    /// Nothing of the kernel is seen that way here: a pointer turned into a number is only its distance.
+    open: bool = false }
+fn bad(mut c: Check, s: Walk, why: str, e: i64) -> i64 { c.says = "${c.says}${s.pc}: $why\n"; e }
+
+/// Whether `n` bytes at `off` from what register `reg` leads to may be read or written.
+fn may_reach(w: World, mut c: Check, mut s: Walk, reg: u64, off: i64, n: u64, writing: bool) -> i64 {
+    let r = s.r[reg]
+    if r.k == 0 { return bad(mut c, s, "R$reg !read_ok", -13) }
+    if r.k == 2 {
+        if r.off != 0 { return bad(mut c, s, "dereference of modified ctx ptr R$reg off=${r.off} disallowed", -13) }
+        return if sk_ok(off, n, writing) { 0 } else { bad(mut c, s, "invalid bpf_context access off=$off size=$n", -13) }
+    }
+    if r.k == 3 {
+        let at_ = r.off + off + r.lo.to_i64()
+        if r.lo != r.hi && at_ >= -512 && r.off + off + r.hi.to_i64() + n.to_i64() <= 0 { return 0 }
+        if at_ < -512 || at_ + n.to_i64() > 0 || r.lo != r.hi { return bad(mut c, s, "invalid ${if writing { "write to" } else { "read from" }} stack R$reg off=$at_ size=$n", -13) }
+        if at_.to_u64() % n != 0 && n <= 8 { return bad(mut c, s, "misaligned stack access off $at_ size $n", -13) }
+        return 0
+    }
+    if r.k == 5 {
+        let len = w.sp.tables[r.id.to_u64()].val.to_i64()
+        let low = r.off + off + r.lo.to_i64()
+        if low < 0 { return bad(mut c, s, "invalid access to map value, value_size=$len off=$low size=$n\nR$reg min value is outside of the allowed memory range", -13) }
+        if r.hi > 0x20000000 { return bad(mut c, s, "R$reg unbounded memory access, make sure to bounds check any such access", -13) }
+        let high = r.off + off + r.hi.to_i64() + n.to_i64()
+        if high > len { return bad(mut c, s, "invalid access to map value, value_size=$len off=${high - n.to_i64()} size=$n\nR$reg max value is outside of the allowed memory range", -13) }
+        return 0
+    }
+    bad(mut c, s, "R$reg invalid mem access '${if r.k == 1 { "scalar" } else if r.k == 4 { "map_ptr" } else { "map_value_or_null" }}'", -13)
+}
+/// Bytes of the stack were written: with a register's whole word, or with something.
+fn stack_put(mut s: Walk, at_: i64, n: u64, v: Abs) {
+    let a = (at_ + 512).to_u64()
+    if n == 8 && a % 8 == 0 { s.slots[a / 8] = v; s.by[a / 8] = 255; return }
+    for i in a..a + n { s.slots[i / 8] = Abs {}; s.by[i / 8] = s.by[i / 8] | 1u8 << (i % 8).to_u8() }
+}
+fn stack_ptr(s: Walk, at_: i64, n: u64) -> bool { let a = (at_ + 512).to_u64(); for i in a..a + n { if s.slots[i / 8].k > 1 { return true } }; false }
+fn ptr_in(s: Walk, from_: i64, end: i64) -> bool { for i in ((from_ + 512) / 8).to_u64()..((end + 512 + 7) / 8).to_u64() { if s.slots[i].k > 1 { return true } }; false }
+fn stack_has(s: Walk, at_: i64, n: u64) -> bool { let a = (at_ + 512).to_u64(); for i in a..a + n { if s.by[i / 8] >> (i % 8).to_u8() & 1 == 0 || s.slots[i / 8].k > 1 { return false } }; true }
+/// A helper is given `n` bytes to read, or to fill.
+fn lend(w: World, mut c: Check, mut s: Walk, reg: u64, n: u64, writing: bool) -> i64 {
+    let r = s.r[reg]
+    if r.k != 3 && r.k != 5 { return bad(mut c, s, "R$reg type=${if r.k == 1 { "scalar" } else { "ctx" }} expected=fp, map_value", -13) }
+    if r.k == 3 && (r.lo != r.hi || r.off < -512 || r.off + n.to_i64() > 0) { return bad(mut c, s, "invalid ${if writing { "write to" } else { "read from" }} stack R$reg off=${r.off} size=$n", if r.lo == r.hi && r.off < 0 && r.off >= -512 { -22 } else { -13 }) }
+    if r.k == 5 { let e = may_reach(w, mut c, mut s, reg, 0, std.num.max(n, 1), writing); return e }
+    if writing && !c.open && stack_ptr(s, r.off, n) { return bad(mut c, s, "attempt to corrupt spilled pointer on stack", -13) }
+    if writing { for i in 0..n { stack_put(mut s, r.off + i.to_i64(), 1, any_num()) } } else if !stack_has(s, r.off, n) && !(c.open && !stack_ptr(s, r.off, n)) { return bad(mut c, s, "invalid read from stack R$reg off ${r.off} size $n", -13) }
+    0
+}
+fn tie_place(mut ties: Vec<u32>, t: u32) -> u64 { for i in 0..ties.len() { if ties[i] == t { return i } }; ties.push(t); ties.len() - 1 }
+fn walk_key(s: Walk) -> Vec<u64> {
+    let o: Vec<u64> = []
+    // which of the unchecked pointers are copies of each other counts too, whatever number they go by
+    let ties: Vec<u32> = []
+    for x in s.r { o.push(x.k.to_u64() | x.id.to_u64() << 8); o.push(x.off.to_u64()); o.push(x.lo); o.push(x.hi); if x.k == 6 { o.push(tie_place(mut ties, x.tie)) } }
+    for i in 0..64u64 { if s.by[i] != 0 { let x = s.slots[i]; o.push(i | s.by[i].to_u64() << 8 | x.k.to_u64() << 16 | x.id.to_u64() << 24); o.push(x.off.to_u64()); o.push(x.lo); o.push(x.hi); if x.k == 6 { o.push(tie_place(mut ties, x.tie)) } } }
+    o
+}
+/// The shape of the program: known instructions, jumps that land on one, an end, and nothing that is never reached.
+fn shape(mut c: Check) -> i64 {
+    let n = c.code.len()
+    let start: Vec<bool> = Vec.filled(n + 1, false)
+    let i: u64 = 0
+    while i < n { start[i] = true; if c.code[i] & 255 == 0x18 && i + 1 >= n { c.says = "invalid bpf_ld_imm64 insn\n"; return -22 }; i += ins_len(c.code[i]) }
+    let seen: Vec<bool> = Vec.filled(n + 1, false)
+    let next: Vec<u64> = [0]
+    while next.try_pop() is .Some(p) {
+        let i = p
+        while !seen[i] {
+            seen[i] = true
+            let x = ins(c.code, i)
+            let kind = x.0 & 7
+            if (kind == 5 || kind == 6) && x.0 != 0x85 {
+                if x.0 == 0x95 { break }
+                let to = i.to_i64() + 1 + (if x.0 == 6 { x.4.to_i64() } else { x.3 })
+                if to < 0 || to >= n.to_i64() { c.says = "jump out of range from insn $i to $to\n"; return -22 }
+                if !start[to.to_u64()] { c.says = "jump into the middle of ldimm64 insn $to\n"; return -22 }
+                if x.0 == 5 || x.0 == 6 { i = to.to_u64(); continue }
+                next.push(to.to_u64())
+            }
+            i += ins_len(c.code[i])
+            if i >= n { c.says = "last insn is not an exit or jmp\n"; return -22 }
+        }
+    }
+    for i in 0..n { if start[i] && !seen[i] { c.says = "unreachable insn $i\n"; return -22 } }
+    0
+}
+fn walk_all(w: World, mut c: Check) -> i64 {
+    let e = shape(mut c)
+    if e < 0 { return e }
+    let first = Walk { pc: 0, r: Vec.filled(11, Abs {}), slots: Vec.filled(64, Abs {}), by: Vec.filled(64, 0u8) }
+    first.r[1] = Abs { k: 2 }
+    first.r[10] = Abs { k: 3 }
+    let left: Vec<Walk> = [first]
+    let been: std.Map<u64, Vec<u32>> = std.Map.new()
+    let met: Vec<Met> = []
+    let words: u64 = 0
+    while left.try_pop() is .Some(s0) {
+        let s = s0
+        while true {
+            c.steps += 1
+            if c.steps > 200000 { return bad(mut c, s, "BPF program is too large. Processed ${c.steps} insn", -7) }
+            let from_ = s.pc
+            let waiting_ = left.len()
+            let r = walk_one(w, mut c, mut s, mut left)
+            if r < 0 { return r }
+            if r == 1 { break }
+            if left.len() > 8192 { return bad(mut c, s, "The sequence of ${left.len()} jumps is too complex.", -14) }
+            if left.len() > waiting_ && s.last != NONE32 { met[s.last.to_u64()].under += 1 }
+            if c.code[from_] & 7 == 5 || c.code[from_] & 7 == 6 {
+                // the same place with the same things known: walked to every end already, or still on the way here, which then never ends
+                let k = walk_key(s)
+                let mark: u64 = 0
+                for x in k { mark = (mark ^ x).wrapping_mul(0x9e3779b97f4a7c15); mark = mark ^ mark >> 29 }
+                let old = been.get(s.pc) ?? []
+                let same = NONE32
+                for i in old { if met[i.to_u64()].mark == mark && met[i.to_u64()].key == k { same = i; break } }
+                if same != NONE32 { if met[same.to_u64()].under > 0 { return bad(mut c, s, "infinite loop detected at insn ${s.pc}", -22) }; break }
+                if old.len() < 64 && words < 4000000 {
+                    words += k.len()
+                    old.push(met.len().to_u32()); been.insert(s.pc, old)
+                    met.push(Met { key: k, mark, up: s.last, under: 1 })
+                    s.last = (met.len() - 1).to_u32()
+                }
+            }
+        }
+        // this path is at its end, and with it every state that has no other path left
+        let i = s.last
+        while i != NONE32 { met[i.to_u64()].under -= 1; if met[i.to_u64()].under > 0 { break }; i = met[i.to_u64()].up }
+    }
+    0
+}
+/// Walks over one instruction. 1: this path is at its end.
+fn walk_one(w: World, mut c: Check, mut s: Walk, mut left: Vec<Walk>) -> i64 {
+    let x = ins(c.code, s.pc)
+    let (op, d, r, off, imm) = x
+    if d > 10 || r > 10 { return bad(mut c, s, "R${std.num.max(d, r)} is invalid", -22) }
+    let kind = op & 7
+    if kind == 4 || kind == 7 {
+        let small = kind == 4
+        let o = op >> 4
+        if off != 0 || o > 13 || (op & 8 != 0 && imm != 0 && o != 13) || (op & 8 == 0 && r != 0) { return bad(mut c, s, "unknown opcode ${hx(op, 2, false)}", -22) }
+        if d == 10 { return bad(mut c, s, "frame pointer is read only", -13) }
+        if o == 13 || o == 8 {
+            if (o == 13 && (!small || (imm != 16 && imm != 32 && imm != 64))) || (o == 8 && op & 8 != 0) { return bad(mut c, s, "BPF_END uses reserved fields", -22) }
+            if s.r[d].k == 0 { return bad(mut c, s, "R$d !read_ok", -13) }
+            if s.r[d].k != 1 { return bad(mut c, s, "R$d pointer arithmetic prohibited", -13) }
+            let v = s.r[d]
+            s.r[d] = if o == 8 { abs_sum(8, v, num(0), small) } else if v.lo == v.hi { num(swap_of(v.lo, imm, op & 8 != 0)) } else if imm == 64 { any_num() } else { up_to((1u64 << imm) - 1) }
+            s.pc += 1
+            return 0
+        }
+        let b = if op & 8 != 0 { s.r[r] } else { num(if small { imm & 0xffffffff } else { imm }) }
+        if op & 8 != 0 && b.k == 0 { return bad(mut c, s, "R$r !read_ok", -13) }
+        if o == 11 {
+            if small && b.k != 1 && !c.open { return bad(mut c, s, "R$r partial copy of pointer", -13) }
+            s.r[d] = if small && b.k != 1 { up_to(0xffffffff) } else if small { low_half(b) } else { b }
+            s.pc += 1
+            return 0
+        }
+        if s.r[d].k == 0 { return bad(mut c, s, "R$d !read_ok", -13) }
+        if op & 8 == 0 && (o == 3 || o == 9) && imm == 0 { return bad(mut c, s, "div by zero", -22) }
+        if op & 8 == 0 && (o == 6 || o == 7 || o == 12) && imm >= (if small { 32 } else { 64 }) { return bad(mut c, s, "invalid shift ${imm.to_i64()}", -22) }
+        let a = s.r[d]
+        if a.k == 1 && b.k == 1 { s.r[d] = abs_sum(o, a, b, small); s.pc += 1; return 0 }
+        // one of them is a pointer
+        if c.open && !small && o == 1 && a.k != 1 && b.k != 1 && a.k != 6 && b.k != 6 { s.r[d] = any_num(); s.pc += 1; return 0 }
+        if small { return bad(mut c, s, "R$d 32-bit pointer arithmetic prohibited", -13) }
+        if o > 1 || (a.k != 1 && b.k != 1) || (a.k == 1 && o == 1) { return bad(mut c, s, "R$d pointer ${if a.k != 1 && b.k != 1 { "+=" } else { "arithmetic with" }} pointer or operator prohibited", -13) }
+        let p = if a.k == 1 { b } else { a }
+        let v = if a.k == 1 { a } else { b }
+        if p.k == 6 { return bad(mut c, s, "R$d pointer arithmetic on map_value_or_null prohibited, null-check it first", -13) }
+        if p.k == 4 { return bad(mut c, s, "R$d pointer arithmetic on map_ptr prohibited", -13) }
+        if v.lo == v.hi {
+            let k = if o == 1 { 0u64.wrapping_sub(v.lo) } else { v.lo }.to_i64()
+            if k <= -0x20000000 || k >= 0x20000000 { return bad(mut c, s, "value ${k} makes ${if p.k == 5 { "map_value" } else if p.k == 3 { "fp" } else { "ctx" }} pointer be out of bounds", -13) }
+            p.off += k
+            if p.off <= -0x20000000 || p.off >= 0x20000000 { return bad(mut c, s, "pointer offset ${p.off} is not allowed", -13) }
+        } else {
+            if p.k != 5 && !(p.k == 3 && c.open) { return bad(mut c, s, "R$d variable ${if p.k == 2 { "ctx" } else { "stack" }} access prohibited", -13) }
+            if o == 1 || v.hi > 1 << 62 || p.hi + v.hi > 1 << 62 { return bad(mut c, s, "math between map_value pointer and register with unbounded min value is not allowed", -22) }
+            p.lo += v.lo; p.hi += v.hi
+        }
+        s.r[d] = p
+        s.pc += 1
+        return 0
+    }
+    if op == 0x18 {
+        let more = c.code[s.pc + 1]
+        if more & 0xffffffff != 0 || off != 0 || r > 2 { return bad(mut c, s, "invalid bpf_ld_imm64 insn", -22) }
+        if d == 10 { return bad(mut c, s, "frame pointer is read only", -13) }
+        if r == 0 { s.r[d] = num(imm & 0xffffffff | more >> 32 << 32) } else {
+            let id = (imm & 0xffffffff).to_u32()
+            if r == 1 { s.r[d] = Abs { k: 4, id } } else { s.r[d] = Abs { k: 5, id, off: (more >> 32).to_i64() } }
+        }
+        s.pc += 2
+        return 0
+    }
+    if kind == 0 {
+        let how = op >> 5
+        if (how != 1 && how != 2) || op & 0x18 == 0x18 || off != 0 || d != 0 || (how == 1 && r != 0) { return bad(mut c, s, "unknown opcode ${hx(op, 2, false)}", -22) }
+        if s.r[6].k == 0 { return bad(mut c, s, "R6 !read_ok", -13) }
+        if s.r[6].k != 2 || s.r[6].off != 0 { return bad(mut c, s, "at the time of BPF_LD_ABS|IND R6 != pointer to skb", -22) }
+        if how == 2 && s.r[r].k != 1 { return bad(mut c, s, "R$r !read_ok", -13) }
+        for i in 1..6u64 { s.r[i] = Abs {} }
+        s.r[0] = up_to(0xffffffff)
+        s.pc += 1
+        return 0
+    }
+    if kind == 1 {
+        if op >> 5 != 3 || imm != 0 { return bad(mut c, s, "unknown opcode ${hx(op, 2, false)}", -22) }
+        if d == 10 { return bad(mut c, s, "frame pointer is read only", -13) }
+        let n = size_of_ins(op)
+        let e = may_reach(w, mut c, mut s, r, off, n, false)
+        if e < 0 { return e }
+        let v = if n == 8 { any_num() } else { up_to((1u64 << (n * 8)) - 1) }
+        if s.r[r].k == 3 {
+            let a = s.r[r].off + off
+            let q = if s.r[r].lo != s.r[r].hi { Abs {} } else { s.slots[((a + 512) / 8).to_u64()] }
+            if s.r[r].lo != s.r[r].hi { if ptr_in(s, s.r[r].off + off + s.r[r].lo.to_i64(), s.r[r].off + off + s.r[r].hi.to_i64() + n.to_i64()) { return bad(mut c, s, "a variable place of the stack that may hold a pointer is not read here", -13) } } else if n == 8 && q.k > 0 { v = q } else if !stack_has(s, a, n) && !(c.open && !stack_ptr(s, a, n)) { return bad(mut c, s, "invalid read from stack off $a size $n", -13) }
+        }
+        s.r[d] = v
+        s.pc += 1
+        return 0
+    }
+    if kind == 2 || kind == 3 {
+        let n = size_of_ins(op)
+        let how = op >> 5
+        let whole = how == 6 && kind == 3
+        if (how != 3 && !whole) || (kind == 2 && r != 0) || (kind == 3 && !whole && imm != 0) || (whole && n < 4) { return bad(mut c, s, "unknown opcode ${hx(op, 2, false)}", -22) }
+        if kind == 3 && s.r[r].k == 0 { return bad(mut c, s, "R$r !read_ok", -13) }
+        let e = may_reach(w, mut c, mut s, d, off, n, true)
+        if e < 0 { return e }
+        let v = if kind == 3 { s.r[r] } else { num(imm) }
+        if whole {
+            let k = imm & 0xffffffff
+            if k != 0 && k != 1 && k != 0x40 && k != 0x41 && k != 0x50 && k != 0x51 && k != 0xa0 && k != 0xa1 && k != 0xe1 && k != 0xf1 { return bad(mut c, s, "BPF_ATOMIC uses invalid atomic opcode ${hx(k, 2, false)}", -22) }
+            if s.r[d].k == 2 { return bad(mut c, s, "BPF_ATOMIC stores into R$d ctx is not allowed", -13) }
+            if v.k != 1 || (k == 0xf1 && s.r[0].k != 1) { return bad(mut c, s, "R$r leaks addr into mem", -13) }
+            if s.r[d].k == 3 && s.r[d].lo != s.r[d].hi { return bad(mut c, s, "R$d variable stack access prohibited for BPF_ATOMIC", -13) }
+            if s.r[d].k == 3 { if !stack_has(s, s.r[d].off + off, n) && !(c.open && !stack_ptr(s, s.r[d].off + off, n)) { return bad(mut c, s, "invalid read from stack off ${s.r[d].off + off} size $n", -13) }; stack_put(mut s, s.r[d].off + off, n, any_num()) }
+            let old = if n == 8 { any_num() } else { up_to(0xffffffff) }
+            if k == 0xf1 { s.r[0] = old } else if k & 1 != 0 { if r == 10 { return bad(mut c, s, "frame pointer is read only", -13) }; s.r[r] = old }
+            s.pc += 1
+            return 0
+        }
+        if v.k != 1 && (s.r[d].k != 3 || n != 8) && !(c.open && s.r[d].k == 5) { return bad(mut c, s, if s.r[d].k == 3 { "attempt to corrupt spilled pointer on stack" } else { "R$r leaks addr into ${if s.r[d].k == 2 { "ctx" } else { "map" }}" }, -13) }
+        if s.r[d].k == 3 {
+            if n != 8 && !c.open && s.r[d].lo == s.r[d].hi && stack_ptr(s, s.r[d].off + off, n) { return bad(mut c, s, "attempt to corrupt spilled pointer on stack", -13) }
+            if s.r[d].lo == s.r[d].hi { stack_put(mut s, s.r[d].off + off, n, v) } else {
+                // it may be any of these places: what was known of them is gone
+                if v.k != 1 { return bad(mut c, s, "spilled pointer at a variable place of the stack", -13) }
+                if ptr_in(s, s.r[d].off + off + s.r[d].lo.to_i64(), s.r[d].off + off + s.r[d].hi.to_i64() + n.to_i64()) { return bad(mut c, s, "attempt to corrupt spilled pointer on stack", -13) }
+                let (from_, end) = ((s.r[d].off + off + s.r[d].lo.to_i64() + 512).to_u64(), (s.r[d].off + off + s.r[d].hi.to_i64() + n.to_i64() + 512).to_u64())
+                for i in from_ / 8..(end + 7) / 8 { if s.slots[i].k > 0 { s.slots[i] = any_num() } }
+            }
+        }
+        s.pc += 1
+        return 0
+    }
+    // jumps, calls and the end
+    let o = op >> 4
+    if (op == 0x95 || op == 5 || op == 6) && (d != 0 || r != 0 || (op != 6 && imm != 0) || (op != 5 && off != 0)) { return bad(mut c, s, "${if op == 0x95 { "BPF_EXIT" } else { "BPF_JA" }} uses reserved fields", -22) }
+    if op == 0x95 {
+        if s.r[0].k == 0 { return bad(mut c, s, "R0 !read_ok", -13) }
+        if s.r[0].k != 1 && !c.open { return bad(mut c, s, "R0 leaks addr as return value", -13) }
+        return 1
+    }
+    if op == 5 || op == 6 { s.pc = (s.pc.to_i64() + 1 + (if op == 6 { imm.to_i64() } else { off })).to_u64(); return 0 }
+    if op == 0x85 {
+        if r != 0 || off != 0 || d != 0 { return bad(mut c, s, "function calls to other bpf functions are not supported here", -22) }
+        let e = walk_call(w, mut c, mut s, imm)
+        if e < 0 { return e }
+        for i in 1..6u64 { s.r[i] = Abs {} }
+        s.pc += 1
+        return 0
+    }
+    if o == 0 || o == 8 || o == 9 || o > 13 || (op & 8 != 0 && imm != 0) || (op & 8 == 0 && r != 0) { return bad(mut c, s, "unknown opcode ${hx(op, 2, false)}", -22) }
+    let small = kind == 6
+    if s.r[d].k == 0 { return bad(mut c, s, "R$d !read_ok", -13) }
+    if op & 8 != 0 && s.r[r].k == 0 { return bad(mut c, s, "R$r !read_ok", -13) }
+    let a = s.r[d]
+    let b = if op & 8 != 0 { s.r[r] } else { num(if small { imm & 0xffffffff } else { imm }) }
+    let to = (s.pc.to_i64() + 1 + off).to_u64()
+    if a.k != 1 || b.k != 1 {
+        // a pointer is only asked whether it is there
+        if (small || b.k != 1 || b.lo != 0 || b.hi != 0 || (o != 1 && o != 5)) && c.open && !small {
+            let other = clone_walk(s); other.pc = s.pc + 1; left.push(other)
+            s.pc = to
+            return 0
+        }
+        if small || b.k != 1 || b.lo != 0 || b.hi != 0 || (o != 1 && o != 5) { return bad(mut c, s, "R$d pointer comparison prohibited", -13) }
+        if a.k != 6 { s.pc = if o == 5 { to } else { s.pc + 1 }; return 0 }
+        let gone = clone_walk(s)
+        tied(mut gone, a.tie, false)
+        tied(mut s, a.tie, true)
+        if o == 1 { gone.pc = to; s.pc += 1 } else { gone.pc = s.pc + 1; s.pc = to }
+        left.push(gone)
+        return 0
+    }
+    // what each outcome says about the numbers
+    let fits = !small || (a.hi <= 0xffffffff && b.hi <= 0xffffffff)
+    let sign = small && (o == 6 || o == 7 || o == 12 || o == 13)
+    let yes: Option<Abs> = .Some(a)
+    let no: Option<Abs> = .Some(a)
+    if b.lo == b.hi {
+        if fits && !(sign && (a.hi > 0x7fffffff || b.lo > 0x7fffffff)) { yes = when(o, a, b.lo, true); no = when(o, a, b.lo, false) }
+        else if a.lo == a.hi { if jump_is(o, a.lo, b.lo, small) { no = .None } else { yes = .None } }
+    }
+    if yes is .Some(v) {
+        if no is .Some(z) { let other = clone_walk(s); other.pc = s.pc + 1; other.r[d] = z; left.push(other) }
+        s.r[d] = v
+        s.pc = to
+    } else if no is .Some(z) { s.r[d] = z; s.pc += 1 }
+    0
+}
+fn clone_walk(s: Walk) -> Walk { Walk { pc: s.pc, last: s.last, r: s.r.clone(), slots: s.slots.clone(), by: s.by.clone() } }
+/// Every copy of a pointer that was asked about is now known to be there, or to be nothing.
+fn tied(mut s: Walk, tie: u32, there: bool) {
+    for i in 0..11u64 { if s.r[i].k == 6 && s.r[i].tie == tie { if there { s.r[i].k = 5 } else { s.r[i] = num(0) } } }
+    for i in 0..64u64 { if s.slots[i].k == 6 && s.slots[i].tie == tie { if there { s.slots[i].k = 5 } else { s.slots[i] = num(0) } } }
+}
+fn jump_is(o: u64, a0: u64, b0: u64, small: bool) -> bool {
+    let a = if small { a0 & 0xffffffff } else { a0 }
+    let b = if small { b0 & 0xffffffff } else { b0 }
+    let sa = if small { a.to_u32().to_i32().to_i64() } else { a.to_i64() }
+    let sb = if small { b.to_u32().to_i32().to_i64() } else { b.to_i64() }
+    match o { 1 => a == b, 2 => a > b, 3 => a >= b, 4 => a & b != 0, 5 => a != b, 6 => sa > sb, 7 => sa >= sb, 10 => a < b, 11 => a <= b, 12 => sa < sb, _ => sa <= sb }
+}
+fn walk_call(w: World, mut c: Check, mut s: Walk, id: u64) -> i64 {
+    if id == 1 || id == 2 || id == 3 {
+        if s.r[1].k != 4 { return bad(mut c, s, if s.r[1].k == 0 { "R1 !read_ok" } else { "R1 type=scalar expected=map_ptr" }, -13) }
+        let t = s.r[1].id
+        let (key, val, kind) = (w.sp.tables[t.to_u64()].key, w.sp.tables[t.to_u64()].val, w.sp.tables[t.to_u64()].kind)
+        if s.r[2].k == 0 { return bad(mut c, s, "R2 !read_ok", -13) }
+        let e = lend(w, mut c, mut s, 2, key, false)
+        if e < 0 { return e }
+        let _ = kind
+        if id == 2 { if s.r[3].k == 0 { return bad(mut c, s, "R3 !read_ok", -13) }; let e = lend(w, mut c, mut s, 3, val, false); if e < 0 { return e }; if s.r[4].k != 1 { return bad(mut c, s, "R4 !read_ok", -13) } }
+        if id == 1 { c.ties += 1; s.r[0] = Abs { k: 6, id: t, tie: c.ties } } else { s.r[0] = any_num() }
+        return 0
+    }
+    if id == 5 || id == 7 || id == 8 { s.r[0] = if id == 5 { any_num() } else { up_to(0xffffffff) }; return 0 }
+    if id == 26 || id == 68 {
+        if id == 68 && s.r[5].k != 1 { return bad(mut c, s, "R5 !read_ok", -13) }
+        if s.r[1].k != 2 || s.r[1].off != 0 { return bad(mut c, s, "R1 type=scalar expected=ctx", -13) }
+        if s.r[2].k != 1 || s.r[4].k != 1 { return bad(mut c, s, "R2 or R4 !read_ok", -13) }
+        if s.r[4].lo == 0 { return bad(mut c, s, "R4 invalid zero-sized read", -13) }
+        if s.r[4].hi > 0x20000000 { return bad(mut c, s, "R4 unbounded memory access, use 'var &= const' or 'if (var < const)'", -13) }
+        if s.r[3].k == 3 && s.r[3].lo == s.r[3].hi && s.r[4].lo != s.r[4].hi && s.r[3].off >= -512 && s.r[3].off + s.r[4].hi.to_i64() <= 0 && ptr_in(s, s.r[3].off, s.r[3].off + s.r[4].hi.to_i64()) { return bad(mut c, s, "attempt to corrupt spilled pointer on stack", -13) }
+        // of unknown length: it may not fill all, so all must have been written before
+        if s.r[3].k == 3 && s.r[4].lo != s.r[4].hi { let e = lend(w, mut c, mut s, 3, s.r[4].hi, false); if e < 0 { return e } }
+        let e = lend(w, mut c, mut s, 3, s.r[4].hi, true)
+        if e < 0 { return e }
+        s.r[0] = any_num()
+        return 0
+    }
+    bad(mut c, s, "program of this type cannot use helper #$id", -22)
+}
+
+fn bpf_load(mut w: World, q: Vec<u8>) -> i64 needs { K, std.Unsafe } {
+    let mighty = right_in(w, 0, 39) || right_in(w, 0, 21)
+    let n = nl_get(q, 4).to_u64()
+    let name: Vec<u8> = []
+    if !bpf_name(q, 48, mut name) || nl_get(q, 44) & ~0x7fu32 != 0 || !bpf_rest(q, 152) { return -22 }
+    if !mighty && setting(w, "/proc/sys/kernel/unprivileged_bpf_disabled", 2) != 0 { return -1 }
+    if n == 0 || n > (if mighty { 1000000 } else { 4096 }) { return -7 }
+    let (level, room, to) = (nl_get(q, 24), nl_get(q, 28).to_u64(), bpf_long(q, 32))
+    let b: Vec<u8> = []
+    if !user_in(mut w, bpf_long(q, 8), n * 8, mut b) { return -14 }
+    if get32(mut w, bpf_long(q, 16)).is_none() { if user(mut w, bpf_long(q, 16), false) == 0 { return -14 } }
+    if (level != 0 && (to == 0 || room == 0)) || (level == 0 && to != 0 && room == 0) || level > 7 { return -22 }
+    bpf_tidy(mut w)
+    let c = Check { code: [], says: "", tables: [], open: right_in(w, 0, 38) || right_in(w, 0, 21) }
+    for i in 0..n { c.code.push(rt_le(b, i * 8, 8)) }
+    let r: i64 = 0
+    // tables are named by descriptor; from here on by their place
+    let i: u64 = 0
+    while i < n && r == 0 {
+        let src = c.code[i] >> 12 & 15
+        if c.code[i] & 255 == 0x18 && i + 1 < n && src != 0 {
+            let f = open_of(w, c.code[i] >> 32)
+            if src > 2 || (src == 1 && c.code[i + 1] >> 32 != 0) { c.says = "invalid bpf_ld_imm64 insn\n"; r = -22 }
+            else if f == 0 { c.says = "fd ${c.code[i] >> 32} is not pointing to valid bpf_map\n"; r = -9 }
+            else if w.files[f].kind != F_TABLE { c.says = "fd ${c.code[i] >> 32} is not pointing to valid bpf_map\n"; r = -22 }
+            else {
+                let t = w.files[f].a
+                if src == 2 && (w.sp.tables[t].kind != 2 || w.sp.tables[t].most != 1 || c.code[i + 1] >> 32 >= w.sp.tables[t].val) { c.says = "invalid access to map value pointer\n"; r = -22 }
+                c.code[i] = c.code[i] & 0xffffffff | t << 32
+                if !c.tables.contains(t.to_u32()) { c.tables.push(t.to_u32()) }
+            }
+        }
+        if r == 0 && !op_known(c.code[i] & 255) { c.says = "unknown opcode ${hx(c.code[i] & 255, 2, false)}\n"; r = -22 }
+        i += ins_len(c.code[i])
+    }
+    if r == 0 { r = walk_all(w, mut c) }
+    if level != 0 {
+        let says = std.bytes.of_str("${c.says}processed ${c.steps} insns (limit 1000000) max_states_per_insn 0 total_states 0 peak_states 0 mark_read 0\n")
+        says.push(0)
+        let cut = says.len() > room
+        if cut { says = says[says.len() - room..].to_vec() }
+        if !put_bytes(mut w, to, says) { return -14 }
+        if cut { return -28 }
+    }
+    if r < 0 { return r }
+    if w.sp.tb_held + n * 8 > TB_ALL { return -12 }
+    w.sp.bpf_ids += 1
+    let p = Prog { code: c.code.clone(), tables: c.tables.clone(), name, id: w.sp.bpf_ids }
+    let i: u64 = 0
+    while i < w.sp.progs.len() && w.sp.progs[i].live { i += 1 }
+    if i < w.sp.progs.len() { w.sp.progs[i] = move p } else { w.sp.progs.push(move p) }
+    let fd = bpf_file(mut w, F_PROG, i)
+    if fd < 0 { w.sp.progs[i].live = false }
+    fd
+}
+
+// ---- running one
+
+/// A register while the program runs: a number, or a distance from what the tag names. Tags: 0 a number, 2 the packet, 3 the stack,
+/// 4 a table, 5 a value: which table from bit 8, which of its values from bit 32.
+@derive(Copy) pub struct Reg { v: u64 = 0, tag: u64 = 0 }
+pub struct Going { r: Vec<Reg>, stack: Vec<u8>, tags: Vec<u64>, cb: Vec<u8>, d: Vec<u8>, base: u64, about: (u64, u64, u64, u64) }
+
+fn run_read(w: World, m: Going, p: Reg, off: i64, n: u64) -> Option<Reg> {
+    let a = p.v.to_i64().wrapping_add(off)
+    if p.tag == 2 {
+        if !sk_ok(a, n, false) { return .None }
+        let at_ = a.to_u64()
+        if at_ >= 48 && at_ < 68 { return .Some(Reg { v: rt_le(m.cb, at_ - 48, n) }) }
+        let whole = match at_ / 4 { 0 => m.d.len() - m.base, 1 => m.about.1, 4 => m.about.0 >> 8 & 255 | (m.about.0 & 255) << 8, 9 | 10 => m.about.2, _ => 0 }
+        return .Some(Reg { v: whole >> (at_ % 4 * 8) & ((1u64 << (n * 8)) - 1) })
+    }
+    if p.tag == 3 {
+        if a < -512 || a + n.to_i64() > 0 { return .None }
+        let i = (a + 512).to_u64()
+        return .Some(Reg { v: rt_le(m.stack, i, n), tag: if n == 8 && i % 8 == 0 { m.tags[i / 8] } else { 0 } })
+    }
+    let .Some(i) = run_place(w, p, a, n) else { return .None }
+    .Some(Reg { v: rt_le(w.sp.tables[p.tag >> 8 & 0xffffff].vals, i, n) })
+}
+/// Where in a table's values this is, if it is wholly inside the one it belongs to.
+fn run_place(w: World, p: Reg, a: i64, n: u64) -> Option<u64> {
+    if p.tag & 255 != 5 { return .None }
+    let t = p.tag >> 8 & 0xffffff
+    let len = w.sp.tables[t].val
+    if a < 0 || a.to_u64() + n > len { return .None }
+    let i = (p.tag >> 32) * len + a.to_u64()
+    if i + n > w.sp.tables[t].vals.len() { return .None }
+    .Some(i)
+}
+fn run_write(mut w: World, mut m: Going, p: Reg, off: i64, n: u64, v: Reg) -> bool {
+    let a = p.v.to_i64().wrapping_add(off)
+    if p.tag == 2 { if !sk_ok(a, n, true) { return false }; for k in 0..n { m.cb[a.to_u64() - 48 + k] = (v.v >> (k * 8) & 255).to_u8() }; return true }
+    if p.tag == 3 {
+        if a < -512 || a + n.to_i64() > 0 { return false }
+        let i = (a + 512).to_u64()
+        for k in 0..n { m.stack[i + k] = (v.v >> (k * 8) & 255).to_u8(); m.tags[(i + k) / 8] = 0 }
+        if n == 8 && i % 8 == 0 { m.tags[i / 8] = v.tag }
+        return true
+    }
+    let .Some(i) = run_place(w, p, a, n) else { return false }
+    let t = p.tag >> 8 & 0xffffff
+    for k in 0..n { w.sp.tables[t].vals[i + k] = (v.v >> (k * 8) & 255).to_u8() }
+    true
+}
+fn run_bytes(w: World, m: Going, p: Reg, n: u64) -> Option<Vec<u8>> { if p.tag & 255 == 5 { let .Some(i) = run_place(w, p, p.v.to_i64(), n) else { return .None }; return .Some(w.sp.tables[p.tag >> 8 & 0xffffff].vals[i..i + n].to_vec()) }; let o: Vec<u8> = []; for k in 0..n { let .Some(x) = run_read(w, m, p, k.to_i64(), 1) else { return .None }; o.push((x.v & 255).to_u8()) }; .Some(o) }
+/// How many bytes of the packet the program lets through. Anything it should not have been able to do ends it with nothing.
+/// `d` starts with the headers before what the program is shown, `base` bytes of them: it reaches those by negative places only.
+fn bpf_run(mut w: World, prog: u64, d: Vec<u8>, base: u64, about: (u64, u64, u64, u64), net: u64) -> u32 needs { K, std.Unsafe } {
+    let size = w.sp.progs[prog].code.len()
+    let m = Going { r: Vec.filled(11, Reg {}), stack: zeros(512), tags: Vec.filled(64, 0u64), cb: zeros(20), d: d.clone(), base, about }
+    m.r[1] = Reg { tag: 2 }
+    m.r[10] = Reg { tag: 3 }
+    let pc: u64 = 0
+    let left: u64 = 1000000
+    while pc < size && left > 0 {
+        left -= 1
+        let (op, dd, rr, off, imm) = ins(w.sp.progs[prog].code, pc)
+        let kind = op & 7
+        if op == 0x18 {
+            let id = imm & 0xffffffff
+            m.r[dd] = if rr == 0 { Reg { v: id | w.sp.progs[prog].code[pc + 1] >> 32 << 32 } } else if rr == 1 { Reg { v: 0, tag: 4 | id << 8 } } else { Reg { v: w.sp.progs[prog].code[pc + 1] >> 32, tag: 5 | id << 8 } }
+            pc += 2
+            continue
+        }
+        pc += 1
+        if kind == 4 || kind == 7 {
+            let o = op >> 4
+            let a = m.r[dd]
+            if o == 13 { m.r[dd] = Reg { v: swap_of(a.v, imm, op & 8 != 0) }; continue }
+            let b = if op & 8 != 0 { m.r[rr] } else { Reg { v: imm } }
+            if o == 11 { m.r[dd] = if kind == 4 { Reg { v: b.v & 0xffffffff } } else { b }; continue }
+            let v = step_of(o, a.v, b.v, kind == 4)
+            if a.tag != 0 && b.tag != 0 { m.r[dd] = Reg { v }; continue }
+            m.r[dd] = Reg { v, tag: if kind == 7 && o <= 1 { a.tag | b.tag } else { 0 } }
+            continue
+        }
+        if kind == 0 {
+            let n = size_of_ins(op)
+            let at_ = imm.to_u32().to_i32().to_i64()
+            if op >> 5 == 2 { at_ = imm.to_u32().wrapping_add((m.r[rr].v & 0xffffffff).to_u32()).to_i32().to_i64() }
+            if at_ >= 0 { at_ += base.to_i64() } else { at_ = if at_ >= -0x100000 { at_ + 0x100000 + net.to_i64() } else if at_ >= -0x200000 { at_ + 0x200000 } else { -1 } }
+            if at_ < 0 || at_.to_u64() + n > m.d.len() { return 0 }
+            m.r[0] = Reg { v: be(m.d, at_.to_u64(), n) }
+            continue
+        }
+        if kind == 1 { let .Some(v) = run_read(w, m, m.r[rr], off, size_of_ins(op)) else { return 0 }; m.r[dd] = v; continue }
+        if kind == 2 || kind == 3 {
+            let n = size_of_ins(op)
+            let v = if kind == 3 { m.r[rr] } else { Reg { v: imm } }
+            let p = m.r[dd]
+            if op >> 5 == 6 {
+                let .Some(old) = run_read(w, m, p, off, n) else { return 0 }
+                let k = imm & 0xffffffff
+                let small = n == 4
+                let new = match k & 0xf0 { 0 => step_of(0, old.v, v.v, small), 0x40 => old.v | v.v, 0x50 => old.v & v.v, 0xa0 => old.v ^ v.v, 0xe0 => v.v, _ => if old.v == (if small { m.r[0].v & 0xffffffff } else { m.r[0].v }) { v.v } else { old.v } }
+                if !run_write(mut w, mut m, p, off, n, Reg { v: new }) { return 0 }
+                if k == 0xf1 { m.r[0] = Reg { v: old.v } } else if k & 1 != 0 { m.r[rr] = Reg { v: old.v } }
+                continue
+            }
+            if !run_write(mut w, mut m, p, off, n, v) { return 0 }
+            continue
+        }
+        if op == 0x95 { return (m.r[0].v & 0xffffffff).to_u32() }
+        if op == 5 || op == 6 { pc = (pc.to_i64() + (if op == 6 { imm.to_i64() } else { off })).to_u64(); continue }
+        if op == 0x85 {
+            let t = m.r[1].tag >> 8 & 0xffffff
+            let out: u64 = 0
+            let tag: u64 = 0
+            if imm >= 1 && imm <= 3 {
+                if m.r[1].tag & 255 != 4 { return 0 }
+                let .Some(k) = run_bytes(w, m, m.r[2], w.sp.tables[t].key) else { return 0 }
+                if imm == 1 { let i = tb_find(w, t, k); if i != NONE32 { tag = 5 | t << 8 | i.to_u64() << 32 } }
+                else if imm == 2 { let .Some(v) = run_bytes(w, m, m.r[3], w.sp.tables[t].val) else { return 0 }; left = left.saturating_sub(v.len() / 16); out = tb_put(mut w, t, k, v, m.r[4].v).to_u64() }
+                else { out = tb_drop(mut w, t, k).to_u64() }
+            } else if imm == 5 { out = quiet_clock(w) } else if imm == 7 { let _ = K.entropy(w.small + 64, 8); out = r64(w.small + 64) & 0xffffffff } else if imm == 8 { out = w.who }
+            else if imm == 26 {
+                let (from_, n) = (m.r[2].v & 0xffffffff, m.r[4].v & 0xffffffff)
+                let there = from_ < 0x80000000 && base + from_ + n <= m.d.len()
+                from_ += base
+                left = left.saturating_sub(n / 4)
+                for k in 0..n { let b = if there { m.d[from_ + k].to_u64() } else { 0 }; let p = m.r[3]; if !run_write(mut w, mut m, p, k.to_i64(), 1, Reg { v: b }) { return 0 } }
+                if !there { out = (-14i64).to_u64() }
+            } else if imm == 68 {
+                // counted from the link header (0) or the internet header (1)
+                let (from_, n, how) = (m.r[2].v & 0xffffffff, m.r[4].v & 0xffffffff, m.r[5].v & 0xffffffff)
+                let start = if how == 1 { net } else { 0 }
+                let there = from_ <= 0xffff && how <= 1 && start + from_ + n <= m.d.len()
+                left = left.saturating_sub(n / 4)
+                for k in 0..n { let b = if there { m.d[start + from_ + k].to_u64() } else { 0 }; let p = m.r[3]; if !run_write(mut w, mut m, p, k.to_i64(), 1, Reg { v: b }) { return 0 } }
+                if !there { out = (-14i64).to_u64() }
+            } else { return 0 }
+            for i in 1..6u64 { m.r[i] = Reg {} }
+            m.r[0] = Reg { v: out, tag }
+            continue
+        }
+        let a = m.r[dd]
+        let b = if op & 8 != 0 { m.r[rr] } else { Reg { v: imm } }
+        // a pointer is never nothing, however small its distance
+        let yes = if a.tag != b.tag { op >> 4 == 5 } else { jump_is(op >> 4, a.v, b.v, kind == 6) }
+        if yes { pc = (pc.to_i64() + off).to_u64() }
+    }
+    0
+}

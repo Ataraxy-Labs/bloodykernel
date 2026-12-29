@@ -1,0 +1,214 @@
+/// Programs that lock themselves in: landlock, sealed memory, secret memory. And restartable sequences.
+namespace kern
+
+/// One set of rules: what it speaks about, and where it is allowed all the same.
+pub struct Wall { id: u32 = 0, fs: u64 = 0, net: u64 = 0, scope: u64 = 0, rules: Vec<(u32, u64)>, ports: Vec<(u64, u64)>
+    /// which list of rules it came from, counted from 1; that a list is free for new ones
+    set: u32 = 0, gone: bool = false }
+
+const LL_EXEC: u64 = 1
+const LL_WRITE: u64 = 2
+const LL_READ: u64 = 4
+const LL_LIST: u64 = 8
+const LL_RMDIR: u64 = 16
+const LL_RM: u64 = 32
+const LL_REFER: u64 = 0x2000
+const LL_TRUNC: u64 = 0x4000
+const LL_ASK: u64 = 0x8000
+fn make_right(kind: u8) -> u64 { if kind == N_DIR { 128 } else if kind == N_FILE { 256 } else if kind == N_SOCK { 512 } else if kind == N_FIFO { 1024 } else if kind == N_LINK { 4096 } else { 64 } }
+
+fn walled_in(w: World) -> bool { w.walls_on && (w.procs[me(w)].walls.len() > 0 || w.tasks[w.cur].walls.len() > 0) }
+/// Behind a wall that speaks about files nobody moves mounts about: that would make other files of the same paths.
+fn walled_fs(w: World) -> bool { w.walls_on && (w.procs[me(w)].walls.any({ q => q.fs != 0 }) || w.tasks[w.cur].walls.any({ q => q.fs != 0 })) }
+/// Opens a file, and writes down what the walls of whoever opened it say about cutting it, and about questions to a device, for whoever has it later.
+fn sys_openat(mut w: World, dir: u64, va: u64, flags: u32, mode: u32) -> i64 needs { K, std.Unsafe } {
+    let r = openat_go(mut w, dir, va, flags, mode)
+    if r >= 0 && w.walls_on && walled_in(w) {
+        let f = open_of(w, r.to_u64())
+        let ino = if f == 0 { 0 } else { w.files[f].ino }
+        if ino != 0 && ino & PROC == 0 {
+            let m = w.files[f].m; let k = w.node(ino).kind
+            if !wall_ok(w, ino, m, LL_TRUNC) { w.files[f].barred = w.files[f].barred | 1 }
+            if (k == N_CHAR || k == N_BLOCK) && !wall_ok(w, ino, m, LL_ASK) { w.files[f].barred = w.files[f].barred | 2 }
+        }
+    }
+    r
+}
+/// Questions that are about the descriptor or the file system, not the device.
+fn asks_free(c: u64) -> bool { c == 0x5450 || c == 0x5451 || c == 0x5421 || c == 0x5452 || c == 0x5460 || c == 2 || c == 0xc0045877 || c == 0xc0045878 || c == 0xc020660b || c == 0x40049409 || c == 0x4020940d || c == 0xc0189436 || c == 0x80111500 || c == 0x80811501 }
+/// Whether every wall around the program lets it do all of `want` here.
+fn wall_ok(w: World, ino: u32, m0: u32, want: u64) -> bool needs { std.Unsafe } {
+    for q in w.procs[me(w)].walls { if !wall_one(w, q, ino, m0, want) { return false } }
+    for q in w.tasks[w.cur].walls { if !wall_one(w, q, ino, m0, want) { return false } }
+    true
+}
+fn wall_one(w: World, q: Wall, ino: u32, m0: u32, want: u64) -> bool needs { std.Unsafe } {
+        let left = want & (q.fs | LL_REFER)
+        let i = ino
+        let m = if w.mounted { m0 } else { 0 }
+        let n: u64 = 0
+        while left != 0 && n < 4096 {
+            for x in q.rules { if x.0 == i { left = left & ~x.1 } }
+            n += 1
+            if i == 0 || (i == w.root && (m == 0 || w.mnts[m.to_u64()].up == 0)) { break }
+            // from the first folder of a mount it goes on where that mount hangs, past any chroot
+            let hop = false
+            while m != 0 && i == w.mnts[m.to_u64()].root && w.mnts[m.to_u64()].up != 0 { i = w.mnts[m.to_u64()].at; m = w.mnts[m.to_u64()].up; hop = true }
+            if hop { continue }
+            if i & PROC != 0 { i = w.root; m = 0; continue }
+            let d = dent_in(w, m, i, w.nodes.get(i.to_u64()))
+            if d == 0 { break }
+            i = w.dents.get(d.to_u64()).parent
+        }
+    left == 0
+}
+fn wall_port(w: World, port: u64, want: u64) -> bool {
+    for q in w.procs[me(w)].walls { if q.net & want != 0 && !q.ports.any({ x => x.0 == port && x.1 & want != 0 }) { return false } }
+    for q in w.tasks[w.cur].walls { if q.net & want != 0 && !q.ports.any({ x => x.0 == port && x.1 & want != 0 }) { return false } }
+    true
+}
+/// Whether the program may reach out to process `i`, where one of its walls forbids leaving.
+fn wall_reach(w: World, i: u64, what: u64) -> bool {
+    if i == me(w) { return true }
+    for q in w.procs[me(w)].walls { if q.scope & what != 0 && !w.procs[i].walls.any({ x => x.id == q.id }) { return false } }
+    for q in w.tasks[w.cur].walls { if q.scope & what != 0 && !w.procs[i].walls.any({ x => x.id == q.id }) { return false } }
+    true
+}
+fn lock_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 needs { K, std.Unsafe } {
+    let p = me(w)
+    if nr == 444 {
+        if c != 0 { return if a != 0 || b != 0 { -22 } else if c == 1 { 7 } else if c == 2 { 2 } else { -22 } }
+        if a == 0 { return -14 }
+        if b < 8 { return -22 }
+        if b > PG { return -7 }
+        let x: Vec<u64> = []
+        for i in 0..(b + 7) / 8 { let v: u64 = 0; for k in 0..std.num.min(8, b - i * 8) { let .Some(y) = get_byte(mut w, a.wrapping_add(i * 8 + k)) else { return -14 }; v = v | y.to_u64() << (k * 8) }; x.push(v) }
+        for i in 3..std.num.max(x.len(), 3) { if x[i] != 0 { return -7 } }
+        while x.len() < 3 { x.push(0) }
+        if x[0] & ~0xffffu64 != 0 || x[1] & ~3u64 != 0 || x[2] & ~3u64 != 0 { return -22 }
+        if x[0] | x[1] | x[2] == 0 { return -42 }
+        walls_sweep(mut w)
+        let k: u64 = 0
+        while k < w.rulesets.len() && !w.rulesets[k].gone { k += 1 }
+        let new = Wall { fs: x[0], net: x[1], scope: x[2], rules: [], ports: [], set: (k + 1).to_u32() }
+        if k < w.rulesets.len() { w.rulesets[k] = move new } else { w.rulesets.push(move new) }
+        let f = file_new(mut w, F_LOCK, 0, 2)
+        w.files[f].a = k
+        return fd_new(mut w, f, true, 0)
+    }
+    if nr == 445 {
+        if d != 0 { return -22 }
+        let f = open_of(w, a)
+        if f == 0 { return -9 }
+        if w.files[f].kind != F_LOCK { return -77 }
+        let r = w.files[f].a
+        let .Some(allow) = get64(mut w, c) else { return if b == 1 || b == 2 { -14 } else { -22 } }
+        if b == 1 {
+            let .Some(fd) = get32(mut w, c.wrapping_add(8)) else { return -14 }
+            if allow == 0 { return -42 }
+            if allow & ~w.rulesets[r].fs != 0 { return -22 }
+            let g = open_of(w, fd.to_u64())
+            if g == 0 { return -9 }
+            let ino = w.files[g].ino
+            if ino == 0 { return -77 }
+            if w.node(ino).kind != N_DIR && allow & ~0xc007u64 != 0 { return -22 }
+            hold_ino(mut w, ino)
+            w.rulesets[r].rules.push((ino, allow))
+            return 0
+        }
+        if b == 2 {
+            let .Some(port) = get64(mut w, c.wrapping_add(8)) else { return -14 }
+            if allow == 0 { return -42 }
+            if allow & ~w.rulesets[r].net != 0 || port > 65535 { return -22 }
+            w.rulesets[r].ports.push((port, allow))
+            return 0
+        }
+        return -22
+    }
+    if !no_more(w, p) && !has_right(w, 21) { return -1 }
+    if b & ~7u64 != 0 { return -22 }
+    if a & 0xffffffff == 0xffffffff && b == 4 { return 0 }
+    let f = open_of(w, a)
+    if f == 0 { return -9 }
+    if w.files[f].kind != F_LOCK { return -77 }
+    if w.procs[p].walls.len() + w.tasks[w.cur].walls.len() >= 16 { return -7 }
+    let q = w.rulesets[w.files[f].a].clone()
+    w.next_wall += 1
+    q.id = w.next_wall
+    if crowd(w, p) { let t = w.cur; w.tasks[t].walls.push(q); w.thread_rules = true } else { w.procs[p].walls.push(q) }
+    w.walls_on = true
+    w.stir += 1
+    0
+}
+fn get_byte(mut w: World, va: u64) -> Option<u8> needs { K, std.Unsafe } { let h = user(mut w, va, false); if h == 0 { .None } else { .Some(r8(h)) } }
+
+const SEALED: u32 = 0x20000000
+/// Whether some of this memory may never change its place or rights again.
+fn sealed(w: World, m: u64, a: u64, b: u64) -> bool { if !w.seals_on { return false }; for v in w.mms[m].maps { if v.flags & SEALED != 0 && v.start < b && a < v.end { return true } }; false }
+fn sys_mseal(mut w: World, a: u64, len0: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    if flags != 0 || a % PG != 0 { return -22 }
+    if len0 == 0 { return 0 }
+    if len0 > 0xffffffffffff0000 || a.wrapping_add(len0) < a { return -22 }
+    if a >= LIMIT || len0 > LIMIT - a { return -12 }
+    let end = a + (len0 + PG - 1) / PG * PG
+    let m = w.procs[me(w)].mm
+    let p = a
+    while p < end { let i = range_at(w, m, p); if i == w.mms[m].maps.len() { return -12 }; p = w.mms[m].maps[i].end }
+    w.seals_on = true
+    p = a
+    while p < end {
+        let v = w.mms[m].maps[range_at(w, m, p)]
+        let e = std.num.min(end, v.end)
+        if v.ino != 0 { hold_ino(mut w, v.ino) }
+        cut(mut w, m, p, e)
+        add(mut w, m, Range { start: p, end: e, off: v.off + (p - v.start), flags: v.flags | SEALED, ..v })
+        p = e
+    }
+    0
+}
+const SECRET: u64 = 0x5ec
+fn secret_file(w: World, fd: u64) -> bool { let f = open_of(w, fd); f != 0 && w.files[f].b == SECRET && w.files[f].kind == F_REG }
+fn sys_memfd_secret(mut w: World, flags: u64) -> i64 needs { K, std.Unsafe } {
+    if flags & ~0x80000u64 != 0 { return -22 }
+    let i = node_new(mut w, Node { kind: N_FILE, mode: 0x180, nlink: 0, mtime: wall_clock(w) })
+    let f = file_new(mut w, F_REG, i, 2)
+    w.files[f].b = SECRET
+    w.seals_on = true
+    fd_new(mut w, f, flags != 0, 0)
+}
+
+/// Restartable sequences. There is one processor, so what the program reads there never changes; a sequence that was interrupted is sent to its other end.
+fn sys_rseq(mut w: World, va: u64, len: u64, flags: u64, sig: u64) -> i64 needs { K, std.Unsafe } {
+    let t = w.cur
+    if flags & 0xffffffff & ~1u64 != 0 { return -22 }
+    let have = w.tasks[t].rs
+    if flags & 1 != 0 {
+        if have == 0 || have != va || w.tasks[t].rs_len != len { return -22 }
+        if w.tasks[t].rs_sig != sig & 0xffffffff { return -1 }
+        if !put64(mut w, va, 0xffffffff << 32) || !put64(mut w, va + 8, 0) { return -14 }
+        w.tasks[t].rs = 0
+        return 0
+    }
+    if have != 0 { return if have != va || w.tasks[t].rs_len != len { -22 } else if w.tasks[t].rs_sig != sig & 0xffffffff { -1 } else { -16 } }
+    if len < 32 || va % 32 != 0 { return -22 }
+    if va >= LIMIT { return -14 }
+    if !put64(mut w, va, 0) || !put64(mut w, va + 8, 0) || !put64(mut w, va + 16, 0) || !put32(mut w, va + 24, 0) { return -14 }
+    w.tasks[t].rs_cpu = 0; w.tasks[t].rs = va; w.tasks[t].rs_len = len; w.tasks[t].rs_sig = sig & 0xffffffff
+    0
+}
+/// The running program was interrupted.
+fn rseq_break(mut w: World) needs { K, std.Unsafe } {
+    let t = w.cur
+    let va = w.tasks[t].rs
+    let at_ = get64(mut w, va + 8) ?? 0
+    if at_ == 0 { return }
+    let start = get64(mut w, at_.wrapping_add(8)) ?? 0
+    let n = get64(mut w, at_.wrapping_add(16)) ?? 0
+    let to = get64(mut w, at_.wrapping_add(24)) ?? 0
+    let pc = r64(w.c.frame + F_PC)
+    let _ = put64(mut w, va + 8, 0)
+    if pc.wrapping_sub(start) >= n { return }
+    let mark = get32(mut w, to.wrapping_sub(4)) ?? 0
+    if mark.to_u64() != w.tasks[t].rs_sig { force(mut w, 11, 1, pc); return }
+    w64(w.c.frame + F_PC, to)
+}

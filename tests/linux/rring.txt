@@ -1,0 +1,21 @@
+not found ['ENOKEY', 0, 'ENOENT', 1, 'user;0;0;3f010000;nobody has it', 'ENOKEY', 1, 'ENOKEY', 'ENOKEY', 1, 'ENOKEY', 0, 0, 'ENOKEY', True, b'here', 1, 0, 'EKEYREVOKED']
+place -1 [[0, 0, 'ENOENT', 'ENOKEY', 'ENOKEY', 1]]
+place 0 [[0, 0, 'ENOENT', 'ENOKEY', 'ENOKEY', 1]]
+place 1 [[0, 1, 'ENOENT', 1, 'ENOKEY', 0]]
+place 2 [[0, 2, 'ENOENT', 'ENOKEY', 1, 0]]
+place 3 [[0, 3, 'ENOENT', 'ENOKEY', 'ENOKEY', 1]]
+place 6 [['EINVAL', 0, 'ENOENT', 'ENOKEY', 'ENOKEY', 1]]
+place 7 [[0, 7, 'ENOENT', 'ENOKEY', 'ENOKEY', 1]]
+place 8 [['EINVAL', 0, 'ENOENT', 'ENOKEY', 'ENOKEY', 1]]
+place 0, thread [0, 0, 'ENOENT', 1, 0, 0]
+place 0, process [0, 0, 'ENOENT', 'ENOKEY', 1, 0]
+place 3, process [0, 3, 'ENOENT', 'ENOKEY', 0, 1]
+session it may not write [0, 0, 'EACCES', 0, 'EACCES']
+default of a child (b'(2, 3)', 2)
+move [('ENOTDIR', 1, 1), ('ENOTDIR', 1, 1), ('ENOENT', 1, 1), ('EINVAL', 1, 1), (0, 1, 1), ('EINVAL', 1, 1), ('EEXIST', 1, 1), (0, 0, 1), (0, 0, 2), ('EDEADLOCK', 0, 2), 'ENOKEY', 'ENOTDIR', 'ENOKEY']
+rules [('EINVAL', 'a key', 'a key', 0, 0, 0), ('EINVAL', 'a key', 'a key', 0, 0, 0), ('ENOKEY', 'a key', 'a key', 0, 0, 0), ('ENOENT', 'a key', 'a key', 0, 0, 0), ('ENOENT', 'a key', 'a key', 0, 0, 0), ('ENOENT', 'a key', 'a key', 0, 0, 0), ('EPERM', 'a key', 'a key', 0, 0, 0), ('EINVAL', 'a key', 'a key', 0, 0, 0), ('EINVAL', 'a key', 'a key', 0, 0, 0), (0, 'ENOTSUP', 'ENOTSUP', 'ENOTSUP', 'EEXIST', 0), (0, 'ENOTSUP', 'ENOTSUP', 'ENOTSUP', 'EEXIST', 0), ('EINVAL', 'a key', 'a key', 0, 0, 0), ('EINVAL', 'a key', 'a key', 0, 0, 0), ('EINVAL', 'a key', 'a key', 0, 0, 0), ('ENOKEY', 'a key', 'a key', 0, 0, 0), ('ENOKEY', 'a key', 'a key', 0, 0, 0), ('ENOKEY', 'a key', 'a key', 0, 0, 0), (0, 'ENOTSUP', 'ENOTSUP', 'ENOTSUP', 'EEXIST', 0), (0, 'ENOTSUP', 'ENOTSUP', 'ENOTSUP', 'EEXIST', 0), ('EINVAL', 'a key', 'a key', 0, 0, 0), (0, 'EPERM', 'EPERM', 'EPERM', 'EEXIST', 0), 'ENOTDIR', 'EDEADLOCK', 0, 'EDEADLOCK']
+may not be looked at (0, 'EACCES', 'ENOKEY', 'ENOKEY', 'ENOKEY')
+too many ('EDQUOT', 199, False)
+too many for root (0, 2300, True)
+too much ('EDQUOT', 0)
+[('gc_delay', '300'), ('maxbytes', '20000'), ('maxkeys', '200'), ('root_maxbytes', '25000000'), ('root_maxkeys', '1000000')]

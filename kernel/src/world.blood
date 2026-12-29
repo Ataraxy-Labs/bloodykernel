@@ -1,0 +1,1010 @@
+/// A world: one little Linux with its processes, files and clock. A copy of a world shares everything it doesn't change.
+namespace kern
+
+pub struct World {
+    b: Box0
+    side: Side
+    c: Cpu
+    id: u32
+    // memory
+    pool: Pool
+    pool_asid: u64
+    asid_start: u64 = 1
+    asid_end: u64 = 4096
+    asid_round: bool = false
+    /// the task that is reading /dev/fork
+    asker: u64 = 0
+    /// how many times this world has been handed an order
+    orders: u64 = 0
+    next: u64 = 0
+    end: u64 = 0
+    chunk_dirty: bool = false
+    was_dirty: bool = false
+    free: Vec<u32>
+    chunks: Vec<u32>
+    next2: u64 = 0
+    end2: u64 = 0
+    chunk_dirty2: bool = false
+    free2: Vec<u32>
+    chunks2: Vec<u32>
+    /// pages a rehearsal wrote to, (program, address): every copy gets its own at once
+    hot: Vec<(u64, u64)>
+    /// a copy at rest: its pages written down as differences
+    folded: bool = false
+    notes: Vec<u64>
+    kept_bytes: u64 = 0
+    heap: Heap
+    /// room for one page and a little more, for values on their way to or from the program
+    small: u64
+    /// `small` and 65536
+    bounce: u64
+    /// One page on the way from a program into a queue. Never cleared: only what was just copied in is read.
+    page: Vec<u8> = Vec.filled(4096, 0)
+    /// only the pages really touched, for copies
+    lean: bool = false
+    // files
+    nodes: Table<Node>
+    dents: Table<Dent>
+    heads: Table<u32>
+    root: u32 = 1
+    /// numbers of files and names that are free again (tidy_files), how many were made since the last look, and when to look again
+    spare_nodes: Vec<u32> = []
+    spare_folds: Vec<u32> = []
+    spare_overs: Vec<u32> = []
+    /// how many shared tables got a name, and for which places in /proc something may have a node of /proc in hand (proc_named)
+    shares: u32 = 0, pid_named: Vec<u64> = [], new_no: u32 = 0
+    next_key: u32 = 0
+    spare_dents: Vec<u32> = []
+    made: u64 = 0
+    sweep_at: u64 = 4096
+    host_fds: u64 = 0
+    file_low: u64 = 1 // no open file before this one is free
+    /// brief.blood: a bit for every place among the open files that is empty for good, one for every task that may wait for a word, and how many chains the names lie in
+    file_free: Vec<u64> = [], fut_may: Vec<u64> = [], heads_n: u64 = 262144
+    places_on: bool = true, futs_on: bool = true, unshow_on: bool = true, kept_on: bool = true, sums_on: bool = true
+    pipe_low: u64 = 0
+    files: Vec<File>
+    pipes: Vec<Pipe>
+    locks: Vec<Lock>
+    said: str
+    // programs
+    mms: Vec<Mm>
+    procs: Vec<Proc>
+    tasks: Vec<Task>
+    cur: u64 = 0
+    /// whether the current task's registers are in the processor's frame page
+    loaded: bool = false
+    main: u64 = 0
+    /// the processor's wide registers, and the memory key a call asks for (x86/wide.blood)
+    wide: Wide = Wide {}
+    key_ask: u32 = 0
+    ended: bool = false
+    tramp: u32 = 0
+    stamp: u64 = 0
+    next_pid: u32 = 2
+    serials: u64 = 0
+    /// somebody chose what number comes next, so the ones after it can be taken
+    pid_moved: bool = false
+    any_pidfd: bool = false
+    /// goes up whenever something happened that may let a waiting call go on
+    events: u64 = 0
+    // time and chance
+    soft: bool = false // only for tests with random calls: refuse with an error and go on
+    fixed: bool = false
+    /// programs may use the network
+    net: bool = false
+    /// somebody waits for a socket
+    wants: bool = false
+    has_epoll: bool = false
+    arrived: u64 = 0 // counts whatever arrives anywhere, for the order epoll tells it in
+    looked: u64 = 0 // how far that was when an epoll last went through all its files
+    polls: u64 = 0
+    next_port: u32 = 32768
+    next_shm: u32 = 0
+    shms: Vec<Shm>
+    disks: Disks
+    host_name: Vec<u8>
+    sems: Vec<Sems>
+    undos: Vec<Undo>
+    ipcs: Vec<IpcSpace>
+    map_most: u64 = 65530
+    sem_sleeps: Vec<SemSleep>
+    ears: Vec<Ear>
+    ear_cookie: u32 = 0
+    /// what is laid over folders, one list for each view of the tree
+    mnts: Vec<Mnt>
+    sbs: Vec<Sb>
+    covers: Vec<u64>
+    drafts: Vec<Draft>
+    // overlay.blood: overlays, their folders, the entry the last path ended in, and attributes of files
+    overs: Vec<Over>
+    folds: Vec<Fold>
+    ov_fill: bool = false
+    at_dent: u32 = 0
+    /// the ptmx whose devpts the next terminal belongs to, when another one was opened; 0: that one
+    door: u32 = 0
+    // limits.blood: whether pages are on accounts, whether a group has only so much time, and the time of the last look
+    counting: bool = false
+    /// address spaces whose lock this turn holds, and the last one taken (near.blood); `near_tease` breaks a rule for a test
+    spaces: Vec<u64> = [], space: u64 = 0xffffffffffffffff, near_on: bool = true, around: u64 = 2097152, around_tease: u64 = 0, wash_on: bool = true, wash_tease: u64 = 0, near_tease: u64 = 0, near_n: u64 = 0
+    /// cards.blood: where the cards lie (0: there are none), whether they are used, which rule is broken for a test, how many calls went that way, and what `stir` was
+    cards: u64 = 0, calls_on: bool = true, empties_on: bool = true, calls_tease: u64 = 0, calls_n: u64 = 0, calls_stir: u64 = 0
+    /// names.blood: where the remembered answers lie (0: there are none), what is being noted just now, and everybody who has a number
+    sigs_on: bool = true, names_on: bool = true, overs_on: bool = true, rows_on: bool = true, opens_on: bool = true, at_open_m: u32 = 0, notes_n: u64 = 0, names: u64 = 0, names_n: u64 = 0, noting: bool = false, noted: Vec<u8> = [], deps: Vec<u64> = [], whos: Vec<Vec<u64>> = [], who_turn: u64 = 1, at_ino: u32 = 0
+    /// every right is given (--privileged)
+    all: bool = false
+    /// memory policies are there, as in a Linux built with NUMA (numa.blood). Off, their calls, numa_maps and the node's folder are missing
+    numa: bool = false
+    /// whether any network device was made, and how many addresses were given to them
+    nets_on: bool = false, layered: bool = false, queue_no: u32 = 0
+    macs: u64 = 0
+    places: Vec<(u32, str)>
+    flows: Vec<Flow>
+    /// every devpts that was mounted
+    pts: Vec<Pts>
+    capped: bool = false
+    /// strain.blood: whether it counts who is held up, since when, when the averages were made, the alarms, whether somebody sits still for a while,
+    /// disks beside the loop ones, whether some group has another weight, and when the shares were made
+    strains: bool = false, strain_at: u64 = 0, strain_avg_at: u64 = 0, gongs: Vec<StrainBell>, rests_on: bool = false, drives: Vec<u32>, weighs: bool = false, shares_at: u64 = 0
+    cap_now: u64 = 0
+    attrs: std.Map<u32, Vec<(Vec<u8>, Vec<u8>)>>
+    dev: u32 = 0
+    next_peer: u32 = 0
+    /// the mount the last path led to, the one the next begins in, and the one a link in /proc led to
+    at_m: u32 = 0
+    idmaps: Vec<Ids> = []
+    start_m: u32 = 0
+    jump_m: u32 = 0
+    sp: Spaces
+    mounted: bool = false
+    letters: Vec<Letters>
+    /// where a queue was found last, by the low part of its number
+    letter_at: Vec<u32> = []
+    /// io_uring: the rings, the entries that wait, and the file of the one that runs
+    urings: Vec<Uring>
+/// where in a page words lie that somebody may wait for (futex_mark)
+    futex_at: Vec<u64> = Vec.filled(16, 0)
+    /// tidy.blood: pages of files in memory that were set aside and never written
+    asides: Vec<Aside> = []
+    /// the page of zeros that stands for holes in files seen through memory, and the files some place shows it for (tidy.blood)
+    zeros: u64 = 0
+    holed: Vec<u32> = []
+    /// files whose disk went before all of them could be brought into memory: what is missing is an error there, never zeros
+    lost: Vec<u32> = []
+    ops: Vec<Op>
+    next_op: u64 = 0
+    op_file: u64 = 0
+    op_flags: u32 = 0
+    op_after: bool = false
+    op_nb: bool = false
+    op_sum: u64 = 0
+    ops_seen: u64 = 0
+    ops_soon: u64 = 0
+    ops_dead: u64 = 0
+    /// every entry waits for a pipe and nothing else; the last pipe that got bytes, and when
+    ops_plain: bool = false
+    touch: u64 = 0
+    touch_at: u64 = 0
+    op_len: u32 = 0
+    moving: bool = false
+    ring_slots: Vec<(u32, u32, u32)>
+    /// vsock.blood: our number for the host, and who is connected with it
+    vs: Vsk = Vsk { far: [] }
+    /// landlock's rule sets, and whether any program put itself behind one; sealed memory
+    rulesets: Vec<Wall>
+    walls_on: bool = false
+    walls_look: u64 = 32
+    /// call filters that ask, how many there ever were, of filters and of questions too; and whether any thread has something of its own (cage.blood)
+    cages: Vec<Cage> = [], cage_n: u32 = 0, filter_n: u32 = 0, ask_n: u64 = 0, thread_rules: bool = false
+    ear_bits: Vec<u64> = []
+    /// how many threads have a `mine`; programs run by others (misc.blood)
+    mine_n: u64 = 0, runs_by: Vec<Miscs> = []
+    next_wall: u32 = 0
+    seals_on: bool = false
+    /// userfaultfd: what is watched, who waits; whether a call or a program is touching memory now
+    uf_ranges: Vec<UfRange>
+    uf_waits: Vec<UfWait>
+    uf_held: bool = false
+    /// a call that takes a path may be put aside in the middle of its way there, when the disk has to be asked first, and is asked again from the start (fetch.blood)
+    may_hold: bool = false, hold: bool = false, disk_held: bool = false, tables_on: bool = true, fetching: bool = false, tables_tease: u64 = 0
+    /// bytes of a connection go straight between the program and its ring; a long send is copied with the gate open: whether this call may, whether it does, whether that brought nothing (x86/pour.blood)
+    straight: bool = true, pours: bool = true, may_pour: bool = false, pour_: bool = false, pour_dry: bool = false
+    in_uf: bool = false
+    in_call: bool = false
+    /// fanotify's groups and questions; whether anybody listens to files at all; hush: the listener's own descriptor
+    fans: Vec<Fan>
+    /// the kind of record a sendmsg names (tls.blood), and whether its socket makes records
+    tls_kind: u8 = 0, ctl_tls: bool = false
+    fan_asks: Vec<FanAsk>
+    next_ask: u32 = 0
+    listen: bool = false
+    /// False only while no living task or program has a signal pending. Whoever makes one pending sets it; `near_look` finds out now and then that none is left
+    signs: bool = true, signs_n: u64 = 0, signs_on: bool = true, net_walk: bool = false
+    /// Somebody wants to hear of reads, opens or closes themselves; and switches for measuring: `listen` and `group_on` fall again, few cards, pread and large buffers, lseek of a pipe
+    ears_use: bool = false, ears_fall: bool = true, shares_fall: bool = true, cards_few: bool = false, pread_on: bool = true, nopipe_on: bool = true
+    /// the file a name stood for, while that is told
+    fan_kid: u32 = 0
+    /// the mounts there were when a group that hears about them last looked
+    fan_views: Vec<(u32, u64)> = []
+    hush: bool = false
+    /// an entry of a ring is being done now
+    by_ring: bool = false
+    keys: Vec<Key>
+    key_rings: Vec<(u32, u32, u32)>
+    ttys: Vec<Tty>
+    leftovers: Vec<Note>
+    /// somebody has used ptrace
+    tracing: bool = false
+    bye: u32 = 0
+    socks: Vec<Sock>
+    /// what was written to files in /proc
+    acls: Vec<Vec<AclLine>>
+    /// so many access lists, and those that no file has any more are looked for
+    acl_most: u64 = 256
+    acl_free: Vec<u32> = []
+    knobs: Vec<(u32, Vec<u8>)>
+    // save.blood: kept folders and their descriptors, other mounts, changed pages, pages programs write to directly, open files
+    saves: Vec<(u32, i32)>
+    save_not: Vec<u32>
+    marks: Vec<(u32, u64, u64)>
+    shown: Vec<(u32, u64)>
+    save_fds: Vec<(u32, i32)>
+    save_buf: u64 = 0
+    shown_now: bool = false
+    // sweep.blood: files that send signals, leases, hints, rights of pipes and sockets
+    asyncs: Vec<Async>
+    leases: Vec<Lease>
+    loops: Vec<LoopDisk>
+    /// swap.blood
+    swaps: Vec<Swap> = []
+    /// groups to be brought below their limit; where the search for old pages goes on; how many pages came and went
+    swap_due: Vec<u32> = [], swap_mm: u64 = 0, swap_va: u64 = 0, swap_buf: u64 = 0, swap_ends: Vec<(u64, u64, u64)> = [], swap_turn: u64 = 0, swap_ins: u64 = 0, swap_outs: u64 = 0
+    loop_dev: u32 = 0
+    hints: Vec<(u32, u64)>
+    odds: Vec<Odd>
+    /// some processes share tables, or some threads don't
+    group_on: bool = false
+    by_task: bool = false // the path went through a thread's own folder in /proc
+    /// somebody counts processor time
+    cpu_on: bool = false
+    /// when the running thread's turn began, 0 between turns
+    turn_at: u64 = 0
+    // smp.blood: more than one processor
+    many: bool = false
+    seats: Vec<Chair>
+    /// the seat whose thread holds the lock
+    who: u64 = 0
+    /// frames nobody may reuse before every processor has forgotten them
+    limbo: Vec<u32>
+    /// 2 MB pages (huge.blood): how many of those wait in `limbo`, and how many entries there are
+    limbo_wide: u64 = 0
+    wides: u64 = 0
+    /// somebody running elsewhere has to look up: a signal, a stop, a new set of processors
+    poke: bool = false
+    /// some program may not run everywhere
+    /// some task has files in `kept`
+    keeps: bool = false
+    pinned: bool = false
+    /// whose turn it is next
+    rota: u64 = 0
+    /// the seat that sleeps with an eye on the network and the clock, plus 1
+    poller: u64 = 0
+    poll_next: u64 = 0
+    poll_input: bool = false
+    /// the call that runs now has looked at the host's input and found nothing
+    asked_in: bool = false
+    repoll: bool = false
+    /// a socket somebody waits for that the sleeping seat does not know yet
+    asked: bool = false
+    want_pid: u32 = 0
+    want_in: u32 = 0
+    /// folders whose listeners are to get a signal after this call
+    dir_news: Vec<u64>
+    /// files without a name that are open yet: the folder and the name they had
+    ghosts: Vec<(u32, u32, Vec<u8>)>
+    posts: Vec<Post>
+    homes: Vec<QHome>
+    books: Vec<Book>
+    joined: Vec<Joined>
+    rings: Vec<(u32, Ring)>
+    domain: Vec<u8>
+    /// what openat2 forbids on the way, while it runs
+    rules: u32 = 0
+    /// a call made by the kernel for a ring or for aio, inside another one: it can't lie down by itself
+    inner_call: bool = false
+    filters_on: bool = false
+    /// Programs read the clock by themselves. Never while reads are recorded or time is made up.
+    quick: bool = false, desk: u64 = 0
+    base_tick: u64 = 0
+    base_wall: u64 = 0
+    host_shift: i64 = 0
+    /// calls refused as an older kernel would, told once each
+    told: Vec<str>
+    now: u64 = 0
+    boot: u64 = 0
+    /// a new value each boot (Linux's /proc/sys/kernel/random/boot_id), one per copy
+    boot_a: u64 = 0
+    /// how many more times the frame that is being sent now may arrive somewhere
+    pk_left: u32 = 0
+    boot_b: u64 = 0
+    /// processor time of all programs together, and what of it went into calls: that part is only measured once somebody asked
+    split: bool = false
+    spent: u64 = 0
+    spent_sys: u64 = 0
+    /// echoes on their way outside: the number the Mac knows them by, whose they are, their own number, and since when; and the Mac's socket for them
+    echoes: Vec<Echo>
+    tuns: Vec<Tun>
+    nears: Vec<Near>
+    /// tunnels, who is behind them, and how deep a frame is in them now (vxlan.blood)
+    vxs: Vec<Vx> = []
+    fdbs: Vec<Fdb> = []
+    vx_deep: u32 = 0
+    echo_file: u64 = 0
+    echo_last: u32 = 0
+    /// streams that keep bytes back for a moment
+    holding: u64 = 0
+    blocks3: bool = false
+    /// the kernel's own log: how far it was read, whether it was cleared, and the level to go back to
+    log_read: u64 = 0 // by syslog(2): the number of the next message,
+    log_part: u64 = 0 // and how much of it is taken already
+    log_clear: u64 = 0 // where whoever reads everything begins
+    klog: Vec<Said>
+    nth: Vec<(u64, u32)>
+    recents: Vec<Recent>
+    /// how often the kernel spoke of something lately: programs out of memory, faults (since when, how many)
+    said_often: Vec<(u64, u64)>
+    klog_gone: u64 = 0 // how many were dropped at the front
+    klog_open: bool = false // the last came without the end of its line: seen only once another one follows
+    log_level: u64 = 0
+    seed: u64 = 1
+    // the outside
+    out: Vec<u8>
+    /// keep what the program writes instead of passing it on
+    keep: bool = false
+    order: Vec<u8>
+    /// a program is reading /dev/fork and no order has come: this is where copies are made
+    at_fork: bool = false
+    forked: bool = false
+    stopped: str
+    si_code: u64 = 0
+    trace: bool = false
+    // counters
+    dirs_loaded: u64 = 0
+    host_reads: u64 = 0
+    faults: u64 = 0
+    /// tracefs (tracefs.blood)
+    tf: Tf = Tf {}
+    /// perf_event_open: the counters, and which task made each
+    perfs: Vec<Perf> = [], perf_by: Vec<(u64, u32)> = [], perf_ids: u64 = 0
+    /// somebody samples by the clock; what each processor's program had used when that was last looked at; page faults and changes of program per processor
+    sampling: bool = false, perf_seen: Vec<u64> = [], seat_faults: Vec<u64> = [], seat_turns: Vec<u64> = []
+    cows: u64 = 0
+    calls: u64 = 0
+    frames_made: u64 = 0
+    preempted: u64 = 0
+    old_calls: u64 = 0
+    yielded: bool = false
+    /// turns.blood: somebody has a rank or is nice; the ends of the queues; the least anybody got; who just gave its turn away; when others get theirs
+    ranks: bool = false
+    /// settime.blood: how far the time of day is beside our own clock
+    shift: i64 = 0
+    ntp: Ntp = Ntp {}
+    front: i64 = 0
+    back: i64 = 0
+    least: u64 = 0
+    passed: u64 = 0
+    rests: Vec<u64>
+    /// how long each processor had run programs when it was last asked (spent.blood)
+    ran: Vec<u64>
+    /// a child that was just killed ends after whoever killed it had the time to start waiting for it: until when, which program, and who killed it
+    held: u64 = 0
+    held_proc: u64 = 0
+    held_by: u64 = 0
+    timer_on: bool = false
+    timer_at: u64 = 0
+    /// Moves when something may have made another program ready without `events` moving; and where both stood when `set_timer` last looked.
+    stir: u64 = 1
+    still_stir: u64 = 0
+    still_at: u64 = 0
+    /// x86: where `stir` stood when the other processors' cards were last looked at, and what is switched on: cards while processor time is told apart, small calls without the
+    /// lock (small.blood), a partner woken on the waker's own processor (`sync_may`)
+    who_stir: u64 = 0
+    whos_on: bool = true
+    small_on: bool = true
+    /// how many new pages one touch brings: 1, 2 or 4
+    touch_n: u64 = 4
+    sync_on: bool = true
+    sync_n: u64 = 0 // how often a partner was kept for the waker's processor
+    sync_say: bool = false
+    /// a write over which somebody sleeps, without the lock (owe.blood), and how often; shared memory without a name filled in a row by the program itself (row_on)
+    owe_on: bool = false, owe_n: u64 = 0, owe_late: u64 = 0, owf_on: bool = false, owf_n: u64 = 0, fstat_on: bool = true, fills_on: bool = true, fills_n: u64 = 0
+    /// less work in every turn, each with its switch: time=all, wakes=stir, still=few, timers=look
+    lean_time: bool = true, lean_wakes: bool = true, lean_still: bool = true, lean_timers: bool = true, wakes: u64 = 0
+    /// clock=each, rouse=copy: as before. `tick_`: this turn's one look at the clock (tick_take), 0: none so far
+    lean_clock: bool = true, lean_rouse: bool = true, tick_: u64 = 0
+    /// alarm=short, rang=all: as before. `by_timer`: the timer began this turn; `rang_calm`: and nothing but the next program is due
+    lean_alarm: bool = true, lean_rang: bool = true, by_timer: bool = false, rang_calm: bool = false
+    /// desk=all, bells=few, quiet=off: as before. `desk_at`: when the console was last looked at
+    /// back=off: a program goes on wherever a processor is free first. fair=off: a sleeper's time or a call from another processor ends a turn however short it was.
+    /// place=off: a sleeper is asked by changing to it
+    back_on: bool = true, fair_on: bool = true, place_on: bool = true, count_bells: bool = true, edge_on: bool = true, null_kill: bool = true, long_n: Vec<u64> = [],
+    /// marks=off: an answer in a ring, a word from inotify, a signal, a birth and an end make every sleeper look. `else_n`: how many of the last three there were.
+    /// `names_all`: only while a call lies down, whether all it listens to can tell by a bell. none=own: each processor finds out for itself that nobody is ready
+    named_on: bool = true, else_n: u64 = 0, names_all: bool = false,
+    none_on: bool = true, none_ev: u64 = 0, none_mask: u64 = 0, none_until: u64 = 0,
+    /// born=off: who is born counts as having run on the first processor last, not on its parent's
+    born_on: bool = true,
+    lean_desk: bool = true, lean_bells: bool = true, lean_quiet: bool = true, desk_at: u64 = 0, loosed: u64 = 0
+    held_on_: bool = false, held_n: Vec<u64> = [] // lock=say (x86/held.blood)
+    /// How many of the `events` were about one pipe or one socket alone, and when each kind of those last was: see ears.blood.
+    tight: u64 = 0
+    bells: [u64; 64] = [0; 64]
+    /// The pipes, sockets and counters that changed last, by name, and how many ever did; the wide events that were none of theirs: see eyes.blood.
+    rang: [u32; 1024] = [0; 1024]
+    rang_n: u64 = 0
+    apart: u64 = 0
+    eyes: Vec<Eyes> = []
+    /// moves when an open file becomes another kind of file
+    eyes_gen: u64 = 0
+    /// how often more of the outside changed than was written down; somebody waits for whatever changes there, or for one file of his (File.want)
+    flood: u64 = 0
+    net_any: bool = false
+    /// which open file has a connection of the network's, by its number there
+    net_files: Vec<u32> = []
+    /// an epoll watches some of them
+    net_eyes: bool = false
+    net_one: bool = false
+    /// The tasks worth a look, in order; the others sleep until `stir` or a wider event moves, or until `near_next`.
+    near: Vec<u32> = []
+    near_stir: u64 = 0
+    near_wide: u64 = 0
+    near_next: u64 = 0
+    near_made: u64 = 0
+    near_used: u64 = 0
+    /// Somebody outside `near` waits for what is typed.
+    near_input: bool = false
+    /// When input was last looked for between two short sleeps, in ticks.
+    heard_at: u64 = 0
+    /// An alarm or a timer may be set somewhere.
+    timed_on: bool = true
+    timer_masked: bool = false
+    /// When the processor's own alarm rings, 0: it does not. See `arm`.
+    alarm_at: u64 = 0
+    resume: bool = false
+    t0: u64 = 0
+    switches: u64 = 0
+    // what this world has learnt
+    rec_on: bool = false
+    /// files numbered from here on were made after the copy began; 0 in a first world
+    base_ino: u32 = 0
+    loading: bool = false
+    rec: Rec
+    /// tables are given back when 32 MB and more are unmapped, and a fork makes none that would be empty (trim=off: as before); how many were; for tests
+    trim_on: bool = true, tables_n: u64 = 0, mem_tease: u64 = 0
+    /// rested.blood: forgetting after the lock is open; pages that rest until the numbers in `rest_for` are over; the last number; how often a seat was not waited for; for tests: do not wait
+    late: bool = false, resting: Vec<u32> = [], rest_for: Vec<u64> = [], tells: u64 = 0, late_taken: u64 = 0, late_break: bool = false,
+    /// What a page fault costs, one switch each (main.blood): pages that were never used are not cleared (empty=off), a program that goes through its memory in a row gets more at once (row=off), 2 MB are cleared only
+    /// once somebody asks, and after the lock (demand=off), what was changed is told before pages are cleared (tell=off), two spaces in one turn are not `everybody forgets everything` (apart=off)
+    empty_on: bool = true, row_near: bool = true, demand_on: bool = true, tell_first: bool = true, apart_on: bool = true,
+    /// Interrupts between processors: none where a page only allows more than before (more=off), and after copies without the lock only those of that space (own=off)
+    more_on: bool = true, own_only: bool = true,
+    /// What a fork's child never gets is not copied first (kids=off), and up to 32 pages next to each other are forgotten one by one (few=off). x86/main.blood turns both on
+    kids_on: bool = false, few_on: bool = false,
+    /// Shared memory that is there already is shown for writing at once, 64 KB around (sharing=off); how many pages came so. x86/main.blood turns it on
+    shares_on: bool = false, shares_n: u64 = 0,
+    /// Faults in an area that was not on the card, by kind (late=say): see misses_say in near.blood
+    misses: Vec<u64> = [],
+    /// Shared memory that lies in memory alone is shown without the one lock (loan=off): `lents` are the cards of such files, x86/loan.blood. again=one: a page that is ours alone again after a fork is
+    /// allowed for writing by itself, not with its neighbours
+    lend_on: bool = true, lents: u64 = 0, again_on: bool = true,
+    /// Cards of areas: a fork's child starts with its parent's (child=off), a full card gives up an area that nobody came to for a while and not simply the next (idle=off), and memory a program fills
+    /// with code of its own may be on it (made=off). How many areas were put out for others. x86/main.blood turns them on
+    child_on: bool = false, idle_on: bool = false, made_on: bool = false, put_out: u64 = 0,
+    /// `early=off`: a program's parts come into view only as it touches them. `hot=off`: a fork copies no page. `waits=all`: who waits for a child is asked again after every wide event.
+    /// `ends=wide`: closing an end of a pipe is such an event. `reaps`: how many children were fetched so far
+    early_on: bool = true, hot_on: bool = true, waits_on: bool = true, ends_on: bool = true, reaps: u64 = 0,
+    /// Faults without the lock: a change to a program's areas leaves the others on its card (areas=off), and a seat's pages are filled up long before the last (fill=off)
+    /// Who gave pages back that nobody else had (`giving`: just now who): others, the end or the replacing of a program, munmap and brk, madvise; and pages of files. With `ahead=say` also pages that were brought in with a
+    /// neighbour: how many, and how many of them the processor had never used when they went
+    giving: u64 = 0, given: [u64; 5] = [0, 0, 0, 0, 0], ahead_say: bool = false, ahead_n: u64 = 0, ahead_idle: u64 = 0,
+    /// A card has room for `areas_n` areas of a program (areas=8: as few as before). A page that nobody else has any more is written to again without the lock, with several threads too (grant=off).
+    /// `turn=N`: after so many ms (1 to 8, or 1.5) a program makes room for one that waits; on x86 it is 4 without the word (x86/main.blood)
+    /// Clearing and copying (main.blood): 2 MB that come back from the host are cleared after the lock too (home=off); a page of a file that a write fills from end to end is not cleared first (whole=off); the first write
+    /// to a page of a program's file shows it and its neighbours for reading, and the copy is made without the lock (first=off). `whole`: just now such a page is asked for, and what goes into it are `whole_n` bytes from `whole_a` and the rest from `whole_b`. Counts of the three
+    /// `copy=off`: with several threads a page is copied only with the one lock
+    copy_near: bool = true,
+    /// Files without the one lock (x86/absent.blood, opens.blood). `crew=off`: a program with several threads opens files the long way. `shuts=off`: what World has open is closed the long way.
+    /// `absent=off`: only what was asked before is known not to be there. `statx=off`. `longer=off`: reads of more than 64 KB go the long way.
+    /// `sieve`: bits for all names that were ever in a folder, `sieve_m` how many there are, less one. `miss_dir`, `miss_left`: in which folder a path ended, and how much of it was left
+    crew_on: bool = true, shuts_on: bool = true, absent_on: bool = true, statx_on: bool = true, longer_on: bool = true, sieve: u64 = 0, sieve_m: u64 = 0, miss_dir: u32 = 0, miss_left: u64 = 0,
+    areas_on: bool = true, areas_n: u64 = 128, grant_on: bool = true, wide_late: bool = false, wide_with: u64 = 0, turn_ticks: u64 = 36000, fill_on: bool = true, home_on: bool = true, whole_on: bool = true, first_on: bool = true, whole: bool = false, whole_a: u64 = 0, whole_b: u64 = 0, whole_n: u64 = 0, c_ns: [u64; 3] = [0, 0, 0]
+    /// the 2 MB for which a cleared piece is being made ready, plus one; this fault is asked again; counts for `late=say`: pages not cleared, 2 MB asked again, 2 MB cleared with the lock
+    wide_for: u64 = 0, wide_again: bool = false, k_ns: [u64; 3] = [0, 0, 0]
+    drop_late: bool = false, late_say: bool = false
+}
+
+/// Ends the world with a message: used for everything we don't know how to do.
+/// Nothing can go on after this one.
+fn halt(mut w: World, why: str) -> i64 { if w.stopped.len() == 0 { w.stopped = why.clone() }; -38 }
+fn stop(mut w: World, why: str) -> i64 { if w.soft { return -38 }; if w.net { for x in w.told { if x == why { return -38 } }; w.told.push(why.clone()); return -38 }; if w.stopped.len() == 0 { w.stopped = why.clone() }; -38 }
+
+/// What a waiting call is waiting for is asked again after every event; `deadline` 0 means for ever.
+pub struct Task {
+    own_calls: [u64; 4] = [0, 0, 0, 0] // only on x86: calls this task gets back as signals
+    tid: u32
+    no: u32 = 0 // its place in /proc
+    proc: u64
+    state: u8 = 0 // 0 ready, 1 waiting, 2 gone
+    regs: Vec<u64> // the frame page while the task is not running
+    /// the seat it runs on, plus 1, and where it may run
+    on: u32 = 0
+    cpus: u64 = 0xffffffffffffffff
+    seat: u32 = 0 // the one it ran on last
+    asked: u64 = 0 // the processors it asked for itself, 0: never did
+    pol: u64 = 0 // where its memory should lie (numa.blood)
+    rs_cpu: u32 = 0
+    /// page faults, and how often it waited (perf.blood)
+    faults: u64 = 0, naps: u64 = 0, napping: bool = false, sent: u64 = 0, waits: u64 = 0
+    /// how urgently it asked to run and to reach the disk (policy.blood)
+    plan: u32 = 0
+    rank: u32 = 0
+    place: i64 = 0
+    lined: bool = false
+    seen_cpu: u64 = 0
+    got: u64 = 0
+    used: u64 = 0
+    /// until when it has to sit still, whether for a disk, and its time at the last look at the shares (strain.blood)
+    rest: u64 = 0, rest_io: bool = false, busy_cpu: u64 = 0
+    forks_plain: bool = false
+    dl_flags: u32 = 0
+    dl_run: u64 = 0
+    dl_dead: u64 = 0
+    dl_period: u64 = 0
+    io: u32 = 0
+    mask: u64 = 0
+    pending: u64 = 0
+    old_mask: u64 = 0
+    has_old_mask: bool = false
+    alt: u64 = 0
+    alt_size: u64 = 0
+    alt_flags: u32 = 2
+    clear_tid: u64 = 0
+    robust: u64 = 0
+    // a call that is waiting
+    deadline: u64 = 0
+    /// when the program wants to be woken at the latest; `deadline` may be sooner
+    limit: u64 = 0
+    /// it waits for a file lock, and for which
+    lock_on: bool = false
+    lock_want: Lock = Lock { ino: 0, owner: 0, write: false, from_: 0, to: 0, whole: false }
+    timed: bool = false
+    woken: bool = false
+    seen: u64 = 0
+    /// What can end this wait: 0 any event, 1 a wide one or one of the bells in `ears`, 2 none (only a signal, the time, or a wake of its own).
+    narrow: u8 = 0
+    /// waits for the host's input, among others
+    hears: bool = false
+    ears: u64 = 0
+    seen_wide: u64 = 0
+    /// all it listens to has a bell: births, ends and signals (else_n) are nothing to it
+    named: bool = false
+    /// waits for a child: `reaps` when it lay down, plus 1
+    kids_at: u64 = 0
+    short_at: u64 = 0 // `stir` when nothing rare was going on for this task (only used on x86, x86.blood)
+    short_not: u64 = 0 // `stir` when something was
+    /// how often in a row this task woke somebody and lay down itself within SYNC_NS (at most 3), and when it last woke somebody and has not lain down since
+    soon: u8 = 0
+    pal: u32 = 0 // the pipe + 1 it last wrote to the long way, and how often its card went out for nothing since (owe.blood)
+    pal_idle: u32 = 0
+    pal_t: u32 = 0 // the task + 1 it last woke at a futex
+    lent: u32 = 0 // the seat + 1 whose program may wake this sleeper without the lock
+    woke_at: u64 = 0
+    /// since when it waits for the seat of whoever woke it, and which one
+    held: u64 = 0
+    held_on: u32 = 0
+    interrupted: bool = false
+    opening: u64 = 0 // the end of a named pipe whose open still waits for the other side
+    futex: u64 = 0
+    futex_mm: u64 = 0
+    futex_bits: u32 = 0
+    done: u64 = 0
+    vfork: bool = false
+    frozen: bool = false
+    /// watched by a debugger (trace.blood): whether to look at all, by whom, and how it goes on
+    tr: bool = false
+    by: u32 = 0
+    opts: u32 = 0
+    seized: bool = false
+    how: u8 = 0 // 0 runs, 1 stops at calls, 2 one instruction, 3 and 4 the same without making the calls
+    stop: u32 = 0 // what it stopped for, 0 when it runs
+    told: bool = false
+    listening: bool = false
+    trap: bool = false
+    phase: u8 = 0
+    inject: u32 = 0
+    said: Option<Info> = .None
+    said_was: Info = Info { sig: 0, code: 0, pid: 0, value: 0, addr: 0 }
+    msg: u64 = 0
+    ret: u64 = 0
+    nr: i32 = -1
+    skip: bool = false
+    dull: bool = false
+    sec_ok: bool = false
+    /// cage.blood: the question its call waits with, that the answer was to go on, and what holds this thread but not the others
+    asking: u64 = 0, let_by: bool = false, no_more: bool = false, cage: Vec<Vec<u64>> = [], walls: Vec<Wall> = []
+    /// who it is, when that isn't who its process is (mine.blood): none or one
+    mine: Vec<Mine> = []
+    swapped: bool = false
+    x7: u64 = 0
+    x8: u64 = 0
+    cut: u64 = 0
+    back: u64 = 0
+    back_kind: u64 = 0
+    again: u64 = 0
+    again_limit: u64 = 0
+    since: u64 = 0
+    /// the call was cut short by a signal and may be started again, with this first argument
+    restart: bool = false
+    x0: u64 = 0
+    /// several words waited for at once, and which one it was
+    many: Vec<(u64, u64)>
+    /// files its waiting call goes on with though their numbers were closed: number and file
+    kept: Vec<(u32, u32)> = []
+    hit: u64 = 0
+    /// waits for a page, not for a call
+    paged: bool = false
+    /// waits for a page of a file that is on its way from the disk, and which; tried: has waited for that one and not looked yet; tries: how often this call has waited
+    away: bool = false
+    away_ino: u32 = 0
+    away_page: u64 = 0
+    tried: bool = false
+    tries: u32 = 0
+    /// a call that fills pages in turns (stay.blood): the next page and the end, how, and what the call answers then. No end: none under way
+    fill: u64 = 0
+    fill_to: u64 = 0
+    fill_how: u64 = 0
+    fill_rc: i64 = 0
+    fill_took: u64 = 0
+    /// where its restartable sequences are written down
+    rs: u64 = 0
+    rs_len: u64 = 0
+    rs_sig: u64 = 0
+    infos: Vec<Info>
+    name: str
+    /// processor time used; a sleep on it: until when, and whose
+    cpu: u64 = 0
+    sys: u64 = 0 // the part of it that went into calls
+    cpu_until: u64 = 0
+    cpu_who: u64 = 0
+    /// 1 waits for a lock that knows its owner, 2 waits to be moved to one
+    pi: u8 = 0
+    pi_va: u64 = 0
+    pi_va2: u64 = 0
+    /// descriptors and folder of its own, unlike most threads
+    own_files: bool = false
+    own_fs: bool = false
+    /// a top of its own goes with the folder; spaces of its own (view, children's numbers, names, ipc, network, groups, children's clock)
+    top: u32 = 0
+    top_m: u32 = 0
+    own_ns: bool = false
+    ns: Nss = Nss {}
+    cwd_m: u32 = 0
+    own_in: bool = false
+    /// threads with the same number here have such a table, or folder, in common
+    fds_pal: u32 = 0
+    fs_pal: u32 = 0
+    fds: Vec<Fd> = []
+    cwd: u32 = 0
+    umask: u32 = 0
+}
+@derive(Copy) pub struct Info { sig: u32, code: i32, pid: u32, value: u64, addr: u64 }
+/// In the order in which a program hands it over.
+@derive(Copy) pub struct Act { handler: u64 = 0, flags: u64 = 0, restorer: u64 = 0, mask: u64 = 0 }
+@derive(Copy) pub struct Fd { file: u32 = 0, cloexec: bool = false }
+
+@derive(Copy) pub struct Clock0 { used: bool = false, sig: u32 = 0, value: u64 = 0, who: u32 = 0, clock: u64 = 0, at: u64 = 0, every: u64 = 0, wall: bool = false, over: u64 = 0, last: u64 = 0, owner_t: bool = false, owner: u64 = 0 }
+
+pub struct Proc {
+    acts_n: u64 = 0 // how often what it does about signals changed
+    split_up: bool = false // its threads are not all alike, or it has a table in common with another process (mine.blood): its calls go the long way
+    who: u64 = 0 // names.blood: the number of who it is and where, 0: not known
+    sigs: u32 = 0 // signals that came to wait, ever
+    serial: u64 = 0 // no two processes ever have the same, unlike pid
+    life: u64 = 0 // the same, and another one after each exec
+    no: u32 = 0 // its place in /proc (new_pid), the one of its first thread
+    top: u32 = 0 // where its tree begins, 0 for the real top
+    space: u64 = 0
+    own: Own = Own {}
+    orphan_sig: u32 = 0 // what it gets when its parent ends
+    pid: u32
+    ppid: u32
+    /// what its first thread shut out when it ended: /proc still tells while nobody has asked for the end
+    last_mask: u64 = 0
+    pgid: u32
+    sid: u32
+    mm: u64
+    has_mm: bool = false
+    fds: Vec<Fd>
+    cwd: u32
+    umask: u32 = 18
+    acts: Vec<Act>
+    state: u8 = 0 // 0 alive, 1 dead and not yet waited for, 2 gone
+    status: u32 = 0
+    pending: u64 = 0
+    infos: Vec<Info>
+    exe: u32 = 0
+    line: Vec<u8>
+    env: Vec<u8>
+    aux: Vec<u8>
+    uid: u32 = 0
+    euid: u32 = 0
+    /// for files another owner (setfsuid); all ones: the same as above
+    suid: u32 = 0
+    gid: u32 = 0
+    egid: u32 = 0
+    sgid: u32 = 0
+    groups: Vec<u32>
+    vfork_by: u32 = 0
+    alarm: u64 = 0
+    alarm_every: u64 = 0
+    timers: Vec<Clock0>
+    fsize: u64 = 0xffffffffffffffff
+    nice: i32 = 0 // remembered and told; the turns are the same for all
+    /// how many descriptors it may have: 20480, what Docker gives, until it asks for more
+    nofile: u64 = 20480
+    fd_low: u64 = 0 // no descriptor before this one is free
+    execed: bool = false
+    exit_sig: u32 = 17
+    dumpable: u32 = 1
+    subreaper: bool = false
+    strict: bool = false
+    walls: Vec<Wall>
+    session: u32 = 0
+    /// the signal that stopped it, and what its parent still has to hear
+    halted: u32 = 0
+    news: u32 = 0
+    /// who watched it, and that its parent has to wait for that one
+    by: u32 = 0
+    held: bool = false
+    filters: Vec<Vec<u64>>
+    permitted: u32 = 0xa82425fb // what a container has, and mounting
+    caps: u32 = 0xa82425fb
+    persona: u32 = 0
+    no_new_privs: bool = false
+    /// bytes and calls of reading and writing
+    rchar: u64 = 0
+    wchar: u64 = 0
+    syscr: u64 = 0
+    syscw: u64 = 0
+    cpu: u64 = 0
+    sys: u64 = 0 // the part of it that went into calls
+    cpu_kids: u64 = 0
+    /// page faults, waits, and how often it was sent away though it wanted to run: its own and those of the children it has waited for
+    had: [u64; 3] = [0, 0, 0], had_kids: [u64; 3] = [0, 0, 0]
+    sys_kids: u64 = 0
+    cpu_told: u64 = 0
+    /// setitimer on processor time: when and how often, for both kinds
+    cpu_alarm: [u64; 4] = [0; 4]
+    limits: Vec<(u64, u64, u64)> = []
+    prs: Vec<(u64, u64)> = []
+    /// numbers of the tables it shares with other processes
+    files_with: u32 = 0
+    fs_with: u32 = 0
+    acts_with: u32 = 0
+    /// whose list of semaphores to give back, and whose place at the disk, this program goes by
+    undo_with: u32 = 0
+    since: u64 = 0 // when it began
+    io_with: u32 = 0
+}
+
+pub struct File { again: bool = false, watched: bool = false, turns: u32 = 0,
+    refs: u32
+    kind: u8
+    /// what a landlock wall forbade when it was opened: 1 to cut it, 2 to ask a device
+    barred: u8 = 0
+    ino: u32 = 0
+    m: u32 = 0
+    netns: u32 = 0
+    pos: u64 = 0
+    flags: u32 = 0
+    a: u64 = 0
+    b: u64 = 0
+    text: Vec<u8>
+    list: Vec<Watch>
+    // a socket: what somebody waits for, and how long a read or a write may take
+    want: u32 = 0
+    in_time: u64 = 0
+    out_time: u64 = 0
+    // a socket inside this Linux: its family, its own port and the other end's, their names, and who the other end is
+    fam: u32 = 0
+    port: u32 = 0
+    peer: u32 = 0
+    who: Vec<u8>
+    from_: Vec<u8>
+    o_pid: u32 = 0
+    uncounted: bool = false // the handle memfd_create itself gave: open for writing, yet the file can be started
+    o_uid: u32 = 0
+    o_gid: u32 = 0
+    /// for files of /proc and of the groups: who opened it, as far as writing asks
+    by: Opener = Opener {}
+    opts: Vec<(u64, u32)>
+    held: u64 = 0 // inotify: how many events wait, how far the first bytes were read, and whether some events were lost
+    seen_to: u64 = 0
+    hung: bool = false // a terminal: it was hung up while this was open
+    full: bool = false
+    fresh: bool = false // connected, but the program was told to look later
+    tried: bool = false // was told to connect, or is one that came
+    lapsed: bool = false // such an error was asked for: the next connect only clears up
+    err: u32 = 0 // a connection inside this Linux that nobody took, not told yet
+    /// listening for connections from inside (1) or also from outside (2); those that came and weren't taken yet
+    lis: u8 = 0
+    backlog: u64 = 0
+    came: Vec<u32>
+}
+@derive(Copy) pub struct Opener { uid: u32 = 0, gid: u32 = 0, user: u32 = 0, cg: u32 = 0, rights: u64 = 0 }
+@derive(Copy) pub struct Watch { file: u32, fd: u32, events: u32, last: u32, data: u64, // events: bit 27 is ours, a list of mounts or another text that rings
+    /// its place among those that are ready (0: not among them), and when it was last told or set: both count arrivals (World.arrived)
+    seat: u64 = 0, told: u64 = 0 }
+
+const F_REG: u8 = 1
+const F_DIR: u8 = 2
+const F_READ_END: u8 = 3
+const F_WRITE_END: u8 = 4
+const F_HOST: u8 = 5
+const F_NULL: u8 = 6
+const F_ZERO: u8 = 7
+const F_FULL: u8 = 8
+const F_RANDOM: u8 = 9
+const F_KMSG: u8 = 93 // /dev/kmsg: pos is the number of the message to be read next
+const F_VSDEV: u8 = 108 // /dev/vsock: says our number
+const F_UFDEV: u8 = 90 // /dev/userfaultfd: whoever may open it may make them
+const F_TEXT: u8 = 10
+const F_PAIR: u8 = 11
+const F_COUNT: u8 = 12
+const F_EPOLL: u8 = 13
+const F_TIMER: u8 = 14
+const F_FORK: u8 = 15
+const F_PATH: u8 = 16
+const F_NET: u8 = 18
+const F_SIGNAL: u8 = 19
+const F_EARS: u8 = 20
+const F_PIDFD: u8 = 21
+const F_POST: u8 = 22
+const F_PTM: u8 = 23
+const F_TTY: u8 = 24
+const F_DRAFT: u8 = 40
+const F_NLINK: u8 = 41
+const F_MEM: u8 = 42
+const F_URING: u8 = 25
+const F_UFFD: u8 = 26
+const F_FAN: u8 = 27
+const F_LOCK: u8 = 28
+
+pub struct Pipe { lent: Vec<Lent> = [], payer: u32 = 0, paid: u64 = 0, sleeper: u32 = 0, heard: bool = false, shy: u32 = 0, stays: u32 = 0, node: u32 = 0, data: Vec<u8>, from_: u64 = 0, readers: u32 = 0, writers: u32 = 0, opened: u64 = 0, room: u64 = 65536, packets: Vec<u64>, packet: bool = false, named: bool = false, met_r: u64 = 0, met_w: u64 = 0, total: u64 = 0, gifts: Vec<Gift>,
+    /// when something first came since an epoll last looked: which one of several connections spoke first
+    first: u64 = 0
+    /// and when there first was room again, or nobody read any more
+    eased: u64 = 0 }
+/// A stretch of a pipe that is a file's page: from which byte of all that ever came, how much, which frame, and where in it.
+@derive(Copy) pub struct Lent { at: u64, len: u64, frame: u32, off: u64 }
+/// One message of the kernel's log: how urgent and from whom, when, and what.
+pub struct Said { pri: u32, us: u64, text: Vec<u8> }
+/// Open files on their way through a socket, at the byte they were sent with.
+pub struct Gift { at: u64, files: Vec<u32> }
+
+/// The next number. Numbers only go up, until somebody chooses one or they are all used: then they are looked at first.
+fn new_pid(mut w: World) -> u32 {
+    let p = w.want_pid
+    if p != 0 { w.want_pid = 0 } else {
+        if w.next_pid >= 4194304 { w.next_pid = 300; w.pid_moved = true }
+        while w.pid_moved && (w.next_pid < 2 || pid_lives(w, w.next_pid)) { w.next_pid += 1; if w.next_pid >= 4194304 { w.next_pid = 300 } }
+        p = w.next_pid
+        w.next_pid += 1
+    }
+    if w.pid_moved { pid_forget(mut w, p) }
+    // its place in /proc: the number itself while numbers are small and new, then the next one no living one has
+    let k = p & 0x1fff
+    if p > 0x1fff || w.pid_moved { while k < 2 || no_lives(w, k) { k += 1; if k > 0x1fff { k = 2 } } }
+    if w.pid_named.len() > 0 && w.pid_named[k.to_u64() / 64] >> (k & 63) & 1 != 0 { proc_left(mut w, k) }
+    w.new_no = k
+    p
+}
+/// Whether somebody still goes by a number, once numbers come a second time: a process, a thread, a group, a session, one whose end was not asked for yet.
+fn pid_lives(w: World, n: u32) -> bool { pid_used(w, n) || w.leftovers.any({ x => x.tid == n }) }
+fn no_lives(w: World, k: u32) -> bool { w.tasks.any({ t => t.no == k && t.state != 2 }) || w.procs.any({ p => p.no == k && p.state != 2 }) }
+/// Whether so many live, or wait to be asked for, that /proc has hardly a place left.
+fn nos_full(w: World) -> bool {
+    if w.tasks.len() + w.procs.len() < 8000 { return false }
+    let n: u64 = 0
+    for t in w.tasks { if t.state != 2 { n += 1 } }
+    for p in w.procs { if p.state == 1 { n += 1 } }
+    n > 8100
+}
+/// Number `n` is given out, and it may have been somebody's before: what was kept under it was meant for that one.
+fn pid_forget(mut w: World, n: u32) {
+    w.key_rings.retain({ x => !((x.0 == 1 || x.0 == 2) && x.1 == n) })
+    w.sem_sleeps.retain({ x => x.tid != n })
+    w.perf_by.retain({ x => x.1 != n })
+    for i in 0..w.asyncs.len() { if w.asyncs[i].id == n { w.asyncs[i].id = 0 } }
+    for i in 0..w.posts.len() { if w.posts[i].tell == n { w.posts[i].tell = 0 } }
+    for i in 0..w.ttys.len() { if w.ttys[i].front == n { w.ttys[i].front = 0 } }
+    for i in 0..w.urings.len() { if w.urings[i].owner == n { w.urings[i].owner = 0xffffffff } }
+    for i in 0..w.procs.len() { if w.procs[i].vfork_by == n { w.procs[i].vfork_by = 0 } }
+    for i in 0..w.sp.pids.len() { w.sp.pids[i].nums.retain({ x => x.0 != n }) }
+}
+/// A number for a table that several share. Never a process's: that one can be given out again while the table is still there.
+fn share_name(mut w: World) -> u32 {
+    while true {
+        w.shares = (w.shares + 1) & 0x3fffffff
+        let n = w.shares | 0x40000000
+        if !w.procs.any({ p => p.state != 2 && (p.files_with & ~PAL == n || p.fs_with & ~PAL == n || p.acts_with == n || p.undo_with == n || p.io_with == n) }) && !w.tasks.any({ t => t.state != 2 && (t.fds_pal & ~PAL == n || t.fs_pal & ~PAL == n) }) { return n }
+    }
+    0
+}
+
+@inline fn me(w: World) -> u64 { w.tasks[w.cur].proc }
+@inline fn arg(w: World, i: u64) -> u64 needs { std.Unsafe } { r64(w.c.frame + i * 8) }
+/// The six words a call is made with. They lie behind each other, so they are read and written as one.
+@derive(Copy) pub struct Six { a: u64, b: u64, c: u64, d: u64, e: u64, g: u64 }
+@inline fn six_at(at_: u64) -> Six needs { std.Unsafe } { let p: std.ffi.MutPtr<Six> = std.ffi.MutPtr.from_raw(at_); p.read() }
+@inline fn six_to(at_: u64, v: Six) needs { std.Unsafe } { let p: std.ffi.MutPtr<Six> = std.ffi.MutPtr.from_raw(at_); p.write(v) }
+
+/// The clock in nanoseconds since 1970. A fixed clock moves only when a program looks at it, or sleeps.
+fn clock(mut w: World) -> u64 needs { K } { if w.fixed { w.now += 1000; w.now } else { real_clock(w) } }
+fn uptime(mut w: World) -> u64 needs { K } { let t = clock(mut w); if t > w.boot { t - w.boot } else { 1 } }
+/// The clock for deadlines and file times; looking at this one doesn't move it.
+fn quiet_clock(w: World) -> u64 needs { K } { if w.fixed { w.now } else { real_clock(w) } }
+/// One look at the clock for all that a turn of a seat decides by the time: who is due, who is called, when the alarm rings, whose time it was. It is taken when first needed and
+/// thrown away around every call that is carried out (`seat_turn`, `choose_seat`), so it is never older than the last of them. What a program reads, and the ends of its waits, never come from here.
+@inline fn tick_take(mut w: World) needs { K } { if w.tick_ == 0 && w.lean_clock && w.many && w.quick && !w.fixed { w.tick_ = K.ticks() } }
+@inline fn turn_clock(w: World) -> u64 needs { K } { if w.tick_ != 0 { w.base_wall + ns(w.tick_ - w.base_tick) } else { quiet_clock(w) } }
+/// The same for `turn_at`.
+@inline fn turn_cpu(mut w: World) -> u64 needs { K } { tick_take(mut w); if w.tick_ != 0 { ns(w.tick_) } else { cpu_now(w) } }
+/// The same sum the programs' own page does, so the two never disagree.
+@inline fn real_clock(w: World) -> u64 needs { K } { if w.quick { w.base_wall + ns(K.ticks() - w.base_tick) } else { K.clock_ns(0) } }
+/// Follows the machine's clock when it was set, or the machine slept: the time of day jumps with it, our own clock and all who wait by it don't.
+fn clock_follow(mut w: World) needs { K, std.Unsafe } {
+    w.tick_ = 0 // `base_tick` moves
+    let t = K.ticks()
+    let real = K.clock_ns(0)
+    if w.base_tick == 0 { w.base_tick = t; w.base_wall = real; w.host_shift = 0; clock_tell(mut w); return }
+    let ours = w.base_wall + ns(t - w.base_tick)
+    let d = real.wrapping_sub(ours).to_i64() - w.host_shift
+    if d < 20000000 && d > -20000000 { return }
+    w.host_shift += d
+    clock_jump(mut w, d)
+    clock_tell(mut w)
+}
+/// Writes what the programs' own page of code reckons the time from.
+fn clock_tell(mut w: World) needs { K, std.Unsafe } {
+    let real = w.base_wall.wrapping_add(w.shift.to_u64())
+    let d: Vec<u8> = []
+    for x in [w.base_tick.wrapping_add(real), w.base_tick, real, w.boot.wrapping_add(w.shift.to_u64())] { for k in 0..8u64 { d.push((x >> (k * 8) & 255).to_u8()) } }
+    let i = w.tramp
+    write_bytes(mut w, i, PG, d)
+    clock_said(mut w)
+}
+
+/// No random numbers to be had: better no machine than one whose secrets can be guessed.
+fn no_chance() needs { K } { K.exit(98) }
+fn random_word(mut w: World) -> u64 needs { K, std.Unsafe } {
+    if !w.fixed { if K.entropy(w.small + 64, 8) != 0 { no_chance() }; let v = r64(w.small + 64); w64(w.small + 64, 0); return v }
+    w.seed = w.seed.wrapping_add(0x9e3779b97f4a7c15)
+    let z = w.seed
+    z = (z ^ z >> 30).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ z >> 27).wrapping_mul(0x94d049bb133111eb)
+    z ^ z >> 31
+}
+
+/// Makes the calling thread's world empty: no files, no programs.
+fn world_new(b: Box0, side: Side, c: Cpu, move pool: Pool, id: u32) -> World needs { K, std.Unsafe } {
+    let small = fresh(196608)
+    let w = World {
+        b, side, c, id, pool, pool_asid: 0, free: [], chunks: [], free2: [], chunks2: [], hot: [], notes: [], heap: Heap { all: [], wait: [], rows: [] }, small, bounce: small + 65536,
+        nodes: Table.make<Node>(), dents: Table.make<Dent>(), heads: Table.make<u32>(), files: [], pipes: [], locks: [], nth: [], recents: [], said_often: [(0, 0), (0, 0)], klog: [Said { pri: 5, us: 0, text: std.bytes.of_str("Linux version $RELEASE (blood) $VERSION") }], said: "", mms: [], procs: [], tasks: [],
+        out: [], order: [], stopped: "", disks: Disks.none(), urings: [], ops: [], pts: [], places: [], acls: [], rests: [], echoes: [], tuns: [], nears: [], ran: [], flows: [], ring_slots: [], rulesets: [], uf_ranges: [], uf_waits: [], gongs: [], drives: [], fans: [], fan_asks: [], ghosts: [], keys: [], key_rings: [], ttys: [], socks: [], seats: [], limbo: [], knobs: [], saves: [], save_not: [], marks: [], shown: [], save_fds: [], asyncs: [], leases: [], loops: [], hints: [], odds: [], dir_news: [], leftovers: [], posts: [], homes: [], books: [], joined: [], rings: [], domain: [], letters: [], sems: [], undos: [], ipcs: [], sem_sleeps: [], ears: [], mnts: [], sbs: [], covers: [], drafts: [], overs: [], folds: [], attrs: std.Map.new<u32, Vec<(Vec<u8>, Vec<u8>)>>(), sp: Spaces.first(), shms: [], host_name: b"blood", told: [], rec: Rec.none()
+    }
+    w.now = 1767225600000000000 // the fixed clock starts at 2026-01-01
+    w.boot = if w.fixed { w.now - 1000000000000 } else { K.clock_ns(0) - 1000000000000 }
+    w
+}

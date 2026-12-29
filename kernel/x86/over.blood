@@ -1,0 +1,321 @@
+/// VXLAN, on the side of the packets: Ethernet frames of other networks inside UDP messages of ours. What the machine has of such networks is
+/// told by vxlan.blood in tables; nothing here knows of namespaces or bridges.
+///
+/// An address in such a network is a row, and its number (its realm) stands above the 48 bits every IPv4 address has here (ip.blood): so one
+/// address in two networks is two addresses, and everything that compares addresses keeps them apart. Rows below 128 are the machine's own
+/// addresses, which a program may also reach without naming the network; those from 128 on belong to containers.
+namespace kern
+
+const OV_ROWS: u64 = 256   // 64 bytes: ip, mask, network, tunnel, address (8), mtu, flags (2: only routed there by the first network, 4: an address of the machine's on another device)
+const OV_TUNS: u64 = 64    // 64 bytes: number, port, our end, ttl, group (8), 1 learns 2 never asks around; at 40 bytes and packets out and in
+const OV_FDB: u64 = 1024   // 32 bytes: tunnel, state (1 learned, 2 told), address (8), where, port, when
+const OV_NEI: u64 = 1024   // 64 bytes, as the rows of ARP in ip.blood, at 60 the tunnel. State 3: told, never asked for
+const OV_WAYS: u64 = 128   // 32 bytes: to, mask, gate, tunnel (0: none), network
+const OV_AT_TUNS: u64 = 16384
+const OV_AT_FDB: u64 = 20480
+const OV_AT_NEI: u64 = 53248
+const OV_AT_WAYS: u64 = 118784
+const OV_ALL: u64 = 122880
+
+@inline fn over_on() -> bool needs { Nic, std.Unsafe } { nw(N_OVER) != 0 }
+@inline fn ov_row(r: u64) -> u64 needs { Nic, std.Unsafe } { nw(N_OVER) + (r & 255) * 64 }
+@inline fn ov_tun(t: u64) -> u64 needs { Nic, std.Unsafe } { nw(N_OVER) + OV_AT_TUNS + (t & 63) * 64 }
+@inline fn rv4(ip: u64, r: u64) -> u64 { r << 48 | MAP4 | ip }
+@inline fn u4_(p: u64) -> u64 needs { std.Unsafe } { r32(p).to_u64() }
+@inline fn mac_at(p: u64) -> u64 needs { std.Unsafe } { r32(p).to_u64() | r16(p + 4).to_u64() << 32 }
+@inline fn mac_to(p: u64, m: u64) needs { std.Unsafe } { w32(p, (m & 0xffffffff).to_u32()); w16(p + 4, (m >> 32 & 0xffff).to_u16()) }
+/// The longest packet to that address. A tunnel may be given a bigger one than a buffer of the card holds (ROOM in virtio.c): then we send smaller ones.
+fn mtu_of(lo: u64) -> u64 needs { Nic, std.Unsafe } { let r = lo >> 48; if r != 0 && over_on() && lo >> 32 & 0xffff == 0xffff { std.num.min(std.num.max(u4_(ov_row(r) + 24), 68), 1900) } else { nw(N_MTU) } }
+/// An address of a packet that is being looked at: in the network it came through.
+fn said(ip: u64) -> u64 needs { Nic, std.Unsafe } { if nw(N_REALM) != 0 { rv4(ip, nw(N_REALM)) } else { ov_own(v4(ip)) } }
+/// The machine's own addresses in those networks get their number.
+fn ov_own(lo: u64) -> u64 needs { Nic, std.Unsafe } {
+    if !over_on() || lo >> 32 != 0xffff { return lo }
+    for r in 1..nw(N_OVHOST) { let e = ov_row(r); if u4_(e + 12) != 0 && u4_(e + 28) & 4 == 0 && u4_(e) == lo & 0xffffffff { return lo | r << 48 } }
+    lo
+}
+/// The way network `net` has to that address, as its place in the table: the first of those that say most about it. 0: none.
+fn ov_way(net: u64, ip: u64) -> u64 needs { Nic, std.Unsafe } {
+    let best: u64 = 0
+    let y_: u64 = 0
+    for k in 0..nw(N_OVWAYS) {
+        let y = nw(N_OVER) + OV_AT_WAYS + k * 32
+        if u4_(y + 16) == net && ip & u4_(y + 4) == u4_(y) && (y_ == 0 || u4_(y + 4) > best) { best = u4_(y + 4); y_ = y }
+    }
+    y_
+}
+fn ov_mine(net: u64, t: u64, ip: u64) -> u64 needs { Nic, std.Unsafe } {
+    let from_: u64 = if net == 0 { 1 } else { 128 }
+    let to = if net == 0 { nw(N_OVHOST) } else { OV_ROWS }
+    for r in from_..to { let e = ov_row(r); if u4_(e + 12) != 0 && u4_(e + 8) == net && (t == 0 || u4_(e + 12) == t) && (if ip == 0 { u4_(e + 28) & 4 == 0 } else { u4_(e) == ip }) { return r } }
+    0
+}
+/// The same for any address a socket names, by the ways of the network the socket is in: its own first, then those of the machine behind it.
+fn ov_to(via: u64, hi: u64, lo: u64) -> u64 needs { Nic, std.Unsafe } {
+    if hi != 0 || lo >> 32 != 0xffff || !over_on() { return lo }
+    let ip = lo & 0xffffffff
+    if loop4(ip) || ip >> 28 >= 14 || (via == 0 && ip == nw(N_IP)) { return lo }
+    if via == 0 { let own_ = ov_own(lo); if own_ != lo { return own_ } }
+    let y = ov_way(via, ip)
+    if y == 0 { return lo }
+    if u4_(y + 12) == 0 && via != 0 { y = ov_way(0, ip); if y == 0 { return lo } }
+    if u4_(y + 12) == 0 { return lo }
+    lo | ov_mine(via, u4_(y + 12), 0) << 48
+}
+fn ov_all(r: u64, ip: u64) -> bool needs { Nic, std.Unsafe } { let e = ov_row(r); ip == 0xffffffff || (u4_(e + 4) != 0xffffffff && ip == (u4_(e) | ~u4_(e + 4) & 0xffffffff)) }
+
+// ---- going out
+/// An IP packet at `q`, with 64 bytes free before it, from row `r`.
+fn over_send(q: u64, all: u64, r: u64, ip: u64) needs { K, Nic, std.Unsafe } {
+    let e = ov_row(r)
+    let t = u4_(e + 12)
+    if t == 0 { return }
+    let f = q - 14
+    mac_to(f + 6, r64(e + 16))
+    p16(f + 12, 0x800)
+    if ov_all(r, ip) { mac_to(f, 0xffffffffffff); over_out(t, f, all + 14); return }
+    if ip >> 28 == 14 { p16(f, 0x0100); p32(f + 2, 0x5e000000 | ip & 0x7fffff); over_out(t, f, all + 14); return }
+    let y = ov_way(if u4_(e + 28) & 2 != 0 { 0 } else { u4_(e + 8) }, ip)
+    let hop = if y != 0 && u4_(y + 8) != 0 { u4_(y + 8) } else { ip }
+    let n = nei_row(t, hop)
+    let now = Nic.since()
+    if r32(n + 4) >= 2 {
+        mac_to(f, r64(n + 8))
+        let stale = r32(n + 4) == 2 && now > r64(n + 16) + 60000000000 && now > r64(n + 24) + 1000000000
+        let to = r64(n + 8)
+        over_out(t, f, all + 14)
+        if stale { w64(n + 24, now); over_arp(r, 1, hop, to) }
+        return
+    }
+    if r64(n + 48) < 1024 {
+        let b = Nic.get(16 + all + 14)
+        w64(b, 0); w64(b + 8, all + 14)
+        let _ = K.copy(b + 16, f, all + 14)
+        if r64(n + 40) == 0 { w64(n + 32, b) } else { w64(r64(n + 40), b) }
+        w64(n + 40, b); w64(n + 48, r64(n + 48) + 1)
+    }
+    if r32(n + 4) == 0 { w32(n + 4, 1); w64(n + 24, now); w32(n + 56, 1); over_arp(r, 1, hop, 0); soon(now + 1000000000) }
+}
+/// ARP inside the tunnel, from row `r`. A container that is only routed asks with an address of the machine's.
+fn over_arp(r: u64, what: u64, ip: u64, to: u64) needs { K, Nic, std.Unsafe } {
+    let e = ov_row(r)
+    if what == 1 && u4_(ov_tun(u4_(e + 12)) + 24) & 2 != 0 { return } // everybody is told, nobody asked
+    let me_ = u4_(e)
+    if u4_(e + 28) & 2 != 0 { for k in 1..nw(N_OVHOST) { if u4_(ov_row(k) + 12) == u4_(e + 12) { me_ = u4_(ov_row(k)); break } } }
+    let p = Nic.room()
+    if p == 0 { return }
+    let f = p + 50
+    mac_to(f, if to == 0 { 0xffffffffffff } else { to }); mac_to(f + 6, r64(e + 16))
+    p16(f + 12, 0x806); p16(f + 14, 1); p16(f + 16, 0x800); p16(f + 18, 0x604); p16(f + 20, what)
+    mac_to(f + 22, r64(e + 16)); p32(f + 28, me_); mac_to(f + 32, to); p32(f + 38, ip)
+    over_out(u4_(e + 12), f, 42)
+}
+/// A frame that lies 50 bytes into a buffer of the card's: to the machine behind its address, or to all that are known when nobody knows.
+fn over_out(t: u64, f: u64, n: u64) needs { K, Nic, std.Unsafe } {
+    let m = mac_at(f)
+    if m & 1 == 0 { let x = fdb_find(t, m); if x != 0 { over_wrap(t, f, n, u4_(x + 16), u4_(x + 20)); return } }
+    let first: u64 = 0
+    let copy_: u64 = 0
+    for k in 0..nw(N_OVFDB) {
+        let x = nw(N_OVER) + OV_AT_FDB + k * 32
+        if u4_(x) != t || r32(x + 4) == 0 || r64(x + 8) != 0 { continue }
+        if first == 0 { first = x; continue }
+        if copy_ == 0 { copy_ = Nic.get(n); let _ = K.copy(copy_, f, n) }
+        let p = Nic.room()
+        if p == 0 { break }
+        if p + 50 != f || copy_ != 0 { let _ = K.copy(p + 50, copy_, n) }
+        over_wrap(t, p + 50, n, u4_(x + 16), u4_(x + 20))
+    }
+    if first == 0 { return }
+    if copy_ == 0 { over_wrap(t, f, n, u4_(first + 16), u4_(first + 20)); return }
+    let p = Nic.room()
+    if p != 0 { let _ = K.copy(p + 50, copy_, n); over_wrap(t, p + 50, n, u4_(first + 16), u4_(first + 20)) }
+    Nic.give(copy_)
+}
+fn over_wrap(t: u64, f: u64, n: u64, ip: u64, port: u64) needs { K, Nic, std.Unsafe } {
+    let e = ov_tun(t)
+    let from_ = if u4_(e + 8) != 0 { u4_(e + 8) } else { nw(N_IP) }
+    if nw(N_IP) == 0 || ip == nw(N_IP) { return }
+    // one port for each pair of ends, so that a network with several paths keeps their order
+    let h = ip_mix(mac_at(f) ^ mac_at(f + 6) << 8 ^ (if nb16(f + 12) == 0x800 && n >= 38 { u4_(f + 26) << 16 ^ u4_(f + 30) ^ u4_(f + 34) } else { 0 }))
+    let u = f - 16
+    let k = n + 16
+    p16(u, 32768 + h % 28232); p16(u + 2, if port != 0 { port } else { u4_(e + 4) }); p16(u + 4, k); w16(u + 6, 0)
+    p32(u + 8, 0x08000000); p32(u + 12, u4_(e) << 8)
+    let ttl = if u4_(e + 12) != 0 { u4_(e + 12) } else if ip >> 28 == 14 { 1 } else { 64 }
+    w64(e + 40, r64(e + 40) + n); w64(e + 48, r64(e + 48) + 1)
+    let id = nw(N_ID) & 0xffff
+    nset(N_ID, nw(N_ID) + 1)
+    if k + 20 <= nw(N_MTU) { ip_send(u, false, 0, v4(from_), 0, v4(ip), 17, k, ttl, 0, id); return }
+    let whole = Nic.get(k)
+    let _ = K.copy(whole, u, k)
+    let step = (nw(N_MTU) - 20) / 8 * 8
+    let done: u64 = 0
+    while done < k {
+        let c = std.num.min(step, k - done)
+        let p = ip_room(v4(ip), false, false, c)
+        if p == 0 { break }
+        let _ = K.copy(p, whole + done, c)
+        ip_send(p, false, 0, v4(from_), 0, v4(ip), 17, c, ttl, if done + c < k { 0x2000 | done / 8 } else { done / 8 }, id)
+        done += c
+    }
+    Nic.give(whole)
+}
+
+// ---- who is where
+fn fdb_find(t: u64, m: u64) -> u64 needs { Nic, std.Unsafe } {
+    for k in 0..nw(N_OVFDB) { let x = nw(N_OVER) + OV_AT_FDB + k * 32; if r64(x + 8) == m && u4_(x) == t && r32(x + 4) != 0 { return if r32(x + 4) == 1 && Nic.since() > r64(x + 24) + 300000000000 { 0 } else { x } } }
+    0
+}
+fn fdb_put(t: u64, m: u64, ip: u64, port: u64, state: u32, another: bool) needs { Nic, std.Unsafe } {
+    let old: u64 = 0
+    for k in 0..OV_FDB {
+        let x = nw(N_OVER) + OV_AT_FDB + k * 32
+        if r32(x + 4) != 0 && u4_(x) == t && r64(x + 8) == m && (!another || u4_(x + 16) == ip) { if state == 1 && r32(x + 4) == 2 { return }; old = x; break }
+        if old == 0 && (r32(x + 4) == 0 || r32(x + 4) == 1 && Nic.since() > r64(x + 24) + 300000000000) { old = x; if k >= nw(N_OVFDB) { break } }
+    }
+    if old == 0 { return }
+    let k = (old - nw(N_OVER) - OV_AT_FDB) / 32
+    if k >= nw(N_OVFDB) { nset(N_OVFDB, k + 1) }
+    w32(old, t.to_u32()); w32(old + 4, state); w64(old + 8, m); w32(old + 16, ip.to_u32()); w32(old + 20, port.to_u32()); w64(old + 24, Nic.since())
+}
+fn nei_find(t: u64, ip: u64) -> u64 needs { Nic, std.Unsafe } { for k in 0..nw(N_OVNEI) { let e = nw(N_OVER) + OV_AT_NEI + k * 64; if u4_(e) == ip && u4_(e + 60) == t && r32(e + 4) != 0 { return e } }; 0 }
+fn nei_row(t: u64, ip: u64) -> u64 needs { Nic, std.Unsafe } {
+    let e = nei_find(t, ip)
+    if e != 0 { return e }
+    let old: u64 = 0
+    for k in 0..OV_NEI {
+        let x = nw(N_OVER) + OV_AT_NEI + k * 64
+        if r32(x + 4) == 0 { old = x; break }
+        if r32(x + 4) != 3 && (old == 0 || r64(x + 24) < r64(old + 24)) { old = x }
+    }
+    if old == 0 { old = nw(N_OVER) + OV_AT_NEI }
+    let k = (old - nw(N_OVER) - OV_AT_NEI) / 64
+    if k >= nw(N_OVNEI) { nset(N_OVNEI, k + 1) }
+    arp_drop(old)
+    w32(old, ip.to_u32()); w32(old + 60, t.to_u32()); w64(old + 24, 0)
+    old
+}
+/// Its address is known now: what waited goes.
+fn nei_known(e: u64, m: u64, state: u32) needs { K, Nic, std.Unsafe } {
+    w64(e + 8, m); w64(e + 16, Nic.since()); w32(e + 4, state); w64(e + 24, Nic.since())
+    let b = r64(e + 32)
+    let t = u4_(e + 60)
+    w64(e + 32, 0); w64(e + 40, 0); w64(e + 48, 0)
+    while b != 0 { let next = r64(b); let p = Nic.room(); if p != 0 { let _ = K.copy(p + 50, b + 16, r64(b + 8)); mac_to(p + 50, m); over_out(t, p + 50, r64(b + 8)) }; Nic.give(b); b = next }
+}
+fn over_clock(now: u64) needs { K, Nic, std.Unsafe } {
+    if !over_on() { return }
+    for k in 0..nw(N_OVNEI) {
+        let e = nw(N_OVER) + OV_AT_NEI + k * 64
+        if r32(e + 4) != 1 { continue }
+        if now >= r64(e + 24) + 1000000000 {
+            let b = r64(e + 32)
+            let r = if b != 0 { ov_from(u4_(e + 60), nb32(b + 42)) } else { 0 }
+            if r32(e + 56) >= 3 || r == 0 {
+                while b != 0 { let next = r64(b); nset(N_REALM, r); nobody_there(b + 30, r64(b + 8) - 14); nset(N_REALM, 0); b = next }
+                arp_drop(e)
+                continue
+            }
+            w32(e + 56, r32(e + 56) + 1); w64(e + 24, now); over_arp(r, 1, u4_(e), 0)
+        }
+        soon(r64(e + 24) + 1000000000)
+    }
+}
+fn ov_from(t: u64, ip: u64) -> u64 needs { Nic, std.Unsafe } { for r in 1..OV_ROWS { let e = ov_row(r); if u4_(e + 12) == t && u4_(e) == ip { return r } }; 0 }
+
+// ---- coming in
+/// A UDP message at `p`. True when it was for a tunnel, whatever became of it.
+fn over_in(p: u64, n: u64, sl: u64, dl: u64) -> bool needs { K, Nic, std.Unsafe } {
+    if !over_on() || n < 16 { return false }
+    let port = nb16(p + 2)
+    let mine = false
+    let t: u64 = 0
+    let vni = nb32(p + 12) >> 8
+    for k in 1..OV_TUNS { let e = ov_tun(k); if u4_(e + 4) == port { mine = true; if u4_(e) == vni { t = k } } }
+    if !mine { return false }
+    let k = nb16(p + 4)
+    if t == 0 || k < 30 || k > n || r8(p + 8) != 8 { return true }
+    if r16(p + 6) != 0 && nw(N_VOUCH) != p && ip_fold(add_up(p, k, ends_sum_of(0, sl, 0, dl, 17, k))) != 0xffff { count(2); return true }
+    let e = ov_tun(t)
+    let f = p + 16
+    let m = k - 16
+    let from_ = mac_at(f + 6)
+    if from_ & 1 != 0 || from_ == 0 { return true }
+    w64(e + 56, r64(e + 56) + 1); w64(e + 32, r64(e + 32) + m)
+    if u4_(e + 24) & 1 != 0 { fdb_put(t, from_, sl & 0xffffffff, 0, 1, false) }
+    let to = mac_at(f)
+    let kind = nb16(f + 12)
+    if kind == 0x806 { over_arp_in(t, f + 14, m - 14); return true }
+    if kind != 0x800 || m < 34 { return true }
+    let d = nb32(f + 30)
+    for r in 1..OV_ROWS {
+        let x = ov_row(r)
+        if u4_(x + 12) != t { continue }
+        let all_ = r < 128 && to & 1 != 0 && ov_all(r, d)
+        if !(u4_(x) == d && r64(x + 16) == to || all_) { continue }
+        nset(N_REALM, r)
+        ip_in(f + 14, m - 14, false)
+        nset(N_REALM, 0)
+        if !all_ { break }
+    }
+    true
+}
+fn over_arp_in(t: u64, p: u64, n: u64) needs { K, Nic, std.Unsafe } {
+    if n < 28 || nb16(p) != 1 || nb16(p + 2) != 0x800 || nb16(p + 4) != 0x604 { return }
+    let from_ = nb32(p + 14)
+    let want = nb32(p + 24)
+    let what = nb16(p + 6)
+    let m = mac_at(p + 8)
+    if m & 1 != 0 { return }
+    let r: u64 = 0
+    for k in 1..OV_ROWS { let e = ov_row(k); if u4_(e + 12) == t && u4_(e) == want && u4_(e + 28) & 2 == 0 { r = k } }
+    if from_ != 0 && ov_from(t, from_) == 0 {
+        let e = nei_find(t, from_)
+        if e == 0 && r != 0 && what == 1 { e = nei_row(t, from_) }
+        if e != 0 && r32(e + 4) != 3 && (r != 0 || r32(e + 4) == 2 && r64(e + 8) == m) { nei_known(e, m, 2) }
+    }
+    if what == 1 && r != 0 { over_arp(r, 2, from_, m) }
+}
+
+// ---- what vxlan.blood tells and asks
+@export("kern_over_tell") pub fn c_over_tell(what: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) { provide { std.Unsafe } { provide { K } { provide { Nic } {
+    if r64(Nic.slots()) == 0 { return }
+    if nw(N_OVER) == 0 { nset(N_OVER, fresh(OV_ALL)); nset(N_OVHOST, 1) }
+    let x = ov_row(a)
+    match what {
+        0 => { let _ = K.fill(nw(N_OVER), 0, OV_AT_TUNS); for k in 0..OV_TUNS { w32(ov_tun(k) + 4, 0) }; nset(N_OVHOST, 1); nset(N_OVWAYS, 0) }
+        1 => { w32(x, b.to_u32()); w32(x + 4, c.to_u32()); w32(x + 8, d.to_u32()); w32(x + 12, e.to_u32()); w64(x + 16, f); w32(x + 24, (g & 0xffffffff).to_u32()); w32(x + 28, (g >> 32).to_u32()); if a < 128 && a >= nw(N_OVHOST) { nset(N_OVHOST, a + 1) } }
+        2 => { let t = ov_tun(a); w32(t, b.to_u32()); w32(t + 4, c.to_u32()); w32(t + 8, d.to_u32()); w32(t + 12, e.to_u32()); w64(t + 16, f); w32(t + 24, g.to_u32()) }
+        3 => { let k = nw(N_OVWAYS); if k < OV_WAYS { let y = nw(N_OVER) + OV_AT_WAYS + k * 32; w32(y, a.to_u32()); w32(y + 4, b.to_u32()); w32(y + 8, c.to_u32()); w32(y + 12, d.to_u32()); w32(y + 16, e.to_u32()); nset(N_OVWAYS, k + 1) } }
+        4 => fdb_put(a, b, c, d, 2, e != 0),
+        5 => { for k in 0..nw(N_OVFDB) { let y = nw(N_OVER) + OV_AT_FDB + k * 32; if u4_(y) == a && r64(y + 8) == b && (c == 0 || u4_(y + 16) == c) { w32(y + 4, 0) } } }
+        6 => { let n = nei_row(a, b); nei_known(n, c, 3); Nic.kick() }
+        7 => { let n = nei_find(a, b); if n != 0 { arp_drop(n) } }
+        8 => {
+            for k in 0..nw(N_OVFDB) { let y = nw(N_OVER) + OV_AT_FDB + k * 32; if u4_(y) == a { w32(y + 4, 0) } }
+            for k in 0..nw(N_OVNEI) { let n = nw(N_OVER) + OV_AT_NEI + k * 64; if u4_(n + 60) == a { arp_drop(n) } }
+            let _ = K.fill(ov_tun(a), 0, 64)
+        }
+        // a report that we listen to a group, for switches that ask for one (IGMP 2)
+        9 => {
+            let p = ip_room(v4(a), false, false, 8)
+            if p != 0 { w32(p, 0x16); p32(p + 4, a); w16(p + 2, (~ip_fold(add_up(p, 8, 0)) & 0xffff).to_u16()); ip_send(p, false, 0, v4(nw(N_IP)), 0, v4(a), 2, 8, 1, 0, 0); Nic.kick() }
+        }
+        _ => {}
+    }
+} } } }
+/// 0, 1, 2, 3: row `k` of who is behind which machine: tunnel and state, address, where, whether there are more. 4, 5, 6, 7 the same of neighbours. 8 to 11: counters of tunnel `k`. 12: the row network `k >> 32` reaches an address by.
+@export("kern_over_ask") pub fn c_over_ask(what: u64, k: u64) -> u64 { provide { std.Unsafe } { provide { Nic } {
+    if r64(Nic.slots()) == 0 || nw(N_OVER) == 0 { return 0 }
+    let x = nw(N_OVER) + OV_AT_FDB + (k & 1023) * 32
+    let e = nw(N_OVER) + OV_AT_NEI + (k & 1023) * 64
+    match what {
+        0 => if r32(x + 4) == 1 && Nic.since() > r64(x + 24) + 300000000000 { 0 } else { u4_(x) | u4_(x + 4) << 32 },
+        1 => r64(x + 8), 2 => u4_(x + 16) | u4_(x + 20) << 32, 3 => if k < nw(N_OVFDB) { 1 } else { 0 },
+        4 => u4_(e + 60) | u4_(e + 4) << 32, 5 => r64(e + 8), 6 => u4_(e), 7 => if k < nw(N_OVNEI) { 1 } else { 0 },
+        12 => ov_to(k >> 32, 0, v4(k & 0xffffffff)) >> 48,
+        8 => r64(ov_tun(k & 63) + 32), 9 => r64(ov_tun(k) + 56), 10 => r64(ov_tun(k) + 40), 11 => r64(ov_tun(k) + 48),
+        _ => 0
+    }
+} } }

@@ -1,0 +1,344 @@
+/// Memory that is asked to stay (mlock), to go (madvise), to grow (stacks of a program's own), and what programs ask about it.
+namespace kern
+
+/// What a range can be told, beside what mm.blood knows: it stays; it stays once touched; it grows down; a child finds it empty; it is kept out of
+/// a core file; whoever touches it is stopped (MADV_GUARD_INSTALL).
+const LOCKED: u32 = 0x08
+const LOCK_LATER: u32 = 0x10
+const GROWS: u32 = 0x20
+const WIPE: u32 = 0x40
+const NO_DUMP: u32 = 0x80
+const GUARDED: u32 = 0x100
+/// The program asked for 2 MB pages here, or for none (MADV_HUGEPAGE, MADV_NOHUGEPAGE).
+const BIG_YES: u32 = 0x2000
+const BIG_NO: u32 = 0x4000
+
+/// A stack counts as large as Linux makes it at the start: ours has all its room from the beginning.
+fn span(v: Range) -> u64 { let n = v.end - v.start; if v.flags & STACK != 0 { std.num.min(n, 0x21000) } else { n } }
+fn locked(w: World, m: u64) -> u64 { let n: u64 = 0; for v in w.mms[m].maps { if v.flags & LOCKED != 0 { n += span(v) } }; n }
+fn may_lock(w: World) -> bool { right_in(w, 0, 14) || limit_of(w, me(w), 8).0 != 0 }
+/// Whether so much more may stay.
+fn lock_fits(w: World, m: u64, more: u64) -> bool { right_in(w, 0, 14) || locked(w, m).saturating_add(more) <= limit_of(w, me(w), 8).0 }
+/// Gives and takes a range's marks, as far as memory is there without a hole.
+fn mark(mut w: World, m: u64, a: u64, b: u64, on: u32, off: u32) -> i64 needs { K, std.Unsafe } {
+    let p = a
+    while p < b {
+        let i = range_at(w, m, p)
+        if i == w.mms[m].maps.len() { return -12 }
+        let v = w.mms[m].maps[i]
+        let end = std.num.min(b, v.end)
+        let new = v.flags & ~off | on
+        if new != v.flags {
+            if v.ino != 0 { hold_ino(mut w, v.ino) }
+            cut(mut w, m, p, end)
+            add(mut w, m, Range { start: p, end, off: v.off + (p - v.start), flags: new, ..v })
+        }
+        p = end
+    }
+    0
+}
+/// After how many faults (of up to four pages) a fill looks whether others need the lock, and how many billionths of a second it goes on when they do not.
+/// Who waits for the processor itself waits that long: were it less, coming back late would cost more than the turn did. Input and timers are only heard between turns.
+const FILL_TURN: u64 = 128
+const FILL_TIME: u64 = 1000000
+/// Goes on where a range is no program's, may not be read, or has no room.
+const FILL_ON: u64 = 4
+/// Brings in every page of [a, b), as mlock (how 0), MADV_POPULATE_READ (1) and MADV_POPULATE_WRITE (2) want, and then answers `rc`.
+/// The last thing a call does: the answer may be BLOCK, and then `step` comes back to `fill_more` and not to the call.
+fn fill(mut w: World, a: u64, b: u64, how: u64, rc: i64) -> i64 needs { K, std.Unsafe } {
+    if a >= b { return rc }
+    let t = w.cur
+    w.tasks[t].fill = a; w.tasks[t].fill_to = b; w.tasks[t].fill_how = how; w.tasks[t].fill_rc = rc
+    fill_more(mut w)
+}
+/// The same for a mapping that was just made or grew, where it is locked or the program asked for it. What can't be filled is no fault then.
+fn fill_new(mut w: World, m: u64, a: u64, b: u64, asked_: bool, rc: i64) -> i64 needs { K, std.Unsafe } {
+    let i = range_at(w, m, a)
+    if i == w.mms[m].maps.len() || !asked_ && w.mms[m].maps[i].flags & (LOCKED | LOCK_LATER) != LOCKED { return rc }
+    fill(mut w, a, b, FILL_ON, rc)
+}
+/// Whether a signal waits that ends the program. Only that stops a fill, as on Linux; any other waits for the end of the call.
+fn doomed(w: World, t: u64) -> bool {
+    let d = due(w, t)
+    if d == 0 { return false }
+    let p = w.tasks[t].proc
+    for k in 1..65u32 { if d & bit(k) != 0 && (k == 9 || w.procs[p].acts[k.to_u64()].handler == 0 && !(k >= 3 && k <= 8 || k == 11 || k >= 17 && k <= 25 || k == 28 || k == 31)) { return true } }
+    false
+}
+/// Who else is ready: 8 somebody who waits for a processor, 1 only such as have one, 0 nobody.
+fn fill_share(w: World, t: u64, now: u64) -> u64 needs { K } {
+    let share: u64 = 0
+    for i in 0..w.tasks.len() {
+        if i == t || w.tasks[i].frozen || w.tasks[i].state == 2 || w.tasks[i].state == 1 && (w.tasks[i].fill_to != 0 || !stirred(w, i, now)) { continue }
+        if w.tasks[i].on == 0 { return 8 }
+        share = 1
+    }
+    share
+}
+/// Nobody was found to run: the fills that stay away for others needn't any longer. Where others run on their own processors they are still left an eighth, for
+/// a time that is up would stop them before they have done anything. Whether that changed when the next thing happens.
+fn fill_hurry(mut w: World) -> bool needs { K } {
+    let any_ = false
+    for x in w.near.clone() {
+        let i = x.to_u64()
+        if i >= w.tasks.len() || w.tasks[i].state != 1 || w.tasks[i].fill_to == 0 || w.tasks[i].deadline == 0 { continue }
+        let now = quiet_clock(w)
+        let share = fill_share(w, i, now)
+        let d = now + 1 + w.tasks[i].fill_took * share / 8
+        if share < 8 && d < w.tasks[i].deadline { w.tasks[i].deadline = d; any_ = true }
+    }
+    any_
+}
+fn fill_more(mut w: World) -> i64 needs { K, std.Unsafe } {
+    let t = w.cur
+    // whatever others have done to the mappings meanwhile, each turn looks anew
+    let m = w.procs[me(w)].mm
+    let p = w.tasks[t].fill
+    let b = w.tasks[t].fill_to
+    let how = w.tasks[t].fill_how & 3
+    let on = w.tasks[t].fill_how & FILL_ON != 0
+    let rc = w.tasks[t].fill_rc
+    let bad: i64 = 0
+    // where every run has to be the same there are no turns
+    let left = if w.fixed { b / PG } else { FILL_TURN }
+    w.tasks[t].deadline = 0
+    if doomed(w, t) { w.tasks[t].fill_to = 0; return -4 }
+    let since = quiet_clock(w)
+    let long_ = false
+    while p < b && bad == 0 {
+        let i = range_at(w, m, p)
+        if i == w.mms[m].maps.len() {
+            if !on { bad = -12; break }
+            i = range_from(w, m, p)
+            if i == w.mms[m].maps.len() { break }
+            p = w.mms[m].maps[i].start
+            continue
+        }
+        let v = w.mms[m].maps[i]
+        let end = std.num.min(b, v.end)
+        if v.flags & STACK != 0 { p = end; continue }
+        if v.flags & GUARDED != 0 || v.prot == 0 { bad = if how == 0 { -12 } else { -22 } }
+        if how == 1 && v.prot & (R | X) == 0 || how == 2 && v.prot & W == 0 { bad = -22 }
+        if bad != 0 { if on { bad = 0; p = end }; continue }
+        let access: u64 = if how == 2 || how == 0 && v.prot & W != 0 && v.flags & SHARED == 0 { 1 } else if v.prot & R != 0 || v.prot & W != 0 { 0 } else { 2 }
+        while p < end {
+            // what is there already, to the end of its table
+            let q = look(w, m, p)
+            if q != 0 {
+                let stop = std.num.min(end, (p >> 21) + 1 << 21)
+                while p < stop { let e = r64(q); if e & 1 == 0 || access == 1 && is_ro(e) { break }; p += PG; q += 8 }
+                if p >= stop { continue }
+            }
+            if left == 0 {
+                let now = quiet_clock(w)
+                let share = fill_share(w, t, now)
+                long_ = true
+                if share != 1 && now < since + FILL_TIME && !room_due(w) { left = FILL_TURN } else {
+                    // who waits for a processor gets as long as this turn took
+                    w.tasks[t].fill = p; w.tasks[t].fill_took = now.saturating_sub(since)
+                    w.tasks[t].deadline = now + 1 + w.tasks[t].fill_took * share / 8
+                    return BLOCK
+                }
+            }
+            left -= 1
+            let made = w.frames_made
+            let r = fault(mut w, m, p, access)
+            if WIDE && w.frames_made > made + 4 { left = left.saturating_sub((w.frames_made - made) / 8) }
+            if r == HELD { w.tasks[t].fill = p; return BLOCK }
+            if r != 0 { if on { p = end } else { bad = if how == 0 { -12 } else { -14 } }; break }
+            p += PG
+        }
+    }
+    w.tasks[t].fill_to = 0
+    // a timer that ran out meanwhile is heard now: the program may switch it off with its next call
+    if long_ { let _ = alarms(mut w) }
+    if bad != 0 { bad } else { rc }
+}
+/// Whole pages around [a, a + n), or none when that goes over the top.
+fn pages_around(a: u64, n: u64) -> Option<(u64, u64)> {
+    let from_ = a / PG * PG
+    if n > 0xffffffffffff0000 - a % PG { return .None }
+    let len = (n + a % PG + PG - 1) / PG * PG
+    if from_.wrapping_add(len) < from_ { return .None }
+    .Some((from_, from_ + len))
+}
+fn sys_mlock(mut w: World, a0: u64, n: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    let a = untag(a0)
+    if flags & ~1u64 != 0 { return -22 }
+    if !may_lock(w) { return -1 }
+    let .Some(x) = pages_around(a, n) else { return -22 }
+    if x.0 == x.1 { return 0 }
+    if x.1 > LIMIT { return -12 }
+    let m = w.procs[me(w)].mm
+    if !right_in(w, 0, 14) {
+        let had: u64 = 0
+        for v in w.mms[m].maps { if v.flags & LOCKED != 0 && v.start < x.1 && x.0 < v.end { had += std.num.min(v.end, x.1) - std.num.max(v.start, x.0) } }
+        if locked(w, m) - std.num.min(had, locked(w, m)) + (x.1 - x.0) > limit_of(w, me(w), 8).0 { return -12 }
+    }
+    let rc = mark(mut w, m, x.0, x.1, if flags != 0 { LOCKED | LOCK_LATER } else { LOCKED }, if flags != 0 { 0 } else { LOCK_LATER })
+    if rc < 0 || flags != 0 { return rc }
+    fill(mut w, x.0, x.1, 0, 0)
+}
+fn sys_munlock(mut w: World, a0: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    let a = untag(a0)
+    let .Some(x) = pages_around(a, n) else { return -22 }
+    if x.0 == x.1 { return 0 }
+    if x.1 > LIMIT { return -12 }
+    let m = w.procs[me(w)].mm
+    mark(mut w, m, x.0, x.1, 0, LOCKED | LOCK_LATER)
+}
+/// mlockall; with flags 0 munlockall.
+fn sys_mlockall(mut w: World, flags: u64) -> i64 needs { K, std.Unsafe } {
+    let m = w.procs[me(w)].mm
+    if flags != 0 {
+        if flags & ~7u64 != 0 || flags == 4 { return -22 }
+        if !may_lock(w) { return -1 }
+        let all: u64 = 0
+        for v in w.mms[m].maps { all += span(v) }
+        if flags & 1 != 0 && !right_in(w, 0, 14) && all > limit_of(w, me(w), 8).0 { return -12 }
+    }
+    let on = if flags & 4 != 0 { LOCKED | LOCK_LATER } else { LOCKED }
+    w.mms[m].later = if flags & 2 != 0 { on } else { 0 }
+    if flags & 1 == 0 && flags != 0 { return 0 }
+    let on_ = if flags == 0 { 0 } else { on }
+    let all = w.mms[m].maps.clone()
+    for v in all { let _ = mark(mut w, m, v.start, v.end, on_, (LOCKED | LOCK_LATER) & ~on_) }
+    if on_ == LOCKED { fill(mut w, 0, LIMIT, FILL_ON, 0) } else { 0 }
+}
+fn sys_mincore(mut w: World, a0: u64, n: u64, to: u64) -> i64 needs { K, std.Unsafe } {
+    let a = untag(a0)
+    if a % PG != 0 { return -22 }
+    if a >= LIMIT || n > LIMIT - a { return -12 }
+    let m = w.procs[me(w)].mm
+    let out: Vec<u8> = []
+    let all = pages_in(n)
+    let i: u64 = 0
+    while i < all {
+        let p = a + i * PG
+        let k = range_at(w, m, p)
+        if k == w.mms[m].maps.len() { return -12 }
+        let v = w.mms[m].maps[k]
+        let q = look(w, m, p)
+        // as many pages at once as one table answers for, or as lie before the next table there is
+        let some_ = std.num.min(std.num.min(all - i, (v.end - p) / PG), std.num.min(PG - out.len(), if q == 0 { (past_empty(w, m, p) - p + PG - 1) / PG } else { 512 - (p >> 12 & 511) }))
+        let file = v.ino != 0 && v.flags & GUARDED == 0
+        // a file's pages are there whether this program has touched them or not: all our files live in memory
+        for z in 0..some_ { out.push(if q != 0 && r64(q + z * 8) & 1 != 0 || file && page_ready(w, v.ino, (p - v.start + v.off) / PG + z) != 0 { 1 } else { 0 }) }
+        i += some_
+        if out.len() == PG { if !put_bytes(mut w, to.wrapping_add(i - PG), out) { return -14 }; out = [] }
+    }
+    if out.len() > 0 && !put_bytes(mut w, to.wrapping_add(all - out.len()), out) { return -14 }
+    0
+}
+fn sys_msync(mut w: World, a0: u64, n: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    let a = untag(a0)
+    if a % PG != 0 || flags & ~7u64 != 0 || flags & 5 == 5 { return -22 }
+    let .Some(x) = pages_around(a, n) else { return -12 }
+    if x.0 == x.1 { return 0 }
+    if w.saves.len() > 0 { w.shown_now = true }
+    let m = w.procs[me(w)].mm
+    let hole = false
+    let p = x.0
+    while p < x.1 {
+        let i = range_from(w, m, p)
+        if i == w.mms[m].maps.len() || w.mms[m].maps[i].start >= x.1 { hole = true; break }
+        let v = w.mms[m].maps[i]
+        if v.start > p { hole = true }
+        if flags & 2 != 0 && v.flags & LOCKED != 0 { return -16 }
+        p = v.end
+    }
+    if hole { -12 } else { 0 }
+}
+
+fn sys_madvise(mut w: World, a0: u64, len0: u64, how: u64) -> i64 needs { K, std.Unsafe } {
+    let a = untag(a0)
+    // no page merging and no broken memory here, as on a Linux built without them
+    if !(how <= 4 || how >= 8 && how <= 11 || how >= 14 && how <= 24 || how == 102 || how == 103) || a % PG != 0 { return -22 }
+    let .Some(x) = pages_around(a, len0) else { return -22 }
+    if how == 22 || how == 23 { return fill(mut w, x.0, x.1, how - 21, 0) }
+    let m = w.procs[me(w)].mm
+    let hole = false
+    let p = a
+    while p < x.1 {
+        let i = range_from(w, m, p)
+        if i == w.mms[m].maps.len() || w.mms[m].maps[i].start >= x.1 { hole = true; break }
+        let v = w.mms[m].maps[i]
+        if v.start > p { hole = true; p = v.start }
+        let end = std.num.min(x.1, v.end)
+        let rc = advise(mut w, m, v, p, end, how)
+        if rc < 0 { return rc }
+        p = end
+    }
+    if hole { -12 } else { 0 }
+}
+/// One range's part of it.
+fn advise(mut w: World, m: u64, v: Range, a: u64, b: u64, how: u64) -> i64 needs { K, std.Unsafe } {
+    let own_ = v.ino == 0 && v.flags & SHARED == 0
+    let stays = v.flags & LOCKED != 0
+    match how {
+        4 | 24 => {
+            if how == 4 && stays { return -22 }
+            if v.flags & SEALED != 0 && own_ && v.prot & W == 0 { return -1 }
+            let was_ = w.giving; w.giving = 3
+            zap(mut w, m, a, b)
+            w.giving = was_
+            0
+        }
+        // "free" may drop the pages or keep them; we keep them, so runs stay alike
+        8 => if stays || !own_ { -22 } else { 0 },
+        9 => {
+            if stays || v.ino == 0 { return -22 }
+            if v.flags & SHARED == 0 || v.prot & W == 0 { return -13 }
+            let n = w.node(v.ino)
+            if n.seals & 24 != 0 { return -1 }
+            let from_ = a - v.start + v.off
+            if zero_range(mut w, v.ino, from_, std.num.min(from_ + (b - a), std.num.max(pages_in(n.size) * PG, from_))) { 0 } else { -5 }
+        }
+        21 => { if stays { return -22 }; swap_away(mut w, m, v, a, b); 0 }
+        10 => mark(mut w, m, a, b, NOT_FOR_CHILDREN, 0),
+        11 => mark(mut w, m, a, b, 0, NOT_FOR_CHILDREN),
+        14 => if WIDE { mark(mut w, m, a, b, BIG_YES, BIG_NO) } else { 0 },
+        15 => if WIDE { mark(mut w, m, a, b, BIG_NO, BIG_YES) } else { 0 },
+        16 => mark(mut w, m, a, b, NO_DUMP, 0),
+        17 => mark(mut w, m, a, b, 0, NO_DUMP),
+        18 => if own_ { mark(mut w, m, a, b, WIPE, 0) } else { -22 },
+        19 => mark(mut w, m, a, b, 0, WIPE),
+        20 | 21 => if stays { -22 } else { 0 },
+        102 => { if stays { return -22 }; zap(mut w, m, a, b); mark(mut w, m, a, b, GUARDED, 0) }
+        103 => mark(mut w, m, a, b, 0, GUARDED),
+        _ => 0
+    }
+}
+/// Shows another part of a file at a place where it is shown already. Old, and kept for programs that still ask.
+fn sys_remap_file(mut w: World, a0: u64, n0: u64, prot: u64, at_: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    let a = a0 / PG * PG
+    let n = n0 / PG * PG
+    if prot != 0 || a.wrapping_add(n) <= a || at_ > MOST / PG || n > LIMIT { return -22 }
+    let m = w.procs[me(w)].mm
+    let i = range_at(w, m, a)
+    if i == w.mms[m].maps.len() { return -22 }
+    let v = w.mms[m].maps[i]
+    if v.flags & SHARED == 0 || v.ino == 0 { return -22 }
+    // more than one range will do when they show the same file
+    let p = v.end
+    while p < a + n { let k = range_at(w, m, p); if k == w.mms[m].maps.len() || w.mms[m].maps[k].ino != v.ino || w.mms[m].maps[k].flags != v.flags { return -22 }; p = w.mms[m].maps[k].end }
+    if v.flags & SEALED != 0 { return -1 }
+    hold_ino(mut w, v.ino)
+    unmap(mut w, m, a, a + n)
+    // that was the last anybody had of a segment that was given up: it goes, and there is nothing left to put back
+    if w.shms.any({ x => x.ino == v.ino && x.gone }) && shm_users(w, v.ino) == 0 { release_ino(mut w, v.ino); shm_sweep(mut w); return -43 }
+    add(mut w, m, Range { start: a, end: a + n, off: at_ * PG, ..v })
+    0
+}
+/// A touch below a range that grows down makes it larger, down to the limit for stacks and not close to what lies under it.
+fn grow_down(mut w: World, m: u64, va: u64) -> bool needs { K } {
+    let i = range_from(w, m, va)
+    if i == w.mms[m].maps.len() || w.mms[m].maps[i].flags & GROWS == 0 { return false }
+    let v = w.mms[m].maps[i]
+    let page = va / PG * PG
+    if page < 0x10000 || v.end - page > limit_of(w, me(w), 3).0 { return false }
+    if v.flags & LOCKED != 0 && !lock_fits(w, m, v.start - page) { return false }
+    if i > 0 { let q = w.mms[m].maps[i - 1]; if q.flags & GROWS == 0 && q.prot != 0 && page - q.end < 256 * PG { return false } }
+    w.mms[m].maps[i].start = page
+    true
+}

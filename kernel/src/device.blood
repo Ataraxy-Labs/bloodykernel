@@ -1,0 +1,174 @@
+/// Which devices a group of programs may open or make. Container tools say so with a tiny program that the kernel runs on every such request.
+/// Only that kind of program is taken, and it may only look at the request, count and answer.
+namespace kern
+
+const N_BLOCK: u8 = 7
+const F_CODE: u8 = 45
+fn ins(c: Vec<u64>, pc: u64) -> (u64, u64, u64, i64, u64) { let x = c[pc]; (x & 255, x >> 8 & 15, x >> 12 & 15, (x >> 16 & 0xffff).to_u16().to_i16().to_i64(), (x >> 32).to_u32().to_i32().to_i64().to_u64()) }
+/// Refuses anything outside the small part of the language that is made here.
+fn code_ok(c: Vec<u64>) -> bool {
+    let n = c.len()
+    if n == 0 { return false }
+    for pc in 0..n {
+        let x = ins(c, pc)
+        let kind = x.0 & 7
+        if x.1 > 10 || x.2 > 10 { return false }
+        if kind == 4 || kind == 7 { let op = x.0 >> 4; if op > 12 || op == 8 || x.1 == 10 { return false } }
+        else if kind == 5 || kind == 6 {
+            let op = x.0 >> 4
+            if op == 9 { continue }
+            if op == 8 || op > 13 { return false }
+            let to = pc.to_i64() + 1 + x.3
+            if to <= pc.to_i64() || to >= n.to_i64() { return false }
+        }
+        else if kind == 1 { if x.0 >> 5 != 3 || x.2 != 1 || x.3 < 0 || x.3 > 11 || x.1 == 10 { return false } }
+        else { return false }
+    }
+    // jumps only go forward, so the last step has to be the way out
+    ins(c, n - 1).0 == 0x95
+}
+fn code_run(c: Vec<u64>, ask: [u32; 3]) -> bool {
+    let r: Vec<u64> = Vec.filled(11, 0)
+    let pc: u64 = 0
+    while pc < c.len() {
+        let x = ins(c, pc)
+        pc += 1
+        let kind = x.0 & 7
+        let d = x.1
+        let v = if x.0 & 8 != 0 { r[x.2] } else { x.4 }
+        if kind == 1 {
+            let at_ = x.3.to_u64()
+            let whole = ask[at_ / 4] >> ((at_ % 4) * 8).to_u32()
+            let size = x.0 >> 3 & 3
+            r[d] = if size == 0 { whole } else if size == 1 { whole & 0xffff } else { whole & 255 }.to_u64()
+            continue
+        }
+        let op = x.0 >> 4
+        if kind == 4 || kind == 7 {
+            let small = kind == 4
+            let a = if small { r[d] & 0xffffffff } else { r[d] }
+            let b = if small { v & 0xffffffff } else { v }
+            let s = if small { b & 31 } else { b & 63 }
+            let o = match op { 0 => a.wrapping_add(b), 1 => a.wrapping_sub(b), 2 => a.wrapping_mul(b), 3 => if b == 0 { 0 } else { a / b }, 4 => a | b, 5 => a & b, 6 => a << s, 7 => a >> s, 9 => if b == 0 { a } else { a % b }, 10 => a ^ b, 11 => b, _ => if small { (a.to_u32().to_i32() >> s.to_i32()).to_u32().to_u64() } else { (a.to_i64() >> s.to_i64()).to_u64() } }
+            r[d] = if small { o & 0xffffffff } else { o }
+            continue
+        }
+        if op == 9 { return r[0] != 0 }
+        let small = kind == 6
+        let a = if small { r[d] & 0xffffffff } else { r[d] }
+        let b = if small { v & 0xffffffff } else { v }
+        let sa = if small { a.to_u32().to_i32().to_i64() } else { a.to_i64() }
+        let sb = if small { b.to_u32().to_i32().to_i64() } else { b.to_i64() }
+        let go_ = match op { 0 => true, 1 => a == b, 2 => a > b, 3 => a >= b, 4 => a & b != 0, 5 => a != b, 6 => sa > sb, 7 => sa >= sb, 10 => a < b, 11 => a <= b, 12 => sa < sb, _ => sa <= sb }
+        if go_ { pc = (pc.to_i64() + x.3).to_u64() }
+    }
+    false
+}
+/// Whether the program's groups let it at this device. `how`: 1 make, 2 read, 4 write.
+fn device_ok(w: World, kind: u8, rdev: u32, how: u32) -> bool {
+    if w.sp.codes.len() == 0 { return true }
+    let g = w.procs[me(w)].own.group
+    while true {
+        for x in w.sp.groups[g.to_u64()].progs { if !code_run(w.sp.codes[x.to_u64()], [how << 16 | (if kind == N_BLOCK { 1 } else { 2 }), rdev >> 8, rdev & 255]) { return false } }
+        if g == 0 { return true }
+        g = w.sp.groups[g.to_u64()].up
+    }
+    true
+}
+fn code_kind(w: World, f: u64) -> u64 { if w.files[f].b == 8 { 8 } else { 15 } }
+/// A mark that is the same for the same program (Linux takes a part of its SHA-1).
+fn code_tag(c: Vec<u64>) -> u64 { let h: u64 = 0xcbf29ce484222325; for x in c { h = (h ^ x).wrapping_mul(0x100000001b3); h = h ^ h >> 29 }; h }
+fn sys_bpf(mut w: World, cmd: u64, va: u64, size: u64) -> i64 needs { K, std.Unsafe } {
+    if size > 256 { return -7 }
+    let q: Vec<u8> = Vec.filled(256, 0)
+    if size > 0 { if !from_user(mut w, w.small, va, size) { return -14 }; let b = raw_bytes(w.small, size); for i in 0..size { q[i] = b[i] } }
+    if !right_in(w, 0, 21) { return -1 }
+    let at4 = nl_get(q, 4).to_u64()
+    match cmd {
+        5 => {
+            // one more kind is taken but never runs: tools load it to see whether the call is there
+            let kind = nl_get(q, 0)
+            if kind != 15 && kind != 8 { return -22 }
+            if at4 == 0 || at4 > 4096 { return -7 }
+            let from_ = nl_get(q, 8).to_u64() | nl_get(q, 12).to_u64() << 32
+            let c: Vec<u64> = []
+            for i in 0..at4 { let .Some(x) = get64(mut w, from_.wrapping_add(i * 8)) else { return -14 }; c.push(x) }
+            if !code_ok(c) { return -22 }
+            if kind == 8 && c.len() != 2 { return -22 }
+            // one nobody holds and no group uses any more makes room
+            let used: Vec<bool> = Vec.filled(w.sp.codes.len(), false)
+            for x in w.files { if x.refs > 0 && x.kind == F_CODE { used[x.a] = true } }
+            for g in w.sp.groups { if g.live || g.used > 0 { for x in g.progs { used[x.to_u64()] = true } } }
+            let k: u64 = 0
+            while k < used.len() && used[k] { k += 1 }
+            if k > 4000 { return -28 }
+            if k < used.len() { w.sp.codes[k] = c } else { w.sp.codes.push(c) }
+            let f = file_new(mut w, F_CODE, 0, 2)
+            w.files[f].a = k; w.files[f].b = kind.to_u64()
+            fd_new(mut w, f, true, 0)
+        }
+        15 => {
+            let f = open_of(w, nl_get(q, 0).to_u64())
+            if f == 0 { return -77 }
+            if w.files[f].kind != F_CODE { return -22 }
+            let i = w.files[f].a
+            let c = w.sp.codes[i].clone()
+            let to = bpf_long(q, 8)
+            let n = std.num.min(nl_get(q, 4).to_u64(), 232)
+            let given: Vec<u8> = []
+            if !user_in(mut w, to, n, mut given) { return -14 }
+            while given.len() < 232 { given.push(0) }
+            let o: Vec<u8> = []
+            put_le(mut o, code_kind(w, f), 4); put_le(mut o, i + 1, 4); put_be(mut o, code_tag(c), 8); put_le(mut o, 0, 4); put_le(mut o, c.len() * 8, 4)
+            put_le(mut o, 0, 8); put_le(mut o, bpf_long(given, 32), 8)
+            while o.len() < 232 { o.push(0) }
+            let room = std.num.min(nl_get(given, 20).to_u64(), c.len() * 8)
+            if room > 0 && bpf_long(given, 32) != 0 { let b: Vec<u8> = []; for x in c { put_le(mut b, x, 8) }; b.truncate(room); if !put_bytes(mut w, bpf_long(given, 32), b) { return -14 } }
+            o.truncate(n)
+            if put_bytes(mut w, to, o) && put32(mut w, va + 4, n.to_u32()) { 0 } else { -14 }
+        }
+        13 => {
+            let id = nl_get(q, 0).to_u64()
+            if id == 0 || id > w.sp.codes.len() { return -2 }
+            let f = file_new(mut w, F_CODE, 0, 2)
+            w.files[f].a = id - 1
+            fd_new(mut w, f, true, 0)
+        }
+        8 | 9 | 16 => {
+            let f = open_of(w, nl_get(q, 0).to_u64())
+            if f == 0 { return -9 }
+            let .Some(g) = group_at(w, w.files[f].ino) else { return -9 }
+            let k = g.to_u64()
+            if (if cmd == 16 { nl_get(q, 4) } else { nl_get(q, 8) }) != 6 { return -22 }
+            if cmd == 16 {
+                let n = w.sp.groups[k].progs.len()
+                let to = nl_get(q, 16).to_u64() | nl_get(q, 20).to_u64() << 32
+                let room = nl_get(q, 24).to_u64()
+                if !put32(mut w, va + 12, if n > 0 { 2 } else { 0 }) || !put32(mut w, va + 24, n.to_u32()) { return -14 }
+                if to == 0 || room == 0 { return 0 }
+                for i in 0..std.num.min(n, room) { let id = w.sp.groups[k].progs[i] + 1; if !put32(mut w, to.wrapping_add(i * 4), id) { return -14 } }
+                return if room < n { -28 } else { 0 }
+            }
+            let c = open_of(w, at4)
+            if c == 0 { return -9 }
+            if w.files[c].kind != F_CODE { return -22 }
+            let id = w.files[c].a.to_u32()
+            let have = w.sp.groups[k].progs.contains(id)
+            if cmd == 9 { if !have { return -2 }; w.sp.groups[k].progs.retain({ x => x != id }); return 0 }
+            let flags = nl_get(q, 12)
+            if flags & ~7u32 != 0 { return -22 }
+            if flags & 4 != 0 {
+                let r = open_of(w, nl_get(q, 16).to_u64())
+                if r == 0 { return -9 }
+                if w.files[r].kind != F_CODE { return -22 }
+                let old = w.files[r].a.to_u32()
+                if !w.sp.groups[k].progs.contains(old) { return -2 }
+                w.sp.groups[k].progs.retain({ x => x != old })
+            } else if have { return -22 }
+            if flags & 2 == 0 { w.sp.groups[k].progs = [] }
+            w.sp.groups[k].progs.push(id)
+            0
+        }
+        _ => -22
+    }
+}

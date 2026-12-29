@@ -1,0 +1,553 @@
+/// Packet sockets: programs that see and send whole frames (tcpdump, dhcp clients, arping). And the small filters any socket can be given.
+/// Frames here are the ones packet sockets send, over the loopback, pairs and bridges. What TCP and UDP carry between programs is handed
+/// over without ever being a frame, so these sockets don't see it.
+namespace kern
+
+const PACKET: u32 = 17
+const TO_ME: u8 = 0
+const TO_ALL: u8 = 1
+const TO_SOME: u8 = 2
+const TO_OTHERS: u8 = 3
+const GOING_OUT: u8 = 4
+
+/// The ring of frames a program shares with the kernel, and the counts it can ask for.
+@derive(Copy) pub struct Pack { ino: u32 = 0, block: u64 = 0, frame: u64 = 0, per: u64 = 0, count: u64 = 0, head: u64 = 0, got: u64 = 0, lost: u64 = 0, sick: bool = false,
+    // the third layout: where frames start in a block, how long one stays open, and what is in the open one
+    first: u64 = 0, stay: u64 = 0, hash: bool = false, seq: u64 = 0, next: u64 = 0, prev: u64 = 0, num: u64 = 0, until: u64 = 0, stuck: bool = false, stucks: u64 = 0 }
+
+fn pk_opt(w: World, s: u64, name: u64) -> u64 { (opt_get(w, s, 263, name) ?? (0u64, 0u64)).0 }
+/// Whether there is such an interface, whether it is on, its largest packet, its kind for ARP and its address.
+fn pk_link(w: World, n: u64, ix: u32) -> Option<(bool, u64, u64, Vec<u8>)> {
+    if link_at(w, n, ix) is .Some(i) { return .Some((w.sp.nets[n].links[i].up, w.sp.nets[n].links[i].mtu.to_u64(), if w.sp.nets[n].links[i].kind == TUN { 65534u64 } else { 1u64 }, link_mac(w, n, i))) }
+    if ix == 1 { .Some((w.sp.nets[n].on, 65536u64, 772u64, zeros(6))) } else { .None }
+}
+fn pk_name(kind: u64, proto: u64, ix: u32, hat: u64, mac: [u8]) -> Vec<u8> {
+    let o: Vec<u8> = [17, 0]
+    put_be(mut o, proto, 2); put_le(mut o, ix.to_u64(), 4); put_le(mut o, hat, 2); put_le(mut o, kind, 1); put_le(mut o, mac.len(), 1)
+    o.push_bytes(mac)
+    o
+}
+fn pk_down(mut w: World, n: u64, ix: u32) { for s in 0..w.socks.len() { if w.socks[s].live && w.socks[s].fam == PACKET && w.socks[s].ns.to_u64() == n && w.socks[s].me.port == ix { w.socks[s].err = 100; so_stir(mut w, s) } } }
+
+// ---- frames on their way
+
+/// Every socket that wants this frame gets a copy. What goes out is only shown to those who want all kinds, and not to whoever sent it.
+fn pk_hear(mut w: World, n: u64, ix: u32, frame: Vec<u8>, proto: u64, kind: u8, by: Option<u64>) needs { K, std.Unsafe } {
+    let .Some(link) = pk_link(w, n, ix) else { return }
+    for s in 0..w.socks.len() {
+        if !w.socks[s].live || w.socks[s].fam != PACKET || w.socks[s].ns.to_u64() != n || (w.socks[s].me.port != 0 && w.socks[s].me.port != ix) { continue }
+        let want = w.socks[s].proto.to_u64()
+        if want != 3 && (kind == GOING_OUT || want == 0 || want != proto) { continue }
+        if kind == GOING_OUT { if by is .Some(b) { if b == s { continue } }; if pk_opt(w, s, 23) != 0 { continue } }
+        let raw = w.socks[s].typ == 3
+        let d: Vec<u8> = if raw { frame.clone() } else { frame[14..].to_vec() }
+        let whole = d.len()
+        if whole == 0 { continue }
+        if !sift(mut w, s, [], [], mut d, (proto, kind.to_u64(), ix.to_u64(), link.2), if raw { 14 } else { 0 }) { continue }
+        let name = pk_name(kind.to_u64(), proto, ix, link.2, frame[6..12])
+        name.push(0); name.push(0)
+        if w.socks[s].pk.ino != 0 { pk_ring(mut w, s, d, whole, name); continue }
+        let extra: u64 = if pk_opt(w, s, 15) != 0 { 10 } else { 0 }
+        let most: u64 = if w.socks[s].rcv != 0 { w.socks[s].rcv } else { 212992 }
+        if w.socks[s].have + w.socks[s].list.len() * 768 + d.len() > most { w.socks[s].pk.lost += 1; continue }
+        w.socks[s].pk.got += 1
+        if extra != 0 { let z = zeros(10); z.push_bytes(d); d = z }
+        so_push(mut w, s, Msg { data: move d, dst: Ad { port: whole.to_u32() }, name, gifts: [], time: quiet_clock(w) })
+    }
+}
+fn pk_ring(mut w: World, s: u64, d: Vec<u8>, whole: u64, name: Vec<u8>) needs { K, std.Unsafe } {
+    let r = w.socks[s].pk
+    if pk_opt(w, s, 10) == 2 { pk_block(mut w, s, d, whole, name); return }
+    let v2 = pk_opt(w, s, 10) == 1
+    let extra: u64 = if pk_opt(w, s, 15) != 0 { 10 } else { 0 }
+    let raw = w.socks[s].typ == 3
+    let net = (52u64 + 16 + 15) / 16 * 16 + pk_opt(w, s, 12) + extra
+    let mac = net - (if raw { 14 } else { 0 })
+    let at_ = r.head / r.per * r.block + r.head % r.per * r.frame
+    // no room for where the frame starts in sixteen bits, or the program has not given the place back
+    if net > 65535 || !pk_free(mut w, r.ino, at_, v2) { w.socks[s].pk.lost += 1; w.socks[s].pk.sick = true; return }
+    let n = std.num.min(d.len(), if mac < r.frame { r.frame - mac } else { 0 })
+    let status: u64 = if w.socks[s].pk.lost > 0 { 5 } else { 1 }
+    let now = wall_clock(w)
+    let h: Vec<u8> = []
+    if !v2 { put_le(mut h, 0, 4) }
+    put_le(mut h, whole, 4); put_le(mut h, n, 4); put_le(mut h, mac, 2); put_le(mut h, net, 2)
+    put_le(mut h, now / 1000000000, 4); put_le(mut h, if v2 { now % 1000000000 } else { now % 1000000000 / 1000 }, 4)
+    while h.len() < 28 { h.push(0) }
+    h.push_bytes(name)
+    let part: Vec<u8> = d[..n].to_vec()
+    if n > 0 { write_bytes(mut w, r.ino, at_ + mac, part) }
+    if extra != 0 && mac <= r.frame { let z = zeros(10); write_bytes(mut w, r.ino, at_ + mac - 10, z) }
+    write_bytes(mut w, r.ino, at_ + 4, h)
+    // the word that gives it away comes last
+    let q: Vec<u8> = []; put_le(mut q, status, 4)
+    write_bytes(mut w, r.ino, at_, q)
+    w.socks[s].pk.got += 1
+    w.socks[s].pk.head = (r.head + 1) % r.count
+    so_stir(mut w, s)
+}
+fn pk_free(mut w: World, ino: u32, at_: u64, v2: bool) -> bool needs { K, std.Unsafe } { let b = read_bytes(mut w, ino, at_, if v2 { 4 } else { 8 }); for x in b { if x != 0 { return false } }; true }
+fn pk_ready(mut w: World, s: u64) -> u32 needs { K, std.Unsafe } {
+    let r = w.socks[s].pk
+    let o = so_ready(w, s)
+    if r.ino == 0 { return o }
+    let last = (r.head + r.count - 1) % r.count
+    if pk_opt(w, s, 10) == 2 { return if pk_word(mut w, r.ino, last * r.block + 8) == 0 { o } else { o | 1 } }
+    if pk_free(mut w, r.ino, last / r.per * r.block + last % r.per * r.frame, pk_opt(w, s, 10) == 1) { o } else { o | 1 }
+}
+
+// ---- the third layout: frames lie close together in a block, which goes to the program when it is full or was open long enough
+
+fn pk_word(mut w: World, ino: u32, at_: u64) -> u64 needs { K, std.Unsafe } { let b = read_bytes(mut w, ino, at_, 4); if b.len() < 4 { 0 } else { rt_le(b, 0, 4) } }
+fn pk_put(mut w: World, ino: u32, at_: u64, v: u64, n: u64) needs { K, std.Unsafe } { let b: Vec<u8> = []; put_le(mut b, v, n); write_bytes(mut w, ino, at_, b) }
+/// The block whose turn it is gets a new head.
+fn pk_open(mut w: World, s: u64) needs { K, std.Unsafe } {
+    let r = w.socks[s].pk
+    let now = wall_clock(w)
+    let b: Vec<u8> = []
+    put_le(mut b, 2, 4); put_le(mut b, 48, 4); put_le(mut b, pk_word(mut w, r.ino, r.head * r.block + 8), 4); put_le(mut b, 0, 4)
+    put_le(mut b, r.first, 4); put_le(mut b, r.first, 4); put_le(mut b, r.seq + 1, 8)
+    put_le(mut b, now / 1000000000, 4); put_le(mut b, now % 1000000000, 4)
+    write_bytes(mut w, r.ino, r.head * r.block, b)
+    w.socks[s].pk.seq = r.seq + 1; w.socks[s].pk.next = r.first; w.socks[s].pk.prev = r.first; w.socks[s].pk.num = 0; w.socks[s].pk.stuck = false
+    w.socks[s].pk.until = quiet_clock(w) + r.stay
+}
+/// The program gets the open block. False: the next one is still the program's, and the ring stands still.
+fn pk_shut(mut w: World, s: u64, why: u64) -> bool needs { K, std.Unsafe } {
+    let r = w.socks[s].pk
+    let at_ = r.head * r.block
+    if pk_word(mut w, r.ino, at_ + 8) == 0 {
+        pk_put(mut w, r.ino, at_ + r.prev, 0, 4)
+        if r.num > 0 { let t = read_bytes(mut w, r.ino, at_ + r.prev + 4, 8); write_bytes(mut w, r.ino, at_ + 40, t) }
+        else { let now = wall_clock(w); pk_put(mut w, r.ino, at_ + 40, now / 1000000000, 4); pk_put(mut w, r.ino, at_ + 44, now % 1000000000, 4) }
+        pk_put(mut w, r.ino, at_ + 8, 1 | why | (if r.lost > 0 { 4 } else { 0 }), 4)
+        w.socks[s].pk.head = (r.head + 1) % r.count
+        so_stir(mut w, s)
+    }
+    let n = w.socks[s].pk.head
+    if pk_word(mut w, r.ino, n * r.block + 8) & 1 != 0 { w.socks[s].pk.stuck = true; w.socks[s].pk.stucks += 1; w.socks[s].pk.until = quiet_clock(w) + r.stay; return false }
+    pk_open(mut w, s)
+    true
+}
+fn pk_block(mut w: World, s: u64, d: Vec<u8>, whole: u64, name: Vec<u8>) needs { K, std.Unsafe } {
+    let extra: u64 = if pk_opt(w, s, 15) != 0 { 10 } else { 0 }
+    let net = (68u64 + 16 + 15) / 16 * 16 + pk_opt(w, s, 12) + extra
+    let mac = net - (if w.socks[s].typ == 3 { 14 } else { 0 })
+    let most = w.socks[s].pk.block - w.socks[s].pk.first
+    if mac > most { mac = most }
+    let n = std.num.min(d.len(), most - mac)
+    let size = (mac + n + 7) / 8 * 8
+    let ok = net <= 65535
+    if ok && w.socks[s].pk.stuck { if pk_word(mut w, w.socks[s].pk.ino, w.socks[s].pk.head * w.socks[s].pk.block + 8) & 1 != 0 { ok = false } else { pk_open(mut w, s) } }
+    if ok && w.socks[s].pk.next + size >= w.socks[s].pk.block { ok = pk_shut(mut w, s, 0) }
+    if !ok { w.socks[s].pk.lost += 1; so_stir(mut w, s); return }
+    let r = w.socks[s].pk
+    let at_ = r.head * r.block
+    let now = wall_clock(w)
+    let hash: u64 = 0
+    if r.hash { hash = 2166136261; for i in 0..std.num.min(d.len(), 40) { hash = (hash ^ d[i].to_u64()) * 16777619 & 0xffffffff }; if hash == 0 { hash = 1 } }
+    let h: Vec<u8> = []
+    put_le(mut h, size, 4); put_le(mut h, now / 1000000000, 4); put_le(mut h, now % 1000000000, 4); put_le(mut h, n, 4); put_le(mut h, whole, 4)
+    put_le(mut h, 1, 4); put_le(mut h, mac, 2); put_le(mut h, net, 2); put_le(mut h, hash, 4)
+    while h.len() < 48 { h.push(0) }
+    h.push_bytes(name)
+    let part: Vec<u8> = d[..n].to_vec()
+    if n > 0 { write_bytes(mut w, r.ino, at_ + r.next + mac, part) }
+    if extra != 0 { let z = zeros(10); write_bytes(mut w, r.ino, at_ + r.next + mac - 10, z) }
+    write_bytes(mut w, r.ino, at_ + r.next, h)
+    w.socks[s].pk.prev = r.next; w.socks[s].pk.next = r.next + size; w.socks[s].pk.num = r.num + 1; w.socks[s].pk.got += 1
+    pk_put(mut w, r.ino, at_ + 12, r.num + 1, 4); pk_put(mut w, r.ino, at_ + 20, r.next + size, 4)
+    // an empty block doesn't end; its clock went on all the same
+    let t = quiet_clock(w)
+    if r.num == 0 && t >= r.until { w.socks[s].pk.until = r.until + ((t - r.until) / r.stay + 1) * r.stay }
+}
+/// Blocks that were open long enough go to their programs. The next such moment, 0 for none.
+fn pk_look(mut w: World, now: u64) -> u64 needs { K, std.Unsafe } {
+    let next: u64 = 0; let some = false
+    for s in 0..w.socks.len() {
+        if !w.socks[s].live || w.socks[s].pk.stay == 0 { continue }
+        some = true
+        let r = w.socks[s].pk
+        if now >= r.until {
+            if r.stuck { if pk_word(mut w, r.ino, r.head * r.block + 8) & 1 == 0 { pk_open(mut w, s) } else { w.socks[s].pk.until = now + r.stay } }
+            else if r.num > 0 { let _ = pk_shut(mut w, s, 32) }
+        }
+        if w.socks[s].pk.stuck || w.socks[s].pk.num > 0 { next = first_of(next, w.socks[s].pk.until) }
+    }
+    w.blocks3 = some
+    next
+}
+/// How long a block stays open when the program doesn't say: by what the line could bring in that time.
+fn pk_stay(w: World, s: u64, block: u64) -> u64 {
+    if link_at(w, w.socks[s].ns.to_u64(), w.socks[s].me.port) is .Some(i) { if w.sp.nets[w.socks[s].ns.to_u64()].links[i].kind == VETH { return block * 8 / 1048576 / 10 + 1 } }
+    8
+}
+/// A frame leaves through an interface.
+fn pk_leave(mut w: World, n: u64, ix: u32, frame: Vec<u8>, proto: u64, by: Option<u64>, deep: u32) needs { K, std.Unsafe } {
+    pk_hear(mut w, n, ix, frame, proto, GOING_OUT, by)
+    let .Some(i) = link_at(w, n, ix) else { pk_come(mut w, n, ix, frame, deep + 1); return }
+    let k = w.sp.nets[n].links[i].kind
+    if k == VETH { if link_runs(w, n, i) { let (far, peer) = (w.sp.nets[n].links[i].far.to_u64(), w.sp.nets[n].links[i].peer); pk_come(mut w, far, peer, frame, deep + 1) } }
+    if k == BRIDGE { pk_flood(mut w, n, ix, 0, frame, proto, deep) }
+    if k == TAP { tun_push(mut w, n, ix, frame) }
+    if k == VXLAN { vx_leave(mut w, n, ix, frame) }
+    if dev_rides(k) || k == BOND { dev_leave(mut w, n, i, frame, proto, deep) }
+}
+fn pk_flood(mut w: World, n: u64, bridge: u32, but: u32, frame: Vec<u8>, proto: u64, deep: u32) needs { K, std.Unsafe } {
+    let ports: Vec<u32> = []
+    for x in w.sp.nets[n].links { if x.master == bridge && x.ix != but && x.up { ports.push(x.ix) } }
+    for p in ports { pk_leave(mut w, n, p, frame, proto, .None, deep + 1) }
+}
+/// A frame arrives at an interface.
+fn pk_come(mut w: World, n: u64, ix: u32, frame: Vec<u8>, deep: u32) needs { K, std.Unsafe } {
+    // bridges joined in a ring multiply a frame: Linux drops what its queue can't hold, and so nobody holds the kernel for long here either
+    if deep > 8 || frame.len() < 14 || w.pk_left == 0 { return }
+    w.pk_left -= 1
+    let .Some(link) = pk_link(w, n, ix) else { return }
+    if !link.0 { return }
+    let to = be(frame, 0, 6)
+    let mine = be(link.3, 0, 6)
+    let kind = if to == 0xffffffffffff && link.2 != 772 { TO_ALL } else if frame[0] & 1 != 0 { TO_SOME } else if to != mine { TO_OTHERS } else { TO_ME }
+    let p = be(frame, 12, 2)
+    if p < 1536 { p = if frame.len() >= 16 && frame[14] == 255 && frame[15] == 255 { 1 } else { 4 } }
+    pk_hear(mut w, n, ix, frame, p, kind, .None)
+    if link_at(w, n, ix) is .Some(i) {
+        if w.layered && dev_come(mut w, n, ix, frame, deep) { return }
+        let b = w.sp.nets[n].links[i].master
+        if w.layered && b != 0 { if link_at(w, n, b) is .Some(j) { if w.sp.nets[n].links[j].kind == BOND { pk_come(mut w, n, b, frame, deep + 1); return } } }
+        if b == 0 { frame_up(mut w, n, ix, frame); return }
+        let .Some(up) = pk_link(w, n, b) else { return }
+        if !up.0 { return }
+        let own = to == be(up.3, 0, 6)
+        if own || frame[0] & 1 != 0 { pk_come(mut w, n, b, frame, deep + 1) }
+        if !own { pk_flood(mut w, n, b, ix, frame, p, deep) }
+    }
+}
+fn pk_send(mut w: World, s: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, dest: [u8], sum0: u64) -> i64 needs { K, std.Unsafe } {
+    let ix = w.socks[s].me.port
+    let proto = w.socks[s].proto.to_u64()
+    let raw = w.socks[s].typ == 3
+    let to: Vec<u8> = zeros(6)
+    let n = w.socks[s].ns.to_u64()
+    if dest.len() > 0 {
+        if dest.len() < 20 || dest.len() < 12 + dest[11].to_u64() { return -22 }
+        proto = be(dest, 2, 2); ix = rt_le(dest, 4, 4).to_u32(); to = dest[12..18].to_vec()
+    }
+    let .Some(link) = pk_link(w, n, ix) else { return -6 }
+    if !link.0 { return -100 }
+    let extra: u64 = if pk_opt(w, s, 15) != 0 { 10 } else { 0 }
+    if sum0 < extra { return -22 }
+    let sum = sum0 - extra
+    if sum > link.1 + (if raw { 14 } else { 0 }) { return -90 }
+    if w.socks[s].err != 0 { return so_error(mut w, s) }
+    let .Some(b) = so_bytes(mut w, parts, own, extra, sum) else { return -14 }
+    if raw && sum < 14 { return -22 }
+    let frame: Vec<u8> = []
+    if raw { frame = move b } else { if dest.len() == 0 && link.2 == 772 { to = zeros(6) }; frame.push_bytes(to); frame.push_bytes(link.3); put_be(mut frame, proto, 2); frame.push_bytes(b) }
+    if raw && (proto == 0 || proto == 3) { proto = be(frame, 12, 2) }
+    w.pk_left = 4096
+    pk_leave(mut w, n, ix, frame, proto, .Some(s), 0)
+    sum0.to_i64()
+}
+
+// ---- the calls
+
+fn pk_new(mut w: World, b: u64, c: u64) -> i64 needs { K, std.Unsafe } {
+    let typ = b & 15
+    if typ > 10 { return -22 }
+    if !right_in(w, w.sp.nets[my_net(w).to_u64()].owner, 13) { return -1 }
+    if typ != 2 && typ != 3 { return -94 }
+    let s = so_new(mut w, PACKET, typ.to_u32(), ((c & 255) << 8 | c >> 8 & 255).to_u32())
+    so_file(mut w, s, b)
+}
+fn pk_bind(mut w: World, s: u64, b: [u8]) -> i64 {
+    if b.len() < 20 || b[0] != 17 || b[1] != 0 { return -22 }
+    let ix = rt_le(b, 4, 4).to_u32()
+    let on = true
+    if ix != 0 { let .Some(l) = pk_link(w, w.socks[s].ns.to_u64(), ix) else { return -19 }; on = l.0 }
+    let p = be(b, 2, 2)
+    if p != 0 { w.socks[s].proto = p.to_u32() }
+    w.socks[s].me.port = ix
+    if w.socks[s].proto != 0 && !on { w.socks[s].err = 100; so_stir(mut w, s) }
+    0
+}
+fn pk_own(w: World, s: u64) -> Vec<u8> {
+    let ix = w.socks[s].me.port
+    if ix != 0 { if pk_link(w, w.socks[s].ns.to_u64(), ix) is .Some(l) { return pk_name(0, w.socks[s].proto.to_u64(), ix, l.2, l.3) } }
+    pk_name(0, w.socks[s].proto.to_u64(), ix, 0, [])
+}
+fn pk_set(mut w: World, s: u64, name: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    let ring = w.socks[s].pk.ino != 0
+    if name == 1 || name == 2 {
+        if n < 16 { return -22 }
+        let b: Vec<u8> = []
+        let rc = raw_in(mut w, va, 16, mut b)
+        if rc < 0 { return rc }
+        let ix = rt_le(b, 0, 4)
+        let len = rt_le(b, 6, 2)
+        // what is joined is kept as an option of its own: which one, and how often
+        let key = 1u64 << 24 | ix << 28 & 0xf0000000 | rt_le(b, 4, 2) << 20 & 0xf00000 | (be(b, 8, 6) ^ be(b, 8, 6) >> 20) & 0xfffff
+        let have = (opt_get(w, s, 264, key) ?? (0u64, 0u64)).0
+        if name == 2 { if have == 0 { return 0 }; opt_put(mut w, s, 264, key, have - 1, 0); return 0 }
+        if pk_link(w, w.socks[s].ns.to_u64(), ix.to_u32()).is_none() { return -19 }
+        if len > 32 || rt_le(b, 4, 2) > 3 { return -22 }
+        opt_put(mut w, s, 264, key, have + 1, 0)
+        return 0
+    }
+    if name == 5 { return pk_ring_set(mut w, s, va, n) }
+    let least: u64 = 4
+    if !(name == 7 || name == 8 || name == 9 || name == 10 || name == 12 || name == 14 || name == 15 || name == 17 || name == 20 || name == 23) { return -92 }
+    if n < least || (n != 4 && name != 8 && name != 9 && name != 15) { return -22 }
+    if name == 15 && w.socks[s].typ != 3 { return -22 }
+    let .Some(v) = get32(mut w, va) else { return -14 }
+    let x = v.to_u64()
+    if name == 10 { if x > 2 { return -22 }; if ring { return -16 } }
+    if name == 12 { if x > 0x7fffffff { return -22 }; if ring { return -16 } }
+    if (name == 14 || name == 15) && ring { return -16 }
+    if name == 23 && x > 1 { return -22 }
+    if name == 8 || name == 9 || name == 14 || name == 15 || name == 20 { x = if x != 0 { 1 } else { 0 } }
+    opt_put(mut w, s, 263, name, x, 0)
+    0
+}
+fn pk_ring_set(mut w: World, s: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    let three = pk_opt(w, s, 10) == 2
+    if n < (if three { 28 } else { 16 }) { return -22 }
+    let b: Vec<u8> = []
+    let rc = raw_in(mut w, va, if three { 28 } else { 16 }, mut b)
+    if rc < 0 { return rc }
+    let (block, blocks, frame, frames) = (rt_le(b, 0, 4), rt_le(b, 4, 4), rt_le(b, 8, 4), rt_le(b, 12, 4))
+    let old = w.socks[s].pk.ino
+    if old != 0 { for m in w.mms { for v in m.maps { if v.ino == old { return -16 } } } }
+    if blocks == 0 {
+        if frames != 0 { return -22 }
+        w.socks[s].pk = Pack { got: w.socks[s].pk.got, lost: w.socks[s].pk.lost }
+        if old != 0 { release_ino(mut w, old) }
+        return 0
+    }
+    if old != 0 { return -16 }
+    let least = (if three { 68 } else { 52 }) + pk_opt(w, s, 12)
+    let first = if three { 48 + (rt_le(b, 20, 4) + 7) / 8 * 8 } else { 0 }
+    if block == 0 || block > 0x7fffffff || block % PG != 0 || (three && block < first + least) || frame < least || frame % 16 != 0 { return -22 }
+    let per = block / frame
+    if per == 0 || per * blocks != frames || per * blocks > 0xffffffff { return -22 }
+    if block * blocks > 256 << 20 || no_room(w, block * blocks, true) { return -12 }
+    let i = node_new(mut w, Node { kind: N_FILE, mode: 0x180, nlink: 0, uid: 0, gid: 0, mtime: wall_clock(w) })
+    hold_ino(mut w, i)
+    let _ = set_size(mut w, i, block * blocks)
+    // whatever waited in the queue is gone, as it is when the ring takes over
+    w.socks[s].list = []; w.socks[s].have = 0; sock_pays(mut w, s)
+    w.socks[s].pk = Pack { ino: i, block, frame, per, count: frames, got: w.socks[s].pk.got, lost: w.socks[s].pk.lost }
+    if three {
+        let ms = rt_le(b, 16, 4)
+        if ms == 0 { ms = pk_stay(w, s, block) }
+        w.socks[s].pk.count = blocks; w.socks[s].pk.first = first; w.socks[s].pk.stay = ms * 1000000; w.socks[s].pk.hash = rt_le(b, 24, 4) & 1 != 0
+        w.blocks3 = true
+        pk_open(mut w, s)
+    }
+    0
+}
+fn pk_get(mut w: World, s: u64, name: u64, va: u64, len_at: u64) -> i64 needs { K, std.Unsafe } {
+    let .Some(room) = len_get(mut w, len_at) else { return -14 }
+    if room >= 0x80000000 { return -22 }
+    let o: Vec<u8> = []
+    if name == 6 { let r = w.socks[s].pk; put_le(mut o, r.got + r.lost, 4); put_le(mut o, r.lost, 4); if pk_opt(w, s, 10) == 2 { put_le(mut o, r.stucks, 4); w.socks[s].pk.stucks = 0 }; w.socks[s].pk.got = 0; w.socks[s].pk.lost = 0 }
+    else if name == 11 {
+        if room < 4 { return -22 }
+        let .Some(v) = get32(mut w, va) else { return -14 }
+        if v > 2 { return -22 }
+        put_le(mut o, if v == 2 { 48 } else { 32 }, 4)
+    }
+    else if name == 7 || name == 8 || name == 9 || name == 10 || name == 12 || name == 14 || name == 15 || name == 17 || name == 20 || name == 23 { put_le(mut o, pk_opt(w, s, name), 4) }
+    else { return -92 }
+    let n = std.num.min(o.len(), room.to_u64())
+    let part: Vec<u8> = o[..n].to_vec()
+    if (n > 0 && !put_bytes(mut w, va, part)) || !len_put(mut w, len_at, n.to_u32()) { return -14 }
+    0
+}
+/// The calls that are different for these sockets. None: as for all others.
+fn pk_call(mut w: World, nr: u64, s: u64, b: u64, c: u64, d: u64, e: u64) -> Option<i64> needs { K, std.Unsafe } {
+    match nr {
+        200 => { let x: Vec<u8> = []; let rc = raw_in(mut w, b, c & 0xffffffff, mut x); .Some(if rc < 0 { rc } else { pk_bind(mut w, s, x) }) }
+        201 | 202 | 203 | 205 | 210 | 242 => .Some(-95),
+        204 => { let x = pk_own(w, s); .Some(ad_out(mut w, x, b, c)) }
+        208 => if b & 0xffffffff == 263 { .Some(if e > 0x7fffffff { -22 } else { pk_set(mut w, s, c & 0xffffffff, d, e) }) } else if b & 0xffffffff != 1 { .Some(-92) } else { .None },
+        209 => if b & 0xffffffff == 263 { .Some(pk_get(mut w, s, c & 0xffffffff, d, e)) } else if b & 0xffffffff != 1 { .Some(-92) } else { .None },
+        _ => .None
+    }
+}
+fn pk_table(w: World, ns: u32) -> str {
+    let s = "sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n"
+    for i in 0..w.socks.len() {
+        let k = w.socks[i]
+        if !k.live || k.ns != ns || k.fam != PACKET { continue }
+        s.push("0000000000000000 ${left_of("3", 6)} ${left_of("${k.typ}", 4)} ${hx(k.proto.to_u64(), 4, false)}   ${left_of("${k.me.port}", 5)} ${if k.proto != 0 { "1" } else { "0" }} ${left_of("${k.have}", 6)} ${left_of("${uid_seen(w, k.uid)}", 6)} ${left_of("${i + 5000}", 6)}\n")
+    }
+    s
+}
+fn left_of(s: str, n: u64) -> str { let o = s.clone(); while o.len() < n { o.push(" ") }; o }
+
+// ---- filters
+
+/// Whether a filter for sockets is one Linux would take: known steps, jumps that stay inside, no word of memory read before it is written.
+fn sieve_ok(code: Vec<u64>) -> bool {
+    let n = code.len()
+    let known: Vec<u32> = [0x20, 0x28, 0x30, 0x40, 0x48, 0x50, 0x00, 0x60, 0x80, 0x01, 0x61, 0x81, 0xb1, 0x02, 0x03, 0x05, 0x15, 0x1d, 0x25, 0x2d, 0x35, 0x3d, 0x45, 0x4d, 0x06, 0x16, 0x07, 0x87, 0x84]
+    let marks: Vec<u32> = Vec.filled(n + 1, 0xffff)
+    let has: u32 = 0
+    for i in 0..n {
+        let c = (code[i] & 0xffff).to_u32()
+        let k = (code[i] >> 32).to_u32()
+        let sum = c & 7 == 4 && c & 0xf0 <= 0xa0 && c & 0xf0 != 0x80 && c <= 0xff
+        if !sum && !known.contains(c) { return false }
+        if (c == 0x34 || c == 0x94) && k == 0 || (c == 0x64 || c == 0x74) && k > 31 { return false }
+        if (c == 0x60 || c == 0x61 || c == 2 || c == 3) && k > 15 { return false }
+        let left = n - i - 1
+        has = has & marks[i]
+        if c == 2 || c == 3 { has = has | 1u32 << k }
+        if (c == 0x60 || c == 0x61) && has >> k & 1 == 0 { return false }
+        if c == 5 { if k.to_u64() >= left { return false }; let t = i + 1 + k.to_u64(); marks[t] = marks[t] & has; has = 0xffff }
+        else if c & 7 == 5 {
+            for j in [code[i] >> 16 & 255, code[i] >> 24 & 255] { if j >= left { return false }; marks[i + 1 + j] = marks[i + 1 + j] & has }
+            has = 0xffff
+        }
+        if (c == 0x20 || c == 0x28 || c == 0x30) && k >= 0xfffff000 && !(k - 0xfffff000 <= 60 && k % 4 == 0) { return false }
+    }
+    code[n - 1] & 7 == 6
+}
+/// Where the data behind the headers starts, counted from `base`, for the kinds that say so.
+fn pay_at(d: Vec<u8>, base: u64, proto: u64, net: u64) -> u32 {
+    let six = proto == 0x86dd
+    if (proto != 0x800 && !six) || net + (if six { 40 } else { 20 }) > d.len() { return 0 }
+    let long: u64 = if six { 40 } else { (d[net] & 15).to_u64() * 4 }
+    let p = d[net + (if six { 6 } else { 9 })]
+    if long < 20 || net + long > d.len() { return 0 }
+    let at_ = net + long
+    let more: u64 = if p == 17 || p == 1 || p == 58 { 8 } else if p == 6 { if at_ + 13 > d.len() { 20 } else { std.num.max((d[at_ + 12] >> 4).to_u64() * 4, 20) } } else { 0 }
+    if at_ + more < base { 0 } else { (at_ + more - base).to_u32() }
+}
+/// How many bytes the filter lets through. `d` is the whole message, headers and all; offsets count from `base`, and those below zero from the network header at `net` or from the start.
+/// `about`: the kind of packet, where it goes, its interface, and that one's kind.
+fn sieve(code: Vec<u64>, d: Vec<u8>, base: u64, about: (u64, u64, u64, u64), net: u64) -> u32 {
+    let a: u32 = 0
+    let x: u32 = 0
+    let mem: Vec<u32> = Vec.filled(16, 0)
+    let pc: u64 = 0
+    while pc < code.len() {
+        let op = (code[pc] & 0xffff).to_u32()
+        let jt = code[pc] >> 16 & 255
+        let jf = code[pc] >> 24 & 255
+        let k = (code[pc] >> 32).to_u32()
+        pc += 1
+        let y = if op & 8 != 0 { x } else { k }
+        let c = op & 7
+        if op == 0xb1 {
+            let b = k.to_i32().to_i64()
+            if b >= 0 { b += base.to_i64() } else { b = if b >= -0x100000 { b + 0x100000 + net.to_i64() } else if b >= -0x200000 { b + 0x200000 } else { -1 } }
+            if b < 0 || b.to_u64() >= d.len() { return 0 }
+            x = (d[b.to_u64()] & 15).to_u32() * 4
+            continue
+        }
+        if c <= 1 {
+            let how = op & 0xe0
+            let v: u32 = 0
+            if how == 0 { v = k } else if how == 0x60 { v = mem[k.to_u64()] } else if how == 0x80 { v = (d.len() - base).to_u32() } else {
+                let size: u64 = if op & 0x18 == 0 { 4 } else if op & 0x18 == 8 { 2 } else { 1 }
+                if how == 0x20 && k >= 0xfffff000 {
+                    v = match k - 0xfffff000 { 0 => about.0, 4 => about.1, 8 => about.2, 28 => about.3, 52 => pay_at(d, base, about.0, net).to_u64(), _ => 0 }.to_u32()
+                } else {
+                    let at_ = k.to_i32().to_i64()
+                    if how == 0x40 { at_ = k.wrapping_add(x).to_i32().to_i64() }
+                    if at_ >= 0 { at_ += base.to_i64() } else { at_ = if at_ >= -0x100000 { at_ + 0x100000 + net.to_i64() } else if at_ >= -0x200000 { at_ + 0x200000 } else { -1 } }
+                    if at_ < 0 || at_.to_u64() + size > d.len() { return 0 }
+                    v = be(d, at_.to_u64(), size).to_u32()
+                }
+            }
+            if c == 0 { a = v } else { x = v }
+        }
+        else if c == 2 { mem[k.to_u64()] = a } else if c == 3 { mem[k.to_u64()] = x }
+        else if c == 4 {
+            let o = op & 0xf0
+            if (o == 0x30 || o == 0x90) && y == 0 { return 0 }
+            a = match o { 0 => a.wrapping_add(y), 0x10 => a.wrapping_sub(y), 0x20 => a.wrapping_mul(y), 0x30 => a / y, 0x40 => a | y, 0x50 => a & y, 0x60 => a << (y & 31), 0x70 => a >> (y & 31), 0x80 => 0u32.wrapping_sub(a), 0x90 => a % y, _ => a ^ y }
+        }
+        else if c == 5 {
+            if op == 5 { pc += k.to_u64(); continue }
+            let yes = match op & 0xf0 { 0x10 => a == y, 0x20 => a > y, 0x30 => a >= y, _ => a & y != 0 }
+            pc += if yes { jt } else { jf }
+        }
+        else if c == 6 { return if op & 0x18 == 0x10 { a } else { k } }
+        else if op == 7 { x = a } else { a = x }
+    }
+    0
+}
+/// Asks the filter of the socket a message is for. False: it is thrown away. `head`: what the filter sees before the data and the reader doesn't; `front`: the headers before that, which it only reaches with offsets below zero.
+fn sift(mut w: World, s: u64, front: Vec<u8>, head: Vec<u8>, mut d: Vec<u8>, about: (u64, u64, u64, u64), net: u64) -> bool needs { K, std.Unsafe } {
+    if w.socks[s].filter.len() == 0 && w.socks[s].prog == 0 { return true }
+    let all = head.clone()
+    all.push_bytes(d)
+    let g = w.socks[s].prog.to_u64()
+    let whole = front.clone()
+    whole.push_bytes(all)
+    let at_net = if front.len() > 0 { 14 } else { net }
+    let k = (if g != 0 { bpf_run(mut w, g - 1, whole, front.len(), about, at_net) } else { sieve(w.socks[s].filter, whole, front.len(), about, at_net) }).to_u64()
+    if k == 0 { return false }
+    if k < all.len() { d.truncate(if k > head.len() { k - head.len() } else { 0 }) }
+    true
+}
+/// The sum of 16-bit words, folded, as the headers of the internet carry it.
+fn word_sum(d: Vec<u8>, more: u64) -> u64 {
+    let s = more
+    for i in 0..d.len() { s += if i % 2 == 0 { d[i].to_u64() << 8 } else { d[i].to_u64() } }
+    while s >> 16 != 0 { s = (s & 0xffff) + (s >> 16) }
+    s
+}
+/// The headers a message of `n` bytes from socket `s` would have had on the way: link and internet in front, then its own.
+fn udp_heads(w: World, s: u64, from_: Ad, to: Ad, n: u64) -> (Vec<u8>, Vec<u8>) {
+    let four = is_v4(to)
+    let ends = bytes_of(from_); ends.push_bytes(bytes_of(to))
+    let front: Vec<u8> = Vec.filled(12, 0)
+    put_be(mut front, if four { 0x800 } else { 0x86dd }, 2)
+    let kind = (if opt_get(w, s, if four { 0 } else { 41 }, if four { 1 } else { 67 }) is .Some(v) { v.0 } else { 0 }) & 255
+    let hops = (if opt_get(w, s, if four { 0 } else { 41 }, if four { 2 } else { 16 }) is .Some(v) { v.0 } else { 64 }) & 0xffffffff
+    if hops == 0 || hops > 255 { hops = 64 }
+    if four {
+        let h: Vec<u8> = [0x45, kind.to_u8()]
+        put_be(mut h, n + 28, 2); put_be(mut h, 0x4000, 4); h.push(hops.to_u8()); h.push(17)
+        let c = 0xffff - word_sum(ends, word_sum(h, 0))
+        put_be(mut h, c, 2)
+        front.push_bytes(h)
+    } else { put_be(mut front, 6 << 28 | kind << 20, 4); put_be(mut front, n + 8, 2); front.push(17); front.push(hops.to_u8()) }
+    front.push_bytes(ends)
+    let own: Vec<u8> = []
+    put_be(mut own, from_.port.to_u64(), 2); put_be(mut own, to.port.to_u64(), 2); put_be(mut own, n + 8, 2)
+    // inside one machine only the part about the addresses is summed
+    put_be(mut own, word_sum(ends, 17 + n + 8), 2)
+    (front, own)
+}
+/// SO_ATTACH_FILTER and SO_DETACH_FILTER.
+fn sieve_set(mut w: World, s: u64, name: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    if name == 27 { if opt_on(w, s, 1, 44) { return -1 }; if w.socks[s].filter.len() == 0 && w.socks[s].prog == 0 { return -2 }; w.socks[s].filter = []; w.socks[s].prog = 0; return 0 }
+    if name == 50 {
+        if n != 4 { return -22 }
+        let .Some(fd) = get32(mut w, va) else { return -14 }
+        if opt_on(w, s, 1, 44) { return -1 }
+        let f = open_of(w, fd.to_u64())
+        if f == 0 { return -9 }
+        if w.files[f].kind != F_PROG { return -22 }
+        w.socks[s].filter = []
+        w.socks[s].prog = w.files[f].a.to_u32() + 1
+        return 0
+    }
+    if n != 16 { return -22 }
+    let .Some(k) = get32(mut w, va) else { return -14 }
+    let .Some(at_) = get64(mut w, va.wrapping_add(8)) else { return -14 }
+    if opt_on(w, s, 1, 44) { return -1 }
+    let many = (k & 0xffff).to_u64()
+    if at_ == 0 || many == 0 || many > 4096 { return -22 }
+    let code: Vec<u64> = []
+    for i in 0..many { let .Some(v) = get64(mut w, at_.wrapping_add(i * 8)) else { return -14 }; code.push(v) }
+    if !sieve_ok(code) { return -22 }
+    w.socks[s].filter = move code
+    w.socks[s].prog = 0
+    0
+}

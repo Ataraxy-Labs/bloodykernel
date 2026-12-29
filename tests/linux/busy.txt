@@ -1,0 +1,24 @@
+memfd still open 0 0
+sealed 0
+copied handle 0 0
+opened again to read 0 0
+opened again to write ETXTBSY ETXTBSY
+and closed 0
+only the second left ETXTBSY
+mapped to write 0
+while it runs ETXTBSY open 1 cut
+after it open
+a file open to both ETXTBSY 0
+a file open to write ETXTBSY 0
+a file open to read 0 0
+a file open to path 0 0
+without a name ETXTBSY 0
+mapped only ETXTBSY
+unmapped 0
+a script 0
+two overlays (0, 0) (0, 0)
+a third by mount 0 ['in-b', 'in-c'] 0
+the first (b'a', ['in-a', 'in-b'])
+the second (b'a', ['in-a', 'in-c'])
+without their makers (b'a', ['in-a', 'in-b']) (b'a', ['in-a', 'in-c'])
+left (b'a', ['in-a', 'in-c']) (b'a', ['in-a', 'in-b'])

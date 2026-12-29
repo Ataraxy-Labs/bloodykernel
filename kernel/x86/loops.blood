@@ -1,0 +1,25 @@
+/// Loop devices are disks like any other (asks.blood, blocks.blood). These are the names the files in src/ ask for.
+namespace kern
+
+const F_LOOP: u8 = 47
+const F_LOOPS: u8 = 48
+pub struct LoopDisk { ino: u32 = 0, off: u64 = 0 }
+
+/// disk_furnish makes the devices.
+fn loops_start(mut w: World, dev: u32) {}
+fn loop_open(mut w: World, ino: u32, n: Node, flags: u32, keep: u32) -> i64 needs { K, std.Unsafe } {
+    if n.kind != N_BLOCK { let f = file_new(mut w, F_NULL, ino, keep); return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0) }
+    let acc = flags & 3
+    let r = block_open(mut w, n, acc.to_u64())
+    if r < 0 { return r }
+    let f = file_new(mut w, F_REG, r.to_u32(), keep)
+    fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
+}
+fn loop_place(w: World, p: Vec<str>) -> (u8, str) { (block_kind(w, p), "") }
+// no file has one of the two kinds above
+fn loop_size(w: World, k: u64) -> u64 { 0 }
+fn loop_closed(mut w: World, k: u64) {}
+fn loop_read(mut w: World, f: u64, va: u64, n: u64, pos: u64) -> i64 { -5 }
+fn loop_write(mut w: World, f: u64, va: u64, n: u64, pos: u64) -> i64 { -5 }
+fn loop_out(mut w: World, f: u64, pos: u64, n: u64) -> Vec<u8> { [] }
+fn loop_in(mut w: World, f: u64, pos: u64, b: [u8]) -> i64 { -5 }

@@ -1,0 +1,227 @@
+/// 2 MB pages for a program's own memory.
+///
+/// A piece of 2 MB is always described by a full table of 512 entries, as before; the kernel reads and changes only that. When all of it is there, lies in one row
+/// of memory and has one kind of rights, the entry above may point straight at the memory instead (a "wide" entry, bit 7), and the processor needs one step less and
+/// remembers it all at once. Table and wide entry say the same at every moment, so it never matters which of the two a processor has seen. Whoever wants to change
+/// a single page comes through `own_table`, which puts the table back in its place first (`wide_split`). Never for memory that may be run.
+///
+/// Where the table is while a wide entry stands in its place is written in a twin of the table above (`side.twin`, by that table's page).
+namespace kern
+
+const WIDE: bool = true
+const BIG: u64 = 0x200000
+const E_BIG: u64 = 0x80
+@inline fn is_wide(e: u64) -> bool { e & E_BIG != 0 }
+
+fn wide_seat(w: World, p: u64) -> u64 needs { std.Unsafe } { at(w, r32(w.side.twin + (p - w.b.host) / PG * 4).to_u64()) + p % PG }
+/// The page of the table behind the wide entry at `p`.
+fn wide_table(w: World, p: u64) -> u64 needs { std.Unsafe } { r64(wide_seat(w, p)) }
+/// Writes down that table `t` stands behind the entry at `p`, in program `m`.
+fn wide_note(mut w: World, m: u64, p: u64, t: u64) needs { K, std.Unsafe } {
+    let k = w.side.twin + (p - w.b.host) / PG * 4
+    if r32(k) == 0 { let x = frame(mut w); w32(k, x.to_u32()); w.mms[m].tables.push(x.to_u32()) }
+    w64(wide_seat(w, p), t)
+}
+/// A table's page is given back: the next one there has no twin.
+fn wide_over(w: World, f: u64) needs { std.Unsafe } { let k = w.side.twin + f * 4; if r32(k) != 0 { w32(k, 0) } }
+/// The address of the entry for the 2 MB around `va`, 0 where there is no table for it.
+fn wide_at(w: World, m: u64, va: u64) -> u64 needs { std.Unsafe } {
+    let g = gig_at(w, w.mms[m].root, va >> 30)
+    if g == 0 { return 0 }
+    let a = r64(g)
+    if a == 0 { 0 } else { at(w, frame_of(a)) + (va >> 21 & 511) * 8 }
+}
+
+/// The table takes the wide entry's place again. Returns its address.
+fn wide_split(mut w: World, p: u64, m: u64, va: u64) -> u64 needs { K, std.Unsafe } {
+    let t = wide_table(w, p)
+    w64(wide_seat(w, p), 0)
+    w64(p, (RAM + t * PG) | E_TABLE)
+    w.wides -= 1
+    // the change that follows is told for its own page, which also drops a wide entry; this is for all the others, so that nobody remembers two sizes for long
+    if w.few_on { forget_space(w, m) } else { forget(w, m, va) } // with few_on a second page no longer makes it the whole program by itself
+    at(w, t)
+}
+
+/// Whether the group has room for all of it. Nobody is ended for a wide page, and past memory.high small ones do: those are slowed down.
+fn wide_afford(w: World) -> bool {
+    let g = w.procs[me(w)].own.group
+    while g != 0 { let k = g.to_u64(); let most = std.num.min(w.sp.groups[k].mem[0], w.sp.groups[k].mem[1]); if most != NO_END && (w.sp.groups[k].used + 512) * PG > most { return false }; g = w.sp.groups[k].up }
+    true
+}
+fn wide_pay(mut w: World, f: u64) needs { std.Unsafe } {
+    let g = w.procs[me(w)].own.group
+    if g == 0 { return }
+    for i in 0..512u64 { w32(grp_at(w, f + i), g) }
+    while g != 0 { let k = g.to_u64(); w.sp.groups[k].used += 512; if w.sp.groups[k].used > w.sp.groups[k].top { w.sp.groups[k].top = w.sp.groups[k].used }; g = w.sp.groups[k].up }
+}
+/// 2 MB in a row, empty; 0 when there is none, and then small pages do.
+fn wide_frames(mut w: World, base: u64) -> u64 needs { K, std.Unsafe } {
+    let f: u64 = 0
+    let used = false
+    let ready = wide_washed(w)
+    // Only a used one, and nobody has cleared it: this seat does so on its way back, without the one lock, and the program asks again. Clearing takes a hundred times as long as such a turn
+    if ready == 0 && w.demand_on && w.in_uf && w.pool.wide.len() > 0 && w.wide_for != base + 1 && wide_ready(mut w) { w.wide_for = base + 1; w.wide_again = true; w.k_ns[1] += 1; return 0 }
+    if ready != 0 { f = ready } else if w.pool.wide.try_pop() is .Some(x) { f = x.to_u64(); used = true } else { 
+        f = pool_wide(mut w.pool)
+        if f == 0 {
+            f = wide_home(mut w); used = true
+            if f != 0 && w.home_on && w.demand_on && w.in_uf && w.wide_for != base + 1 && wide_may(w) && r64(w.seats[w.who].page + S_WIDE) == 0 { wide_lay(w, f); w.wide_for = base + 1; w.wide_again = true; w.c_ns[0] += 1; return 0 }
+        }
+    }
+    if f == 0 { return 0 }
+    for i in 0..512 / CHUNK { w32(w.side.owner + (f / CHUNK + i) * 4, w.id) }
+    let r = w.side.refs + f * 4
+    for i in 0..256u64 { w64(r + i * 8, 0x100000001) }
+    let c = w.side.code + f
+    for i in 0..64u64 { w64(c + i * 8, 0) }
+    if used { w.k_ns[2] += 1; let _ = K.fill(at(w, f), 0, BIG) }
+    w.frames_made += 512
+    f
+}
+/// Takes 2 MB from where fresh memory begins. What lies before the next even address stays for small pages.
+fn pool_wide(mut pool: Pool) -> u64 needs { std.Unsafe } {
+    let s = pool.next
+    let i = r64(s)
+    while i > 0 {
+        i -= 1
+        let lo = r64(s + 8 + i * 16)
+        let a = (lo + BIG - 1) / BIG * BIG
+        if a + BIG > r64(s + 16 + i * 16) { continue }
+        if a > lo {
+            if r64(s + 136) == r64(s + 144) { w64(s + 136, lo); w64(s + 144, a) } else { let x = lo; while x < a { pool.back.push((x / PG / CHUNK).to_u32()); x += CHUNK * PG } }
+        }
+        w64(s + 8 + i * 16, a + BIG)
+        return a / PG
+    }
+    0
+}
+/// Small pages are wanted and nothing used is left: one of the wide pages that came back is cut up before fresh memory is touched.
+fn wide_cut(mut pool: Pool) { if pool.wide.try_pop() is .Some(x) { for i in 0..512 / CHUNK { pool.back.push((x.to_u64() / CHUNK + i).to_u32()) } } }
+/// The 512 pages from `f` on lose a user each. Those that nobody else has come back as one.
+fn wide_drop(mut w: World, f: u64) needs { std.Unsafe } {
+    let r = w.side.refs + f * 4
+    let alone = true
+    for i in 0..256u64 { if r64(r + i * 8) != 0x100000001 { alone = false; break } }
+    if !alone { for i in 0..512u64 { drop_frame(mut w, f + i) }; return }
+    if w.counting { for i in 0..512u64 { unpay(mut w, f + i, true) } }
+    for i in 0..256u64 { w64(r + i * 8, 0) }
+    w.given[w.giving] += 512
+    if w.many { w.limbo.push(f.to_u32() | 0x80000000); w.limbo_wide += 1 } else { w.pool.wide.push(f.to_u32()) }
+}
+
+/// A sample of a neighbour: whether a program uses nearly all of these 2 MB.
+fn wide_dense(w: World, m: u64, va: u64) -> bool needs { std.Unsafe } {
+    let p = wide_at(w, m, va)
+    if p == 0 { return false }
+    let e = r64(p)
+    if e == 0 { return false }
+    if is_wide(e) { return true }
+    let t = at(w, frame_of(e))
+    if r64(t + 511 * 8) & r64(t + 256 * 8) & r64(t) & 1 == 0 { return false }
+    for i in 0..64u64 { if r64(t + i * 64) & 1 == 0 { return false } }
+    true
+}
+/// Whether these 2 MB are to come at once: the program asked for it, a call is filling all of them, or it has just used all of the 2 MB beside them.
+/// A program that only touches a little here and there keeps small pages, so what it holds is never much more than what it uses.
+fn wide_wanted(w: World, m: u64, base: u64, v: Range) -> bool needs { std.Unsafe } {
+    if v.flags & BIG_YES != 0 { return true }
+    let t = w.cur
+    if w.tasks[t].fill_to >= base + BIG && w.tasks[t].fill <= base && w.procs[w.tasks[t].proc].mm == m { return true }
+    base >= v.start + BIG && wide_dense(w, m, base - BIG) || base + 2 * BIG <= v.end && wide_dense(w, m, base + BIG)
+}
+/// The part of `fault` that deals with 2 MB at once. False: it is for small pages.
+fn wide_fault(mut w: World, m: u64, va: u64, access: u64, v: Range) -> bool needs { K, std.Unsafe } {
+    if v.ino != 0 || v.flags & SHARED != 0 { return false }
+    let base = va / BIG * BIG
+    let may = access == 1 && base >= v.start && base + BIG <= v.end && v.prot & (W | X) == W && v.flags & (STACK | GROWS | GUARDED | BIG_NO) == 0
+    if !may && w.wides == 0 { return false } // most faults end here
+    let p = wide_at(w, m, va)
+    let e = if p == 0 { 0 } else { r64(p) }
+    if is_wide(e) {
+        if e & E_USER == 0 || access == 2 { return false }
+        if access == 1 && is_ro(e) {
+            // after a fork, when the other side has gone: all of it is ours again
+            if v.prot & W == 0 || v.start > va / BIG * BIG || v.end < va / BIG * BIG + BIG { return false }
+            let r = w.side.refs + frame_of(e) * 4
+            for i in 0..256u64 { if r64(r + i * 8) != 0x100000001 { return false } }
+            let t = at(w, wide_table(w, p))
+            for i in 0..512u64 { w64(t + i * 8, make_rw(r64(t + i * 8))) }
+            w64(p, make_rw(e))
+        }
+        // or another processor brought it in while this one was on its way here
+        forget(w, m, va / PG * PG)
+        return true
+    }
+    if !may || w.uf_ranges.len() > 0 || w.lean || w.rec_on || w.fixed || w.frames_made + 1024 >= w.disks.look_at { return false }
+    if e != 0 { let t = at(w, frame_of(e)); let i: u64 = 0; while i < 512 { if !blank8(t + i * 8) { return false }; i += 8 } }
+    if !wide_wanted(w, m, base, v) || (w.counting && !wide_afford(w)) { return false }
+    let f = wide_frames(mut w, base)
+    if w.wide_again { return true }
+    if f == 0 { return false }
+    w.wide_for = 0
+    if w.counting { wide_pay(mut w, f) }
+    let g = gig_slot(mut w, m, va)
+    let q = own_table(mut w, g, m, va) + (va >> 21 & 511) * 8
+    let t = own_table(mut w, q, m, va)
+    let new = entry(f, v.prot, true, false)
+    for i in 0..512u64 { w64(t + i * 8, new + i * PG) }
+    wide_note(mut w, m, q, (t - w.b.host) / PG)
+    if w.many { std.sync.fence(.Release) }
+    w64(q, new | E_BIG)
+    w.wides += 1
+    true
+}
+
+/// All of the 2 MB behind the wide entry at `p` go. An empty table stays.
+fn wide_zap(mut w: World, m: u64, va: u64, p: u64) needs { K, std.Unsafe } {
+    let f = frame_of(r64(p))
+    let t = wide_split(mut w, p, m, va)
+    let _ = K.fill(t, 0, PG)
+    // not only `va`: where the wide entry took the place of an empty table, a processor may have remembered the way to that table and read single pages through it
+    forget_space(w, m)
+    wide_drop(mut w, f)
+}
+/// The child of a fork gets the wide entry at `p` too, at `q`, and neither of them may write there until it is asked for.
+fn wide_fork(mut w: World, n: u64, p: u64, q: u64) needs { K, std.Unsafe } {
+    let e = r64(p)
+    let t = wide_table(w, p)
+    if !is_ro(e) { for i in 0..512u64 { let a = at(w, t) + i * 8; w64(a, make_ro(r64(a))) }; w64(p, make_ro(e)) }
+    let new = frame_dirty(mut w)
+    let _ = K.copy(at(w, new), at(w, t), PG)
+    w.mms[n].tables.push(new.to_u32())
+    wide_note(mut w, n, q, new)
+    w64(q, make_ro(e))
+    let f = frame_of(e)
+    for i in 0..512u64 { hold(w, f + i) }
+    w.wides += 1
+}
+/// New rights for all of the 2 MB at `va`, if they are a wide page and stay one.
+fn wide_protect(mut w: World, m: u64, va: u64, prot: u32) -> bool needs { K, std.Unsafe } {
+    let p = wide_at(w, m, va)
+    if p == 0 { return false }
+    let e = r64(p)
+    if !is_wide(e) || prot & X != 0 { return false }
+    let new = entry(frame_of(e), prot, !is_ro(e), false)
+    if new | E_BIG == e { return true }
+    let t = at(w, wide_table(w, p))
+    for i in 0..512u64 { w64(t + i * 8, new + i * PG) }
+    w64(p, new | E_BIG)
+    forget_space(w, m) // as in wide_zap
+    true
+}
+/// How much of [a, b) lies in wide pages, in kB.
+fn wide_kb(w: World, m: u64, a: u64, b: u64) -> u64 needs { std.Unsafe } {
+    let n: u64 = 0
+    let va = (a + BIG - 1) / BIG * BIG
+    while va + BIG <= b {
+        let p = wide_at(w, m, va)
+        if p == 0 { va = past_empty(w, m, va); continue }
+        if is_wide(r64(p)) { n += 2048 }
+        va += BIG
+    }
+    n
+}
+fn wide_all(w: World) -> u64 { w.wides * 2048 }
+/// Pages that wait or lie ready in pieces of 2 MB, and the piece of fresh memory before one.
+fn wide_left(w: World) -> u64 needs { std.Unsafe } { w.limbo_wide * 511 + w.pool.wide.len() * 512 + (r64(w.pool.next + 144) - r64(w.pool.next + 136)) / PG }

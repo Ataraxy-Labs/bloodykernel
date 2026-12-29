@@ -1,0 +1,378 @@
+/// VXLAN, on the side of the devices: `ip link add … type vxlan`, `bridge fdb`, `ip neigh`, and which addresses of which networks can be reached
+/// through a tunnel, which over.blood is told as rows and ways. Packets are made there.
+///
+/// A container keeps its own sockets (sock.blood). Behind one that listens, or that is bound for UDP, stands one of the stack's for each of its
+/// addresses in a tunnel (`outer`); what comes there is handed on by vx_turn. A connection made to the far side, or taken from it, is the stack's from then on.
+///
+/// Not made: tunnels over IPv6 and IPv6 inside them, and rules (filter.blood) for what comes in through one.
+namespace kern
+
+pub struct Tunnel { live: bool = true, vni: u64 = 0, port: u64 = 0, local: u64 = 0, remote: u64 = 0, ttl: u64 = 0, tos: u64 = 0, learn: bool = true, proxy: bool = false, l2: bool = false, l3: bool = false, age: u32 = 300, dev: u32 = 0, joined: bool = false }
+
+/// The tunnels a device's segment reaches: itself, or through bridges and pairs.
+fn vx_of(w: World, n: u64, ix: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if w.disks.tuns.len() < 2 { return out }
+    let seen: Vec<(u64, u32)> = [(n, ix)]
+    let at_: u64 = 0
+    while at_ < seen.len() && at_ < 4096 {
+        let t = seen[at_]
+        at_ += 1
+        let .Some(j) = link_at(w, t.0, t.1) else { continue }
+        if !w.sp.nets[t.0].links[j].up { continue }
+        let kind = w.sp.nets[t.0].links[j].kind
+        let next: Vec<(u64, u32)> = []
+        if kind == VXLAN && card_tun(w.sp.nets[t.0].links[j].peer) { out.push(w.sp.nets[t.0].links[j].peer - CARD_TUN) }
+        if kind == VETH && link_runs(w, t.0, j) { next.push((w.sp.nets[t.0].links[j].far.to_u64(), w.sp.nets[t.0].links[j].peer)) }
+        if kind == BRIDGE { for x in w.sp.nets[t.0].links { if x.master == t.1 { next.push((t.0, x.ix)) } } } else if at_ > 1 && w.sp.nets[t.0].links[j].master != 0 { next.push((t.0, w.sp.nets[t.0].links[j].master)) }
+        for x in next { if !seen.any({ s => s.0 == x.0 && s.1 == x.1 }) { seen.push(x) } }
+    }
+    out
+}
+fn by_tun(w: World, n: u64, ix: u32) -> bool { w.disks.tuns.len() > 1 && vx_of(w, n, ix).len() > 0 }
+
+// ---- making one
+fn vx_yes(a: Vec<(u32, Vec<u8>)>, k: u32, other: bool) -> bool { if attr_of(a, k) is .Some(b) { b.len() > 0 && b[0] != 0 } else { other } }
+fn vx_one(v: bool) -> Vec<u8> { [if v { 1 } else { 0 }] }
+fn card_tun_new(mut w: World, n: u64, ix: u32, a: Vec<(u32, Vec<u8>)>, from_: u64, mtu_said: bool) -> i32 needs { K } {
+    let x = Tunnel {}
+    let .Some(id) = attr_of(a, 1) else { return -22 }
+    x.vni = nl_get(id, 0).to_u64()
+    if x.vni >= 1 << 24 { return -34 }
+    if attr_of(a, 16).is_some() || attr_of(a, 17).is_some() { return -95 }
+    x.port = if attr_of(a, 15) is .Some(p) { if p.len() < 2 { return -22 }; be(p, 0, 2) } else { 8472 }
+    if attr_of(a, 4) is .Some(b) { if b.len() != 4 { return -22 }; x.local = be(b, 0, 4) }
+    if attr_of(a, 2) is .Some(b) { if b.len() != 4 { return -22 }; x.remote = be(b, 0, 4) }
+    x.dev = word_in(a, 3)
+    if x.dev != 0 { let .Some(j) = link_at(w, from_, x.dev) else { return -19 }; if w.sp.nets[from_].links[j].kind != CARD { return -95 } } else if from_ != 0 { return -95 }
+    if x.remote >> 28 == 14 && x.dev == 0 { return -22 }
+    if attr_of(a, 5) is .Some(b) { if b.len() > 0 { x.ttl = b[0].to_u64() } }
+    if attr_of(a, 6) is .Some(b) { if b.len() > 0 { x.tos = b[0].to_u64() } }
+    x.learn = vx_yes(a, 7, true); x.proxy = vx_yes(a, 11, false); x.l2 = vx_yes(a, 13, false); x.l3 = vx_yes(a, 14, false)
+    if vx_yes(a, 25, false) || vx_yes(a, 12, false) { return -95 } // one device for every number, and short cuts between subnets
+    if attr_of(a, 8).is_some() { x.age = word_in(a, 8) }
+    for y in w.disks.tuns { if y.live && y.vni == x.vni && y.port == x.port { return -17 } }
+    if w.disks.tuns.len() == 0 { w.disks.tuns.push(Tunnel { live: false }); while w.disks.tun_rows.len() < 256 { w.disks.tun_rows.push((0, 0, 0)) } }
+    let t: u64 = 0
+    for i in 1..w.disks.tuns.len() { if t == 0 && !w.disks.tuns[i].live { t = i } }
+    if t == 0 { if w.disks.tuns.len() >= 64 { return -105 }; t = w.disks.tuns.len(); w.disks.tuns.push(Tunnel {}) }
+    let to = x.remote
+    let mtu: u32 = if x.dev != 0 { (K.card_ask(5) - 50).to_u32() } else { 1500 }
+    w.disks.tuns[t] = x
+    K.over_tell(8, t, 0, 0, 0, 0, 0, 0)
+    if to != 0 { K.over_tell(4, t, 0, to, 0, 1, 0, 0) }
+    if link_at(w, n, ix) is .Some(i) { w.sp.nets[n].links[i].peer = CARD_TUN + t.to_u32(); if !mtu_said { w.sp.nets[n].links[i].mtu = mtu } }
+    0
+}
+fn card_tun_drop(mut w: World, t: u32) { if t.to_u64() < w.disks.tuns.len() { w.disks.tuns[t.to_u64()].live = false } }
+/// What `ip -d link` shows of it.
+fn card_tun_msg(w: World, x: Link, mut info: Vec<u8>) {
+    let v = w.disks.tuns[(x.peer - CARD_TUN).to_u64()]
+    let b: Vec<u8> = []
+    nl_attr(mut b, 1, le32(v.vni.to_u32()))
+    if v.remote != 0 { nl_attr(mut b, 2, four(v.remote)) }
+    if v.dev != 0 { nl_attr(mut b, 3, le32(v.dev)) }
+    if v.local != 0 { nl_attr(mut b, 4, four(v.local)) }
+    nl_attr(mut b, 5, [(v.ttl & 255).to_u8()]); nl_attr(mut b, 28, [0]); nl_attr(mut b, 6, [(v.tos & 255).to_u8()]); nl_attr(mut b, 26, le32(0))
+    nl_attr(mut b, 7, vx_one(v.learn)); nl_attr(mut b, 11, vx_one(v.proxy)); nl_attr(mut b, 12, [0]); nl_attr(mut b, 13, vx_one(v.l2)); nl_attr(mut b, 14, vx_one(v.l3)); nl_attr(mut b, 25, [0])
+    nl_attr(mut b, 8, le32(v.age)); nl_attr(mut b, 9, le32(0)); let p: Vec<u8> = []; put_be(mut p, v.port, 2); nl_attr(mut b, 15, p)
+    nl_attr(mut b, 18, [1]); nl_attr(mut b, 19, [0]); nl_attr(mut b, 20, [0]); nl_attr(mut b, 21, [0]); nl_attr(mut b, 22, [0]); nl_attr(mut b, 10, [0, 0, 0, 0]); nl_attr(mut b, 29, [0])
+    nl_attr(mut info, 2, b)
+}
+
+// ---- telling the stack
+fn tun_row(mut w: World, n: u32, t: u32, ip: u64, mut used: Vec<u64>) -> u64 {
+    let from_: u64 = if n == 0 { 1 } else { 128 }
+    let free: u64 = 0
+    for r in from_..from_ + 127 {
+        let x = w.disks.tun_rows[r]
+        if x.0 == n && x.1 == t && x.2 == ip { used.push(r); return r }
+        if free == 0 && x.1 == 0 { free = r }
+    }
+    if free != 0 { w.disks.tun_rows[free] = (n, t, ip); used.push(free) }
+    free
+}
+/// Devices, addresses or ways changed somewhere: all rows and ways again. A row keeps its number as long as its address is there, as connections have it in theirs.
+fn vx_told(mut w: World) needs { K } {
+    if w.disks.tuns.len() < 2 { return }
+    K.over_tell(0, 0, 0, 0, 0, 0, 0, 0)
+    let used: Vec<u64> = []
+    let near_: Vec<(u32, u32)> = [] // tunnel and device in the first network with a way through it
+    for y in w.sp.nets[0].ways { if y.fam == 2 { for t in vx_of(w, 0, y.link) { if !near_.any({ q => q.0 == t }) { near_.push((t, y.link)) } } } }
+    // the first network answers for all its addresses, whichever tunnel they are asked for through, but speaks with the tunnel's own
+    for x in w.sp.nets[0].ips.clone() {
+        let .Some(i) = link_at(w, 0, x.link) else { continue }
+        if x.fam != 2 || !w.sp.nets[0].links[i].up || w.sp.nets[0].links[i].kind == CARD { continue }
+        let own_ = vx_of(w, 0, x.link)
+        for q in near_ {
+            let .Some(j) = link_at(w, 0, q.1) else { continue }
+            if own_.contains(q.0) { continue }
+            let r = tun_row(mut w, 0, q.0, be(x.b, 0, 4), mut used)
+            if r != 0 { K.over_tell(1, r, be(x.b, 0, 4), 0xffffffff, 0, q.0.to_u64(), mac_word(link_mac(w, 0, j)), w.sp.nets[0].links[j].mtu.to_u64() | 4 << 32) }
+        }
+    }
+    let from_: Vec<u64> = []
+    for n in 0..w.sp.nets.len() {
+        let mine = false
+        for x in w.sp.nets[n].ips.clone() {
+            if x.fam != 2 { continue }
+            let .Some(i) = link_at(w, n, x.link) else { continue }
+            if !w.sp.nets[n].links[i].up { continue }
+            let mask = be(cut_to([255, 255, 255, 255], x.len), 0, 4)
+            let ip = be(x.b, 0, 4)
+            let all = vx_of(w, n, x.link)
+            for t in all {
+                let r = tun_row(mut w, n.to_u32(), t, ip, mut used)
+                if r != 0 { K.over_tell(1, r, ip, mask, n, t.to_u64(), mac_word(link_mac(w, n, i)), w.sp.nets[n].links[i].mtu.to_u64()); mine = true }
+            }
+            if all.len() > 0 || n == 0 || near_.len() == 0 { continue }
+            // no tunnel of its own, but the first network, which it reaches, has one
+            if !wire(w, n, x.link).any({ q => q.0 == 0 }) { continue }
+            for q in near_ {
+                let .Some(j) = link_at(w, 0, q.1) else { continue }
+                let r = tun_row(mut w, n.to_u32(), q.0, ip, mut used)
+                if r != 0 { K.over_tell(1, r, ip, mask, n, q.0.to_u64(), mac_word(link_mac(w, 0, j)), std.num.min(w.sp.nets[0].links[j].mtu, w.sp.nets[n].links[i].mtu).to_u64() | 2 << 32); mine = true }
+            }
+        }
+        if mine || n == 0 { from_.push(n) }
+    }
+    for r in 0..w.disks.tun_rows.len() { if w.disks.tun_rows[r].1 != 0 && !used.contains(r) { w.disks.tun_rows[r] = (0, 0, 0) } }
+    for n in from_ {
+        for y in w.sp.nets[n].ways.clone() {
+            if y.fam != 2 || y.kind != 1 || y.dst.len() != 4 { continue }
+            let all = vx_of(w, n, y.link)
+            K.over_tell(3, be(y.dst, 0, 4), be(cut_to([255, 255, 255, 255], y.len), 0, 4), if y.gw.len() == 4 { be(y.gw, 0, 4) } else { 0 }, if all.len() > 0 { all[0].to_u64() } else { 0 }, n, 0, 0)
+        }
+    }
+    let up: Vec<u32> = []
+    for n in w.sp.nets { for x in n.links { if x.kind == VXLAN && x.up && card_tun(x.peer) { up.push(x.peer - CARD_TUN) } } }
+    for t in 1..w.disks.tuns.len() {
+        let v = w.disks.tuns[t]
+        if !v.live { K.over_tell(8, t, 0, 0, 0, 0, 0, 0); continue }
+        if !up.contains(t.to_u32()) { w.disks.tuns[t].joined = false; continue }
+        let group = if v.remote >> 28 == 14 { v.remote } else { 0 }
+        K.over_tell(2, t, v.vni, v.port, v.local, v.ttl, group, (if v.learn { 1 } else { 0 }) | (if v.proxy { 2 } else { 0 }))
+        if group != 0 && !v.joined { w.disks.tuns[t].joined = true; K.over_tell(9, group, 0, 0, 0, 0, 0, 0) }
+    }
+}
+/// An address of a device as over.blood keeps it.
+fn mac_word(b: Vec<u8>) -> u64 { let v: u64 = 0; for i in 0..6u64 { if i < b.len() { v = v | b[i].to_u64() << (i * 8) } }; v }
+fn mac_bytes(v: u64) -> Vec<u8> { let o: Vec<u8> = []; for i in 0..6u64 { o.push((v >> (i * 8) & 255).to_u8()) }; o }
+
+// ---- who is where: `bridge fdb` and `ip neigh`
+/// Asked to add (28), take away (29) or show (30). NOT_MINE when it is about nothing here.
+fn card_tun_who(mut w: World, f: u64, n: u64, m: Vec<u8>, kind: u32, flags: u32, seq: u32) -> i64 needs { K, std.Unsafe } {
+    if m.len() < 28 { return NOT_MINE }
+    let ix = nl_get(m, 20)
+    let a = nl_attrs(m, 28)
+    let fdb = m[16] == 7
+    if kind == 30 {
+        if flags & 0x300 == 0 { return NOT_MINE }
+        if ix == 0 && attr_of(a, 8).is_some() { ix = word_in(a, 8) }
+        for x in w.sp.nets[n].links.clone() {
+            if ix != 0 && x.ix != ix || (fdb && x.kind != VXLAN) { continue }
+            let all = vx_of(w, n, x.ix)
+            let k: u64 = 0
+            while all.len() > 0 && K.over_ask(if fdb { 3 } else { 7 }, k) != 0 {
+                let v = K.over_ask(if fdb { 0 } else { 4 }, k)
+                let t = (v & 0xffffffff).to_u32(); let st = v >> 32 & 0xffffffff
+                k += 1
+                if st == 0 || !all.contains(t) { continue }
+                let ip = K.over_ask(if fdb { 2 } else { 6 }, k - 1)
+                let mac = mac_bytes(K.over_ask(if fdb { 1 } else { 5 }, k - 1))
+                let b: Vec<u8> = [if fdb { 7 } else { 2 }, 0, 0, 0]
+                b.push_bytes(le32(x.ix))
+                let s: u32 = if fdb { if st == 2 { 0xc0 } else { 2 } } else if st == 3 { 0x80 } else if st == 2 { 2 } else { 1 }
+                b.push_bytes([s.to_u8(), 0, if fdb { 2 } else { 0 }, if fdb { 0 } else { 1 }])
+                if fdb { nl_attr(mut b, 2, mac); nl_attr(mut b, 1, four(ip & 0xffffffff)); if ip >> 32 != 0 { let p: Vec<u8> = []; put_be(mut p, ip >> 32, 2); nl_attr(mut b, 6, p) }; if mac_word(mac) == 0 && w.disks.tuns[t.to_u64()].dev != 0 { nl_attr(mut b, 8, le32(w.disks.tuns[t.to_u64()].dev)) } } else { nl_attr(mut b, 1, four(ip)); if st > 1 { nl_attr(mut b, 2, mac) } }
+                nl_put(mut w, f, 28, 2, seq, b)
+            }
+        }
+        return 0
+    }
+    if w.disks.tuns.len() < 2 { return NOT_MINE }
+    let .Some(i) = link_at(w, n, ix) else { return -19 }
+    let all = vx_of(w, n, ix)
+    if fdb && w.sp.nets[n].links[i].kind == VXLAN { all = [w.sp.nets[n].links[i].peer - CARD_TUN] }
+    if all.len() == 0 { return NOT_MINE }
+    let t = all[0].to_u64()
+    let mac: u64 = 0
+    if attr_of(a, 2) is .Some(b) { if b.len() != 6 { return -22 }; mac = mac_word(b) } else if fdb || kind == 28 { return -22 }
+    let to: u64 = 0
+    if attr_of(a, 1) is .Some(b) { if b.len() != 4 { return -97 }; to = be(b, 0, 4) } else if !fdb || kind == 28 && nl_get(m, 24) >> 16 & 4 == 0 { return -22 }
+    if fdb {
+        if w.sp.nets[n].links[i].kind != VXLAN { return NOT_MINE }
+        // what the bridge above it should know of its port: it asks nobody here
+        if to == 0 && kind == 28 { return 0 }
+        let port = if attr_of(a, 6) is .Some(b) { be(b, 0, 2) } else { 0 }
+        let there: u64 = 0; let same = false
+        let k: u64 = 0
+        while K.over_ask(3, k) != 0 { let v = K.over_ask(0, k); if v & 0xffffffff == t && v >> 32 != 0 && K.over_ask(1, k) == mac { there = v >> 32; if K.over_ask(2, k) & 0xffffffff == to { same = true } }; k += 1 }
+        if kind == 29 { if there == 0 || (to != 0 && !same) { return -2 }; K.over_tell(5, t, mac, to, 0, 0, 0, 0); return 0 }
+        let many = mac == 0 || mac & 1 != 0
+        if there == 2 && flags & 0x200 != 0 { return -17 }
+        if there == 0 && flags & 0x400 == 0 { return -2 }
+        if there != 0 && many && flags & 0x100 != 0 { return -95 }
+        // one more place for what goes to everybody; for a single address only `replace` changes what is there
+        if many && flags & 0x800 != 0 { if !same { K.over_tell(4, t, mac, to, port, 1, 0, 0) }; return 0 }
+        if there == 2 && flags & 0x100 == 0 { return 0 }
+        if there != 0 { K.over_tell(5, t, mac, 0, 0, 0, 0, 0) }
+        K.over_tell(4, t, mac, to, port, 0, 0, 0)
+        return 0
+    }
+    let there = false
+    let k: u64 = 0
+    while K.over_ask(7, k) != 0 { let v = K.over_ask(4, k); if v & 0xffffffff == t && v >> 32 != 0 && K.over_ask(6, k) == to { there = true }; k += 1 }
+    if kind == 29 { if !there { return -2 }; K.over_tell(7, t, to, 0, 0, 0, 0, 0); return 0 }
+    if there && flags & 0x200 != 0 { return -17 }
+    if !there && flags & 0x400 == 0 { return -2 }
+    K.over_tell(6, t, to, mac, 0, 0, 0, 0)
+    0
+}
+
+// ---- containers' sockets
+/// A socket of the stack's that speaks for network `ns`: which of its addresses it uses follows from where it goes.
+fn vx_speaks(w: World, h: i32, ns: u32, port: u64) needs { K, std.Unsafe } {
+    if w.disks.tuns.len() < 2 { return }
+    w32(w.small + 1500, ns)
+    let _ = K.setsockopt(h, 0xffff, 0x7001, w.small + 1500, 4)
+    w32(w.small + 1500, port.to_u32())
+    let _ = K.setsockopt(h, 0xffff, 0x7002, w.small + 1500, 4)
+}
+/// The stack's socket behind `s` for one of its rows, made when there is none.
+fn vx_outer(mut w: World, s: u64, r: u64) -> i32 needs { K, std.Unsafe } {
+    for x in w.socks[s].outer { if x.0 == r { return x.1.to_i32() } }
+    let typ = w.socks[s].typ
+    let h = K.socket(2, typ.to_i32(), 0)
+    if h < 0 { return -1 }
+    let _ = K.fcntl(h, 4, 4)
+    let x = w.disks.tun_rows[r]
+    vx_speaks(w, h, x.0, 0)
+    w32(w.small + 1500, 1)
+    let _ = K.setsockopt(h, 0xffff, if w.socks[s].reuse_port { 0x200 } else { 4 }, w.small + 1500, 4)
+    let at_ = w.small + 1500
+    let _ = K.fill(at_, 0, 16)
+    let port = w.socks[s].me.port.to_u64()
+    w8(at_, 16); w8(at_ + 1, 2); w8(at_ + 2, (port >> 8).to_u8()); w8(at_ + 3, (port & 255).to_u8())
+    for i in 0..4u64 { w8(at_ + 4 + i, (x.2 >> (24 - i * 8) & 255).to_u8()) }
+    // kept even when it failed, so that it is not tried again each turn
+    if K.bind(h, at_, 16) != 0 || (typ == 1 && K.listen(h, w.socks[s].backlog.to_i32()) != 0) { let _ = K.close(h); w.socks[s].outer.push((r, 0)); return -1 }
+    w.socks[s].outer.push((r, h.to_u64()))
+    h
+}
+fn vx_closed(mut w: World, s: u64) needs { K } { for x in w.socks[s].outer.clone() { if x.1 != 0 { let _ = K.close(x.1.to_i32()) } }; w.socks[s].outer = [] }
+/// Sockets of containers that hear through a tunnel: what came for them.
+fn vx_turn(mut w: World) needs { K, std.Unsafe } {
+    if w.disks.tuns.len() < 2 { return }
+    let any = false
+    for r in 128..w.disks.tun_rows.len() { if w.disks.tun_rows[r].1 != 0 { any = true } }
+    for s in 0..w.socks.len() {
+        if !w.socks[s].live || w.socks[s].ns == 0 || (w.socks[s].fam != 2 && w.socks[s].fam != 10) || !w.socks[s].bound { continue }
+        let typ = w.socks[s].typ
+        if !(typ == 1 && w.socks[s].st == 1 || typ == 2) || (!any && w.socks[s].outer.len() == 0) { continue }
+        for x in w.socks[s].outer.clone() { if w.disks.tun_rows[x.0].0 != w.socks[s].ns { if x.1 != 0 { let _ = K.close(x.1.to_i32()) }; w.socks[s].outer.retain({ q => q.0 != x.0 }) } }
+        let me_ = w.socks[s].me
+        if !is_any(me_) && !is_v4(me_) || (is_any(me_) && w.socks[s].v6only) { continue }
+        for r in 128..w.disks.tun_rows.len() {
+            let x = w.disks.tun_rows[r]
+            if x.1 == 0 || x.0 != w.socks[s].ns || (!is_any(me_) && me_.lo != V4 | x.2) { continue }
+            let h = vx_outer(mut w, s, r)
+            if h <= 0 { continue }
+            w.wants = true
+            if typ == 1 { vx_got(mut w, s, r, h) } else { vx_hear(mut w, s, r, h) }
+        }
+    }
+}
+fn vx_ad(p: u64) -> Ad needs { std.Unsafe } { let ip: u64 = 0; for i in 0..4u64 { ip = ip << 8 | r8(p + 4 + i).to_u64() }; Ad { lo: V4 | ip, port: r8(p + 2).to_u32() << 8 | r8(p + 3).to_u32() } }
+fn vx_got(mut w: World, s: u64, r: u64, h: i32) needs { K, std.Unsafe } {
+    while w.socks[s].came.len() <= w.socks[s].backlog {
+        w32(w.small + 1200, 28)
+        let c = K.accept(h, w.small + 1024, w.small + 1200)
+        if c < 0 { return }
+        let _ = K.fcntl(c, 4, 4)
+        let n = so_new(mut w, w.socks[s].fam, 1, 0)
+        w.socks[n].home = w.socks[s].home
+        w.socks[n].ns = w.socks[s].ns; w.socks[n].st = 2; w.socks[n].to = vx_ad(w.small + 1024); w.socks[n].me = Ad { lo: V4 | w.disks.tun_rows[r].2, port: w.socks[s].me.port }
+        w.socks[n].outer = [(0, c.to_u64())]
+        w.socks[s].came.push(n)
+        so_stir(mut w, s)
+    }
+}
+fn vx_hear(mut w: World, s: u64, r: u64, h: i32) needs { K, std.Unsafe } {
+    let most: u64 = if w.socks[s].rcv != 0 { w.socks[s].rcv } else { SOCK_ROOM }
+    for _ in 0..256 {
+        if w.socks[s].have + w.socks[s].list.len() * 768 > most { return }
+        w32(w.small + 1200, 28)
+        let k = K.recvfrom(h, w.bounce, 65536, 0, w.small + 1024, w.small + 1200)
+        if k < 0 { return }
+        let from_ = vx_ad(w.small + 1024)
+        if w.socks[s].rd || (w.socks[s].st == 2 && !same_ad(w.socks[s].to, from_)) { continue }
+        so_push(mut w, s, Msg { data: raw_bytes(w.bounce, k.to_u64()), ad: from_, dst: Ad { lo: V4 | w.disks.tun_rows[r].2, port: w.socks[s].me.port }, name: [], gifts: [], time: wall_clock(w) })
+    }
+}
+/// A message of a container's that leaves this machine: through a tunnel when its way goes there.
+fn vx_out(mut w: World, s: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, sum: u64, to: Ad) -> Option<i64> needs { K, std.Unsafe } {
+    if w.disks.tuns.len() < 2 || !is_v4(to) || w.socks[s].ns == 0 { return .None }
+    let r = K.over_ask(12, w.socks[s].ns.to_u64() << 32 | to.lo & 0xffffffff)
+    if r < 128 || r >= w.disks.tun_rows.len() { return .None }
+    let h = vx_outer(mut w, s, r)
+    if h <= 0 { return .Some(-22) }
+    if sum > 65507 { return .Some(-90) }
+    let .Some(d) = so_bytes(mut w, parts, own, 0, sum) else { return .Some(-14) }
+    if d.len() > 0 { let _ = K.copy_in(w.bounce, d, d.len()) }
+    let at_ = w.small + 1024
+    let _ = K.fill(at_, 0, 16)
+    w8(at_, 16); w8(at_ + 1, 2); w8(at_ + 2, (to.port >> 8 & 255).to_u8()); w8(at_ + 3, (to.port & 255).to_u8())
+    for i in 0..4u64 { w8(at_ + 4 + i, (to.lo >> (24 - i * 8) & 255).to_u8()) }
+    w.wants = true
+    .Some(if K.sendto(h, w.bounce, sum, 0, at_, 16) < 0 { host_error() } else { sum.to_i64() })
+}
+/// A connection that came through a tunnel becomes the program's. NOT_MINE: it came from this machine.
+fn vx_accept(mut w: World, x: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    if w.socks[x].outer.len() == 0 { return NOT_MINE }
+    let h = w.socks[x].outer[0].1
+    let fam = w.socks[x].fam.to_u64()
+    w.socks[x].outer = []
+    so_close(mut w, x)
+    let k = net_open(mut w, h.to_i32(), fam | 0x100, (flags & 0x800).to_u32(), flags & 0x80000 != 0)
+    if k >= 0 { let f = open_of(w, k.to_u64()); w.files[f].tried = true }
+    k
+}
+fn vx_listen(w: World, n0: u64) -> u64 needs { K, std.Unsafe } {
+    let n = n0
+    if w.disks.tuns.len() < 2 { return n }
+    for s in w.socks { if s.live { for x in s.outer { if x.1 != 0 && x.0 != 0 && n < 8000 { w32(w.polls + n * 8, x.1.to_u32()); w32(w.polls + n * 8 + 4, 1); n += 1 } } } }
+    n
+}
+
+// ---- whose a tunnel is
+/// A tunnel over the machine's own card is the stack's (this file and over.blood); every other one, over a pair, a bridge or inside a network of its own, belongs to
+/// src/vxshare.blood, whose functions have names with sx_ instead of vx_. A device's `peer` is CARD_TUN and more for the stack's.
+const CARD_TUN: u32 = 0x10000
+@inline fn card_tun(t: u32) -> bool { t >= CARD_TUN }
+fn vx_new(mut w: World, n: u64, ix: u32, a: Vec<(u32, Vec<u8>)>, from_: u64, mtu_said: bool) -> i32 needs { K } {
+    let dev = word_in(a, 3)
+    if dev == 0 && from_ == 0 {
+        // not told which: the one its own address is on, or the one its far side is behind
+        if attr_of(a, 4) is .Some(b) { for x in w.sp.nets[0].ips { if x.fam == 2 && x.b == b { dev = x.link } } }
+        if dev == 0 { if attr_of(a, 2) is .Some(b) { if b.len() == 4 { if way_to(w, 0, b) is .Some(v) { dev = v.link } } } }
+    }
+    let card = false
+    if dev != 0 { if link_at(w, from_, dev) is .Some(j) { card = w.sp.nets[from_].links[j].kind == CARD } } else if from_ == 0 { for x in w.sp.nets[0].links { if x.kind == CARD { card = true } } }
+    if card { card_tun_new(mut w, n, ix, a, from_, mtu_said) } else { sx_new(mut w, n, ix, a, from_, mtu_said) }
+}
+fn vx_drop(mut w: World, t: u32) { if card_tun(t) { card_tun_drop(mut w, t - CARD_TUN) } else { sx_drop(mut w, t) } }
+fn vx_msg(w: World, x: Link, mut info: Vec<u8>) { if card_tun(x.peer) { card_tun_msg(w, x, mut info) } else { sx_msg(w, x, mut info) } }
+fn vx_moved(mut w: World, t: u32, n: u64, ix: u32) { if !card_tun(t) { sx_moved(mut w, t, n, ix) } }
+fn vx_ended(mut w: World, n: u64) { sx_ended(mut w, n) }
+fn vx_ends(w: World, n: u64, ix: u32) -> Vec<(u64, u32)> { let .Some(i) = link_at(w, n, ix) else { return [] }; if card_tun(w.sp.nets[n].links[i].peer) { [] } else { sx_ends(w, n, ix) } }
+fn vx_leave(mut w: World, n: u64, ix: u32, frame: Vec<u8>) needs { K, std.Unsafe } { let .Some(i) = link_at(w, n, ix) else { return }; if !card_tun(w.sp.nets[n].links[i].peer) { sx_leave(mut w, n, ix, frame) } }
+fn vx_take(mut w: World, n: u32, from_: Ad, to: Ad, d: [u8]) -> bool needs { K, std.Unsafe } { sx_take(mut w, n, from_, to, d) }
+fn vx_who(mut w: World, f: u64, n: u64, m: Vec<u8>, kind: u32, flags: u32, seq: u32) -> i64 needs { K, std.Unsafe } {
+    if m.len() < 28 { return sx_who(mut w, f, n, m, kind, flags, seq) }
+    if kind == 30 && flags & 0x300 == 0x300 { if w.disks.tuns.len() > 1 { let _ = card_tun_who(mut w, f, n, m, kind, flags, seq) }; return sx_who(mut w, f, n, m, kind, flags, seq) }
+    let ix = nl_get(m, 20)
+    let card = vx_of(w, n, ix).len() > 0
+    if link_at(w, n, ix) is .Some(i) { if w.sp.nets[n].links[i].kind == VXLAN { card = card_tun(w.sp.nets[n].links[i].peer) } }
+    if card { card_tun_who(mut w, f, n, m, kind, flags, seq) } else { sx_who(mut w, f, n, m, kind, flags, seq) }
+}

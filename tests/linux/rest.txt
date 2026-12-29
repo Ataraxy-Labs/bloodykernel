@@ -1,0 +1,24 @@
+queue True ENOENT
+0 0 0 0 EINVAL EINVAL
+0 (16, 4) True
+(3, 2, b'two') (3, 1, b'one') (5, 3, b'three') E2BIG (2, 1, b'ag') ENOMSG
+(4, 7, b'late') 0
+EIDRM 0 EINVAL
+seccomp 0 ENOTSUP 0
+('(0, \'EACCES\', True, 2, ("\'EACCES\'", 0, 0))', 0, 0)
+("(0, 0, 'EPERM')", 0, 0)
+('', 31, 0)
+('(0, [31])', 0, 0)
+("(0, 'EIO', 'EBADF')", 0, 0)
+("'EINVAL'", 0, 0) ("'EINVAL'", 0, 0) ('0', 9, 0)
+memory ("[5, b'abcde', 5, 'EFAULT', 'ESRCH']", 0, 0) b'HELLO\x00'
+elder ('(3, 7, True)', 0, 0)
+rights ("(0, 'EPERM', 'EPERM', 1)", 0, 0)
+tee 3 b'twice' b'twi' EAGAIN EINVAL
+vmsplice 11 b'from memory'
+preadv2 4 b'2345' 0 3 4 b'3456' ENOTSUP 4 b'345645678'
+kcmp 0 True 0
+persona 0 0 262144
+sched 0 (48, 0) EINVAL 0
+robust 0 24 ESRCH
+stacks ('[]', 0, 0)

@@ -1,0 +1,501 @@
+/// The rest of /proc: settings, network tables, and what a process tells about itself. proc.blood asks here when it doesn't know a name.
+/// Places are told by path, with # for a process number: TABLE here for what is worked out, SETTINGS (procdata.blood) for what a plain Linux says.
+namespace kern
+
+const P_TABLE: u32 = 61 // the descriptor bits say which entry, counted through TABLE and then SETTINGS
+const P_INFO: u32 = 60 // /proc/PID/fdinfo/N
+
+/// path, kind (d folder, l link, f fixed text, c worked out), rights, text
+const TABLE: [(str, u8, u32, str); 57] = [
+    ("/proc/pressure", 'd', 365, ""), ("/proc/pressure/cpu", 'c', 420, ""), ("/proc/pressure/memory", 'c', 420, ""), ("/proc/pressure/io", 'c', 420, ""),
+    ("/proc/net", 'l', 511, "self/net"), ("/proc/#/net", 'd', 365, ""), ("/proc/#/fdinfo", 'd', 365, ""), ("/proc/sysvipc", 'd', 365, ""), ("/proc/driver", 'd', 365, ""),
+    ("/proc/#/net/dev", 'f', 292, "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n"),
+    ("/proc/#/net/tcp", 'c', 292, ""), ("/proc/#/net/tcp6", 'c', 292, ""), ("/proc/#/net/udp", 'c', 292, ""), ("/proc/#/net/udp6", 'c', 292, ""), ("/proc/#/net/unix", 'c', 292, ""), ("/proc/#/net/packet", 'c', 292, ""), ("/proc/#/net/nf_conntrack", 'c', 288, ""), ("/proc/#/net/sockstat", 'c', 292, ""),
+    ("/proc/#/net/protocols", 'f', 292, "protocol  size sockets  memory press maxhdr  slab module     cl co di ac io in de sh ss gs se re bi br ha uh gp em\nUDPv6     1536      0       0   NI       0   yes  kernel      y  y  y  n  y  y  y  n  y  y  y  y  n  n  y  y  y  n\nTCPv6     2560      0       0   no     384   yes  kernel      y  y  y  y  y  y  y  y  y  y  y  y  n  y  y  y  y  y\nUNIX      1088      0      -1   NI       0   yes  kernel      n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n\nUDP       1344      0       0   NI       0   yes  kernel      y  y  y  n  y  y  y  n  y  y  y  y  n  n  y  y  y  n\nTCP       2432      0       0   no     384   yes  kernel      y  y  y  y  y  y  y  y  y  y  y  y  n  y  y  y  y  y\nNETLINK   1088      0      -1   NI       0   no   kernel      n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n\n"),
+    ("/proc/#/net/netlink", 'f', 292, "sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n"),
+    ("/proc/swaps", 'c', 292, ""), ("/proc/vmstat", 'c', 292, ""), ("/proc/diskstats", 'f', 292, ""),
+    ("/proc/devices", 'f', 292, "Character devices:\n  1 mem\n  4 tty\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n 10 misc\n128 ptm\n136 pts\n\nBlock devices:\n"),
+    ("/proc/partitions", 'f', 292, "major minor  #blocks  name\n\n"), ("/proc/modules", 'f', 292, ""), ("/proc/cmdline", 'f', 292, "\n"),
+    ("/proc/cgroups", 'f', 292, "#subsys_name\thierarchy\tnum_cgroups\tenabled\ncpu\t0\t1\t1\ncpuacct\t0\t1\t1\nmemory\t0\t1\t1\ndevices\t0\t1\t1\nfreezer\t0\t1\t1\npids\t0\t1\t1\n"),
+    ("/proc/interrupts", 'f', 292, "           CPU0       \n"), ("/proc/softirqs", 'f', 292, "                    CPU0       \n          HI:          0\n       TIMER:          0\n      NET_TX:          0\n      NET_RX:          0\n       BLOCK:          0\n    IRQ_POLL:          0\n     TASKLET:          0\n       SCHED:          0\n     HRTIMER:          0\n         RCU:          0\n"),
+    ("/proc/locks", 'c', 292, ""), ("/proc/misc", 'f', 292, ""), ("/proc/consoles", 'f', 292, ""), ("/proc/crypto", 'f', 292, ""), ("/proc/iomem", 'f', 256, ""), ("/proc/key-users", 'f', 292, ""), ("/proc/kallsyms", 'f', 292, ""),
+    ("/proc/buddyinfo", 'f', 292, "Node 0, zone   Normal      0      0      0      0      0      0      0      0      0      0    768 \n"), ("/proc/zoneinfo", 'f', 292, "Node 0, zone   Normal\n  pages free     786432\n        min      0\n        low      0\n        high     0\n        spanned  1048576\n        present  1048576\n        managed  1048576\n"),
+    ("/proc/sysvipc/shm", 'c', 292, ""), ("/proc/sysvipc/sem", 'c', 292, ""), ("/proc/sysvipc/msg", 'c', 292, ""),
+    ("/proc/#/smaps_rollup", 'c', 292, ""), ("/proc/#/io", 'c', 256, ""), ("/proc/#/oom_score", 'c', 292, ""), ("/proc/#/oom_adj", 'c', 420, ""), ("/proc/#/wchan", 'f', 292, "0"), ("/proc/#/syscall", 'c', 256, ""), ("/proc/#/personality", 'c', 256, ""), ("/proc/#/schedstat", 'c', 292, ""),
+    ("/proc/#/coredump_filter", 'f', 420, "00000033\n"), ("/proc/#/projid_map", 'f', 420, "         0          0 4294967295\n"),
+    ("/proc/#/timerslack_ns", 'f', 438, "50000\n"), ("/proc/#/clear_refs", 'f', 128, ""), ("/proc/#/pagemap", 'c', 256, ""), ("/proc/#/numa_maps", 'c', 292, ""), ("/proc/#/children", 'c', 292, "")]
+
+@inline fn table_at(ino: u32) -> (str, u8, u32, str) { let i = pr_fd(ino).to_u64(); if i < TABLE.len() { TABLE[i].clone() } else { SETTINGS[i - TABLE.len()].clone() } }
+/// The path a table knows a folder by.
+fn table_key(w: World, dir: u32) -> str {
+    let k = pr_what(dir)
+    if k == P_PID || k == P_TASK { return "/proc/#" }
+    if k == P_TABLE { return table_at(dir).0 }
+    std.text.from_utf8_lossy(proc_path(w, dir))
+}
+const NAMED_BY_DEVICE: str = "/proc/sys/net/ipv4/conf /proc/sys/net/ipv6/conf /proc/sys/net/ipv4/neigh /proc/sys/net/ipv6/neigh"
+fn table_find(w: World, dir: u32, name: str) -> u32 {
+    let pid = pr_pid(dir)
+    let p = "${table_key(w, dir)}/$name"
+    if p.starts_with("/proc/#/fdinfo/") {
+        if proc_index(w, pid_whole(w, pid)) is .Some(i) { if number(std.bytes.of_str(name)) is .Some(n) { if n < 4096 && fd_seen(w, i, n.to_u64()) != 0 { return pr(P_INFO, pid, n) } } }
+        return 0
+    }
+    if name == "numa_maps" && !w.numa { return 0 }
+    if p == "/proc/#/children" && pr_what(dir) != P_TASK { return 0 } // only below task/
+    for i in 0..TABLE.len() { if TABLE[i].0 == p { return pr(P_TABLE, pid, i.to_u32()) } }
+    for i in 0..SETTINGS.len() { if SETTINGS[i].0 == p { return pr(P_TABLE, pid, (TABLE.len() + i).to_u32()) } }
+    0
+}
+fn table_node(w: World, ino: u32) -> Node {
+    if pr_what(ino) == P_INFO { return Node { kind: N_FILE, mode: 0x100, mtime: w.boot, atime: w.boot, ctime: w.boot } }
+    let x = table_at(ino)
+    if x.0 == "/proc/sys/net/netfilter/nf_conntrack_max" && my_net(w) != 0 { x.2 = 292 } // set for all by the first network
+    let size: u64 = if x.0 == "/proc/config.gz" { CONFIG.len() + 23 } else { 0 }
+    Node { size, kind: if x.1 == 'd' { N_DIR } else if x.1 == 'l' { N_LINK } else { N_FILE }, mode: x.2, mtime: w.boot, atime: w.boot, ctime: w.boot }
+}
+fn table_parent(w: World, ino: u32) -> u32 {
+    let pid = pr_pid(ino)
+    if pr_what(ino) == P_INFO { return table_find(w, pr(P_PID, pid, 0), "fdinfo") }
+    let parts = table_at(ino).0.split("/")
+    let at_ = PROC
+    let i: u64 = 2
+    while i + 1 < parts.len() {
+        if parts[i] == "#" { at_ = pr(P_PID, pid, 0) } else {
+            let next: u32 = 0
+            for k in 0..FOLDERS.len() { if FOLDERS[k].0 == pr_what(at_) && FOLDERS[k].1 == parts[i] { next = pr(P_DIRS + k.to_u32(), 0, 0) } }
+            at_ = if next != 0 { next } else { table_find(w, at_, parts[i]) }
+        }
+        i += 1
+    }
+    at_
+}
+fn table_path(w: World, ino: u32) -> str {
+    let pid = pid_in(w, w.sp.view, pid_told(w, pr_pid(ino)))
+    if pr_what(ino) == P_INFO { return "/proc/$pid/fdinfo/${pr_fd(ino)}" }
+    table_at(ino).0.replace("#", "$pid")
+}
+/// The names of a folder that only the tables know.
+fn table_list(w: World, dir: u32, mut out: Vec<(str, u32)>) {
+    let pid = pr_pid(dir)
+    let key = "${table_key(w, dir)}/"
+    if key == "/proc/#/fdinfo/" { if proc_index(w, pid_whole(w, pid)) is .Some(i) { for f in 0..std.num.min(fds_seen(w, i), 4096) { if fd_seen(w, i, f) != 0 { out.push(("$f", pr(P_INFO, pid, f.to_u32()))) } } }; return }
+    for i in 0..TABLE.len() + SETTINGS.len() {
+        let id = pr(P_TABLE, pid, i.to_u32())
+        let p = if i < TABLE.len() { TABLE[i].0.clone() } else { SETTINGS[i - TABLE.len()].0.clone() }
+        if p.len() > key.len() && p.starts_with(key) { let rest = std.text.from_utf8_lossy(std.bytes.of_str(p)[key.len()..]); if !rest.contains("/") && (rest != "numa_maps" || w.numa) && (rest != "children" || pr_what(dir) == P_TASK) && !out.any({ x => x.0 == rest }) { out.push((rest, id)) } }
+    }
+}
+fn last_part(p: str) -> str { let v = p.split("/"); v[v.len() - 1].clone() }
+fn left(s: str, n: u64) -> str { let o = ""; let k = s.len(); while k < n { o.push(" "); k += 1 }; "$o$s" }
+fn hx(n: u64, width: u64, big: bool) -> str { let b: Vec<u8> = []; let k = width; while k > 0 { k -= 1; let c = std.enc.hex_digit_lower(n >> (k * 4) & 15); b.push(if big && c >= 'a' { c - 32 } else { c }) }; std.text.from_utf8_lossy(b) }
+fn octal_text(n: u32) -> str { if n < 8 { "$n" } else { "${octal_text(n >> 3)}${n & 7}" } }
+@overflow(wrap) fn turned(v: u32) -> u32 { v >> 24 | v >> 8 & 0xff00 | v << 8 & 0xff0000 | v << 24 }
+fn ad_text(a: Ad, wide: bool) -> str {
+    let l2 = turned((a.lo & 0xffffffff).to_u32()).to_u64()
+    let port = hx(a.port.to_u64(), 4, true)
+    if !wide { return "${hx(l2, 8, true)}:$port" }
+    "${hx(turned((a.hi >> 32).to_u32()).to_u64(), 8, true)}${hx(turned((a.hi & 0xffffffff).to_u32()).to_u64(), 8, true)}${hx(turned((a.lo >> 32).to_u32()).to_u64(), 8, true)}${hx(l2, 8, true)}:$port"
+}
+/// How /proc/net and tcp_info number the state of a stream.
+fn tcp_state(w: World, s: u64) -> u8 needs { K } { if w.socks[s].st == 1 { 10 } else if so_silent(w, s) { 2 } else if w.socks[s].st == 0 { 7 } else if w.socks[s].rd && w.socks[s].wr { 7 } else if w.socks[s].rd { 8 } else if w.socks[s].wr { 5 } else { 1 } }
+/// A connect that nobody has answered: when the next try is due, how many there were, and how long that one waits, in hundredths of a second.
+fn syn_line(w: World, s: u64) -> (u64, u64, u64) needs { K } {
+    let gone = (134000000000 - std.num.min(134000000000, w.socks[s].silent - std.num.min(w.socks[s].silent, quiet_clock(w)))) / 10000000
+    let n: u64 = 0; let end: u64 = 100; let wait: u64 = 100
+    while end <= gone && n < 6 { n += 1; wait *= 2; end += wait }
+    (end - std.num.min(end, gone), n, wait)
+}
+/// The TCP sockets that are not among `socks`: those that lead outside, and connections and listeners of the machine's own loopback.
+fn tcp_others(w: World, wide: bool, ns: u32) -> Vec<(u64, str)> needs { K, std.Unsafe } {
+    let out: Vec<(u64, str)> = []
+    let fam: u64 = if wide { 10 } else { 2 }
+    let at_: Vec<(u64, u64)> = [] // which file a socket of the network belongs to
+    for f in 1..w.files.len() {
+        let x = w.files[f]
+        if x.refs == 0 || x.netns != ns { continue }
+        if x.kind == F_NET {
+            at_.push((x.a, f))
+            if x.lis != 0 && x.b & 255 == fam {
+                let me = any_of(fam.to_u32())
+                if x.lis == 1 { me = Ad { lo: if wide { 1 } else { V4 | 0x7f000001 } } } else if net_name(w, f) is .Some(a) { me = a }
+                out.push((0, tcp_text(w, Ad { port: x.port, ..me }, any_of(fam.to_u32()), wide, [10, 0, x.came.len(), 0, 0, 0, 10, 0], x.o_uid, odd_no(w, f))))
+            }
+        } else if x.kind == F_PAIR && x.fam.to_u64() == fam && x.port != 0 {
+            // after its own shutdown it writes to a pipe that nobody reads
+            let ended = w.pipes[x.a].writers == 0; let ends = !ended && w.pipes[x.b].readers == 0
+            let here_ = Ad { lo: if wide && x.who.len() == 0 { 1 } else { V4 | 0x7f000001 }, port: x.port }
+            let waits = false; for l in w.files { if l.refs > 0 && l.lis != 0 && l.came.any({ c => c.to_u64() == f }) { waits = true; break } }
+            out.push((1, tcp_text(w, here_, Ad { port: x.peer, ..here_ }, wide, [if ends { 5 } else if ended { 8 } else { 1 }, 0, waiting(w, x.a) + (if ended { 1 } else { 0 }), 0, 0, 0, 10, 20], x.o_uid, if waits { 0 } else { odd_no(w, f) })))
+        }
+    }
+    let n = net_rows(w)
+    for i in 1..n {
+        let .Some(v) = net_row(w, i) else { continue }
+        if v[1] != fam || v[0] == 7 || v[0] == 10 || v[0] >= 64 { continue }
+        let f: u64 = 0; for x in at_ { if x.0 == v[15] { f = x.1; break } }
+        if f == 0 && ns != 0 { continue }
+        out.push((1, tcp_text(w, Ad { hi: v[2], lo: v[3], port: v[4].to_u32() }, Ad { hi: v[5], lo: v[6], port: v[7].to_u32() }, wide, [v[0], v[8], v[9], v[10], v[11], v[12], v[14], v[13]], if f != 0 { w.files[f].o_uid } else { 0 }, if f != 0 { odd_no(w, f) } else { 0 })))
+    }
+    out
+}
+/// The UDP sockets that lead outside.
+fn udp_others(w: World, wide: bool, ns: u32) -> Vec<str> needs { K, std.Unsafe } {
+    let out: Vec<str> = []
+    for f in 1..w.files.len() {
+        let x = w.files[f]
+        if x.refs == 0 || x.netns != ns || x.kind != F_NET { continue }
+        let .Some(v) = net_row(w, net_place(x.a)) else { continue }
+        if v[0] < 64 || v[4] == 0 || v[1] != (if wide { 10 } else { 2 }) { continue }
+        let to = if v[0] == 65 { Ad { hi: v[5], lo: v[6], port: v[7].to_u32() } } else { any_of(v[1].to_u32()) }
+        out.push("${ad_text(Ad { hi: v[2], lo: v[3], port: v[4].to_u32() }, wide)} ${ad_text(to, wide)} ${hx(v[0] - 64, 2, true)} 00000000:${hx(v[9], 8, true)} 00:00000000 00000000 ${left("${x.o_uid}", 5)}        0 ${odd_no(w, f)} 2 0000000000000000 0")
+    }
+    out
+}
+/// The address a listener that may be reached from outside was bound to.
+fn net_name(w: World, f: u64) -> Option<Ad> needs { K, std.Unsafe } {
+    let i = net_place(w.files[f].a)
+    if i == 0 { return .None }
+    let v = net_row(w, i)?
+    .Some(Ad { hi: v[2], lo: v[3], port: v[4].to_u32() })
+}
+/// `v`: state, bytes sent and received, timer, when, how often, window, wait.
+fn tcp_text(w: World, me: Ad, to: Ad, wide: bool, v: [u64; 8], uid: u32, ino: u64) -> str {
+    let tail = if v[0] == 10 { "100 0 0 10 0" } else if v[0] == 6 { "" } else { "${v[7]} ${if v[0] == 2 { "0 0" } else { "4 30" }} ${v[6]} -1" }
+    let l = "${ad_text(me, wide)} ${ad_text(to, wide)} ${hx(v[0], 2, true)} ${hx(v[1], 8, true)}:${hx(v[2], 8, true)} ${hx(v[3], 2, true)}:${hx(v[4], 8, true)} ${hx(v[5], 8, true)} ${left("$uid", 5)}        0 $ino ${if v[0] == 6 { "3" } else if v[3] != 0 { "2" } else { "1" }} 0000000000000000"
+    if tail.len() > 0 { "$l $tail" } else { l }
+}
+fn net_table(w: World, name: str, ns: u32) -> str needs { K, std.Unsafe } {
+    let wide = name.contains("6")
+    let tcp = name.starts_with("tcp")
+    let s = if wide { "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode${if tcp { "" } else { " ref pointer drops" }}\n" }
+        else if tcp { "${pad("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode", 149)}\n" }
+        else { "${pad("   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops", 127)}\n" }
+    let n: u64 = 0
+    let others = if tcp { tcp_others(w, wide, ns) } else { [] }
+    for listening in [true, false] {
+        for x in others { if (x.0 == 0) == listening { let l = "${left("$n", 4)}: ${x.1}"; s.push(if wide { "$l\n" } else { "${pad(l, 149)}\n" }); n += 1 } }
+        for i in 0..w.socks.len() {
+            let k = w.socks[i]
+            if !k.live || k.ns != ns || k.fam != (if wide { 10 } else { 2 }) || (k.typ == 1) != tcp || (k.typ != 1 && k.typ != 2) || (k.st == 1) != listening || k.me.port == 0 { continue }
+            let calls = tcp && so_silent(w, i)
+            if tcp && k.st == 0 && !calls { continue } // it is in no table until it calls or listens
+            let to = if k.st == 2 || calls { k.to } else { any_of(k.fam) }
+            if calls {
+                let me = if is_any(k.me) { Ad { port: k.me.port, ..net_near(w, ns, k.to) } } else { k.me }
+                let y = syn_line(w, i)
+                let l = "${left("$n", 4)}: ${ad_text(me, wide)} ${ad_text(to, wide)} 02 00000001:00000000 01:${hx(y.0, 8, true)} ${hx(y.1, 8, true)} ${left("${k.uid}", 5)}        0 ${i + 5000} 2 0000000000000000 ${y.2} 0 0 ${if y.1 > 0 { "1 7" } else { "10 -1" }}"
+                s.push(if wide { "$l\n" } else { "${pad(l, 149)}\n" })
+                n += 1
+                continue
+            }
+            let st = if tcp { tcp_state(w, i) } else if k.st == 2 { 1u8 } else { 7u8 }
+            let l = "${left("$n", if tcp { 4 } else { 5 })}: ${ad_text(k.me, wide)} ${ad_text(to, wide)} ${hx(st.to_u64(), 2, true)} 00000000:${hx(k.have, 8, true)} 00:00000000 00000000 ${left("${k.uid}", 5)}        0 ${i + 5000} ${if tcp { "1" } else { "2" }} 0000000000000000 ${if tcp { if k.st == 1 { "100 0 0 10 0" } else { "20 4 30 10 -1" } } else { "0" }}"
+            s.push(if wide { "$l\n" } else { "${pad(l, if tcp { 149 } else { 127 })}\n" })
+            n += 1
+        }
+    }
+    if !tcp { for x in udp_others(w, wide, ns) { let l = "${left("$n", 5)}: $x"; s.push(if wide { "$l\n" } else { "${pad(l, 127)}\n" }); n += 1 } }
+    s
+}
+fn unix_table(w: World, ns: u32) -> str {
+    let s = "Num       RefCount Protocol Flags    Type St Inode Path\n"
+    for i in 0..w.socks.len() {
+        let k = w.socks[i]
+        if !k.live || k.ns != ns || k.fam != UNIX { continue }
+        let name = k.name.clone()
+        for c in 0..name.len() { if name[c] == 0 { name[c] = '@' } }
+        let tail = if name.len() > 0 { " ${std.text.from_utf8_lossy(name)}" } else { "" }
+        s.push("0000000000000000: ${hx(if k.st == 2 { 3 } else { 2 }, 8, true)} 00000000 ${if k.st == 1 { "00010000" } else { "00000000" }} ${hx(k.typ.to_u64(), 4, true)} ${if k.st == 2 { "03" } else { "01" }} ${left("${i + 5000}", 5)}$tail\n")
+    }
+    s
+}
+fn sum_of(t: str, key: str) -> u64 {
+    let n: u64 = 0
+    for l in t.lines() { if l.starts_with(key) { let v: u64 = 0; for c in std.bytes.of_str(l) { if c >= '0' && c <= '9' { v = v * 10 + (c - '0').to_u64() } }; n += v } }
+    n
+}
+/// What was written to a setting or a process's own knob, if anything.
+/// The settings under /proc/sys/net are each network's own, but for the sizes of buffers. The first network's go by the file's number, the others' by a place.
+fn knob_of(w: World, ino: u32) -> (u32, str) {
+    if pr_what(ino) != P_TABLE || !w.sp.any { return (ino, "") }
+    let n = my_net(w)
+    if n == 0 { return (ino, "") }
+    let p = table_at(ino).0
+    if !p.starts_with("/proc/sys/net/") || p.starts_with("/proc/sys/net/core/rmem") || p.starts_with("/proc/sys/net/core/wmem") { return (ino, "") }
+    for i in 0..w.places.len() { if w.places[i].0 == n && w.places[i].1 == p { return (pr(P_SYS, 0, i.to_u32() + 3), "") } }
+    (0, p)
+}
+fn knob(w: World, ino0: u32) -> Option<Vec<u8>> {
+    if w.knobs.len() == 0 && !w.sp.any { return .None }
+    let q = knob_of(w, ino0)
+    for k in w.knobs { if k.0 == q.0 { return .Some(k.1.clone()) } }
+    if q.0 == 0 && q.1 == "/proc/sys/net/ipv4/ping_group_range" { return .Some(b"1\t0\n".to_vec()) }
+    if q.0 == 0 && q.1 == "/proc/sys/net/ipv4/ip_unprivileged_port_start" { .Some(b"1024\n".to_vec()) } else { .None } // Docker has set it to 0 in the first network
+}
+fn knob_put(mut w: World, ino0: u32, v: Vec<u8>) { let q = knob_of(w, ino0); let ino = if q.0 == 0 { let n = my_net(w); place_no(mut w, n, q.1) } else { q.0 }; if ino == 0 { return }; for i in 0..w.knobs.len() { if w.knobs[i].0 == ino { w.knobs[i].1 = v.clone(); return } }; w.knobs.push((ino, v.clone())) }
+/// A new network: nothing of one that had its number before, and for IPv4's devices what the first network says for all and by default.
+fn knobs_net(mut w: World, n: u32) {
+    for i in 0..w.places.len() { if w.places[i].0 == n && w.places[i].1.starts_with("/proc/sys/net/") { w.places[i] = (0, ""); let k = pr(P_SYS, 0, i.to_u32() + 3); w.knobs.retain({ x => x.0 != k }) } }
+    for k in w.knobs.clone() { if pr_what(k.0) == P_TABLE {
+        let p = table_at(k.0).0
+        let rest = p.replace("/proc/sys/net/ipv4/conf/default/", "")
+        if rest.len() < p.len() { let a = place_no(mut w, n, "/proc/sys/net/ipv4/conf/lo/$rest"); if a != 0 { w.knobs.push((a, k.1.clone())) } }
+        if rest.len() < p.len() || p.starts_with("/proc/sys/net/ipv4/conf/all/") { let a = place_no(mut w, n, p); if a != 0 { w.knobs.push((a, k.1.clone())) } }
+    } }
+}
+/// A child begins with its parent's knobs; a process that is gone has none.
+// `from_`, `to`, `pid`: places in /proc
+fn knobs_copy(mut w: World, from_: u32, to: u32) { for k in w.knobs.clone() { if pr_pid(k.0) == from_ && from_ != 0 { w.knobs.push((k.0 & ~(0x1fffu32 << 18) | to << 18, k.1.clone())) } } }
+fn knobs_drop(mut w: World, pid: u32) { let i: u64 = w.knobs.len(); while i > 0 { i -= 1; if pr_pid(w.knobs[i].0) == pid { let _ = w.knobs.try_remove(i) } } }
+/// A number under /proc/sys as it stands, or `d` when nobody changed it.
+fn setting(w: World, path: str, d: u64) -> u64 { if w.knobs.len() == 0 { return d }; for k in w.knobs { if pr_what(k.0) == P_TABLE && table_at(k.0).0 == path { let v = signed_of(std.text.from_utf8_lossy(k.1)) ?? 0; return if v < 0 { 0 } else { v.to_u64() } } }; d }
+/// The same for a network other than the first.
+fn setting_in(w: World, net: u32, path: str, d: u64) -> u64 {
+    if w.knobs.len() == 0 { return d }
+    for i in 0..w.places.len() { if w.places[i].0 == net && w.places[i].1 == path { let k = pr(P_SYS, 0, i.to_u32() + 3); for x in w.knobs { if x.0 == k { let v = signed_of(std.text.from_utf8_lossy(x.1)) ?? 0; return if v < 0 { d } else { v.to_u64() } } } } }
+    d
+}
+fn oom_adj_of(w: World, no: u32) -> i64 { let .Some(v) = knob(w, pr(P_TEXT + 18, no, 0)) else { return 0 }; signed_of(std.text.from_utf8_lossy(v)) ?? 0 }
+fn signed_of(t: str) -> Option<i64> {
+    let b: Vec<u8> = std.bytes.of_str(t.trim())
+    let neg = b.len() > 0 && b[0] == '-'
+    if neg { b.drop_front(1) }
+    if b.len() == 0 || b.len() > 18 { return .None }
+    let v: i64 = 0
+    // as in C: 0x.. and 0..
+    if b.len() > 1 && b[0] == '0' {
+        let hex = b[1] == 'x' || b[1] == 'X'
+        b.drop_front(if hex { 2 } else { 1 })
+        if b.len() == 0 || b.len() > 15 { return .None }
+        for c in b {
+            let d: i64 = if c >= '0' && c <= '9' { (c - '0').to_i64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_i64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_i64() + 10 } else { 16 }
+            if d > (if hex { 15 } else { 7 }) { return .None }
+            v = if hex { v * 16 } else { v * 8 } + d
+        }
+        return .Some(if neg { -v } else { v })
+    }
+    for c in b { if c < '0' || c > '9' { return .None }; v = v * 10 + (c - '0').to_i64() }
+    .Some(if neg { -v } else { v })
+}
+
+fn table_text(mut w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
+    let pid = pr_pid(ino)
+    if pr_what(ino) == P_INFO { return info_text(mut w, pid, pr_fd(ino)) }
+    let x = table_at(ino)
+    if x.0 == "/proc/#/timerslack_ns" { let .Some(i) = proc_index(w, pid_whole(w, pid)) else { return [] }; return std.bytes.of_str("${pr_get(w, i, 29, 50000)}\n") }
+    if knob(w, ino) is .Some(v) { return v }
+    if x.0 == "/proc/config.gz" { return gz_of(std.bytes.of_str(CONFIG)) }
+    if x.1 == 'f' {
+        if x.0.starts_with("/proc/sys/kernel/") { if ipc_setting(mut w, last_part(x.0)) is .Some(v) { return std.bytes.of_str(v) } }
+        if x.0 == "/proc/sys/kernel/domainname" { let d = domain_of(w, w.procs[me(w)].own.uts); if d.len() > 0 { return std.bytes.of_str("${std.text.from_utf8_lossy(d)}\n") } }
+        if x.0 == "/proc/key-users" { return std.bytes.of_str(key_users(w)) }
+        if x.0 == "/proc/sys/net/netfilter/nf_conntrack_count" { return std.bytes.of_str("${ct_table(w, my_net(w).to_u64()).len()}\n") }
+        if x.0 == "/proc/sys/fs/file-nr" { let n: u64 = 0; for f in w.files { if f.refs > 0 { n += 1 } }; return std.bytes.of_str("$n\t0\t9223372036854775807\n") }
+        if x.0 == "/proc/sys/kernel/ns_last_pid" { let s = w.procs[me(w)].own.pid; return std.bytes.of_str("${if s == 0 { w.next_pid } else { w.sp.pids[s.to_u64()].next } - 1}\n") }
+        if w.nets_on && (x.0 == "/proc/#/net/dev" || x.0 == "/proc/#/net/route" || x.0 == "/proc/#/net/arp") {
+            let ns = if proc_index(w, pid_whole(w, pid)) is .Some(i) { w.procs[i].own.net.to_u64() } else { my_net(w).to_u64() }
+            return std.bytes.of_str(if x.0 == "/proc/#/net/dev" { devs_text(w, ns, x.3) } else if x.0 == "/proc/#/net/arp" { near_text(w, ns, x.3) } else { ways_text(w, ns, x.3) })
+        }
+        return std.bytes.of_str(x.3)
+    }
+    if x.0.starts_with("/proc/pressure/") { for q in 0..3u64 { if x.0.ends_with(STRAIN_NAMES[q]) { return std.bytes.of_str(strain_text(mut w, 0, q)) } } }
+    let name = last_part(x.0)
+    let s = ""
+    if x.0.starts_with("/proc/#/net/") {
+        let ns = if proc_index(w, pid_whole(w, pid)) is .Some(i) { w.procs[i].own.net } else { my_net(w) }
+        if name == "nf_conntrack" { for x in ct_table(w, ns.to_u64()) { s.push("$x\n") } } else if name == "unix" { s = unix_table(w, ns) } else if name == "packet" { s = pk_table(w, ns) } else if name == "sockstat" {
+            let n: [u64; 3] = [0, 0, 0]
+            for k in w.socks { if k.live && k.ns == ns { n[0] += 1; if k.fam == 2 && k.typ == 1 && k.st != 0 { n[1] += 1 }; if k.fam == 2 && k.typ == 2 && k.proto == 17 && k.me.port != 0 { n[2] += 1 } } }
+            for x in w.files { if x.refs > 0 && x.netns == ns && (x.kind == F_NET || x.kind == F_PAIR && x.port != 0) { n[0] += 1 } }
+            for x in tcp_others(w, false, ns) { if !x.1.contains(" 06 ") { n[1] += 1 } }
+            n[2] += udp_others(w, false, ns).len()
+            s = "sockets: used ${n[0]}\nTCP: inuse ${n[1]} orphan 0 tw 0 alloc ${n[1]} mem 0\nUDP: inuse ${n[2]} mem 0\nUDPLITE: inuse 0\nRAW: inuse 0\nFRAG: inuse 0 memory 0\n"
+        } else { s = net_table(w, name, ns) }
+        return std.bytes.of_str(s)
+    }
+    if name == "swaps" { return std.bytes.of_str(swap_text(w)) }
+    if name == "vmstat" { return std.bytes.of_str(vmstat_text(w)) }
+    if name == "locks" {
+        let n: u64 = 0
+        for l in w.locks.clone() {
+            n += 1
+            let who: u32 = 0
+            for p in w.procs { if p.state == 0 && who == 0 { if !l.whole { if l.owner < w.procs.len() { who = w.procs[l.owner].pid } } else { for f in p.fds { if f.file != 0 && 0x8000000000000000 + f.file.to_u64() == l.owner { who = p.pid } } } } }
+            let seen = pid_in(w, w.sp.view, who)
+            if who != 0 && seen == 0 { continue }
+            s.push("$n: ${if l.whole { "FLOCK " } else { "POSIX " }} ADVISORY  ${if l.write { "WRITE" } else { "READ " }} $seen 00:25:${if l.ino & ODD != 0 { (l.ino ^ ODD).to_u64() } else { node_no(mut w, l.ino) }} ${l.from_} ${if l.to >= 0x7fffffffffffffff { "EOF" } else { "${l.to - 1}" }}\n")
+        }
+        return std.bytes.of_str(s)
+    }
+    if x.0.starts_with("/proc/sysvipc/") { return std.bytes.of_str(ipc_table(mut w, name)) }
+    if name == "children" { return std.bytes.of_str(children_text(w, if thread_of(w, pid) is .Some(t) { w.tasks[t].tid } else { pid_whole(w, pid) })) } // not twice: another thread than the first has none
+    // what is left belongs to a process
+    let .Some(i) = proc_index(w, pid_whole(w, pid)) else { return [] }
+    let dead = w.procs[i].state != 0
+    if name == "smaps_rollup" {
+        if dead { return [] }
+        let m = w.procs[i].mm
+        if w.many { space_take(mut w, m) }
+        let all = ""
+        for v in w.mms[m].maps { all.push(smap(w, m, v.start, v.end, v.ino, v.flags)) }
+        let n = w.mms[m].maps.len()
+        if n == 0 { return [] }
+        s = "${pad("${hex8(w.mms[m].maps[0].start)}-${hex8(w.mms[m].maps[n - 1].end)} ---p 00000000 00:00 0", 73)}[rollup]\n"
+        for k in ["Rss:", "Pss:", "Shared_Clean:", "Shared_Dirty:", "Private_Clean:", "Private_Dirty:", "Referenced:", "Anonymous:", "LazyFree:", "AnonHugePages:", "Swap:", "Locked:"] { s.push("${pad(k, 16)}${left("${sum_of(all, k)}", 8)} kB\n") }
+    }
+    if name == "numa_maps" { return if dead { [] } else { std.bytes.of_str(numa_maps(mut w, i)) } }
+    if name == "io" { let c = w.procs[i]; s = "rchar: ${c.rchar}\nwchar: ${c.wchar}\nsyscr: ${c.syscr}\nsyscw: ${c.syscw}\nread_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: 0\n" }
+    if name == "oom_score" { let v = (1000 + oom_adj_of(w, pid)) * 2 / 3; s = "$v\n" }
+    if name == "oom_adj" { let a = oom_adj_of(w, pid); s = if a == 1000 { "15\n" } else { "${a * 17 / 1000}\n" } }
+    if name == "personality" { s = "${hx(w.procs[i].persona.to_u64(), 8, false)}\n" }
+    if name == "schedstat" { s = "${uptime(mut w)} 0 1\n" }
+    if name == "syscall" {
+        for t in 0..w.tasks.len() {
+            if w.tasks[t].proc != i || w.tasks[t].state == 2 || w.tasks[t].tid != w.procs[i].pid { continue }
+            let r: Vec<u64> = []
+            for k in CALL_WORDS { r.push(if t == w.cur { r64(w.c.frame + k * 8) } else if w.tasks[t].on != 0 { 0 } else { w.tasks[t].regs[k] }) }
+            if t != w.cur && (w.tasks[t].state == 0 || w.tasks[t].on != 0) { s = "running\n" } else {
+                s = "${r[0]}"
+                for k in 1..9u64 { s.push(" 0x${hex_small(r[k])}") }
+                s.push("\n")
+            }
+        }
+    }
+    std.bytes.of_str(s)
+}
+/// The number a program sees for a file.
+fn node_no(mut w: World, ino: u32) -> u64 needs { K, std.Unsafe } { if ino & PROC != 0 { return ino.to_u64() }; let n = w.node(ino); ino_of(w, ino, n) }
+fn info_text(mut w: World, pid: u32, fd: u32) -> Vec<u8> needs { K, std.Unsafe } {
+    let .Some(i) = proc_index(w, pid_whole(w, pid)) else { return [] }
+    if fd.to_u64() >= w.procs[i].fds.len() { return [] }
+    let f = w.procs[i].fds[fd.to_u64()].file.to_u64()
+    if f == 0 { return [] }
+    let ino = w.files[f].ino
+    let flags = w.files[f].flags | (if w.procs[i].fds[fd.to_u64()].cloexec { 0x80000 } else { 0 })
+    let s = "pos:\t${if w.files[f].kind == F_REG || w.files[f].kind == F_TEXT { w.pos_of(f) } else { 0 }}\nflags:\t0${octal_text(shown_flags(flags))}\nmnt_id:\t20\nino:\t${if ino != 0 { node_no(mut w, ino) } else { odd_no(w, f) }}\n"
+    let k = w.files[f].kind
+    if k == F_COUNT { s.push("eventfd-count: ${left(hex_small(w.files[f].a), 16)}\neventfd-id: $f\neventfd-semaphore: ${if w.files[f].b != 0 { "1" } else { "0" }}\n") }
+    if k == F_CODE || k == F_PROG {
+        let c = if k == F_CODE { w.sp.codes[w.files[f].a].clone() } else { w.sp.progs[w.files[f].a].code.clone() }
+        let id = if k == F_CODE { w.files[f].a + 1 } else { w.sp.progs[w.files[f].a].id.to_u64() }
+        s.push("prog_type:\t${if k == F_CODE { code_kind(w, f) } else { 1 }}\nprog_jited:\t0\nprog_tag:\t${hx(code_tag(c), 16, false)}\nmemlock:\t4096\nprog_id:\t$id\nrun_time_ns:\t0\nrun_cnt:\t0\nrecursion_misses:\t0\nverified_insns:\t${c.len()}\n")
+    }
+    if k == F_TABLE { let t = w.sp.tables[w.files[f].a]; s.push("map_type:\t${t.kind}\nkey_size:\t${t.key}\nvalue_size:\t${t.val}\nmax_entries:\t${t.most}\nmap_flags:\t0x${hex_small(t.flags.to_u64())}\nmap_extra:\t0x0\nmemlock:\t4096\nmap_id:\t${t.id}\nfrozen:\t0\n") }
+    if k == F_SIGNAL { s.push("sigmask:\t${hx(w.files[f].a, 16, false)}\n") }
+    if k == F_PIDFD { s.push("Pid:\t${pid_in(w, w.sp.view, w.files[f].a.to_u32())}\nNSpid:\t${pid_in(w, w.sp.view, w.files[f].a.to_u32())}\n") }
+    if k == F_EPOLL { for x in w.files[f].list { s.push("tfd: ${left("${x.fd}", 8)} events: ${left(hex_small((x.events & 0xf7ffffff).to_u64()), 8)} data: ${left(hex_small(x.data), 16)}  pos:0 ino:${x.file} sdev:e\n") } }
+    if k == F_EARS { for x in w.ears { if x.file.to_u64() == f { s.push("inotify wd:${x.wd} ino:${hex_small(x.ino.to_u64())} sdev:14 mask:${hex_small((x.mask & 0x84000fff).to_u64())} ignored_mask:0 \n") } } }
+    for l in w.locks.clone() { if (l.whole && l.owner == 0x8000000000000000 + f) || (!l.whole && l.ino == lock_no(w, f) && l.owner == i) { s.push("lock:\t1: ${if l.whole { "FLOCK " } else { "POSIX " }} ADVISORY  ${if l.write { "WRITE" } else { "READ " }} ${pid_in(w, w.sp.view, w.procs[i].pid)} 00:25:${if l.ino & ODD != 0 { (l.ino ^ ODD).to_u64() } else { node_no(mut w, l.ino) }} ${l.from_} ${if l.to >= 0x7fffffffffffffff { "EOF" } else { "${l.to - 1}" }}\n") } }
+    std.bytes.of_str(s)
+}
+fn hex_small(n: u64) -> str { let w_: u64 = 1; while w_ < 16 && n >> (w_ * 4) != 0 { w_ += 1 }; hx(n, w_, false) }
+
+/// Writing to /proc. Settings are kept and read back; those this Linux has a use for take effect.
+fn table_write(mut w: World, ino: u32, move b: Vec<u8>, n: u64) -> i64 needs { K, std.Unsafe } {
+    let k = pr_what(ino)
+    b.truncate(4095)
+    if b.len() == 0 { return 0 }
+    let shut = w.node(ino).mode & 0x92 == 0 && !(k == P_TABLE && table_at(ino).0.ends_with("_next_id"))
+    if shut { return if pr_pid(ino) != 0 { -22 } else { -5 } } // root may open it, but nothing listens
+    for i in 0..b.len() { if b[i] == 0 { b.truncate(i); break } }
+    let line = std.text.from_utf8_lossy(b).split("\n")[0].clone()
+    let did = setting_of(mut w, ino, line)
+    if did != NOT_MINE { return if did < 0 { did } else { n.to_i64() } }
+    if k == P_TABLE && table_at(ino).0.starts_with("/proc/sys/kernel/") { if ipc_setting_put(mut w, last_part(table_at(ino).0), line) is .Some(r) { return if r < 0 { r } else { n.to_i64() } } }
+    if k == P_SYS && place_of(w, ino).1.starts_with("/proc/net/xt_recent/") { let q = place_of(w, ino); let r = recent_write(mut w, q.0.to_u64(), last_part(q.1), line.trim()); return if r < 0 { r } else { n.to_i64() } }
+    if k == P_SYS { knob_put(mut w, ino, std.bytes.of_str("${line.trim()}\n")); return n.to_i64() }
+    let name = if k == P_TABLE { last_part(table_at(ino).0) } else { TEXTS[(k - P_TEXT).to_u64()].1.clone() }
+    if name == "comm" {
+        if pid_whole(w, pr_pid(ino)) != w.procs[me(w)].pid { return -22 }
+        let cut_ = std.bytes.of_str(line)
+        cut_.truncate(15)
+        let t = w.cur
+        for k in 0..w.tasks.len() { if w.tasks[k].no == pr_pid(ino) && w.tasks[k].state != 2 && w.tasks[k].proc == w.tasks[t].proc { t = k; break } }
+        w.tasks[t].name = std.text.from_utf8_lossy(cut_)
+        return n.to_i64()
+    }
+    if name == "hostname" || name == "domainname" { let v = std.bytes.of_str(line); v.truncate(64); let u = w.procs[me(w)].own.uts; if u != 0 { if name == "hostname" { w.sp.uts[u.to_u64()].host = v } else { w.sp.uts[u.to_u64()].domain = v } } else if name == "hostname" { w.host_name = v } else { w.domain = v }; return n.to_i64() }
+    if name == "oom_score_adj" || name == "oom_adj" {
+        let .Some(v) = signed_of(line) else { return -22 }
+        let most: i64 = if name == "oom_adj" { 15 } else { 1000 }
+        if v > most || v < (if name == "oom_adj" { -17 } else { -1000 }) { return -22 }
+        if name == "oom_adj" { v = if v == 15 { 1000 } else { v * 1000 / 17 } }
+        // below what somebody with the right to set limits last gave it takes that right
+        let .Some(q) = proc_index(w, pid_whole(w, pr_pid(ino))) else { return -3 }
+        let strong = right_in(w, 0, 24)
+        if v < w.procs[q].own.oom_least.to_i64() && !strong { return -13 }
+        if strong { w.procs[q].own.oom_least = v.to_i32() }
+        knob_put(mut w, pr(P_TEXT + 18, pr_pid(ino), 0), std.bytes.of_str("$v\n"))
+        return n.to_i64()
+    }
+    if name == "timerslack_ns" {
+        let .Some(v) = signed_of(line) else { return -22 }
+        if v < 0 { return -22 }
+        let .Some(q) = proc_index(w, pid_whole(w, pr_pid(ino))) else { return -3 }
+        if q != me(w) && !right_in(w, w.procs[q].own.user, 23) { return -1 }
+        slack_set(mut w, q, v.to_u64())
+        return n.to_i64()
+    }
+    if name == "ns_last_pid" {
+        let s = w.procs[me(w)].own.pid
+        let owner = w.sp.pids[s.to_u64()].owner
+        if !right_in(w, owner, 21) && !right_in(w, owner, 40) { return -1 }
+        let .Some(v) = signed_of(line) else { return -22 }
+        if v < 0 || v >= 4194304 { return -22 }
+        w.pid_moved = true
+        if s != 0 { w.sp.pids[s.to_u64()].next = v.to_u32() + 1 } else { w.next_pid = v.to_u32() + 1 }
+        return n.to_i64()
+    }
+    if name == "pipe-max-size" {
+        let v = signed_of(line) ?? 0
+        let r: u64 = 4096
+        if v < 0 || v > 0x80000000 { return -22 }
+        while r < v.to_u64() { r *= 2 }
+        knob_put(mut w, ino, std.bytes.of_str("$r\n"))
+        return n.to_i64()
+    }
+    if name == "sched_rr_timeslice_ms" {
+        // nothing or less stands for the usual length
+        let .Some(v) = signed_of(line) else { return -22 }
+        knob_put(mut w, ino, std.bytes.of_str(if v <= 0 { "100\n" } else { "$v\n" }))
+        return n.to_i64()
+    }
+    if name == "sched_rt_period_us" || name == "sched_rt_runtime_us" {
+        let .Some(v) = signed_of(line) else { return -22 }
+        let period = name == "sched_rt_period_us"
+        let other = (if period { setting(w, "/proc/sys/kernel/sched_rt_runtime_us", 950000) } else { setting(w, "/proc/sys/kernel/sched_rt_period_us", 1000000) }).to_i64()
+        if (period && (v < 1 || v > 0x7fffffff || other > v)) || (!period && (v < -1 || v > other)) { return -22 }
+    }
+    if name == "nr_open" { let v = signed_of(line) ?? 0; if v < 64 || v > 2147483584 { return -22 } }
+    if name == "clear_refs" { let v = signed_of(line) ?? 0; return if v < 1 || v > 5 { -22 } else { n.to_i64() } }
+    if name == "uid_map" || name == "gid_map" || name == "projid_map" || name == "setgroups" { return -1 } // written once, and the first program's are
+    if name == "mmap_rnd_bits" { let v = signed_of(line) ?? -1; if v < BITS_LEAST || v > BITS_MOST { return -22 } }
+    if name == "max_map_count" { let v = signed_of(line) ?? -1; if v < 0 || v > 0x7fffffff { return -22 }; w.map_most = v.to_u64() }
+    let old = proc_text(mut w, ino)
+    // a number stays a number, and a row of them a row
+    let was = std.text.from_utf8_lossy(old).replace("\t", " ").trim().split(" ")
+    let new = line.replace("\t", " ").trim().split(" ")
+    if signed_of(was[0]).is_some() { let out = ""; for i in 0..was.len() { let v = if i < new.len() && signed_of(new[i]) is .Some(r) { "$r" } else if i < new.len() { return -22 } else { was[i].clone() }; if i > 0 { out.push("\t") }; out.push(v) }; knob_put(mut w, ino, std.bytes.of_str("$out\n")) }
+    else { knob_put(mut w, ino, std.bytes.of_str("$line\n")) }
+    n.to_i64()
+}
+/// /proc/PID/pagemap: eight bytes for every page of the program.
+fn page_map(mut w: World, ino: u32, pos: u64, va: u64, n: u64, where_: bool) -> i64 needs { K, std.Unsafe } {
+    if pos % 8 != 0 || n % 8 != 0 { return -22 }
+    let .Some(i) = proc_index(w, pid_whole(w, pr_pid(ino))) else { return 0 }
+    if w.procs[i].state != 0 { return 0 }
+    let m = w.procs[i].mm
+    if w.many { space_take(mut w, m) }
+    let done: u64 = 0
+    while done < n && done < 65536 {
+        let a = (pos + done) / 8
+        if a >= 1 << 36 { break }
+        let q = if a * PG < LIMIT { look(w, m, a * PG) } else { 0 }
+        let e = if q == 0 { 0 } else { r64(q) }
+        let v: u64 = if is_swp(e) { 1 << 62 | (e >> 2 & 31) | swp_slot(e) << 5 } else if e & 1 == 0 { 0 } else { 1 << 63 | (if users(w, frame_of(e)) == 1 { 1u64 << 56 } else { 0 }) | (if where_ { frame_of(e) } else { 0 }) }
+        if !put64(mut w, va + done, v) { return if done == 0 { -14 } else { done.to_i64() } }
+        done += 8
+    }
+    done.to_i64()
+}

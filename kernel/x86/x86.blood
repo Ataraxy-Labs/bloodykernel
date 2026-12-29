@@ -1,0 +1,1147 @@
+/// What only a bare x86-64 machine needs. The files in src/ do not know which machine they run on and ask for these names.
+namespace kern
+
+// ---- page tables: four levels. Each program has a top table of its own; the lower half is the program's, the upper half always shows the kernel.
+/// As on Linux nothing may be mapped in the very last page below the hole: a call made from its last bytes would come back to an address the processor refuses.
+const LIMIT: u64 = 0x7ffffffff000
+const TOP: u64 = 0x7fffffff0000
+const MMAP_TOP: u64 = 0x7fffff000000
+/// Where a program without a place of its own is put.
+const PIE: u64 = 0x555555554000
+/// How far a program's places move by chance, as on Linux: pages the stack may lie lower, bits for mmap and position-independent programs, pages the heap may lie higher.
+const STACK_RND: u64 = 0x3fffff
+const MMAP_BITS: u64 = 28
+const MMAP_BITS_TEXT: str = "28\n"
+const BITS_LEAST: i64 = 28
+const BITS_MOST: i64 = 32
+const HEAP_RND: u64 = 0x2000
+/// The page of code the kernel gives each program lies above its stack, in the same 2 MB.
+fn vdso_at(mut w: World, m: u64, n: u64) -> u64 needs { K, std.Unsafe } {
+    let from_ = w.mms[m].stack
+    let most = std.num.min((from_ + n + 0x1fffff) / 0x200000 * 0x200000, LIMIT) - n
+    if most <= from_ { from_ } else { from_ + random_word(mut w) % ((most - from_) / PG + 1) * PG }
+}
+/// No address has room for a tag here.
+const TAGS: bool = false
+@inline fn untag(va: u64) -> u64 { va }
+/// How many entries of 1 GB the program's half of the tables has together. The shared code never counts further, so it never sees the kernel's half.
+const GIGS: u64 = 1 << 17
+/// The top table of a new program.
+fn root_new(mut w: World) -> u64 needs { K, std.Unsafe } { let f = frame(mut w); let _ = K.put_sys(w.c.id, 2, at(w, f)); f }
+const E_USER: u64 = 4
+const E_USED: u64 = 0x60 // the processor has used it, and written to it. We set both beforehand, except with `ahead=say`
+const E_NX: u64 = 0x8000000000000000
+/// The processor sets it when it writes to the page.
+const E_DIRTY: u64 = 0x40
+const E_SHARED: u64 = 0x100000000000000
+/// Without this bit the first touch would be written down; nothing is on this machine, so every entry has it.
+const E_MET: u64 = 0x200
+const E_TABLE: u64 = 0x27
+const E_WRITE: u64 = 2
+/// The processor sets it when it finds the page: whoever takes it away learns whether the page is still used.
+const E_AGE: u64 = 0x20
+@inline fn is_ro(e: u64) -> bool { e & E_WRITE == 0 }
+@inline fn make_ro(e: u64) -> u64 { e & ~E_WRITE }
+@inline fn make_rw(e: u64) -> u64 { e | E_WRITE }
+@inline fn entry(f: u64, prot: u32, writable: bool, shared: bool) -> u64 {
+    (RAM + f * PG) | 0x61 | E_MET | pkey_bits(prot) | (if prot & 7 != 0 { E_USER } else { 0 }) | (if writable && prot & W != 0 { E_WRITE } else { 0 }) | (if prot & X != 0 { 0 } else { E_NX }) | (if shared { E_SHARED } else { 0 })
+}
+
+/// The same page as before, and nothing is forbidden that was allowed. Then nobody has to be interrupted: who still remembers less stops at the page once, the processor drops the address by itself
+/// at such a stop (Intel and AMD both say so), and it finds the new entry. Off with `more=off`.
+fn only_more(w: World, e: u64, new: u64) -> bool {
+    let had = e & (E_WRITE | E_USER) | (e ^ E_NX) & E_NX
+    let has = new & (E_WRITE | E_USER) | (new ^ E_NX) & E_NX
+    w.more_on && w.late && e & new & 1 != 0 && frame_of(e) == frame_of(new) && (e ^ new) >> 59 & 15 == 0 && had & ~has == 0
+}
+
+// ---- the frame page. Words 0 to 5 and 8 are the call as the shared code sees it; the program's own registers lie from X_DI on, in boot.S's order.
+const RAM: u64 = 0
+/// Only for copies of worlds (src/copy.blood), which this machine never makes; what there really is stands in machine.c.
+const RAM_BYTES: u64 = 4 << 30
+const MAX_CPUS: u64 = 32
+const FIRST_FREE: u64 = 32
+const F_SP: u64 = 0xf8
+const F_PC: u64 = 0x100
+const F_PSTATE: u64 = 0x108
+const F_ESR: u64 = 0x110
+const F_FAR: u64 = 0x118
+const F_TP: u64 = 0x120
+const F_VEC: u64 = 0x128
+const F_WHY: u64 = 0x130
+/// Not 0 while other processors may still remember a page this one asked everybody to forget.
+const F_DONE: u64 = 0x138
+const F_FORGET: u64 = 0x140
+const F_DO: u64 = 0x148
+const F_TTBR: u64 = 0x150
+const X_DI: u64 = 0x158
+const F_ASKED: u64 = 0xfc0 // how many calls on_call answered from the card since the last turn
+const F_CARD: u64 = 0xf80 // behind everything a frame ever holds (w.wide.room is at most 0xd88)
+const X_SI: u64 = 0x160
+const X_DX: u64 = 0x168
+const X_10: u64 = 0x170
+const X_8: u64 = 0x178
+const X_9: u64 = 0x180
+const X_AX: u64 = 0x188
+const X_BX: u64 = 0x190
+const X_BP: u64 = 0x198
+const X_12: u64 = 0x1a0
+const X_13: u64 = 0x1a8
+const X_14: u64 = 0x1b0
+const X_15: u64 = 0x1b8
+const X_CX: u64 = 0x1c0
+const X_11: u64 = 0x1c8
+const X_GS: u64 = 0x1d0
+/// All registers matter, not only those a call keeps.
+const X_FULL: u64 = 0x1d8
+/// The program is in a call: word 0 becomes its rax on the way back.
+const X_CALL: u64 = 0x1e0
+const F_FP: u64 = 0x200
+/// Up to the end of AVX's part; how long all of it is, wide.blood finds out.
+const F_BYTES: u64 = 0x540
+
+/// The machine is there already: this only says where its memory can be reached.
+fn make_box() -> Box0 needs { K, std.Unsafe } fails { Halt } { Box0 { host: PHYS + RAM, high: 0 } }
+const PHYS: u64 = 0xffff888000000000
+fn make_cpu(b: Box0, n: u64) -> Cpu needs { K, std.Unsafe } fails { Halt } {
+    let frame = K.pages(PG)
+    w64(frame + F_DO, DO_SWITCH | DO_ALL)
+    Cpu { id: frame, exit: 0, frame }
+}
+/// Runs the program until it traps. 0: an ordinary trap, described in the frame. 1: the timer went off, and the frame has everything.
+@inline fn Cpu.run(c: Cpu) -> u64 needs { K, std.Unsafe } fails { Halt } { K.vcpu_run(c.id).to_u64() }
+
+/// A killed child does not wait for its parent here (smp.blood): Linux on x86 has not been measured for it.
+const KILL_HOLD: u64 = 0
+/// There is nobody to ask how long the program itself ran: the way in and out is short, and `user_done` stands right behind it.
+@inline fn program_ran(cpu: u64) -> Option<u64> { .None }
+/// How long until the timer: a whole turn, or less when a sleeper's time comes before, but never less than what is left of a fair one. A turn that was spared ends when that is over.
+fn fair_turn(mut w: World) -> u64 needs { K } {
+    let n = until_wake(w, w.turn_ticks)
+    if !w.many { return n }
+    let k = w.who
+    let left = std.num.min(fair_left(w), w.turn_ticks)
+    if w.seats[k].spared { w.seats[k].spared = false; return std.num.max(left, 24) }
+    std.num.max(n, left)
+}
+fn ring_later(mut w: World, others: bool) needs { K } {
+    // a turn also ends when the next sleeper is due (turns.blood), or the next sample
+    if others { let n = if w.fixed { 36000 } else { fair_turn(mut w) }; if w.sampling && !w.fixed { let s = sample_next(w); if s != 0 { n = std.num.min(n, s * 3 / 125 + 24) } }; let _ = K.timer_offset(1, n * 125 / 3); w.timer_at = (if w.tick_ != 0 { w.tick_ } else { K.ticks() }) + n; w.timer_on = true } else { w.timer_on = false }
+}
+fn timer_rang(mut w: World, why: u64, mut fresh_turn: bool, one: bool) -> bool needs { K, std.Unsafe } fails { Halt } {
+    w64(w.c.frame + F_DO, 0)
+    if why == 0 { return false }
+    let _ = K.timer_offset(2, 0)
+    if one { step_off(w) }
+    let t = w.cur
+    not_a_call(mut w, t)
+    if w.tasks[t].rs != 0 { rseq_break(mut w) }
+    w.timer_on = false
+    w.preempted += 1
+    if w.sampling { sample_time(mut w) }
+    if w.fixed { w.now += 10000000 }
+    w.yielded = true
+    true
+}
+/// Traps that are neither a call nor a missing page: boot.S says kind 0x3f with the processor's own number below.
+fn other_trap(mut w: World, esr: u64, kind: u64) -> bool needs { K, std.Unsafe } {
+    if kind != 0x3f { return false }
+    let n = esr & 255
+    let pc = r64(w.c.frame + F_PC)
+    if n == 0 { force(mut w, 8, 1, pc) } else if n == 1 { if !watched(mut w, pc) { force(mut w, 5, 2, pc) } } else if n == 3 { let _ = K.put_sys(0, 0xfffa, 0); force(mut w, 5, 128, 0) } else if n == 6 { force(mut w, 4, 2, pc) }
+    else if n == 14 { pkey_fault(mut w) } else if n == 16 || n == 19 { force(mut w, 8, 7, pc) } else if n == 17 { force(mut w, 7, 1, 0) } else if n != 13 || !hush(mut w, pc) { force(mut w, 11, 128, 0) }
+    true
+}
+
+// ---- calls
+@inline fn put(w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64) -> u64 needs { std.Unsafe } { let f = w.c.frame; six_to(f, Six { a, b, c, d, e, g }); w64(f + 64, nr); nr }
+const HERE: u64 = 0xffffff9c
+/// Open flags as the shared kernel writes them; arm64 and x86 swapped two pairs.
+@inline fn open_flags(v: u32) -> u32 { v & ~0x3c000u32 | (v & 0xc000) << 2 | (v & 0x30000) >> 2 }
+/// Everything but what only matters while a file is being opened.
+@inline fn kept_flags(v: u32) -> u32 { v & ~0x803c3u32 }
+@inline fn shown_flags(v: u32) -> u32 { oflag(v.to_u64()).to_u32() }
+@inline fn oflag(v: u64) -> u64 { v & 0xffffffff & ~0x3c000u64 | (v & 0xc000) << 2 | (v & 0x30000) >> 2 }
+/// x86's number and arguments, turned into the shared kernel's. Asked again for a waiting call, it says the same again.
+fn asked(mut w: World) -> u64 needs { std.Unsafe } {
+    let f = w.c.frame
+    let nr = r64(f + X_AX) & 0xffffffff
+    let six = six_at(f + X_DI) // di, si, dx, 10, 8, 9: in the order of the frame
+    let a = six.a; let b = six.b; let c = six.c; let d = six.d; let e = six.e; let g = six.g
+    let n: u64 = if nr < 470 { CALLS86[nr].to_u64() } else { 1999 }
+    if n != 1999 && nr != 257 && nr != 293 && nr != 72 && nr != 9 && nr != 56 { return put(w, n, a, b, c, d, e, g) }
+    match nr {
+        2 => put(w, 56, HERE, a, oflag(b), c, 0, 0),
+        257 => put(w, 56, a, b, oflag(c), d, 0, 0),
+        293 => put(w, 59, a, oflag(b), 0, 0, 0, 0),
+        72 => if b == 4 { put(w, 25, a, b, oflag(c), 0, 0, 0) } else { put(w, if b == 3 { 1072 } else { 25 }, a, b, c, 0, 0, 0) },
+        9 => put(w, 222, a, b, c, d, e, g),
+        56 => put(w, 220, a, b, c, e, d, 0),
+        4 => put(w, 79, HERE, a, b, 0, 0, 0),
+        6 => put(w, 79, HERE, a, b, 0x100, 0, 0),
+        7 | 23 | 33 | 37 | 132 | 235 | 261 | 158 | 201 | 78 | 136 | 154 | 172 | 173 => put(w, 1000 + nr, a, b, c, d, e, g),
+        21 => put(w, 48, HERE, a, b, 0, 0, 0),
+        22 => put(w, 59, a, 0, 0, 0, 0, 0),
+        34 => put(w, 73, 0, 0, 0, 0, 8, 0),
+        57 => put(w, 220, 17, 0, 0, 0, 0, 0),
+        58 => put(w, 220, 0x4111, 0, 0, 0, 0, 0),
+        82 => put(w, 38, HERE, a, HERE, b, 0, 0),
+        83 => put(w, 34, HERE, a, b, 0, 0, 0),
+        84 => put(w, 35, HERE, a, 0x200, 0, 0, 0),
+        85 => put(w, 56, HERE, a, 0x241, b, 0, 0),
+        86 => put(w, 37, HERE, a, HERE, b, 0, 0),
+        87 => put(w, 35, HERE, a, 0, 0, 0, 0),
+        88 => put(w, 36, a, HERE, b, 0, 0, 0),
+        89 => put(w, 78, HERE, a, b, c, 0, 0),
+        90 => put(w, 53, HERE, a, b, 0, 0, 0),
+        92 => put(w, 54, HERE, a, b, c, 0, 0),
+        94 => put(w, 54, HERE, a, b, c, 0x100, 0),
+        111 => put(w, 155, 0, 0, 0, 0, 0, 0),
+        133 => put(w, 33, HERE, a, b, c, 0, 0),
+        213 => put(w, if a.to_i32() <= 0 { 1999 + 1 } else { 20 }, 0, 0, 0, 0, 0, 0),
+        232 => put(w, 22, a, b, c, d, 0, 8),
+        253 => put(w, 26, 0, 0, 0, 0, 0, 0),
+        282 => put(w, 74, a, b, c, 0, 0, 0),
+        335 => put(w, 1335, 0, 0, 0, 0, 0, 0),
+        337 => put(w, 1337, a, b, 0, 0, 0, 0),
+        284 => put(w, 19, a, 0, 0, 0, 0, 0),
+        _ => put(w, 1999, a, b, c, d, e, g)
+    }
+}
+@inline fn plain_nr(nr: u64) -> u64 { if nr == 1007 { 73 } else if nr == 1023 { 72 } else { nr } }
+fn asked_nr(w: World, nr: u64) -> u64 needs { std.Unsafe } { r64(w.c.frame + X_AX) & 0xffffffff }
+fn said_arg(w: World, i: u64) -> u64 needs { std.Unsafe } { r64(w.c.frame + X_DI + i * 8) }
+/// A shared call, with numbers of processes and users changed on the way for a program in spaces of its own.
+fn any_call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } { if w.sp.any && (w.procs[me(w)].own.pid | w.procs[me(w)].own.user) != 0 { boxed_call(mut w, nr) } else { call(mut w, nr) } }
+/// Calls of NEAR and STILL that need nothing but `call`; not fcntl, not the mask of signals, and none that often wait (those would be asked twice).
+/// read, write, pread and pwrite (63, 64, 67, 68) are here as far as light_io lets them.
+/// Calls 63 to 68 only when `light_io` says so.
+const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040, 0x20000c730c0, 0x800400000]
+/// Runs the program, and answers its SHORT calls on the way. When a whole round found nothing rare going on for this task, and since then neither `stir` nor `events`
+/// has moved, the next such call has no need of the round: whatever turns something rare on moves one of the two (see ears.blood and STILL in sys.blood).
+/// Answers what `run` does; 2 when the round has to begin anew; 3 for a call whose asking may have left notes in F_DO, which must stay.
+/// Whether a round would do nothing for `i` before it runs: no signal, no call to begin again, nothing rare since `stir` moved.
+@inline fn just_runs(w: World, i: u64) -> bool { w.tasks[i].short_at == w.stir && w.tasks[i].pending | w.procs[w.tasks[i].proc].pending == 0 && !w.tasks[i].has_old_mask && !w.tasks[i].restart && !w.tasks[i].tr && w.tasks[i].phase != PH_SIGNAL }
+@inline fn run_on(mut w: World, t_: u64) -> u64 needs { K, std.Unsafe } fails { Halt } {
+    let t = t_
+    let f = w.c.frame
+    while true {
+        let why = w.c.run()?
+        user_done(mut w)
+        if why != 0 || w.resume || r64(f + X_CALL) == 0 { return why } // set by on_call alone
+        let r = short_one(mut w, t, f)
+        if r == 0 { continue }
+        if r == 1 { return why }
+        if r == 4 {
+            // the round's own answer to giving way (`go`), without the round
+            let n = if !w.tasks[t].frozen { next_ready(w, t + 1) } else { 0 }
+            if n == 0 || !just_runs(w, n - 1) { return 2 }
+            w.yielded = false; charge(mut w); switch_to(mut w, n - 1); t = n - 1; who_card(mut w, f, t)
+            continue
+        }
+        return r
+    }
+    0
+}
+/// Answers the call that just came in, when it is a SHORT one and nothing rare goes on: 0 the program may go on, 1 not touched, 2 answered, but the round has to look
+/// round, 3 it has to wait: `step` asks it again and F_DO stays, 4 answered, and somebody else may have the turn. For one processor (`run_on`) and for several (`seat_short`).
+@inline(always) fn short_one(mut w: World, t: u64, f: u64) -> u64 needs { K, std.Unsafe } {
+        let x = r64(f + X_AX) & 0xffffffff
+        if w.stir != w.still_stir || w.events + w.wakes != w.still_at || w.calls & 63 == 63 || w.made > w.sweep_at || net_first(w) || w.disks.landing != 0 { return 1 }
+        if w.tasks[t].short_at != w.stir { if w.tasks[t].short_not != w.stir { rare_things(mut w, t) }; if w.tasks[t].short_at != w.stir { return 1 } }
+        // five that take no memory and leave nothing behind: a signal's rule, waking a word, the way back from a handler, a signal to oneself, giving way
+        if x == 13 || x == 202 || x == 15 || x == 62 || x == 24 {
+            let six = six_at(f + X_DI)
+            let p = w.tasks[t].proc
+            let on = if x == 202 { six.b & 0xffffff7f == 1 } else if x == 62 { kill_near(w, t, p, six.a, six.b & 0xffffffff) } else { true }
+            if on {
+                w64(f + F_DO, 0)
+                w.calls += 1
+                if x == 15 { let _ = sys_sigreturn(mut w); if w.tasks[t].pending | w.procs[p].pending != 0 { if w.split { charge(mut w) }; return 2 } } else {
+                    let rc: i64 = if x == 13 { if six.d != 8 { -22 } else { sys_sigaction(mut w, six.a & 0xffffffff, six.b, six.c) } } else if x == 202 { futex_plain(mut w, six.a, six.c, six.b & 128 != 0) } else if x == 24 { 0 } else { signal_proc(mut w, p, Info { sig: six.b.to_u32(), code: 0, pid: w.procs[p].pid, value: 0, addr: 0 }); 0 }
+                    w64(f, rc.to_u64())
+                }
+                if w.split { charge(mut w) }
+                if w.stir != w.still_stir || w.events + w.wakes != w.still_at { return 2 }
+                if x == 24 && w.timer_on { w.yielded = true; return 4 }
+                return 0
+            }
+        }
+        if x >= 470 { return 1 }
+        // three old calls that `asked` turns into others: stat, lstat, access
+        let n = if x == 4 || x == 6 { 79u64 } else if x == 21 { 48u64 } else { CALLS86[x].to_u64() }
+        if n >= 320 || SHORT[n / 64] >> n % 64 & 1 == 0 { return 1 }
+        let g = if n >= 63 && n <= 68 { light_io(mut w, n) } else { 0 }
+        if g == 0 && n >= 63 && n <= 68 { return 1 }
+        // when memory is short the long road makes room. Not here: what that writes into F_DO (forget these pages) would be wiped out below, and by our caller
+        if w.frames_made >= w.disks.look_at || K.kern_short() != 0 { return 1 }
+        if w.heap.wait.len() > 0 { w.heap.settle() }
+        let six = six_at(f + X_DI)
+        let a = six.a; let b = six.b; let c = six.c
+        if n == 22 && x != 232 && six.e != 0 || n == 98 { return 1 } // a mask that holds only while it waits; and what futex does beside waking
+        w64(f + F_DO, 0)
+        w.calls += 1
+        w.tasks[t].timed = false
+        if w.mounted { w.start_m = 0; w.at_m = 0 }
+        // those that programs live on go straight to what `call` would choose for them. Whether anything was written down for a wait is known for each
+        let calm_ = true
+        let rc: i64 = match n {
+            63 => { calm_ = w.files[g].kind == F_REG || w.files[g].kind == F_NULL || w.files[g].kind == F_ZERO; let rc = read_file(mut w, g, b, c, .None); let p = w.tasks[t].proc; w.procs[p].syscr += 1; if rc > 0 { w.procs[p].rchar += rc.to_u64() }; rc }
+            64 => { calm_ = w.files[g].kind == F_REG || w.files[g].kind == F_NULL || w.files[g].kind == F_ZERO; let rc = write_file(mut w, g, b, c, .None); let p = w.tasks[t].proc; w.procs[p].syscw += 1; if rc > 0 { w.procs[p].wchar += rc.to_u64() }; rc }
+            80 => stat_open(mut w, a, b),
+            22 => {
+                let d = six.d & 0xffffffff
+                let rc = sys_epoll_wait(mut w, a, b, c & 0xffffffff, if d >> 31 != 0 { .None } else { .Some(d * 1000000) })
+                calm_ = rc > 0
+                rc
+            }
+            _ => { calm_ = false; w.in_call = true; let nr = asked(mut w); w.may_hold = may_hold(w, nr); let rc = call(mut w, nr); w.may_hold = false; if w.disk_held { w.disk_held = false; if rc < 0 { rc = BLOCK } }; if nr >= 63 && nr <= 71 && rc != BLOCK { count_io(mut w, t, nr, rc) }; w.in_call = false; rc }
+        }
+        // it has to wait after all: `step` asks it again, as it does with every call that waits
+        if rc == BLOCK { if n == 22 && waits_here(mut w, t) { return 2 }; return 3 }
+        if !calm_ { calm(mut w, t); if w.tasks[t].has_old_mask { mask_back(mut w, t) } }
+        w64(f, rc.to_u64())
+        if w.split { charge(mut w) }
+        // nobody else is there to go on when the timer is not needed
+        if w.yielded && !w.timer_on { w.yielded = false }
+        // and whoever this call made ready needs the timer, for the program may only compute from here on
+        if w.stir != w.still_stir || w.events + w.wakes != w.still_at { return 2 }
+        if w.yielded { return 4 }
+        0
+}
+/// The turn goes to the next one who is ready here, without the round. Only between two that may run on the same processors: were there an idle one that may take whoever
+/// gives way now, it would have been called for the other already. Everything else (`rouse` tells idle processors) is the round's.
+fn seat_passes(mut w: World, k: u64, t: u64, f: u64) -> bool needs { K, std.Unsafe } {
+    if w.poke || w.repoll || w.held != 0 || r64(f + F_DO) & 14 != 0 || w.tasks[t].frozen || w.poller == k + 1 { return false }
+    tick_take(mut w)
+    let n = next_ready(w, if w.pinned { w.seats[k].rota } else { w.rota })
+    if n == t + 1 { w.yielded = false; return true } // nobody else is ready
+    if n == 0 || !just_runs(w, n - 1) { return false }
+    let i = n - 1
+    if w.tasks[i].cpus != w.tasks[t].cpus || (w.tasks[i].rs != 0 && w.tasks[i].rs_cpu != k.to_u32() + 1) { return false }
+    // pages were moved without the lock: the others have to forget where they were before this program may go on elsewhere, and that is the whole turn's
+    if r64(w.seats[k].page + S_KEEP + K_DROPS) != 0 { return false }
+    near_back(mut w, k)
+    w.yielded = false
+    charge_left(mut w)
+    took_turn(mut w, i)
+    switch_to(mut w, i)
+    w.seats[k].cur = i; w.seats[k].turn_at = w.turn_at
+    who_card(mut w, f, i)
+    near_open(mut w, k)
+    calls_open(mut w, k)
+    true
+}
+/// The short way of a seat, with the lock in hand: what `seat_turn` would find unchanged is not looked at. Answers what `short_one` does, 1 also when anything asks for the
+/// whole turn. What moves `stir` or `events`, leaves pages to forget, or wants another seat's or the poller's eye goes the long way after the answer.
+fn seat_short(mut w: World, k: u64) -> u64 needs { K, std.Unsafe } {
+    let f = w.c.frame
+    let t = w.cur
+    // ranks and sampling stand in `rare_things`; whoever turns one on moves `stir`
+    if w.ended || w.stopped.len() > 0 || w.poke || w.repoll || !w.loaded || r64(f + X_CALL) == 0 { return 1 }
+    if w.tasks[t].state != 0 || w.tasks[t].frozen || w.tasks[t].trap || !may_run(w, t, k) || w.tasks[t].pending | w.procs[w.tasks[t].proc].pending != 0 { return 1 }
+    if w.tasks[t].rs != 0 && w.tasks[t].rs_cpu != k.to_u32() + 1 { return 1 }
+    w.still_stir = w.stir; w.still_at = w.events + w.wakes
+    // once somebody has asked for processor time: up to here it was the program's own. What follows is charged as the kernel's where the call is answered. When the long way
+    // has to do it after all, that says so once more, and finds next to nothing left
+    user_done(mut w)
+    let r = short_one(mut w, t, f)
+    if r == 4 { return if seat_passes(mut w, k, t, f) { 0 } else { 2 } }
+    if r != 0 { return r }
+    if w.poke || w.repoll || r64(f + F_DO) & 14 != 0 || w.tasks[t].pending | w.procs[w.tasks[t].proc].pending != 0 { return 2 }
+    if r64(f + F_CARD) != w.stir { who_card(mut w, f, t) }
+    calls_tell(mut w)
+    w.seats[k].turn_at = w.turn_at // a call that asks for processor time has charged for it up to now
+    0
+}
+/// Whether a signal goes from the only thread it can be for to itself, and is an ordinary one: nobody else has to be looked at.
+@inline fn kill_near(w: World, t: u64, p: u64, pid: u64, s: u64) -> bool { s != 0 && s < 32 && 0x7c0201 >> s - 1 & 1 == 0 && pid & 0xffffffff == w.procs[p].pid.to_u64() && w.tasks[t].tid == w.procs[p].pid && w.tasks[t].mask >> s - 1 & 1 == 0 && !w.tracing }
+@inline fn served_any(w: World) -> bool { w.disks.served.len() > 0 }
+/// Begins the wait of a call that found nothing, right here and as `step` would, so that it is not asked twice. Not when a signal is there: that is for `step`.
+fn waits_here(mut w: World, t: u64) -> bool needs { K, std.Unsafe } {
+    if w.uf_held || w.tasks[t].trap || due(w, t) != 0 { return false }
+    let nr = asked(mut w)
+    w.tasks[t].state = 1
+    w.tasks[t].seen = w.events
+    ears_open(mut w, t, nr)
+    true
+}
+/// Writes the card of a processor that runs task `t`: who it is, so that asking for that needs none of us (on_call in boot.S). What it says holds as long as `stir`
+/// stands still, for whatever changes who a program is moves it. It is empty for a task with anything rare about it (rare_things): filters, a debugger, spaces.
+/// The first word is only for us: 0, or what `stir` was when this seat last looked. on_call asks whether it is 0 and counts its answers in F_ASKED, for the kernel's time.
+@overflow(wrap) fn who_card(mut w: World, f: u64, t: u64) needs { std.Unsafe } {
+    let c = f + F_CARD
+    let had = r64(c)
+    if !w.split && r64(f + F_ASKED) != 0 { w64(f + F_ASKED, 0) } // nobody wants to know yet: what was asked before is not put on whoever runs when somebody does
+    if w.split && !w.whos_on { if had != 0 { w64(c, 0) }; return }
+    if had == w.stir && r64(c + 56) == w.tasks[t].tid.to_u64() { return }
+    if w.fixed || w.stir == 0 || !who_plain(mut w, t) { if had != 0 { w64(c, 0) }; return }
+    let x = who_says(w, t)
+    for i in 0..7u64 { if r64(c + 8 + i * 8) != x[i] { w64(c + 8 + i * 8, x[i]) } }
+    w64(c, w.stir)
+}
+fn who_plain(mut w: World, t: u64) -> bool { if w.tasks[t].short_at != w.stir && w.tasks[t].short_not != w.stir { rare_things(mut w, t) }; w.tasks[t].short_at == w.stir }
+/// The answers, in the order of card_of in boot.S.
+fn who_says(w: World, t: u64) -> [u64; 7] {
+    let x = w.procs[w.tasks[t].proc]
+    [x.pid.to_u64(), if x.ppid == 1 && w.main == w.tasks[t].proc { 0 } else { x.ppid.to_u64() }, x.uid.to_u64(), x.euid.to_u64(), x.gid.to_u64(), x.egid.to_u64(), w.tasks[t].tid.to_u64()]
+}
+/// Empties the cards of the other processors that no longer hold; each fills its own again when its program next comes to us. Looks only when `stir` has moved, and then at
+/// what the cards say: nearly everything that moves it (a fork, an exec, an end) changes nothing about the programs on the other processors, and their cards are not written to.
+fn who_shut(mut w: World) needs { std.Unsafe } {
+    if w.who_stir == w.stir && !(w.split && !w.whos_on) { return }
+    w.who_stir = w.stir
+    for i in 0..w.seats.len() {
+        if i == w.who || w.seats[i].c.frame == 0 { continue }
+        let c = w.seats[i].c.frame + F_CARD
+        if r64(c) == 0 { continue }
+        let t = w.seats[i].cur
+        let holds = w.whos_on && w.seats[i].loaded && t < w.tasks.len() && who_plain(mut w, t)
+        if holds { let x = who_says(w, t); for k in 0..7u64 { if r64(c + 8 + k * 8) != x[k] { holds = false; break } } }
+        if !holds { w64(c, 0) }
+    }
+}
+/// Whether a read or a write needs nothing of what `in_parts` and `disk_call` add: it is small, never waits for another program, and goes to a plain file or
+/// one of the devices that only we know. FAT has a road of its own. On a disk, a write also must not be one before which `disk_call` would make room or weigh what
+/// is new for the journal, nor go to a file that is swapped to.
+fn light_io(mut w: World, n: u64) -> u64 needs { K, std.Unsafe } {
+    let len = r64(w.c.frame + X_DX)
+    if len > 65536 { return 0 }
+    let f = open_of(w, r64(w.c.frame + X_DI))
+    if f == 0 { return 0 }
+    let kind = w.files[f].kind
+    if kind == F_NULL || kind == F_ZERO || kind == F_FULL || kind == F_RANDOM { return f }
+    if kind != F_REG {
+        // only what is sure not to wait, or it would be asked twice
+        if n > 64 || len == 0 { return 0 }
+        if kind == F_COUNT { return if n == 63 && w.files[f].a != 0 { f } else { 0 } }
+        if n == 63 { return if (kind == F_READ_END || kind == F_PAIR) && !w.pipes[w.files[f].a].packet && waiting(w, w.files[f].a) > 0 { f } else { 0 } }
+        if kind != F_WRITE_END && kind != F_PAIR || len > PG { return 0 }
+        let p = if kind == F_PAIR { w.files[f].b } else { w.files[f].a }
+        return if !w.pipes[p].packet && w.pipes[p].readers > 0 && w.tasks[w.cur].done == 0 && w.pipes[p].room >= waiting(w, p) + len { f } else { 0 }
+    }
+    let ino = w.files[f].ino
+    if w.disks.fats.len() > 0 || ino == 0 || ino & PROC != 0 || w.nodes.get(ino.to_u64()).kind != N_FILE { return 0 }
+    // what is not in memory yet is waited for without the lock, and that is the long way's (read_waits)
+    if n == 63 || n == 67 {
+        if w.many && w.fetching && w.tables_on && len > 0 {
+            let x = w.nodes.get(ino.to_u64())
+            if x.disk != 0 {
+                let pos = if n == 63 { w.pos_of(f) } else { r64(w.c.frame + X_10) }
+                let size = std.num.min(x.size, x.host_len)
+                if pos < size { for i in pos / PG..(std.num.min(size - pos, len) + pos - 1) / PG + 1 { if page_ready(w, ino, i) == 0 { return 0 } } }
+            }
+        }
+        return f
+    }
+    if w.swaps.len() > 0 || w.disks.weighed != w.disks.hot.len() || w.disks.over != 0 { return 0 }
+    let k = disk_of(w, ino)
+    if k == 0 { return f }
+    if must_land(w, f, 0) { return 0 }
+    let e = k - 1
+    if w.disks.all[e].dirties <= std.num.min(16384, w.disks.total / 16) && (w.disks.all[e].dirties * PG + len + 65536) / w.disks.all[e].bs + 64 <= w.disks.all[e].free { f } else { 0 }
+}
+fn rare_things(mut w: World, t: u64) {
+    let p = w.tasks[t].proc
+    let x = w.tasks[t]
+    let odd = w.procs[p].split_up || judged_too(w, t) || x.tr || x.own_files || x.own_fs || x.own_ns || x.own_calls[0] != 0 || x.has_old_mask || x.restart || x.pending | w.procs[p].pending != 0
+        || w.trace || w.rec_on || w.uf_held || w.uf_ranges.len() > 0 || w.fan_asks.len() > 0 || w.fan_views.len() > 0 || w.saves.len() > 0 || w.asyncs.len() > 0
+        || w.ops.len() > 0 || w.ranks || w.sampling || w.disks.user || w.tf.any || (w.sp.any && (w.procs[p].own.pid | w.procs[p].own.user) != 0)
+    if odd { w.tasks[t].short_not = w.stir; w.tasks[t].short_at = 0 } else { w.tasks[t].short_at = w.stir }
+}
+@inline fn boxed_front(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } { front(mut w, nr) }
+/// Calls that nobody on this side has anything to add to, a bit each: epoll, dup, fcntl, access, close, pipe, lseek, select, poll, readlink, stat, futex, the clock, sleep, yield, signals' rules, who one is, sockets, brk, munmap, madvise, getrandom, statx.
+const NEAR: [u64; 5] = [0x6a01000003f00000, 0x100e00040001c300, 0x7f209020000c0, 0x4020000dfffc0, 0x800400000]
+/// Whether the call's first word names a pipe, a counter or a socket.
+@inline fn no_disk(w: World) -> bool needs { std.Unsafe } { let f = open_of(w, arg(w, 0)); if f == 0 { return false }; let k = w.files[f].kind; k == F_READ_END || k == F_WRITE_END || k == F_PAIR || k == F_COUNT || k == F_SO }
+fn front(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
+    if room_short(mut w) { return 0 }
+    w.disks.call_from = w.frames_made + 1
+    let r = front_go(mut w, nr)
+    w.disks.call_from = 0
+    if w.disks.call_full { full_again(mut w, nr, r) } else { r }
+}
+fn front_go(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
+    // before anything looks at the number: a call sent back to the program, then its filters. `call` has them too, for NEAR's, and is not to ask them again
+    let t = w.cur
+    let own_ = w.tasks[t].own_calls[0] != 0
+    // file systems that a program serves (`user`) and devices that answer (`asked`) come before the short roads: they take stat, access and lseek too
+    if nr < 320 && NEAR[nr / 64] >> nr % 64 & 1 != 0 && !own_ && w.calls & 63 != 0 && !w.disks.user && !w.tf.any { let r = any_call(mut w, nr); if r == BLOCK { all_rest(mut w) }; return r }
+    // nor has a disk anything to do with these
+    if (nr == 63 || nr == 64) && !own_ && w.calls & 63 != 0 && !w.disks.user && !w.tf.any && no_disk(w) { let r = any_call(mut w, nr); if r == BLOCK { all_rest(mut w) }; return r }
+    if own_ && w.tasks[t].state == 0 { if sent_back(mut w, t) { return first_word(w.c.frame).to_i64() } }
+    let p = me(w)
+    if w.filters_on && caged(w, p) {
+        if filtered(mut w, nr) is .Some(v) { return v }
+        w.filters_on = false; let r = front_rest(mut w, nr); w.filters_on = true; return r
+    }
+    front_rest(mut w, nr)
+}
+/// Whoever asked for it (O_SYNC, O_DSYNC, RWF_SYNC, RWF_DSYNC, chattr +S, a disk mounted with sync) hears of a write only when it is on the disk, and hears when that failed.
+fn front_rest(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
+    if w.disks.lands.len() > 0 && !w.inner_call { let i = land_of(w, w.tasks[w.cur].tid); if i != SQ_NONE {
+        // a call that only begins has nothing lying here: that was left by a thread of the same number that is gone
+        if w.tasks[w.cur].state == 0 && w.disks.lands[i].over { let _ = w.disks.lands.try_remove(i) } else { return if w.disks.lands[i].over { land_take(mut w, i) } else { land_lies(mut w) } }
+    } }
+    let how = if nr == 287 { arg(w, 5) } else { 0 }
+    let f = if w.disks.all.len() == 0 { 0 } else if nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 71 || nr == 287 || nr == 46 || nr == 47 { open_of(w, arg(w, 0)) } else if nr == 76 || nr == 285 { open_of(w, arg(w, 2)) } else { 0 }
+    if f != 0 && !must_land(w, f, how) { f = 0 }
+    let at_ = if f != 0 { w.pos_of(f) } else { 0 }
+    let r = front_more(mut w, nr)
+    if f != 0 { return if r > 0 || r == 0 && (nr == 46 || nr == 47) { put_down(mut w, f, how, r, at_) } else { r } }
+    // on a disk mounted with sync a new name, a new length and the like don't wait either. An open file is not lost over it: its number is given out already
+    if w.disks.prompt && r >= 0 && (nr >= 33 && nr <= 38 || nr >= 45 && nr <= 47 || nr >= 52 && nr <= 56 || nr >= 5 && nr <= 7 || nr >= 14 && nr <= 16 || nr == 88 || nr == 276 || nr == 437) {
+        for e in 0..w.disks.all.len() { if w.disks.all[e].prompt { let s = disk_sync(mut w, e); if s < 0 && nr != 56 && nr != 437 { r = s } } }
+    }
+    r
+}
+fn front_more(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
+    if nr == 142 { return machine_end(mut w) }
+    if nr == 29 && w.walls_on { let f = open_of(w, arg(w, 0)); if f != 0 && w.files[f].barred & 2 != 0 && !asks_free(arg(w, 1) & 0xffffffff) { return -13 } }
+    if w.disks.user { let r = user_call(mut w, nr); if r != NOT_MINE { return r } }
+    if nr == 29 || nr == 60 || nr == 443 || nr == 280 { let r = asks(mut w, nr); if r != NOT_MINE { return r } }
+    if w.disks.all.len() == 0 && nr != 40 { return front_plain(mut w, nr) }
+    if nr >= 63 && nr <= 70 { in_parts(mut w, nr) } else { disk_call(mut w, nr) }
+}
+fn front_plain(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
+    let t = w.cur
+    if nr == 167 && arg(w, 0) & 0xffffffff == 59 { return send_back(mut w, t) }
+    if nr == 167 {
+        // memory tags and pointer signing are arm's; the processor's guessing is not ours to steer
+        let what = arg(w, 0) & 0xffffffff
+        if what == 25 || what == 26 { let v = arg(w, 1); return clock_rule(mut w, what == 26, if what == 26 { v & 0xffffffff } else { v }) }
+        if what == 54 || what == 55 || what == 56 { return -22 }
+        if what == 53 && arg(w, 1) == 0 && arg(w, 3) | arg(w, 4) == 0 { return -6 }
+    }
+    if nr == 288 || nr == 289 || nr == 290 || nr == 222 || nr == 226 { return pkey_call(mut w, nr) }
+    if nr < 1000 {
+        let rc = any_call(mut w, nr)
+        if (nr == 220 || nr == 435) && r64(w.c.frame + X_ODD) != 0 { rare_children(mut w) }
+        return rc
+    }
+    let a = arg(w, 0); let b = arg(w, 1); let c = arg(w, 2); let d = arg(w, 3); let e = arg(w, 4)
+    let p = me(w)
+    if w.filters_on && caged(w, p) { if filtered(mut w, nr) is .Some(v) { return v } }
+    match nr {
+        1072 => { let v = any_call(mut w, 25); if v < 0 { v } else { oflag(v.to_u64()).to_i64() } }
+        1007 => sys_poll(mut w, a, b & 0xffffffff, if c & 0x80000000 != 0 { .None } else { .Some((c & 0xffffffff) * 1000000) }),
+        1023 => {
+            let wait: Option<u64> = .None
+            if e != 0 && w.tasks[w.cur].limit == 0 {
+                let .Some(s) = get64(mut w, e) else { return -14 }
+                let .Some(u) = get64(mut w, e.wrapping_add(8)) else { return -14 }
+                if s.to_i64() < 0 || u.to_i64() < 0 { return -22 }
+                wait = .Some((std.num.min(s, 9000000000) + std.num.min(u / 1000000, 100000)) * 1000000000 + u % 1000000 * 1000)
+            }
+            let end = w.tasks[w.cur].limit
+            let rc = sys_select(mut w, a & 0xffffffff, b, c, d, wait)
+            if rc != BLOCK && e != 0 { let left = if wait is .Some(n) { n } else { let now = quiet_clock(w); if end > now { end - now } else { 0 } }; let _ = put64(mut w, e, left / 1000000000); let _ = put64(mut w, e.wrapping_add(8), left % 1000000000 / 1000) }
+            rc
+        }
+        1033 => {
+            let f = open_of(w, a)
+            if f == 0 { return -9 }
+            if a & 0xffffffff == b & 0xffffffff { return (b & 0xffffffff).to_i64() }
+            w64(w.c.frame + 16, 0)
+            any_call(mut w, 24)
+        }
+        1037 => {
+            let now = quiet_clock(w)
+            let old = w.procs[p].alarm
+            let n = a & 0xffffffff
+            w.procs[p].alarm = if n == 0 { 0 } else { now + n * 1000000000 }
+            w.timed_on = true
+            w.procs[p].alarm_every = 0
+            if old > now { std.num.max((old - now + 500000000) / 1000000000, 1).to_i64() } else { 0 }
+        }
+        1132 | 1235 | 1261 => {
+            // older ways to set a file's times
+            let dir = if nr == 1261 { a } else { HERE }
+            let path = if nr == 1261 { b } else { a }
+            let at_ = if nr == 1261 { c } else { b }
+            if at_ == 0 { return sys_utimens(mut w, dir, path, 0, 0) }
+            let t: [u64; 4] = [0; 4]
+            for i in 0..(if nr == 1132 { 2u64 } else { 4u64 }) { let .Some(v) = get64(mut w, at_.wrapping_add(i * 8)) else { return -14 }; if nr == 1132 { t[i * 2] = v } else { if i % 2 == 1 { if v >= 1000000 { return -22 }; t[i] = v * 1000 } else { t[i] = v } } }
+            times_put(mut w, dir, path, true, t, 0)
+        }
+        1158 => {
+            let f = w.c.frame
+            if a == 0x1002 { if b >= 0x7ffffffff000 { return -1 }; w64(f + F_TP, b); 0 } else if a == 0x1001 { if b >= 0x7ffffffff000 { return -1 }; w64(f + X_GS, b); 0 }
+            else if a == 0x1003 { let v = r64(f + F_TP); if put64(mut w, b, v) { 0 } else { -14 } } else if a == 0x1004 { let v = r64(f + X_GS); if put64(mut w, b, v) { 0 } else { -14 } }
+            else if a == 0x1011 { 1 } else if a == 0x1012 { -19 } else if a == 0x1021 || a == 0x1022 { if put64(mut w, b, 7) { 0 } else { -14 } } else { -22 }
+        }
+        1201 => { let x = clock(mut w).wrapping_add(w.shift.to_u64()) / 1000000000; if a != 0 && !put64(mut w, a, x) { return -14 }; x.to_i64() }
+        1078 => {
+            // the older shape has the kind of file in the last byte and the name one byte earlier; the length is the same
+            let n = any_call(mut w, 61)
+            let i: u64 = 0
+            while n > 0 && i < n.to_u64() {
+                let .Some(x) = get64(mut w, b + i + 16) else { return -14 }
+                let k = x & 0xffff
+                if k < 24 || k > 280 || !from_user(mut w, w.small + 1024, b + i, k) { return -14 }
+                let s = w.small + 1024
+                let kind = r8(s + 18)
+                for j in 18..k - 1 { w8(s + j, r8(s + j + 1)) }
+                w8(s + k - 1, kind)
+                if !to_user(mut w, b + i, s, k) { return -14 }
+                i += k
+            }
+            n
+        }
+        1136 => { // ustat: how full the disk is
+            let zero: [u8; 32] = [0; 32]
+            if put_bytes(mut w, b, zero) { 0 } else { -14 }
+        }
+        1154 => sys_modify_ldt(mut w, a, b, c) & 0xffffffff, // its answer is 32 bits wide, whatever it says
+        1172 => sys_iopl(mut w, a),
+        1173 => sys_ioperm(mut w, a, b, c),
+        // no Linux has this one: with the option `stray` the kernel touches the program's address b the wrong way, for a test
+        1337 => { let on: u64 = 0; let _ = K.get_sys(0xfff6, 0, mut on); if on == 0 { -38 } else if a == 9 { count_all(mut w); 0 } else if a > 3 { -38 } else { let _ = K.put_sys(0, (0xfff6 + a).to_u16(), b); 0 } }
+        1335 => { force(mut w, 4, 128, 0); first_word(w.c.frame).to_i64() } // only the kernel's own probes come this way
+        2000 => -22,
+        _ => { w.old_calls += 1; -38 }
+    }
+}
+
+/// prctl(PR_SET_SYSCALL_USER_DISPATCH): from now on this task's calls come back to it as SIGSYS, as Wine wants, unless they are made from one stretch of code or a byte says no.
+fn send_back(mut w: World, t: u64) -> i64 needs { std.Unsafe } {
+    let how = arg(w, 1); let off = arg(w, 2); let len = arg(w, 3); let sel = arg(w, 4)
+    if how == 0 { if off | len | sel != 0 { return -22 }; w.tasks[t].own_calls = [0, 0, 0, 0]; return 0 }
+    if how != 1 || (off != 0 && off.wrapping_add(len) <= off) { return -22 }
+    if sel >= 0x7ffffffff000 { return -14 }
+    w.tasks[t].own_calls = [1, off, len, sel]
+    0
+}
+fn sent_back(mut w: World, t: u64) -> bool needs { K, std.Unsafe } {
+    let x = w.tasks[t].own_calls
+    let pc = r64(w.c.frame + F_PC)
+    if pc.wrapping_sub(x[1]) < x[2] { return false }
+    if x[3] != 0 {
+        let h = user(mut w, x[3], false)
+        if h == 0 { force(mut w, 11, 1, x[3]); return true }
+        if r8(h) == 0 { return false }
+        if r8(h) != 1 { w.procs[w.tasks[t].proc].acts[31].handler = 0; force(mut w, 31, 128, 0); return true }
+    }
+    let mine = w.procs[w.tasks[t].proc].pid
+    if w.tasks[t].mask & bit(31) != 0 { w.tasks[t].mask = w.tasks[t].mask & ~bit(31); w.procs[w.tasks[t].proc].acts[31].handler = 0 }
+    let value = said_nr(w.c.frame) | MACHINE_AUDIT << 32
+    signal_with(mut w, t, Info { sig: 31, code: 2, pid: mine, value, addr: pc })
+    true
+}
+
+// ---- the serial line as a terminal
+fn console(mut w: World) needs { K, std.Unsafe } {
+    let y = w.desk - 1
+    let out = w.ttys[y].out.len()
+    if out > 0 && !w.ttys[y].paused { let _ = K.write_all(1, w.ttys[y].out); w.ttys[y].out.clear(); w.events += 1 }
+    let q = w.small + 2048
+    w32(q, 0); w32(q + 4, 1)
+    while K.poll(q, 1, 0) > 0 {
+        let n = K.read(0, w.bounce, 256)
+        if n <= 0 { break }
+        for b in raw_bytes(w.bounce, n.to_u64()) { tty_type(mut w, y, b) }
+        w.events += 1
+    }
+    if w.ttys[y].out.len() > 0 && !w.ttys[y].paused { let _ = K.write_all(1, w.ttys[y].out); w.ttys[y].out.clear() }
+}
+/// A machine's own first program finds the console on its three standard streams, one open file for all of them, as Linux gives it. It is a terminal, but
+/// nobody's: ^C means nothing and no group is in front until a session takes it (setsid, then TIOCSCTTY or opening /dev/ttyS0).
+fn sit_apart(mut w: World) needs { K, std.Unsafe } {
+    let dev = made_dev(mut w)
+    let ino = lookup(mut w, dev, b"console")
+    let q = w.main
+    let one = w.procs[q].fds[0].file.to_u64()
+    if ino == 0 || one == 0 || w.files[one].kind != F_HOST { sit_down(mut w); return }
+    let cc: Vec<u8> = [3u8, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0]
+    // 9600 bits a second, 8 at a time, the wires don't matter: what Linux gives a console on a serial line
+    w.ttys.push(Tty { dev: 0x440, line: true, num: 0xffffffff, c: 0xcbd, ino, cc, lines: [], typed: [], raw: [], out: [], met: true, locked: false, users: 1 })
+    let y = w.ttys.len() - 1
+    hold_ino(mut w, ino)
+    w.files[one].kind = F_TTY; w.files[one].a = y; w.files[one].ino = ino; w.files[one].flags = 2
+    for k in 1..3u64 {
+        let f = w.procs[q].fds[k].file.to_u64()
+        if f == 0 || w.files[f].kind != F_HOST { continue }
+        file_drop(mut w, f)
+        w.procs[q].fds[k].file = one.to_u32()
+        w.files[one].refs += 1
+    }
+    w.desk = y + 1
+}
+/// The first program's three standard streams become a terminal on the serial line, and it leads that terminal's session: for a job that asks for it.
+fn sit_down(mut w: World) needs { K, std.Unsafe } {
+    let y = tty_new(mut w, 0)
+    let q = w.main
+    for k in 0..3u64 {
+        let f = w.procs[q].fds[k].file.to_u64()
+        if f == 0 || w.files[f].kind != F_HOST { continue }
+        let ino = w.ttys[y].ino
+        hold_ino(mut w, ino)
+        w.files[f].kind = F_TTY; w.files[f].a = y; w.files[f].ino = ino; w.files[f].flags = 2
+        w.ttys[y].users += 1
+    }
+    w.ttys[y].met = true; w.ttys[y].locked = false
+    w.ttys[y].sid = w.procs[q].sid; w.ttys[y].front = w.procs[q].pgid
+    w.desk = y + 1
+}
+
+// ---- signals
+const LEAST_STACK: u64 = 2048
+const SIG_FRAME: u64 = 1536
+/// What AT_MINSIGSTKSZ says.
+fn sig_room(w: World) -> u64 { (936 + w.wide.bytes + 15) / 16 * 16 }
+fn call_again(w: World, t: u64) needs { std.Unsafe } { let f = w.c.frame; w64(f + X_CALL, 0); w64(f + F_PC, r64(f + F_PC) - 2) }
+/// The answer goes to rax before anything looks at the registers.
+fn regs_ready(w: World) needs { std.Unsafe } { let f = w.c.frame; if r64(f + X_CALL) != 0 && !w.tasks[w.cur].restart { w64(f + X_AX, r64(f)); w64(f + X_CALL, 0) } }
+/// ucontext's order: r8 to r15, di, si, bp, bx, dx, ax, cx.
+const GREGS: [u64; 15] = [X_8, X_9, X_10, X_11, X_12, X_13, X_14, X_15, X_DI, X_SI, X_BP, X_BX, X_DX, X_AX, X_CX]
+/// The program's registers as they lie in a frame from X_DI on, and as they lie in a signal's description.
+@derive(Copy) pub struct Frame86 { di: u64, si: u64, dx: u64, r10: u64, r8_: u64, r9: u64, ax: u64, bx: u64, bp: u64, r12: u64, r13: u64, r14: u64, r15: u64, cx: u64, r11: u64 }
+@derive(Copy) pub struct Regs86 { r8_: u64, r9: u64, r10: u64, r11: u64, r12: u64, r13: u64, r14: u64, r15: u64, di: u64, si: u64, bp: u64, bx: u64, dx: u64, ax: u64, cx: u64 }
+@inline fn frame_regs(f: u64) -> Frame86 needs { std.Unsafe } { let p: std.ffi.MutPtr<Frame86> = std.ffi.MutPtr.from_raw(f + X_DI); p.read() }
+@inline fn frame_regs_to(f: u64, v: Frame86) needs { std.Unsafe } { let p: std.ffi.MutPtr<Frame86> = std.ffi.MutPtr.from_raw(f + X_DI); p.write(v) }
+@inline fn regs_from(a: u64) -> Regs86 needs { std.Unsafe } { let p: std.ffi.MutPtr<Regs86> = std.ffi.MutPtr.from_raw(a); p.read() }
+@inline fn regs_told(a: u64, v: Regs86) needs { std.Unsafe } { let p: std.ffi.MutPtr<Regs86> = std.ffi.MutPtr.from_raw(a); p.write(v) }
+fn enter_handler(mut w: World, t: u64, s: u32, a: Act, x: Info, sp0: u64, on_alt: bool, keep: u64) -> bool needs { K, std.Unsafe } {
+    vectors_home(mut w)
+    let f = w.c.frame
+    regs_ready(w) // a call that will not start again
+    if a.flags & 0x4000000 == 0 { return false }
+    if sp0 < w.wide.bytes + 1024 { return false } // no room for the frame above address 0
+    let sp = if sp0 == r64(f + F_SP) { sp0 - 128 } else { sp0 }
+    let fp = (sp - w.wide.bytes - 4) / 64 * 64
+    let to = (fp - 440) / 16 * 16 - 8
+    let b = w.bounce + 4096
+    let _ = K.fill(b, 0, 440)
+    w64(b, a.restorer)
+    let uc = b + 8
+    w64(uc, 7)
+    w64(uc + 16, w.tasks[t].alt); w32(uc + 24, w.tasks[t].alt_flags | (if on_alt { 1 } else { 0 })); w64(uc + 32, w.tasks[t].alt_size)
+    let mc = uc + 40
+    let g = frame_regs(f)
+    regs_told(mc, Regs86 { r8_: g.r8_, r9: g.r9, r10: g.r10, r11: g.r11, r12: g.r12, r13: g.r13, r14: g.r14, r15: g.r15, di: g.di, si: g.si, bp: g.bp, bx: g.bx, dx: g.dx, ax: g.ax, cx: g.cx })
+    w64(mc + 120, r64(f + F_SP)); w64(mc + 128, r64(f + F_PC)); w64(mc + 136, r64(f + F_PSTATE)); w64(mc + 144, 0x2b << 48 | 0x33)
+    if x.code > 0 { let e = r64(f + F_ESR); w64(mc + 152, r64(f + F_WHY)); w64(mc + 160, if e >> 26 & 63 == 0x3f { e & 255 } else { 14 }) }
+    w64(mc + 168, keep); w64(mc + 176, if x.code > 0 { x.addr } else { 0 }); w64(mc + 184, fp)
+    w64(uc + 296, keep)
+    if w.tasks[t].alt_flags & 0x80000000 != 0 { w.tasks[t].alt = 0; w.tasks[t].alt_size = 0; w.tasks[t].alt_flags = 2 }
+    let _ = K.copy(b + 312, w.bounce, 128)
+    if x.sig == 11 && x.code == 4 { w32(b + 312 + 32, x.value.to_u32()) }
+    let v = b + 512
+    wide_show(w, f, v)
+    w64(f + F_PKRU, 0) // the frame is written whatever the program shut itself out of
+    if !to_user(mut w, to, b, 440) { return false }
+    let n = w.wide.bytes
+    w32(v + 464, 0x46505853); w32(v + 468, n.to_u32() + 4); w64(v + 472, w.wide.mask); w32(v + 480, n.to_u32())
+    w64(v + 512, r64(v + 512) | 3)
+    w32(v + n, 0x46505845)
+    if !to_user(mut w, fp, v, n + 4) { return false }
+    fp_fresh(f) // the handler starts with nothing in them
+    w64(f + X_DI, s.to_u64()); w64(f + X_SI, to + 312); w64(f + X_DX, to + 8); w64(f + X_AX, 0)
+    w64(f + F_SP, to); w64(f + F_PC, a.handler); w64(f + F_PSTATE, r64(f + F_PSTATE) & ~0x10500u64)
+    w64(f + X_FULL, 1)
+    true
+}
+fn sys_sigreturn(mut w: World) -> i64 needs { K, std.Unsafe } {
+    vectors_home(mut w)
+    let f = w.c.frame
+    let t = w.cur
+    let b = w.bounce
+    w64(f + X_CALL, 0)
+    w.tasks[t].nr = -1
+    if !from_user(mut w, b, r64(f + F_SP).wrapping_sub(8), 440) { signal_task(mut w, t, 11, 128); return 0 }
+    let uc = b + 8
+    let mc = uc + 40
+    let g = regs_from(mc)
+    frame_regs_to(f, Frame86 { di: g.di, si: g.si, dx: g.dx, r10: g.r10, r8_: g.r8_, r9: g.r9, ax: g.ax, bx: g.bx, bp: g.bp, r12: g.r12, r13: g.r13, r14: g.r14, r15: g.r15, cx: g.cx, r11: g.r11 })
+    w64(f + F_SP, r64(mc + 120)); w64(f + F_PC, r64(mc + 128)); w64(f + F_PSTATE, r64(mc + 136))
+    w64(f + X_FULL, 1)
+    let fp = r64(mc + 184)
+    let v = b + 4096
+    if fp != 0 {
+        if fp % 64 != 0 { signal_task(mut w, t, 11, 128); return 0 }
+        // as long as ours are, in one go; one that a program made itself may be shorter, or end where its memory does
+        let all_ = w.wide.bytes + 4
+        let got = from_user(mut w, v, fp, all_)
+        if !got && !from_user(mut w, v, fp, 512) { signal_task(mut w, t, 11, 128); return 0 }
+        let n = r32(v + 480).to_u64()
+        let whole = r32(v + 464) == 0x46505853 && n >= 576 && n <= w.wide.bytes
+        if whole {
+            if !got && !from_user(mut w, v + 512, fp + 512, n - 508) { signal_task(mut w, t, 11, 128); return 0 }
+            if r32(v + n) != 0x46505845 { whole = false } else if n < w.wide.bytes { let _ = K.fill(v + n, 0, w.wide.bytes - n) }
+        }
+        wide_take(w, f, v, whole)
+    } else { fp_fresh(f) }
+    let old: Vec<u64> = [r64(uc + 16), r64(uc + 24), r64(uc + 32)]
+    if old[1] & 0x7ffffffc == 0 { w.tasks[t].alt = old[0]; w.tasks[t].alt_flags = (old[1] & 0x80000002).to_u32(); w.tasks[t].alt_size = old[2] }
+    new_mask(mut w, t, r64(uc + 296) & ~(bit(9) | bit(19)))
+    0
+}
+// ---- programs
+const MACHINE: str = "x86_64"
+const MACHINE_LINE: str = "x86_64\n"
+const MACHINE_ELF: u64 = 62
+const MACHINE_AUDIT: u64 = 0xc000003e
+fn hwcap(w: World) -> u64 needs { K } { let v: u64 = 0; let _ = K.get_sys(1, 3, mut v); v }
+fn hwcap2(w: World) -> u64 { 2 } // programs may move their thread pointers by themselves
+/// Where a thread's own words may lie: an address no program can have would stop the processor in wrfsbase.
+@inline fn tls_fits(v: u64) -> bool { v < 0x7ffffffff000 }
+fn child_regs(mut regs: Vec<u64>, stack: u64, has_tls: bool, tls: u64) { regs[0] = 0; if stack != 0 { regs[F_SP / 8] = stack }; if has_tls { regs[F_TP / 8] = tls } }
+fn first_regs(mut w: World, pc: u64, sp: u64) needs { K, std.Unsafe } {
+    vectors_home(mut w)
+    let f = w.c.frame
+    let _ = K.fill(f, 0, F_FORGET)
+    let odd = r64(f + X_ODD)
+    let _ = K.fill(f + X_DI, 0, F_FP - X_DI)
+    rare_exec(mut w, odd)
+    if w.cur < w.tasks.len() { let t = w.cur; w.tasks[t].own_calls = [0, 0, 0, 0] }
+    w64(f + F_PC, pc); w64(f + F_SP, sp); w64(f + X_FULL, 1); w64(f + F_PSTATE, 0x202)
+    fp_fresh(f)
+}
+/// Nothing: x86 programs bring their own way back from a signal, and a call for the time is cheap without a machine around us.
+fn furnish_code(mut w: World) needs { K, std.Unsafe } {
+    let i = w.tramp
+    write_bytes(mut w, i, SIG_AT, [0xf4])
+    if !w.quick { return }
+    write_bytes(mut w, i, 0, VDSO_CODE)
+    // how the processor's counter becomes the kernel's: where it started, and its speed
+    let d: Vec<u8> = []
+    for r in 0..2u16 { let v: u64 = 0; let _ = K.get_sys(0xfff0, r, mut v); for k in 0..8u64 { d.push((v >> (k * 8) & 255).to_u8()) } }
+    // where a program finds which processor it is on: 0 there is only one, 1 the processor says it, 2 ask the kernel
+    let aux: u64 = 0; let _ = K.get_sys(0xfff1, 1, mut aux)
+    d.push(if seats_here() == 1 { 0 } else if aux != 0 { 1 } else { 2 })
+    write_bytes(mut w, i, PG + 64, d)
+    w.base_tick = 0 // anew, so that the page of the programs is written as well
+    clock_follow(mut w)
+}
+
+// ---- shapes programs see
+/// fstat. For a plain file, folder or link whose numbers nobody has to translate the answer is written right where the program wants it; all else goes the long way.
+fn stat_open(mut w: World, fd: u64, out: u64) -> i64 needs { K, std.Unsafe } {
+    let f = open_of(w, fd)
+    if f == 0 { return -9 }
+    let ino = w.files[f].ino
+    if ino == 0 || ino & PROC != 0 || w.rec_on || w.sp.any || w.idmaps.len() > 0 || served_any(w) || out % PG > PG - 144 { return sys_stat(mut w, fd, 0, 0x1000, out, false) }
+    let n = w.nodes.get(ino.to_u64())
+    if n.kind != N_FILE && n.kind != N_DIR && n.kind != N_LINK || n.same != 0 || n.host != 0 || n.sb != 0 { return sys_stat(mut w, fd, 0, 0x1000, out, false) }
+    w.at_m = if w.mounted { w.files[f].m } else { 0 }
+    let dev = dev_number(w)
+    let id = ino_of(w, ino, n)
+    let blocks = blocks_told(mut w, n) + aside_count(w, ino, n) * 8
+    let to = user(mut w, out, true)
+    if to == 0 { return -14 }
+    six_to(to, Six { a: dev, b: id, c: n.nlink.to_u64(), d: (n.mode | (if n.kind == N_FILE { 0x8000 } else if n.kind == N_DIR { 0x4000 } else { 0xa000 })).to_u64() | n.uid.to_u64() << 32, e: n.gid.to_u64(), g: n.rdev.to_u64() })
+    six_to(to + 48, Six { a: n.size, b: 4096, c: blocks, d: stamp_s(n.atime), e: stamp_n(n.atime), g: stamp_s(n.mtime) })
+    six_to(to + 96, Six { a: stamp_n(n.mtime), b: stamp_s(n.ctime), c: stamp_n(n.ctime), d: 0, e: 0, g: 0 })
+    0
+}
+fn put_stat(mut w: World, va: u64, n: Node, id: u64, ino: u32) -> i64 needs { K, std.Unsafe } {
+    let s = w.small + 512
+    stat_words(mut w, s, n, id, ino)
+    if to_user(mut w, va, s, 144) { 0 } else { -14 }
+}
+/// The 144 bytes of a stat.
+fn stat_words(mut w: World, s: u64, n: Node, id: u64, ino: u32) needs { K, std.Unsafe } {
+    let _ = K.fill(s, 0, 144)
+    w64(s, dev_number(w)); w64(s + 8, id); w64(s + 16, links_told(w, n).to_u64()); w32(s + 24, n.mode | kind_bits(n.kind)); w32(s + 28, uid_seen(w, n.uid)); w32(s + 32, gid_seen(w, n.gid))
+    w64(s + 40, n.rdev.to_u64()); w64(s + 48, if n.kind == N_BLOCK { 0 } else { n.size }); w64(s + 56, read_size(ino).to_u64()); w64(s + 64, if n.sb != 0 { blocks_of(w, n, ino) } else { blocks_told(mut w, n) + aside_count(w, ino, n) * 8 })
+    w64(s + 72, stamp_s(n.atime)); w64(s + 80, stamp_n(n.atime))
+    w64(s + 88, stamp_s(n.mtime)); w64(s + 96, stamp_n(n.mtime))
+    w64(s + 104, stamp_s(n.ctime)); w64(s + 112, stamp_n(n.ctime))
+}
+/// x86 looks for the room and finds none.
+const TOO_LONG: i64 = -12
+/// The first program of a machine is in no group but its own; a container gives it those of /etc/group.
+fn first_groups(mut w: World) -> Vec<u32> { [] }
+/// Where the description of a semaphore set has its last use, its last change and how many there are, and how long it is.
+const SEM_WHERE: [u64; 4] = [48, 64, 80, 104]
+const SOCK_ROOM: u64 = 212992
+const SOCK_LINE: str = "212992\n"
+const CALL_WORDS: [u64; 9] = [X_AX / 8, X_DI / 8, X_SI / 8, X_DX / 8, X_10 / 8, X_8 / 8, X_9 / 8, F_SP / 8, F_PC / 8]
+/// In a page of its own a program asks the kernel for the time, since its clock is not everybody's.
+fn slow_clocks(mut w: World, i: u32) needs { K, std.Unsafe } {
+    // mov eax, call; syscall; ret
+    for x in VDSO_CALLS { write_bytes(mut w, i, x.0, [0xb8, (x.1 & 255).to_u8(), 0, 0, 0, 15, 5, 0xc3]) }
+}
+const EVENT: u64 = 12
+const EVENT_DATA: u64 = 4
+
+// ---- debuggers. While a call is open (X_CALL), word 0 is what the program's rax will be and X_AX the call's number, which the watcher sees as orig_rax; `Task.nr` is that number too, -1 outside a call.
+/// Set while the processor's single step is ours and not the program's own.
+const F_FORCED: u64 = 0x1e8
+fn step_on(w: World, t: u64) needs { K, std.Unsafe } {
+    let f = w.c.frame
+    if r64(f + F_PSTATE) & 0x100 == 0 { w64(f + F_FORCED, 1); w64(f + F_PSTATE, r64(f + F_PSTATE) | 0x100) }
+    regs_ready(w)
+    w64(f + X_FULL, 1) // by iret: after sysret the step would count as done
+}
+@inline fn step_off(w: World) needs { K, std.Unsafe } { let f = w.c.frame; if r64(f + F_FORCED) != 0 { w64(f + F_FORCED, 0); w64(f + F_PSTATE, r64(f + F_PSTATE) & ~0x100u64) } }
+@inline fn mark_stop(mut w: World, t: u64, enter: bool) {}
+@inline fn unmark_stop(w: World, t: u64) {}
+const CALL_LEN: u64 = 2
+const RESTART: u64 = 219
+@inline fn is_end(nr: u64) -> bool { nr == 60 || nr == 231 }
+@inline fn said_nr(f: u64) -> u64 needs { std.Unsafe } { r64(f + X_AX) & 0xffffffff }
+@inline fn say_nr(f: u64, v: u64) needs { std.Unsafe } { w64(f + X_AX, v) }
+@inline fn seen_nr(w: World, nr: u64) -> u64 needs { std.Unsafe } { said_nr(w.c.frame) }
+@inline fn call_opened(w: World) needs { std.Unsafe } { no_answer(w) }
+@inline fn no_answer(w: World) needs { std.Unsafe } { let f = w.c.frame; if r64(f + X_CALL) != 0 { w64(f, 0xffffffffffffffda) } }
+@inline fn told_already(w: World) needs { std.Unsafe } { let f = w.c.frame; if r64(f + X_CALL) != 0 { w64(f + X_AX, r64(f)); w64(f + X_CALL, 0) } }
+@inline fn not_a_call(mut w: World, t: u64) { w.tasks[t].nr = -1 }
+@inline fn first_word(f: u64) -> u64 needs { std.Unsafe } { r64(f + X_AX) }
+@inline fn put_first(f: u64, v: u64) needs { std.Unsafe } { w64(f + X_AX, v) }
+/// Linux on x86 shows a cut call as it ended, and takes it back only when the program goes on.
+fn cut_short(mut w: World, t: u64) needs { std.Unsafe } { let f = w.c.frame; w.tasks[t].nr = said_nr(f).to_i32(); w64(f + X_AX, 0xfffffffffffffe00); w64(f + X_CALL, 0); w.tasks[t].cut = 512 }
+@inline fn uncut_now(mut w: World, t: u64) {}
+fn uncut_late(mut w: World, t: u64) needs { std.Unsafe } { if w.tasks[t].cut != 0 { if w.tasks[t].nr == -1 { w.tasks[t].cut = 0 } else { w.tasks[t].x0 = w.tasks[t].nr.to_u32().to_u64(); uncut(mut w, t) } } }
+@inline fn left_nr(w: World, t: u64) -> i32 { w.tasks[t].nr }
+fn met_nr(w: World, t: u64) -> i32 { if w.tasks[t].regs.len() > 0 && w.tasks[t].regs[X_CALL / 8] != 0 { (w.tasks[t].regs[X_AX / 8] & 0xffffffff).to_u32().to_i32() } else { -1 } }
+const STEP_CODE: i32 = 1
+const STEP_DULL: bool = false
+@inline fn said_of(r: Vec<u64>, k: u64) -> u64 { r[X_DI / 8 + k] }
+@inline fn answer_in(r: Vec<u64>) -> u64 { if r[X_CALL / 8] != 0 { r[0] } else { r[X_AX / 8] } }
+/// user_regs_struct's order. 0: a word that is worked out.
+const UREGS: [u64; 27] = [X_15, X_14, X_13, X_12, X_BP, X_BX, X_11, X_10, X_9, X_8, 0, X_CX, X_DX, X_SI, X_DI, 0, F_PC, 0, F_PSTATE, F_SP, 0, F_TP, X_GS, 0, 0, 0, 0]
+fn ureg(w: World, i: u64, k: u64) -> u64 {
+    if UREGS[k] != 0 { return w.tasks[i].regs[UREGS[k] / 8] }
+    if k == 10 { answer_in(w.tasks[i].regs) } else if k == 15 { w.tasks[i].nr.to_i64().to_u64() } else if k == 17 { 0x33 } else if k == 20 { 0x2b } else { 0 }
+}
+/// The registers of a thread as a debugger wants them, for the file a crashed program leaves, and those for numbers with a point.
+fn core_regs(w: World, t: u64) -> Vec<u8> needs { K, std.Unsafe } {
+    let o: Vec<u8> = []
+    let f = w.c.frame
+    for k in 0..27u64 { o.push_u64_le(if k == 15 { 0xffffffffffffffff } else if t != w.cur { ureg(w, t, k) } else if UREGS[k] != 0 { r64(f + UREGS[k]) } else if k == 10 { first_word(f) } else { ureg(w, t, k) }) }
+    o
+}
+fn core_floats(w: World, t: u64) -> Vec<u8> needs { K, std.Unsafe } {
+    if t == w.cur { wide_show(w, w.c.frame, w.bounce) } else { fp_out(w, t, w.bounce, false) }
+    raw_bytes(w.bounce, 512)
+}
+const CORE_MACHINE: u64 = 62
+fn ureg_set(mut w: World, i: u64, k: u64, v: u64) -> i64 {
+    if k == 17 || k == 20 || k >= 23 {
+        let z = v & 0xffff
+        if (z != 0 && z & 3 != 3) || (z == 0 && (k == 17 || k == 20)) { return -5 }
+        return 0
+    }
+    if (k == 21 || k == 22) && v >= 0x7ffffffff000 { return -5 }
+    let open = w.tasks[i].regs[X_CALL / 8] != 0
+    if k == 10 { w.tasks[i].regs[if open { 0 } else { X_AX / 8 }] = v }
+    else if k == 15 { w.tasks[i].nr = (v & 0xffffffff).to_u32().to_i32(); if open && v & 0xffffffff != 0xffffffff { w.tasks[i].regs[X_AX / 8] = v & 0xffffffff } }
+    else if k == 18 { w.tasks[i].regs[F_PSTATE / 8] = w.tasks[i].regs[F_PSTATE / 8] & ~0x54dd5u64 | v & 0x54dd5 }
+    else { w.tasks[i].regs[UREGS[k] / 8] = v }
+    w.tasks[i].regs[X_FULL / 8] = 1
+    0
+}
+fn regs_set(mut w: World, i: u64, op: u64, addr: u64, data: u64) -> i64 needs { K, std.Unsafe } {
+    vectors_home(mut w)
+    let .Some(to) = get64(mut w, data) else { return -14 }
+    let .Some(len) = get64(mut w, data.wrapping_add(8)) else { return -14 }
+    let size: u64 = if addr == 1 { 216 } else if addr == 2 { 512 } else if addr == 0x202 { w.wide.bytes } else { return -22 }
+    if len % 8 != 0 { return -22 }
+    let n = std.num.min(len, size)
+    let b = w.bounce
+    if op == 0x4205 && addr == 0x202 && n < size { return -14 }
+    if addr == 1 { for k in 0..27u64 { w64(b + k * 8, ureg(w, i, k)) } } else { fp_out(w, i, b, addr == 0x202) }
+    if op == 0x4204 { if !to_user(mut w, to, b, n) { return -14 } }
+    else {
+        if !from_user(mut w, b, to, n) { return -14 }
+        if addr == 1 { for k in 0..n / 8 { let rc = ureg_set(mut w, i, k, r64(b + k * 8)); if rc < 0 { return rc } } } else { let rc = fp_back(mut w, i, b, addr == 0x202); if rc < 0 { return rc } }
+    }
+    if put64(mut w, data.wrapping_add(8), n) { 0 } else { -14 }
+}
+/// What only x86's debuggers ask for.
+fn own_ptrace(mut w: World, i: u64, op: u64, addr: u64, data: u64) -> i64 needs { K, std.Unsafe } {
+    vectors_home(mut w)
+    let b = w.bounce
+    match op {
+        3 => { if addr % 8 != 0 || addr >= 928 { return -5 }; let v = if addr < 216 { ureg(w, i, addr / 8) } else if addr >= 848 && addr < 912 { peek_watch(w, i, (addr - 848) / 8) } else { 0 }; if put64(mut w, data, v) { 0 } else { -14 } }
+        6 => { if addr % 8 != 0 || addr >= 928 { return -5 }; if addr < 216 { return ureg_set(mut w, i, addr / 8, data) }; if addr < 848 || addr >= 912 { -5 } else { poke_watch(mut w, i, (addr - 848) / 8, data) } }
+        12 => { for k in 0..27u64 { w64(b + k * 8, ureg(w, i, k)) }; if to_user(mut w, data, b, 216) { 0 } else { -14 } }
+        13 => { if !from_user(mut w, b, data, 216) { return -14 }; for k in 0..27u64 { let rc = ureg_set(mut w, i, k, r64(b + k * 8)); if rc < 0 { return rc } }; 0 }
+        14 => { fp_out(w, i, b, false); if to_user(mut w, data, b, 512) { 0 } else { -14 } }
+        15 => { if !from_user(mut w, b, data, 512) { return -14 }; fp_back(mut w, i, b, false) }
+        21 => { if data & ~0x3000ffu64 != 0 { return -22 }; w.tasks[i].opts = data.to_u32(); 0 }
+        25 | 26 => if addr.to_i32() < 0 { -5 } else { -22 },
+        30 => if data == 0x1002 { ureg_set(mut w, i, 21, addr) } else if data == 0x1001 { ureg_set(mut w, i, 22, addr) } else if data == 0x1003 || data == 0x1004 { let v = ureg(w, i, if data == 0x1003 { 21 } else { 22 }); if put64(mut w, addr, v) { 0 } else { -14 } } else { -22 },
+        _ => -5
+    }
+}
+
+// ---- several processors. machine.c has the interrupts, the lock and the tables; the rules are at the top of src/smp.blood
+/// What every processor is given.
+@derive(Copy) pub struct Crew { m: view std.sync.Mutex<Vec<World>>, b: Box0, pages: u64 }
+/// The processor is out of the program. 1: it trapped. 2: it was cut short, by its timer (`why` 1) or by another processor (2), and its registers are in the frame.
+fn came_back(mut w: World, why: u64) -> u64 needs { K, std.Unsafe } fails { Halt } {
+    w64(w.c.frame + F_DO, 0)
+    if why == 0 { return 1 }
+    if why == 1 { timer_quiet(mut w) }
+    let t = w.cur
+    not_a_call(mut w, t)
+    2
+}
+/// The machine was put aside and woken, or is a copy of one: the time of day goes on from now, and our own clock from where it stood, as on Linux with a clock that is kept right.
+@inline fn day_turned(mut w: World) needs { K, std.Unsafe } { if K.clock_turned() != 0 && w.quick { clock_follow(mut w) } }
+/// The timer goes off once and is quiet by itself.
+fn timer_quiet(mut w: World) needs { K } { let _ = K.timer_offset(2, 0); w.timer_on = false }
+/// The program that was here is gone, and nothing of it is left in the processor: the next one brings its own registers.
+fn back_at_start(w: World) {}
+/// Has every processor forget what this one has written down, now.
+fn forget_now(mut w: World) needs { K, std.Unsafe } { if r64(w.c.frame + F_DO) & 14 != 0 { let _ = K.put_sys(w.c.id, 0, 0) } }
+/// Whether there are addresses for a table this long, and as many left. Its memory is only taken where it is written.
+fn roomy(bytes: u64) -> bool needs { K } { let n: u64 = 0; let _ = K.get_sys(0xfff4, 0, mut n); bytes <= n / 2 }
+/// The tables of this program are about to be given back.
+fn space_gone(w: World, m: u64) needs { K } { let _ = K.put_sys(w.c.id, 1, RAM + w.mms[m].root * PG | w.mms[m].asid << 48) }
+/// Gives the network its turn when a device spoke up, a time is up, or a program moved something: somebody may wait for just that.
+/// The outside connections write their names down too (tc_log).
+@inline fn net_logs() -> bool { true }
+/// Hands on which of them changed. True when any did.
+fn net_changes(mut w: World) -> bool needs { K, std.Unsafe } {
+    let _ = K.poll(0, 0, 0)
+    net_news(mut w)
+}
+/// What the network wrote down so far goes to its files, without looking for more.
+fn net_news(mut w: World) -> bool needs { K, std.Unsafe } {
+    let n = K.net_log(w.polls)
+    if n == 0 { return false }
+    if n > 1024 { w.flood += 1 } else { for k in 0..n { let e = r32(w.polls + k * 4).to_u64(); net_came(mut w, 0x1000000 + (e & 0xffffff), e >> 24) } }
+    true
+}
+/// The `i`th place of the network's sockets, when a TCP socket is there; and how many places there are.
+fn net_row(w: World, i: u64) -> Option<[u64; 16]> needs { K, std.Unsafe } {
+    let q = w.small + 1024
+    if K.net_row(i, q) != 1 { return .None }
+    let v: [u64; 16] = [0; 16]
+    for k in 0..16u64 { v[k] = r64(q + k * 8) }
+    .Some(v)
+}
+@inline fn net_place(h: u64) -> u64 { if h > 0x1000000 { h - 0x1000000 } else { 0 } }
+fn net_rows(w: World) -> u64 needs { K } { let n: u64 = 1; while K.net_row(n, w.small + 1024) != 2 { n += 1 }; n }
+/// Whether some epoll watches the outside and there is news from it. It is taken in before the next call: what that one does comes after it in every line.
+@inline fn net_first(w: World) -> bool needs { K } { w.net_eyes && K.net_new() != 0 }
+fn net_turn(mut w: World) needs { K, std.Unsafe } {
+    let v: u64 = 0
+    let _ = K.get_sys(0xfff7, 0, mut v)
+    disk_turn(mut w)
+    if v == 0 { return }
+    if w.wants { let _ = net_listen(mut w, false, 0) } else { let _ = K.poll(0, 0, 0) }
+    // the news is used up here, so what came through a tunnel is handed on here too: a program that only asks and never waits would not hear of it
+    vx_turn(mut w)
+    vs_turn(mut w)
+    let _ = K.get_sys(0xfff7, 1, mut v)
+}
+/// Gets a seat's program off its processor and waits until it is off.
+fn pull(w: World, k: u64) needs { K } { let _ = K.vcpus_exit(w.seats[k].page, 1) }
+/// The same without waiting: it comes out and takes its turn at the lock.
+fn nudge(w: World, k: u64) needs { K } { let _ = K.vcpus_exit(w.seats[k].page, 2) }
+fn set_alarm(mut w: World, on: bool) needs { K } { ring_later(mut w, on) }
+/// Only a sleeper's time has to be kept: rings then, in `n` nanoseconds. For everybody else this seat counts as one without an alarm.
+fn set_far(mut w: World, n: u64) -> bool needs { K } { let _ = K.timer_offset(3, n); w.timer_on = false; true }
+fn seats_here() -> u64 needs { K } { let n: u64 = 0; let _ = K.get_sys(0xfff1, 0, mut n); n }
+
+/// What a processor does from the moment the world is ready until it ends.
+@c_fn("kern_cpu") fn cpu_thread(crew: u64, k: u64) -> u64 { provide { std.Unsafe } { provide { K } {
+    let q: std.ffi.MutPtr<Crew> = std.ffi.MutPtr.from_raw(crew)
+    let j = q.read()
+    let page = j.pages + k * S_BYTES
+    let bell = (1u64 << 20 | k).to_i32()
+    w64(page + S_CPU, k)
+    let _ = K.mask_timer(0, true)
+    let c = Cpu { id: 0, exit: 0, frame: 0 }
+    try { c = make_cpu(j.b, k)? } catch { Halt { why } => { K.exit(98) } }
+    let _ = K.put_sys(c.id, 6, 0)
+    let _ = K.mask_timer(0, false)
+    let back: u64 = 0
+    let why: u64 = 0
+    let heard = false
+    let ears: u64 = 0
+    while true {
+        // the order of locks: nobody asks for the one lock with a space's lock in hand. The machine ends with 95 (nothing can be said here without the lock)
+        if r64(page + S_NEAR) != 0 { K.exit(95) }
+        // the wait is at the gate, which mask_timer is; the one behind it is always open then
+        let tell = r64(page + S_HELD) != 0
+        let row = if tell { held_row(back, why, c.frame) } else { 0 }
+        let from_ = if tell { K.ticks() } else { 0 }
+        if tell { w64(page + S_WANT, from_) }
+        let _ = K.mask_timer(0, true)
+        if tell { w64(page + S_WANT, 0) }
+        let to = j.m.with(|mut v: Vec<World>| {
+            let got = if tell { K.ticks() } else { 0 }
+            let stir0 = v[0].stir
+            let copied0 = if tell { held_copied() } else { 0 }
+            let wide0 = wide_of(v[0], true)
+            let to = take_turn(mut v[0], k, back, why, heard, c, bell)
+            spaces_free(mut v[0])
+            if tell { held_note(mut v[0], row, from_, got, stir0, copied0, wide0) }
+            ears = if v[0].poller == k + 1 { if v[0].poll_input { 3 } else { 2 } } else { 0 }
+            to
+        })
+        let _ = K.mask_timer(0, false)
+        let pours = r64(page + S_POUR + R_MINE) != 0 // not the state: another seat may have ended the pour by now, and the call is unanswered all the same
+        match to {
+            .Run if pours => { let clean = r64(c.frame + F_DO) & 14 == 0; if !clean { let _ = K.put_sys(c.id, 0, 0) }; wash(page); if r64(page + S_SPLIT) != 0 { w64(page + S_STOP, K.ticks()) }; pour(page, clean); let _ = K.add(-1, page + S_INSIDE); why = 0; back = 2 }
+            .Run => { if r64(c.frame + F_DO) & 14 != 0 && r64(page + S_WASH + W_TELL) != 0 { let _ = K.put_sys(c.id, 0, 0) }; wash(page); let went = K.ticks(); why = K.vcpu_run(c.id).to_u64(); while why == 0 && road_takes(page, c.frame) { why = K.vcpu_run(c.id).to_u64() }; w64(page + S_RAN, r64(page + S_RAN) + (K.ticks() - went)); let _ = K.add(-1, page + S_INSIDE); back = 2 }
+            .Sleep { ns, polls } => { if r64(c.frame + F_DO) & 14 != 0 { let _ = K.put_sys(c.id, 0, 0) }; heard = K.select(0, page, ns, ears, 0) > 0; why = 0; back = 1 }
+            .Over => break
+        }
+    }
+    0
+} } }
+
+/// Runs a world that is ready to go on `n` processors until it ends.
+fn run_many(move w0: World, n: u64) -> World needs { K, std.Unsafe } fails { Halt } {
+    let w = w0
+    put_away(mut w)
+    w.loaded = false
+    w.many = true
+    let mem = K.pages(16384)
+    if w.many { w.lents = K.pages((LENTS + 1) * PG) }
+    if w.calls_on { w.cards = K.pages(A_FULL); if w.cards_few && w.cards != 0 { w64(w.cards + A_FEW, 1) }; if w.names_on && w.cards != 0 { w.names = names_room(mut w); sieve_made(mut w) }; clock_said(mut w); for i in 0..16u64 { futex_said(mut w, i) } }
+    let pages = K.pages(n * S_BYTES) // read without the lock, so never one of the long tables that fill as they are used
+    for k in 0..n { w.seats.push(chair(pages + k * S_BYTES)); if w.held_on_ { w64(pages + k * S_BYTES + S_HELD, 1) } }
+    let b = w.b
+    let held: Vec<World> = []
+    held.push(move w)
+    let m = std.sync.Mutex.new(held)
+    let q: std.ffi.MutPtr<Crew> = std.ffi.MutPtr.from_raw(mem)
+    q.write(Crew { m, b, pages })
+    let _ = K.vm_create(mem)
+    let back = m.into_inner()
+    let .Some(x) = back.try_pop() else { fail Halt { why: "the world is lost" } }
+    x
+}
+
+const MAP_KNOWN: u64 = 0x1ff973
+const MAP_LOW: u64 = 0x40
+/// Room for a new mapping; with MAP_32BIT the first that lies between 1 and 2 GB, or where the program hoped if that is below 2 GB.
+fn low_gap(mut w: World, m: u64, hint: u64, n: u64, flags: u64) -> u64 {
+    if flags & MAP_LOW == 0 { return gap(mut w, m, n) }
+    let end: u64 = 0x80000000
+    if n > end { return 0 }
+    let h = (std.num.min(hint, end) + PG - 1) / PG * PG
+    if h >= 0x10000 && h <= end - n {
+        let free = true
+        for v in w.mms[m].maps { if v.start < h + n && h < v.end { free = false; break } }
+        if free { return h }
+    }
+    let at_: u64 = 0x40000000
+    for v in w.mms[m].maps { if v.end > at_ { if v.start >= at_ + n { break }; at_ = v.end } }
+    if at_ + n <= end { at_ } else { 0 }
+}
+
+
+/// Of a signal a program brought upon itself Linux tells in its log on x86, unless /proc/sys/debug/exception-trace is 0.
+fn fault_says(mut w: World, s: u32, code: i32, addr: u64) needs { K, std.Unsafe } {
+    let ip = r64(w.c.frame + F_PC); let sp = r64(w.c.frame + F_SP); let why = r64(w.c.frame + F_WHY)
+    if s == 11 && code > 0 && code < 128 { segfault_says(mut w, addr, ip, sp, why) }
+    else if s == 11 && code == 128 { trap_says(mut w, s, "general protection fault", ip, sp, why) }
+    else if s == 4 { trap_says(mut w, s, "trap invalid opcode", ip, sp, 0) }
+    else if s == 8 && code == 1 { trap_says(mut w, s, "trap divide error", ip, sp, 0) }
+}
+
+/// The registers perf can ask for, by its own numbers: ax bx cx dx si di bp sp ip flags cs ss, then r8 to r15. Linux gives none of ds, es, fs and gs.
+const SAMPLE_REGS: u64 = 0xff0fff
+fn sample_reg(w: World, k: u64) -> u64 needs { std.Unsafe } {
+    let at_: [u64; 24] = [X_AX, X_BX, X_CX, X_DX, X_SI, X_DI, X_BP, F_SP, F_PC, F_PSTATE, 0, 0, 0, 0, 0, 0, X_8, X_9, X_10, X_11, X_12, X_13, X_14, X_15]
+    if k == 10 { 0x33 } else if k == 11 { 0x2b } else { r64(w.c.frame + at_[k]) }
+}
+fn sample_frame(w: World) -> u64 needs { std.Unsafe } { r64(w.c.frame + X_BP) }

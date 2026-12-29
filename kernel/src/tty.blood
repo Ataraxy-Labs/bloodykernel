@@ -1,0 +1,452 @@
+/// Terminals (pseudo terminals, as ssh, tmux, script and every editor's terminal use them), and stopping and continuing programs.
+namespace kern
+
+/// One mounted devpts: its folder, the ptmx in it, and what its terminals are given.
+@derive(Copy) pub struct Pts { dir: u32, mx: u32, mode: u32 = 0x190, uid: u32 = 0xffffffff, gid: u32 = 5 }
+pub struct Tty { in_n: u32 = 0, out_n: u32 = 0,
+    /// the device's number as /proc says it; `line` is a serial line, which stays when its session ends and keeps settings a pseudo terminal has not
+    dev: u32 = 0, line: bool = false,
+    dir: u32 = 0, num: u32 = 0, live: bool = true, locked: bool = true, i: u32 = 0x500, o: u32 = 5, c: u32 = 0xbf, l: u32 = 0x8a3b, cc: Vec<u8>, win: u64 = 0,
+    /// lines that are complete, the one being typed, bytes when lines are off, and what goes to the other side
+    lines: Vec<Vec<u8>>, typed: Vec<u8>, raw: Vec<u8>, out: Vec<u8>, col: u64 = 0, literal: bool = false, paused: bool = false,
+    sid: u32 = 0, front: u32 = 0, users: u32 = 0, met: bool = false, gone: bool = false, packet: bool = false, ino: u32 = 0, typed_at: u64 = 0 }
+
+const TTOU: u32 = 22
+const TTIN: u32 = 21
+
+// ---- stopping and going on
+
+fn stops(s: u32) -> bool { s >= 19 && s <= 22 }
+fn tell_parent(mut w: World, p: u64, code: i32, value: u32) {
+    let up = w.procs[p].ppid
+    if up == 0 { return }
+    if proc_index(w, up) is .Some(q) { if q == 0 { return }; let a = w.procs[q].acts[17]; let pid = w.procs[p].pid; w.events += 1; if a.flags & 1 == 0 && a.handler != 1 { signal_proc(mut w, q, Info { sig: 17, code, pid, value: value.to_u64(), addr: 0 }) } }
+}
+fn hold_proc(mut w: World, p: u64, s: u32) {
+    w.poke = true
+    let before = w.procs[p].halted
+    let mine = false
+    for i in 0..w.tasks.len() { if w.tasks[i].proc == p && w.tasks[i].state != 2 { if w.tasks[i].by != 0 { w.tasks[i].trap = true; if w.tasks[i].by == w.procs[p].ppid { mine = true } } else { w.tasks[i].frozen = true } } }
+    w.procs[p].halted = s
+    if before != 0 || mine { return }
+    w.procs[p].news = s << 8 | 0x7f
+    tell_parent(mut w, p, 5, s)
+}
+fn thaw(mut w: World, p: u64, say: bool) {
+    if w.procs[p].halted == 0 { return }
+    w.procs[p].halted = 0
+    w.procs[p].news = if say { 0xffff } else { 0 }
+    for i in 0..w.tasks.len() { if w.tasks[i].proc == p { w.tasks[i].frozen = w.tasks[i].stop != 0 } }
+    w.events += 1
+    if say { tell_parent(mut w, p, 6, 18) }
+}
+/// Going on and stopping cancel each other the moment they are sent, whatever the program does with them.
+fn stop_and_go(mut w: World, p: u64, s: u32) {
+    if s == 9 { thaw(mut w, p, false); if w.tracing { for i in 0..w.tasks.len() { if w.tasks[i].proc == p && w.tasks[i].stop != 0 && w.tasks[i].state != 2 { let_go(mut w, i, 0, 0) } } }; return }
+    let out = if s == 18 { bit(19) | bit(20) | bit(21) | bit(22) } else { bit(18) }
+    w.procs[p].pending = w.procs[p].pending & ~out
+    w.procs[p].infos.retain({ x => bit(x.sig) & out == 0 })
+    for i in 0..w.tasks.len() { if w.tasks[i].proc == p { w.tasks[i].pending = w.tasks[i].pending & ~out; w.tasks[i].infos.retain({ x => bit(x.sig) & out == 0 }) } }
+    if s == 18 { thaw(mut w, p, true) }
+    if s == 18 && w.tracing { for i in 0..w.tasks.len() { if w.tasks[i].proc == p && w.tasks[i].by != 0 && w.tasks[i].seized && w.tasks[i].state != 2 { w.tasks[i].trap = true; w.poke = true; if w.tasks[i].listening { let_go(mut w, i, 0, 0) } } } }
+}
+/// A group nobody of its session looks after can't be stopped from the keyboard: nobody would start it again.
+fn orphaned(w: World, g: u32) -> bool {
+    for x in w.procs { if x.pgid == g && x.state == 0 { if proc_index(w, x.ppid) is .Some(u) { if w.procs[u].pgid != g && w.procs[u].sid == x.sid && w.procs[u].state == 0 { return false } } } }
+    true
+}
+/// Whether this signal stops the program here and now.
+fn stops_now(w: World, t: u64, s: u32) -> bool { let p = w.tasks[t].proc; stops(s) && w.procs[p].acts[s.to_u64()].handler == 0 && (s == 19 || !orphaned(w, w.procs[p].pgid)) }
+/// A waiting call sleeps through a stop: it isn't cut short.
+fn stop_waiting(mut w: World, t: u64) -> bool {
+    if waits_for_user(w, t) { return true }
+    let now = due(w, t)
+    if now == 0 || now & ~(bit(19) | bit(20) | bit(21) | bit(22)) != 0 { return false }
+    for s in 19..23u32 { if now & bit(s) != 0 && !stops_now(w, t, s) { return false } }
+    let last: u32 = 19
+    for s in 19..23u32 { if now & bit(s) != 0 { let _ = take_signal(mut w, t, s); last = s } }
+    let p = w.tasks[t].proc
+    hold_proc(mut w, p, last)
+    true
+}
+/// A child that stopped or went on and wasn't reported yet.
+fn find_news(w: World, which: i64, stopped_: bool, went: bool) -> Option<u64> {
+    let me_ = w.procs[me(w)].pid
+    let g = w.procs[me(w)].pgid
+    for i in 1..w.procs.len() {
+        let c = w.procs[i]
+        if c.ppid != me_ || c.state != 0 || c.news == 0 { continue }
+        if (which > 0 && c.pid.to_i64() != which) || (which == 0 && c.pgid != g) || (which < -1 && c.pgid.to_i64() != -which) { continue }
+        if (c.news == 0xffff && went) || (c.news != 0xffff && stopped_) { return .Some(i) }
+    }
+    .None
+}
+
+// ---- terminals
+
+fn group_signal(mut w: World, g: u32, s: u32) { if g == 0 { return }; for i in 1..w.procs.len() { if w.procs[i].pgid == g && w.procs[i].state == 0 { signal_proc(mut w, i, Info { sig: s, code: 128, pid: 0, value: 0, addr: 0 }) } } }
+/// The terminal a program's session belongs to.
+fn own_tty(w: World) -> Option<u64> { let s = w.procs[me(w)].sid; for i in 0..w.ttys.len() { if w.ttys[i].live && w.ttys[i].sid == s && s != 0 { return .Some(i) } }; .None }
+
+fn tty_new(mut w: World, mx: u32) -> u64 needs { K, std.Unsafe } {
+    let k = w.ttys.len()
+    for i in 0..w.ttys.len() { if !w.ttys[i].live { k = i; break } }
+    let cc: Vec<u8> = [3u8, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0]
+    // the devpts this ptmx is in; the one in /dev is the first of all
+    let at_ = Pts { dir: 0, mx: 0 }
+    for x in w.pts { if x.mx == mx { at_ = x } }
+    if at_.dir == 0 { let dev = dev_folder(mut w); at_.dir = lookup(mut w, dev, b"pts") }
+    let num: u32 = 0
+    let again = true
+    while again { again = false; for x in w.ttys { if x.live && x.dir == at_.dir && x.num == num { num += 1; again = true } } }
+    let y = Tty { dev: 0x8800 + num, dir: at_.dir, num, cc, lines: [], typed: [], raw: [], out: [] }
+    let name = std.bytes.of_str("$num")
+    let i = make_node(mut w, at_.dir, name, N_CHAR, at_.mode)
+    let n = w.node(i)
+    n.rdev = 0x8800 + num
+    if at_.uid != 0xffffffff { n.uid = at_.uid }
+    if at_.gid != 0xffffffff { n.gid = at_.gid }
+    w.set_node(i, n)
+    y.ino = i
+    if k == w.ttys.len() { w.ttys.push(move y) } else { w.ttys[k] = move y }
+    k
+}
+/// As in Linux: a ptmx outside every devpts means the one mounted on the `pts` beside it. The ptmx of that one, or 0.
+fn tty_door(mut w: World, t: Walked) -> u32 needs { K, std.Unsafe } {
+    if !w.mounted || w.pts.len() == 0 || t.ino & PROC != 0 || t.dir & PROC != 0 { return 0 }
+    let n = w.node(t.ino)
+    if n.kind != N_CHAR || n.rdev != 0x502 { return 0 }
+    for x in w.pts { if x.mx == t.ino { return 0 } }
+    let m = t.dm
+    let to = lookup(mut w, t.dir, b"pts")
+    if to == 0 { return 0 }
+    over(w, mut m, mut to)
+    for x in w.pts { if x.dir == to { return x.mx } }
+    0
+}
+fn tty_open_master(mut w: World, ino: u32, keep: u32, cloexec: bool) -> i64 needs { K, std.Unsafe } {
+    let mx = if w.door != 0 { w.door } else { ino }
+    w.door = 0
+    let y = tty_new(mut w, mx)
+    let f = file_new(mut w, F_PTM, ino, keep)
+    w.files[f].a = y
+    fd_new(mut w, f, cloexec, 0)
+}
+fn tty_open(mut w: World, y: u64, ino: u32, flags: u32, keep: u32) -> i64 needs { K, std.Unsafe } {
+    if y >= w.ttys.len() || !w.ttys[y].live || w.ttys[y].gone { return -5 }
+    if w.ttys[y].locked { return -5 }
+    let f = file_new(mut w, F_TTY, ino, keep)
+    w.files[f].a = y
+    w.ttys[y].users += 1
+    w.ttys[y].met = true
+    let p = me(w)
+    if flags & 0x100 == 0 && w.procs[p].sid == w.procs[p].pid && own_tty(w).is_none() && w.ttys[y].sid == 0 { w.ttys[y].sid = w.procs[p].sid; w.ttys[y].front = w.procs[p].pgid }
+    w.events += 1
+    fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
+}
+/// Opening /dev/tty, /dev/ptmx or /dev/pts/N. None when the device is no terminal.
+fn tty_device(mut w: World, ino: u32, r: u32, flags: u32, keep: u32) -> Option<i64> needs { K, std.Unsafe } {
+    if r == 0x502 { return .Some(tty_open_master(mut w, ino, keep, flags & O_CLOEXEC != 0)) }
+    if r == 0x500 { let .Some(y) = own_tty(w) else { return .Some(-6) }; if w.ttys[y].gone { return .Some(-5) }; return .Some(tty_open(mut w, y, ino, flags | 0x100, keep)) }
+    // the machine's console and its serial line: a terminal when the machine was started with one, else a way for lines in and out
+    if r == 0x501 || r == 0x440 {
+        // opening the line itself makes it the terminal of a session that has none; opening the console never does
+        if w.desk != 0 { return .Some(tty_open(mut w, w.desk - 1, ino, if r == 0x440 { flags } else { flags | 0x100 }, keep)) }
+        let f = file_new(mut w, F_HOST, 0, keep); w.files[f].a = if flags & 3 == 0 { 0 } else { 1 }
+        return .Some(fd_new(mut w, f, flags & O_CLOEXEC != 0, 0))
+    }
+    if r >> 8 == 0x88 { for y in 0..w.ttys.len() { if w.ttys[y].live && w.ttys[y].ino == ino { return .Some(tty_open(mut w, y, ino, flags, keep)) } }; return .Some(-5) }
+    .None
+}
+fn tty_closed(mut w: World, y: u64, master: bool) needs { K, std.Unsafe } {
+    w.events += 1
+    if !master { w.ttys[y].users -= 1; if w.ttys[y].users == 0 && w.ttys[y].gone { w.ttys[y].live = false }; return }
+    w.ttys[y].gone = true
+    let sid = w.ttys[y].sid
+    if sid != 0 {
+        if proc_index(w, sid) is .Some(i) { signal_proc(mut w, i, Info { sig: 1, code: 128, pid: 0, value: 0, addr: 0 }); signal_proc(mut w, i, Info { sig: 18, code: 128, pid: 0, value: 0, addr: 0 }) }
+        let g = w.ttys[y].front
+        if g != sid { group_signal(mut w, g, 1); group_signal(mut w, g, 18) }
+        w.ttys[y].sid = 0; w.ttys[y].front = 0
+    }
+    let pts = w.ttys[y].dir
+    let name = std.bytes.of_str("${w.ttys[y].num}")
+    leave(mut w, pts, name)
+    if w.ttys[y].users == 0 { w.ttys[y].live = false }
+}
+/// Hangs up: who has it open reads an end of file from now on and can't write, its session is told and has no terminal any more.
+/// Whoever opened the machine's console keeps it, as on Linux: somebody has to be able to say something to the end.
+fn tty_hang(mut w: World, y: u64) needs { std.Unsafe } {
+    for i in 1..w.files.len() { if w.files[i].refs > 0 && w.files[i].kind == F_TTY && w.files[i].a == y && !w.files[i].hung && !by_console(w, i) { w.files[i].hung = true; w.ttys[y].users -= 1 } }
+    let sid = w.ttys[y].sid
+    w.ttys[y].sid = 0; w.ttys[y].front = 0
+    if sid != 0 { if proc_index(w, sid) is .Some(i) { for s in [1u32, 18] { signal_proc(mut w, i, Info { sig: s, code: 128, pid: 0, value: 0, addr: 0 }) } } }
+    w.events += 1
+}
+/// The first program of a session ended: its terminal is free, and whoever was in front is told.
+fn tty_session_over(mut w: World, sid: u32) {
+    for y in 0..w.ttys.len() { if w.ttys[y].live && w.ttys[y].sid == sid && sid != 0 { let g = w.ttys[y].front; w.ttys[y].sid = 0; w.ttys[y].front = 0; group_signal(mut w, g, 1); group_signal(mut w, g, 18) } }
+}
+/// Writes to the screen's side: line ends become what a terminal wants.
+fn tty_show(mut w: World, y: u64, b: u8) {
+    let o = w.ttys[y].o
+    if o & 1 != 0 {
+        if b == 10 && o & 4 != 0 { w.ttys[y].out.push(13); w.ttys[y].col = 0 }
+        if b == 13 && o & 8 != 0 { w.ttys[y].out_n = w.ttys[y].out_n.wrapping_add(1); w.ttys[y].out.push(10); return }
+        if b == 13 && o & 16 != 0 && w.ttys[y].col == 0 { return }
+        if b == 9 && o & 0x1800 == 0x1800 { let n = 8 - w.ttys[y].col % 8; w.ttys[y].out_n = w.ttys[y].out_n.wrapping_add(1); for _ in 0..n { w.ttys[y].out.push(32) }; w.ttys[y].col += n; return }
+    }
+    if b == 13 || b == 10 { if b == 13 { w.ttys[y].col = 0 } } else if b == 8 { if w.ttys[y].col > 0 { w.ttys[y].col -= 1 } } else if b >= 32 { w.ttys[y].col += 1 }
+    w.ttys[y].out_n = w.ttys[y].out_n.wrapping_add(1)
+    w.ttys[y].out.push(b)
+}
+fn tty_echo(mut w: World, y: u64, b: u8) {
+    let l = w.ttys[y].l
+    if l & 8 == 0 { if b == 10 && l & 0x40 != 0 && l & 2 != 0 { tty_show(mut w, y, 10) }; return }
+    if l & 0x200 != 0 && (b < 32 || b == 127) && b != 10 && b != 9 { tty_show(mut w, y, 94); tty_show(mut w, y, b ^ 64) } else { tty_show(mut w, y, b) }
+}
+fn tty_rub(mut w: World, y: u64) {
+    if w.ttys[y].typed.len() == 0 { return }
+    let n = w.ttys[y].typed.len() - 1
+    // a letter of several bytes goes in one piece when the terminal knows about them
+    if w.ttys[y].i & 0x4000 != 0 { while n > 0 && w.ttys[y].typed[n] & 0xc0 == 0x80 { n -= 1 } }
+    let b = w.ttys[y].typed[n]
+    w.ttys[y].typed.truncate(n)
+    let l = w.ttys[y].l
+    if l & 8 == 0 { return }
+    if l & 0x10 == 0 { let c = w.ttys[y].cc[2]; tty_echo(mut w, y, c); return }
+    let wide: u64 = if (b < 32 || b == 127) && l & 0x200 != 0 { 2 } else { 1 }
+    for _ in 0..wide { for c in [8u8, 32u8, 8u8] { tty_show(mut w, y, c) } }
+}
+fn is_key(w: World, y: u64, b: u8, k: u64) -> bool { b != 0 && b == w.ttys[y].cc[k] }
+fn in_word(c: u8) -> bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128 }
+/// One byte typed on the keyboard's side.
+fn tty_type(mut w: World, y: u64, b0: u8) {
+    let b = b0
+    let i = w.ttys[y].i
+    let l = w.ttys[y].l
+    if i & 0x20 != 0 { b = b & 127 }
+    if !w.ttys[y].literal {
+        if b == 13 { if i & 0x80 != 0 { return }; if i & 0x100 != 0 { b = 10 } } else if b == 10 && i & 0x40 != 0 { b = 13 }
+        if i & 0x400 != 0 {
+            if b != 0 && b == w.ttys[y].cc[8] { w.ttys[y].paused = false; w.events += 1; return }
+            if b != 0 && b == w.ttys[y].cc[9] { w.ttys[y].paused = true; return }
+            if w.ttys[y].paused && i & 0x800 != 0 { w.ttys[y].paused = false; w.events += 1 }
+        }
+        if l & 1 != 0 {
+            let s: u32 = if is_key(w, y, b, 0) { 2 } else if is_key(w, y, b, 1) { 3 } else if is_key(w, y, b, 10) { 20 } else { 0 }
+            if s != 0 {
+                if l & 0x80 == 0 { w.ttys[y].typed.clear(); w.ttys[y].lines.clear(); w.ttys[y].raw.clear(); w.ttys[y].out.clear() }
+                if l & 8 != 0 { tty_echo(mut w, y, b) }
+                let g = w.ttys[y].front
+                group_signal(mut w, g, s)
+                w.events += 1
+                return
+            }
+        }
+        if l & 2 != 0 {
+            if is_key(w, y, b, 2) { tty_rub(mut w, y); return }
+            if is_key(w, y, b, 3) { if l & 0x810 == 0x810 { while w.ttys[y].typed.len() > 0 { tty_rub(mut w, y) } } else { w.ttys[y].typed.clear(); tty_echo(mut w, y, b); if l & 0x20 != 0 && l & 8 != 0 { tty_show(mut w, y, 10) } }; return }
+            if l & 0x8000 != 0 {
+                if is_key(w, y, b, 14) {
+                    let seen = false
+                    while w.ttys[y].typed.len() > 0 { let c = w.ttys[y].typed[w.ttys[y].typed.len() - 1]; if in_word(c) { seen = true } else if seen { break }; tty_rub(mut w, y) }
+                    return
+                }
+                if is_key(w, y, b, 15) { w.ttys[y].literal = true; if l & 8 != 0 && l & 0x200 != 0 { tty_show(mut w, y, 94); tty_show(mut w, y, 8) }; return }
+                if is_key(w, y, b, 12) && l & 8 != 0 { tty_echo(mut w, y, b); tty_show(mut w, y, 10); for c in w.ttys[y].typed.clone() { tty_echo(mut w, y, c) }; return }
+            }
+            if is_key(w, y, b, 4) { let done = w.ttys[y].typed.clone(); w.ttys[y].typed = []; w.ttys[y].in_n = w.ttys[y].in_n.wrapping_add(1); w.ttys[y].lines.push(done); w.events += 1; return }
+            if b == 10 || is_key(w, y, b, 11) || is_key(w, y, b, 16) { tty_echo(mut w, y, b); let done = w.ttys[y].typed.clone(); done.push(b); w.ttys[y].typed = []; w.ttys[y].in_n = w.ttys[y].in_n.wrapping_add(1); w.ttys[y].lines.push(done); w.events += 1; return }
+        }
+    }
+    w.ttys[y].literal = false
+    tty_echo(mut w, y, b)
+    if l & 2 != 0 { if w.ttys[y].typed.len() < 4095 { w.ttys[y].typed.push(b) } } else { if w.ttys[y].raw.len() < 65536 { w.ttys[y].in_n = w.ttys[y].in_n.wrapping_add(1); w.ttys[y].raw.push(b) }; w.ttys[y].typed_at = w.events; w.events += 1 }
+}
+/// Whether this file is the machine's own console opened by that name. Who reads and writes there is never stopped for being behind, and a hang-up passes it by.
+fn by_console(w: World, f: u64) -> bool needs { std.Unsafe } { w.files[f].kind == F_TTY && w.ttys[w.files[f].a].line && w.files[f].ino != 0 && w.nodes.get(w.files[f].ino.to_u64()).rdev == 0x501 }
+/// A program that isn't in front may not read (or change) the terminal: it is stopped instead.
+fn tty_behind(mut w: World, y: u64, s: u32) -> i64 {
+    let p = me(w)
+    if w.ttys[y].sid == 0 || w.ttys[y].sid != w.procs[p].sid || w.procs[p].pgid == w.ttys[y].front { return 0 }
+    let t = w.cur
+    let quiet = w.procs[p].acts[s.to_u64()].handler == 1 || w.tasks[t].mask & bit(s) != 0
+    if quiet { return if s == TTIN { -5 } else { 0 } }
+    let g = w.procs[p].pgid
+    if orphaned(w, g) { return -5 }
+    group_signal(mut w, g, s)
+    BLOCK
+}
+fn tty_waiting(w: World, y: u64) -> u64 { if w.ttys[y].l & 2 != 0 { if w.ttys[y].lines.len() > 0 { w.ttys[y].lines[0].len() } else { 0 } } else { w.ttys[y].raw.len() } }
+fn tty_read(mut w: World, f: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    let y = w.files[f].a
+    let nb = w.files[f].flags & O_NONBLOCK != 0
+    if n == 0 { return 0 }
+    if w.files[f].kind == F_PTM {
+        let have = w.ttys[y].out.len()
+        if have == 0 || w.ttys[y].paused { return if w.ttys[y].met && w.ttys[y].users == 0 { -5 } else if nb { -11 } else { BLOCK } }
+        let room = if w.ttys[y].packet { n - 1 } else { n }
+        let k = std.num.min(have, room)
+        let part: Vec<u8> = if w.ttys[y].packet { [0u8] } else { [] }
+        part.push_bytes(w.ttys[y].out[..k])
+        if !put_bytes(mut w, va, part) { return -14 }
+        if w.ttys[y].out.len() > 16384 { w.ttys[y].in_n = w.ttys[y].in_n.wrapping_add(1) } // the program may write again
+        w.ttys[y].out.drop_front(k)
+        w.events += 1
+        return part.len().to_i64()
+    }
+    if w.ttys[y].gone || w.files[f].hung { return 0 }
+    let rc = if by_console(w, f) { 0 } else { tty_behind(mut w, y, TTIN) }
+    if rc != 0 { return rc }
+    if w.ttys[y].l & 2 != 0 {
+        if w.ttys[y].lines.len() == 0 { return if nb { -11 } else { BLOCK } }
+        let k = std.num.min(n, w.ttys[y].lines[0].len())
+        let part: Vec<u8> = w.ttys[y].lines[0][..k].to_vec()
+        if k > 0 && !put_bytes(mut w, va, part) { return -14 }
+        if k == w.ttys[y].lines[0].len() { let _ = w.ttys[y].lines.try_remove(0) } else { w.ttys[y].lines[0].drop_front(k) }
+        return k.to_i64()
+    }
+    let have = w.ttys[y].raw.len()
+    let least = w.ttys[y].cc[6].to_u64()
+    let time = w.ttys[y].cc[5].to_u64() * 100000000
+    if have == 0 || have < std.num.min(least, n) {
+        if nb { if have == 0 { return if least == 0 && time == 0 { 0 } else { -11 } } }
+        else if least == 0 { if time == 0 { return 0 }; if time_up(w) { return 0 }; return if w.tasks[w.cur].state == 1 { BLOCK } else { hold_on(mut w, .Some(time), 0) } }
+        else if have == 0 || time == 0 { return BLOCK }
+        else if !time_up(w) { if w.tasks[w.cur].limit == 0 || w.tasks[w.cur].done != have { w.tasks[w.cur].done = have; w.tasks[w.cur].limit = 0; return hold_on(mut w, .Some(time), 0) }; return BLOCK }
+    }
+    let k = std.num.min(n, have)
+    let part: Vec<u8> = w.ttys[y].raw[..k].to_vec()
+    if !put_bytes(mut w, va, part) { return -14 }
+    w.ttys[y].raw.drop_front(k)
+    k.to_i64()
+}
+fn tty_write(mut w: World, f: u64, va: u64, n0: u64) -> i64 needs { K, std.Unsafe } {
+    let y = w.files[f].a
+    let n = std.num.min(n0, 4096)
+    if n == 0 { return 0 }
+    let master = w.files[f].kind == F_PTM
+    if !master {
+        if w.ttys[y].gone || w.files[f].hung { return -5 }
+        if w.ttys[y].l & 0x100 != 0 && !by_console(w, f) { let rc = tty_behind(mut w, y, TTOU); if rc != 0 { return rc } }
+        if w.ttys[y].out.len() > 16384 || w.ttys[y].paused { return if w.files[f].flags & O_NONBLOCK != 0 { -11 } else { BLOCK } }
+    }
+    if !from_user(mut w, w.bounce, va, n) { return -14 }
+    let part = raw_bytes(w.bounce, n)
+    for b in part { if master { tty_type(mut w, y, b) } else { tty_show(mut w, y, b) } }
+    if w.desk != 0 { console(mut w) }
+    w.events += 1
+    n.to_i64()
+}
+fn tty_ready(w: World, f: u64) -> u32 {
+    let y = w.files[f].a
+    if w.files[f].kind == F_PTM { return (if w.ttys[y].out.len() > 0 && !w.ttys[y].paused { 1 } else { 0 }) | (if w.ttys[y].met && w.ttys[y].users == 0 { 16 } else { 0 }) | 4 }
+    if w.ttys[y].gone || w.files[f].hung { return 1 | 4 | 16 | 8 }
+    let have = if w.ttys[y].l & 2 != 0 { w.ttys[y].lines.len() > 0 } else { let need = if w.ttys[y].cc[5] == 0 { std.num.max(w.ttys[y].cc[6], 1).to_u64() } else { 1 }; w.ttys[y].raw.len() >= need }
+    (if have { 1 } else { 0 }) | (if w.ttys[y].out.len() <= 16384 && !w.ttys[y].paused { 4 } else { 0 })
+}
+/// Bits a second, from the settings.
+fn tty_speed(c: u32) -> u32 {
+    let slow: [u32; 16] = [0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400]
+    let fast: [u32; 16] = [38400, 57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000]
+    let k = (c & 15).to_u64()
+    if c & 0x1000 != 0 { fast[k] } else { slow[k] }
+}
+fn tty_ioctl(mut w: World, f: u64, c: u64, v: u64, fd: u64) -> i64 needs { K, std.Unsafe } {
+    let y = w.files[f].a
+    let p = me(w)
+    let master = w.files[f].kind == F_PTM
+    let s = w.small + 1024
+    if master {
+        match c {
+            0x80045430 => return if put32(mut w, v, w.ttys[y].num) { 0 } else { -14 },
+            0x40045431 => { let .Some(x) = get32(mut w, v) else { return -14 }; w.ttys[y].locked = x != 0; return 0 }
+            0x80045439 => return if put32(mut w, v, if w.ttys[y].locked { 1 } else { 0 }) { 0 } else { -14 },
+            0x5441 => { let i = w.ttys[y].ino; let was = w.ttys[y].locked; w.ttys[y].locked = false; hold_ino(mut w, i); let rc = tty_open(mut w, y, i, v.to_u32(), v.to_u32() & 3 | v.to_u32() & O_NONBLOCK | 0x20000); release_ino(mut w, i); w.ttys[y].locked = was; if rc >= 0 { let n = open_of(w, rc.to_u64()); w.files[n].m = w.files[f].m }; return rc }
+            0x5420 => { let .Some(x) = get32(mut w, v) else { return -14 }; w.ttys[y].packet = x != 0; return 0 }
+            _ => {}
+        }
+    } else if w.files[f].hung { return if c == 0x5410 { -25 } else { -5 } } else if w.ttys[y].gone { return -5 }
+    if c == 0x5437 { if !right_in(w, 0, 21) { return -1 }; tty_hang(mut w, y); return 0 }
+    // changing it from behind stops the program
+    if !master && ((c >= 0x5402 && c <= 0x5404) || (c >= 0x5406 && c <= 0x5408) || c == 0x5410 || (c >= 0x402c542b && c <= 0x402c542d) || c == 0x540b || c == 0x5409) { let rc = tty_behind(mut w, y, TTOU); if rc != 0 { return rc } }
+    if c == 0x5401 || c == 0x802c542a {
+        let n: u64 = if c == 0x5401 { 36 } else { 44 }
+        let _ = K.fill(s, 0, 44)
+        w32(s, w.ttys[y].i); w32(s + 4, w.ttys[y].o); w32(s + 8, w.ttys[y].c); w32(s + 12, w.ttys[y].l)
+        let cc = w.ttys[y].cc.clone()
+        let _ = K.copy_in(s + 17, cc, 19)
+        let speed = tty_speed(w.ttys[y].c)
+        w32(s + 36, speed); w32(s + 40, speed)
+        return if to_user(mut w, v, s, n) { 0 } else { -14 }
+    }
+    if c == 0x5405 {
+        // the old form: half as wide, and 8 characters
+        let _ = K.fill(s, 0, 18)
+        w16(s, (w.ttys[y].i & 0xffff).to_u16()); w16(s + 2, (w.ttys[y].o & 0xffff).to_u16()); w16(s + 4, (w.ttys[y].c & 0xffff).to_u16()); w16(s + 6, (w.ttys[y].l & 0xffff).to_u16())
+        for k in 0..8u64 { w8(s + 9 + k, w.ttys[y].cc[k]) }
+        return if to_user(mut w, v, s, 18) { 0 } else { -14 }
+    }
+    let old = c >= 0x5406 && c <= 0x5408
+    if old {
+        if !from_user(mut w, s + 64, v, 18) { return -14 }
+        let cc = w.ttys[y].cc.clone()
+        for k in 0..8u64 { cc[k] = r8(s + 73 + k) }
+        w32(s, w.ttys[y].i & 0xffff0000 | r16(s + 64).to_u32()); w32(s + 4, w.ttys[y].o & 0xffff0000 | r16(s + 66).to_u32()); w32(s + 8, w.ttys[y].c & 0xffff0000 | r16(s + 68).to_u32()); w32(s + 12, w.ttys[y].l & 0xffff0000 | r16(s + 70).to_u32())
+        let _ = K.copy_in(s + 17, cc, 19)
+    }
+    if old || (c >= 0x5402 && c <= 0x5404) || (c >= 0x402c542b && c <= 0x402c542d) {
+        if !old && !from_user(mut w, s, v, 36) { return -14 }
+        let had = w.ttys[y].l
+        w.ttys[y].i = r32(s); w.ttys[y].o = r32(s + 4); w.ttys[y].c = if w.ttys[y].line { r32(s + 8) } else { r32(s + 8) & ~0x130u32 | 0xb0 }; w.ttys[y].l = r32(s + 12)
+        w.ttys[y].cc = raw_bytes(s + 17, 19)
+        if c == 0x5404 || c == 0x5408 || c == 0x402c542d { w.ttys[y].lines.clear(); w.ttys[y].typed.clear(); w.ttys[y].raw.clear() }
+        if had & 2 != 0 && w.ttys[y].l & 2 == 0 { for q in w.ttys[y].lines.clone() { w.ttys[y].raw.push_bytes(q) }; let q = w.ttys[y].typed.clone(); w.ttys[y].raw.push_bytes(q); w.ttys[y].lines.clear(); w.ttys[y].typed.clear() }
+        if had & 2 == 0 && w.ttys[y].l & 2 != 0 && w.ttys[y].raw.len() > 0 { let q = w.ttys[y].raw.clone(); w.ttys[y].lines.push(q); w.ttys[y].raw.clear() }
+        if w.ttys[y].i & 0x400 == 0 { w.ttys[y].paused = false }
+        w.events += 1
+        return 0
+    }
+    match c {
+        0x5413 => { let x = w.ttys[y].win; if put64(mut w, v, x) { 0 } else { -14 } }
+        0x5414 => { let .Some(x) = get64(mut w, v) else { return -14 }; if w.ttys[y].win != x { w.ttys[y].win = x; let g = w.ttys[y].front; group_signal(mut w, g, 28) }; 0 }
+        0x540f => { if !master && (w.ttys[y].sid == 0 || w.ttys[y].sid != w.procs[p].sid) { return -25 }; let x = pid_seen(w, w.ttys[y].front); if put32(mut w, v, x) { 0 } else { -14 } }
+        0x5410 => {
+            if w.ttys[y].sid == 0 || w.ttys[y].sid != w.procs[p].sid { return -25 }
+            let .Some(g0) = get32(mut w, v) else { return -14 }
+            if g0.to_i32() < 0 { return -22 }
+            let g = pid_real_in(w, w.procs[me(w)].own.pid, g0)
+            let ok = false; let any = false
+            for x in w.procs { if x.pgid == g && x.state != 2 { any = true; if x.sid == w.procs[p].sid { ok = true } } }
+            if !any { return -3 }
+            if !ok { return -1 }
+            w.ttys[y].front = g
+            w.events += 1
+            0
+        }
+        0x5429 => { if w.ttys[y].sid == 0 || (!master && w.ttys[y].sid != w.procs[p].sid) { return -25 }; let x = pid_seen(w, w.ttys[y].sid); if put32(mut w, v, x) { 0 } else { -14 } }
+        0x540e => {
+            if master { return -5 }
+            let sid = w.procs[p].sid
+            if w.procs[p].pid == sid && w.ttys[y].sid == sid { return 0 }
+            if w.procs[p].pid != sid || own_tty(w).is_some() { return -1 }
+            if w.ttys[y].sid != 0 && !(v == 1 && right_in(w, 0, 21)) { return -1 }
+            w.ttys[y].sid = sid; w.ttys[y].front = w.procs[p].pgid
+            0
+        }
+        0x5422 => { if w.ttys[y].sid == 0 || w.ttys[y].sid != w.procs[p].sid { return -25 }; if w.procs[p].sid == w.procs[p].pid { let sid = w.procs[p].sid; tty_session_over(mut w, sid) }; 0 }
+        0x541b => { let n = if master { w.ttys[y].out.len() } else { tty_waiting(w, y) }; if put32(mut w, v, n.to_u32()) { 0 } else { -14 } }
+        // the wires of a serial line: somebody is there and ready
+        0x5415 => { if !w.ttys[y].line { return -25 }; if put32(mut w, v, 0x4166) { 0 } else { -14 } }
+        0x5416 | 0x5417 | 0x5418 => { if !w.ttys[y].line { return -25 }; if get32(mut w, v).is_some() { 0 } else { -14 } }
+        0x5411 => if put32(mut w, v, 0) { 0 } else { -14 },
+        0x540b => { if v > 2 { return -22 }; if v != 1 { w.ttys[y].lines.clear(); w.ttys[y].typed.clear(); w.ttys[y].raw.clear() }; if v != 0 { w.ttys[y].out.clear() }; w.events += 1; 0 }
+        0x540a => { if v > 3 { return -22 }; if v == 0 { w.ttys[y].paused = true }; if v == 1 { w.ttys[y].paused = false; w.events += 1 }; 0 }
+        0x5409 | 0x5425 | 0x5427 | 0x5428 => 0,
+        0x5424 => if put32(mut w, v, 0) { 0 } else { -14 },
+        0x5423 => { let .Some(x) = get32(mut w, v) else { return -14 }; if x == 0 { 0 } else { -22 } }
+        0x5412 => { if !right_in(w, 0, 21) && w.ttys[y].sid != w.procs[p].sid { return -1 }; let .Some(x) = get32(mut w, v) else { return -14 }; tty_type(mut w, y, (x & 255).to_u8()); w.events += 1; 0 }
+        _ => -25
+    }
+}

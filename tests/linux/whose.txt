@@ -1,0 +1,2 @@
+first thread (True, ['first'])
+first thread shut (True, ['other'])

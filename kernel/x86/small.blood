@@ -1,0 +1,126 @@
+/// Small calls that only read what is the caller's own or hardly ever changes, answered without the one lock (`near_call` sends them here): clock_gettime, sched_yield while
+/// nobody waits for this processor, rt_sigprocmask that asks or changes nothing, getrandom up to 256 bytes, FUTEX_WAKE where nobody waits, FUTEX_WAIT for a word that has
+/// changed already. Everything else about these calls is for the long way, and so is every error.
+///
+/// What they go by:
+/// - Words of the seat's own page, written at the end of each of its turns by itself and read by nobody else (`small_tell`): the task's mask, whether an alarm is set (it is
+///   whenever somebody waits for this processor), whether the program goes by the machine's clock. Nobody but the task changes its mask, but for a debugger, who shuts this road.
+/// - A page that all seats read and hardly anybody writes (A_SAID). Clock: written under the lock between an odd and an even number, with full barriers; whoever reads looks at
+///   that number before and after. Futexes: a bit for each of 1024 places of a word in its page, set while anybody may wait there.
+/// Why no wakeup is lost: who waits sets the bit (full barrier), then looks at the word, then sleeps, all with the lock. Who wakes has changed the word, then comes here (full
+/// barrier), then looks at the bit. One of both sees the other: either the bit is there and the waker takes the lock, or the word has changed and nobody sleeps. Bits are
+/// cleared only with the lock in hand and nobody waiting. Once there is a ring (io_uring waits for words, too) all bits are set.
+/// The order of locks is that of near.blood: the space's lock alone, never the one lock while it is held.
+namespace kern
+
+const S_MASK: u64 = 704
+const S_ALONE: u64 = 712 // no alarm is set: nobody waits for this processor
+const S_TIMED: u64 = 720 // the clock on A_SAID is the program's
+const S_SMALL: u64 = 728 // this road is open
+const S_FEW: u64 = 736 // the 32 or 64 bits just read from the program
+const S_DICE: u64 = 79360 // 256 random bytes on their way
+const S_RAN: u64 = 80128 // how long the program has run since it last woke somebody, in ticks: outside of the kernel, or on a road without the lock
+const N_SIGMASK: u64 = 14
+const N_YIELD: u64 = 24
+const N_FUTEX: u64 = 202
+const N_CLOCK: u64 = 228
+const N_RANDOM: u64 = 318
+/// Words of A_SAID: 16 with the bits, and in another line the clock: its number, base_tick, base_wall, shift, boot.
+const D_CLOCK: u64 = 192
+
+@inline fn sync_ran(w: World) -> u64 needs { std.Unsafe } { ns(r64(w.seats[w.who].page + S_RAN)) }
+@inline fn sync_zero(w: World) needs { std.Unsafe } { w64(w.seats[w.who].page + S_RAN, 0) }
+fn futex_said(mut w: World, k: u64) needs { std.Unsafe } {
+    if w.cards == 0 { return }
+    w64(w.cards + A_SAID + k * 8, if w.urings.len() > 0 { 0xffffffffffffffff } else { w.futex_at[k] })
+    std.sync.fence(.SeqCst)
+}
+@overflow(wrap) fn clock_said(mut w: World) needs { std.Unsafe } {
+    if w.cards == 0 { return }
+    let q = w.cards + A_SAID + D_CLOCK
+    let n = r64(q)
+    w64(q, n + 1)
+    std.sync.fence(.SeqCst)
+    w64(q + 8, w.base_tick); w64(q + 16, w.base_wall); w64(q + 24, w.shift.to_u64()); w64(q + 32, w.boot)
+    std.sync.fence(.SeqCst)
+    w64(q, n + 2)
+}
+/// The end of a turn after which calls may be answered.
+fn small_tell(w: World) needs { std.Unsafe } {
+    let q = w.seats[w.who].page
+    w64(q + S_MASK, w.tasks[w.cur].mask)
+    w64(q + S_ALONE, if w.timer_on { 0 } else { 1 })
+    w64(q + S_TIMED, if w.quick && !w.sp.any { 1 } else { 0 })
+    w64(q + S_SMALL, if w.small_on { 1 } else { 0 })
+}
+
+// ---- without the one lock from here on
+
+fn small_near(page: u64, f: u64, x: u64) -> bool needs { K, std.Unsafe } {
+    if r64(page + S_SMALL) == 0 { return false }
+    let six = six_at(f + X_DI)
+    let rc = LONG
+    if x == N_YIELD { if r64(page + S_ALONE) == 0 { return false }; rc = 0 }
+    else if x == N_FUTEX && six.b & 0xffffffff == 129 {
+        // a private word: only a number here, nobody looks whether there is memory
+        if six.a & 3 != 0 || six.a >= LIMIT { return false }
+        let k = six.a >> 2 & 1023
+        std.sync.fence(.SeqCst)
+        if r64(r64(page + S_CARDS) + A_SAID + k / 64 * 8) >> k % 64 & 1 != 0 { if !owf_near(page, six.a, six.c & 0xffffffff) { return false }; rc = 1 } else { rc = 0 }
+    } else {
+        let s = r64(page + S_SPACE)
+        if s == 0 || !K.swap32(0, 1, s) { return false }
+        w64(page + S_NEAR, 1)
+        rc = if x == N_CLOCK { clock_near(page, s, six.a, six.b) } else if x == N_SIGMASK { mask_near(page, s, six.a & 0xffffffff, six.b, six.c, six.d) }
+            else if x == N_RANDOM { random_near(page, s, six.a, six.b, six.c & 0xffffffff) } else { word_near(page, s, six.a, six.b & 0xffffffff, six.c & 0xffffffff, six.d, six.g & 0xffffffff) }
+        w64(page + S_NEAR, 0)
+        let _ = K.swap32(1, 0, s)
+    }
+    if rc == LONG { return false }
+    w64(f, rc.to_u64())
+    w64(f + F_DO, 0)
+    true
+}
+/// The same sum as `real_clock` and the programs' own page.
+@overflow(wrap) fn clock_near(page: u64, s: u64, id: u64, va: u64) -> i64 needs { K, std.Unsafe } {
+    let wall = id == 0 || id == 5 || id == 8
+    if r64(page + S_TIMED) == 0 || !(wall || id == 1 || id == 4 || id == 6 || id == 7 || id == 9) { return LONG }
+    let q = r64(page + S_CARDS) + A_SAID + D_CLOCK
+    let n = r64(q)
+    if n == 0 || n & 1 != 0 { return LONG }
+    std.sync.fence(.Acquire)
+    let tick = r64(q + 8); let base = r64(q + 16); let shift = r64(q + 24); let boot = r64(q + 32)
+    std.sync.fence(.Acquire)
+    if r64(q) != n { return LONG }
+    let t = base + ns(K.ticks() - tick) + (if wall { shift } else { 0 - boot })
+    w64(page + S_FEW, t / 1000000000); w64(page + S_FEW + 8, t % 1000000000)
+    if user_near(page, s, va, 0, page + S_FEW, 16, true) { 0 } else { LONG }
+}
+/// Asks for the mask, or sets it to what it is.
+fn mask_near(page: u64, s: u64, how: u64, set: u64, old: u64, size: u64) -> i64 needs { K, std.Unsafe } {
+    if size != 8 { return LONG }
+    let mask = r64(page + S_MASK)
+    if set != 0 {
+        if how > 2 || !user_near(page, s, set, 0, page + S_FEW, 8, false) { return LONG }
+        let m = r64(page + S_FEW)
+        let to = (if how == 0 { mask | m } else if how == 1 { mask & ~m } else { m }) & ~(1u64 << 8 | 1u64 << 18)
+        if to != mask { return LONG }
+    }
+    if old != 0 { w64(page + S_FEW, mask); if !user_near(page, s, old, 0, page + S_FEW, 8, true) { return LONG } }
+    0
+}
+/// Nothing of what was handed out stays here.
+fn random_near(page: u64, s: u64, va: u64, n: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    if n == 0 || n > 256 || flags > 1 || K.random(6, 0) == 0 { return LONG }
+    let q = page + S_DICE
+    let fine = K.entropy(q, n) == 0 && user_near(page, s, va, 0, q, n, true)
+    let _ = K.fill(q, 0, n)
+    if fine { n.to_i64() } else { LONG }
+}
+/// FUTEX_WAIT and FUTEX_WAIT_BITSET without a time, when the word is no longer what the caller thinks.
+fn word_near(page: u64, s: u64, va: u64, op: u64, val: u64, time: u64, bits: u64) -> i64 needs { K, std.Unsafe } {
+    let what = op & 127
+    if !(what == 0 || (what == 9 && bits != 0)) || time != 0 || va & 3 != 0 { return LONG }
+    if !user_near(page, s, va, 0, page + S_FEW, 4, false) { return LONG }
+    if r32(page + S_FEW).to_u64() != val { -11 } else { LONG }
+}

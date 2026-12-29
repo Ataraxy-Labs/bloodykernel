@@ -1,0 +1,299 @@
+/// splice, vmsplice and tee: bytes from one open file to another without the program's memory in between.
+namespace kern
+
+fn pipe_reads(k: u8) -> bool { k == F_READ_END || k == F_BOTH }
+fn pipe_writes(k: u8) -> bool { k == F_WRITE_END || k == F_BOTH }
+fn can_read(w: World, f: u64) -> bool { w.files[f].flags & 3 != 1 && w.files[f].flags & O_PATH == 0 && w.files[f].kind != F_WRITE_END }
+fn can_write(w: World, f: u64) -> bool { w.files[f].flags & 3 != 0 && w.files[f].flags & O_PATH == 0 && w.files[f].kind != F_READ_END }
+/// What can be read without a pipe at the other end, a piece at a time, from a place that is known.
+fn can_give(w: World, f: u64) -> bool { let k = w.files[f].kind; (k == F_REG && w.files[f].b != SECRET) || k == F_LOOP || k == F_TEXT || k == F_ZERO || k == F_FULL || k == F_RANDOM }
+/// Nothing came although there is something: it can't be read. Without this a copy ended there as if the file did.
+fn part_bad(w: World, f: u64, pos: u64) -> bool needs { std.Unsafe } {
+    let k = w.files[f].kind
+    if k == F_LOOP { return pos < loop_size(w, w.files[f].a) }
+    k == F_REG && w.files[f].ino & PROC == 0 && pos < w.nodes.get(w.files[f].ino.to_u64()).size
+}
+fn part_of(mut w: World, f: u64, pos: u64, most: u64) -> Vec<u8> needs { K, std.Unsafe } {
+    let k = w.files[f].kind
+    if k == F_REG { return read_bytes(mut w, w.files[f].ino, pos, most) }
+    if k == F_LOOP { return loop_out(mut w, f, pos, most) }
+    if k == F_TEXT {
+        if w.files[f].ino & PROC == 0 && group_over(w, w.files[f].ino) { return [] }
+        if pos == 0 && w.files[f].ino & PROC == 0 { let i = w.files[f].ino; w.files[f].text = std.bytes.of_str(group_text(mut w, i, f)) }
+        let n = w.files[f].text.len()
+        return if pos >= n { [] } else { w.files[f].text[pos..std.num.min(n, pos.saturating_add(most))].to_vec() }
+    }
+    let v: Vec<u8> = Vec.filled(most, 0)
+    if k == F_RANDOM { if w.rec_on { note_chance(mut w) }; for i in 0..most { v[i] = (random_word(mut w) & 255).to_u8() } }
+    v
+}
+/// A setting or a group's file takes what was written to it.
+fn text_write(mut w: World, f: u64, move b: Vec<u8>, n: u64) -> i64 needs { K, std.Unsafe } {
+    if special_write(mut w, f, b, n) is .Some(v) { let i = w.files[f].ino; if v > 0 && w.listen && i & PROC == 0 { w.at_m = w.files[f].m; tell(mut w, i, 2) }; return v }
+    let ino = w.files[f].ino
+    table_write(mut w, ino, move b, n)
+}
+fn pipe_free(w: World, q: u64) -> u64 needs { std.Unsafe } { w.pipes[q].room - std.num.min(w.pipes[q].room, waiting(w, q)) }
+/// Before something is taken out: if no page fits now, whoever wants to write is told of the change.
+@inline fn pipe_opens(mut w: World, q: u64) needs { std.Unsafe } { if w.pipes[q].room < waiting(w, q) + PG { w.pipes[q].opened += 1; pipe_eased(mut w, q) } }
+/// There is room again, or nobody reads any more: when, for the order epoll tells it in.
+@inline fn pipe_eased(mut w: World, q: u64) { if w.has_epoll { w.arrived += 1; if w.pipes[q].eased <= w.looked { w.pipes[q].eased = w.arrived } } }
+/// Before bytes are put in. Only what comes first after an epoll looked gives a place in the order: who speaks twice does not lose his.
+@inline fn pipe_came(mut w: World, q: u64) needs { std.Unsafe } { if w.has_epoll { w.arrived += 1; if w.pipes[q].first <= w.looked { w.pipes[q].first = w.arrived } } }
+/// An eventfd was counted up: once more, and when.
+fn count_came(mut w: World, f: u64) { noted(mut w, count_key(f)); w.files[f].turns = w.files[f].turns.wrapping_add(1); w.arrived += 1; if w.files[f].held <= w.looked { w.files[f].held = w.arrived } }
+/// It was read: who waits for room hears of it. For the others nothing came, so it gives them no place.
+fn count_eased(mut w: World, f: u64) { noted(mut w, count_key(f)); w.files[f].turns = w.files[f].turns.wrapping_add(1); w.arrived += 1; if w.files[f].seen_to <= w.looked { w.files[f].seen_to = w.arrived } }
+/// The next `k` bytes that wait in a pipe, as they are now: a page of a file may have been written since it was lent.
+fn pipe_part(w: World, q: u64, k: u64) -> Vec<u8> needs { K, std.Unsafe } {
+    let a = w.pipes[q].from_
+    if w.pipes[q].lent.len() == 0 { return w.pipes[q].data[a..a + k].to_vec() }
+    let first = w.pipes[q].total - waiting(w, q)
+    let v: Vec<u8> = Vec.with_capacity(k)
+    for x in w.pipes[q].lent {
+        if x.at + x.len <= first + v.len() { continue }
+        if x.at >= first + k { break }
+        if x.at > first + v.len() { let n = v.len(); v.push_bytes(w.pipes[q].data[a + n..a + (x.at - first)]) }
+        let skip = first + v.len() - x.at
+        let n = std.num.min(x.len - skip, k - v.len())
+        v.push_bytes(raw_bytes(at(w, x.frame.to_u64()) + x.off + skip, n))
+    }
+    if v.len() < k { let n = v.len(); v.push_bytes(w.pipes[q].data[a + n..a + k]) }
+    v
+}
+/// The last `n` bytes of a pipe came from this place of a file: its pages are held from now on.
+fn pipe_lend(mut w: World, q: u64, ino_: u32, pos_: u64, n: u64) needs { K, std.Unsafe } {
+    let ino = ino_; let pos = pos_
+    if ino & PROC == 0 && w.nodes.get(ino.to_u64()).kind == N_BLOCK {
+        // a loop device's bytes are those of the file behind it
+        let l = loop_of(w, disk_number(w.nodes.get(ino.to_u64())))
+        if l != SQ_NONE { ino = w.disks.loops[l].ino; pos = w.disks.loops[l].off + pos_ }
+    }
+    if n == 0 || ino & PROC != 0 || w.rec_on { return }
+    let from_ = w.pipes[q].total - n
+    let done: u64 = 0
+    while done < n {
+        let off = (pos + done) % PG
+        let k = std.num.min(n - done, PG - off)
+        // a hole of a file system in memory lends the page of zeros; elsewhere the hole gets its page now
+        let f = page_ready(w, ino, (pos + done) / PG)
+        if f == 0 && w.node(ino).sb == 0 { f = page_of(mut w, ino, (pos + done) / PG) }
+        if f != 0 && own(w, f) { hold(w, f); w.pipes[q].lent.push(Lent { at: from_ + done, len: k, frame: f.to_u32(), off }) }
+        done += k
+    }
+}
+/// What of the next `k` bytes is lent, told from the first of them, and held once more: for another pipe.
+fn lent_too(mut w: World, q: u64, k: u64) -> Vec<Lent> needs { K, std.Unsafe } {
+    let l: Vec<Lent> = []
+    if w.pipes[q].lent.len() == 0 { return l }
+    let first = w.pipes[q].total - waiting(w, q)
+    for x in w.pipes[q].lent {
+        if x.at + x.len <= first || x.at >= first + k { continue }
+        let skip = std.num.max(first, x.at) - x.at
+        hold(w, x.frame.to_u64())
+        l.push(Lent { at: x.at + skip - first, len: std.num.min(x.len - skip, k - (x.at + skip - first)), frame: x.frame, off: x.off + skip })
+    }
+    l
+}
+fn lent_on(mut w: World, q: u64, l: Vec<Lent>, n: u64) { let from_ = w.pipes[q].total - n; for x in l { w.pipes[q].lent.push(Lent { at: from_ + x.at, len: x.len, frame: x.frame, off: x.off }) } }
+/// Gives back the pages whose bytes are gone from the pipe.
+fn lent_back(mut w: World, q: u64) needs { K, std.Unsafe } {
+    let first = w.pipes[q].total - waiting(w, q)
+    let keep: Vec<Lent> = []
+    let l = std.mem.take(mut w.pipes[q].lent)
+    for x in l { if x.at + x.len <= first { drop_frame(mut w, x.frame.to_u64()) } else { keep.push(x) } }
+    w.pipes[q].lent = keep
+}
+fn pipe_put(mut w: World, q: u64, part: [u8]) needs { K, std.Unsafe } {
+    if part.len() == 0 { return }
+    pipe_shut(mut w, q)
+    pipe_came(mut w, q)
+    w.pipes[q].data.push_bytes(part)
+    pipe_pays(mut w, q)
+    w.pipes[q].total += part.len()
+    if w.pipes[q].packet { w.pipes[q].packets.push(part.len()) }
+    noted(mut w, pipe_key(q)); aside(mut w)
+}
+fn nobody_reads(mut w: World) -> i64 needs { K, std.Unsafe } { let t = w.cur; signal_task(mut w, t, 13, 0); -32 }
+/// Nothing is there: the end, or a wait for whoever still writes.
+fn pipe_dry(w: World, p: u64, nb: bool) -> i64 { if w.pipes[p].writers == 0 { 0 } else if nb { -11 } else { BLOCK } }
+
+fn sys_splice(mut w: World, a: u64, off_a: u64, b: u64, off_b: u64, n: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    if n == 0 { return 0 }
+    if flags & 0xfffffff0 != 0 { return -22 }
+    let x = open_of(w, a)
+    let y = open_of(w, b)
+    if x == 0 || y == 0 || !can_read(w, x) || !can_write(w, y) { return -9 }
+    let from_pipe = pipe_reads(w.files[x].kind)
+    let to_pipe = pipe_writes(w.files[y].kind)
+    if (from_pipe && off_a != 0) || (to_pipe && off_b != 0) { return -29 }
+    if !from_pipe && !to_pipe { return -22 }
+    let nb = flags & 2 != 0
+    if to_pipe {
+        let q = w.files[y].a
+        let nb_to = nb || w.files[y].flags & O_NONBLOCK != 0
+        let kind = w.files[x].kind
+        let nb_from = nb || w.files[x].flags & O_NONBLOCK != 0
+        if from_pipe && w.files[x].a == q { return -22 }
+        if !from_pipe && !can_give(w, x) && kind != F_NET && kind != F_SO && kind != F_PAIR { return -22 }
+        let pos = if off_a != 0 { if no_place(kind) { return -22 }; get64(mut w, off_a) ?? { return -14 } } else { w.pos_of(x) }
+        if pos >> 63 != 0 { return -22 }
+        if w.pipes[q].readers == 0 { return nobody_reads(mut w) }
+        let room = pipe_free(w, q)
+        if room < PG { return if nb_to { -11 } else { BLOCK } }
+        let most = std.num.min(std.num.min(n, room), 65536)
+        let part: Vec<u8> = []
+        if from_pipe || kind == F_PAIR {
+            let p = w.files[x].a
+            if waiting(w, p) == 0 { return pipe_dry(w, p, nb_from) }
+            let l = lent_too(mut w, p, std.num.min(most, waiting(w, p)))
+            part = pipe_out(mut w, p, most)
+            pipe_put(mut w, q, part)
+            lent_on(mut w, q, l, part.len())
+            return part.len().to_i64()
+        } else if kind == F_NET {
+            let c = K.recvfrom(w.files[x].a.to_i32(), w.bounce, most, 0, 0, 0)
+            if c < 0 { let e = host_error(); return if e == -11 { net_wait(mut w, x, IN, nb_from) } else { e } }
+            part = raw_bytes(w.bounce, c.to_u64())
+        } else if kind == F_SO {
+            let c = so_out(mut w, x, most, nb, mut part)
+            if c <= 0 { return c }
+        } else {
+            part = part_of(mut w, x, pos, most)
+            if part.len() == 0 && part_bad(w, x, pos) { return -5 }
+            if off_a != 0 { if !put64(mut w, off_a, pos + part.len()) { return -14 } } else { w.pos_to(x, pos + part.len()) }
+        }
+        pipe_put(mut w, q, part)
+        if kind == F_REG { let i = w.files[x].ino; pipe_lend(mut w, q, i, pos, part.len()) }
+        if kind == F_LOOP { let l = w.files[x].a; let i = w.loops[l].ino; let at_ = w.loops[l].off + pos; pipe_lend(mut w, q, i, at_, part.len()) }
+        return part.len().to_i64()
+    }
+    let p = w.files[x].a
+    let kind = w.files[y].kind
+    let place = kind == F_REG || kind == F_LOOP || kind == F_TEXT || kind == F_NULL || kind == F_ZERO || kind == F_RANDOM
+    if !place && kind != F_SO && kind != F_PAIR && kind != F_NET && kind != F_HOST { return -22 }
+    if off_b != 0 && !place { return -22 }
+    if w.files[y].flags & O_APPEND != 0 { return -22 }
+    let pos = if off_b != 0 { get64(mut w, off_b) ?? { return -14 } } else { w.pos_of(y) }
+    if place && pos >> 63 != 0 { return -22 }
+    let nb_to = nb || w.files[y].flags & O_NONBLOCK != 0
+    pipe_shut(mut w, p)
+    if waiting(w, p) == 0 { return pipe_dry(w, p, nb || w.files[x].flags & O_NONBLOCK != 0) }
+    let k = std.num.min(std.num.min(n, waiting(w, p)), 65536)
+    if place {
+        if kind == F_REG {
+            if w.files[y].b == SECRET { return -22 }
+            let i = w.files[y].ino
+            if w.listen { w.at_m = w.files[y].m }
+            let held: Vec<u8> = pipe_part(w, p, k)
+            let c = file_put(mut w, i, pos, held)
+            if c < 0 { return c }
+            // what the file didn't take stays in the pipe
+            k = c.to_u64()
+        }
+        if kind == F_LOOP {
+            let held: Vec<u8> = pipe_part(w, p, k)
+            let c = loop_in(mut w, y, pos, held)
+            if c < 0 { return c }
+            k = c.to_u64()
+        }
+        let part = pipe_out(mut w, p, k)
+        if kind == F_TEXT {
+            let c = text_write(mut w, y, move part, k)
+            if c < 0 { return c }
+        }
+        if off_b != 0 { if !put64(mut w, off_b, pos + k) { return -14 } } else { w.pos_to(y, pos + k) }
+        return k.to_i64()
+    }
+    if kind == F_PAIR {
+        let q = w.files[y].b
+        if w.pipes[q].readers == 0 { return nobody_reads(mut w) }
+        let room = pipe_free(w, q)
+        if room == 0 { return if nb_to { -11 } else { BLOCK } }
+        let part = pipe_out(mut w, p, std.num.min(k, room))
+        pipe_put(mut w, q, part)
+        return part.len().to_i64()
+    }
+    // what the other side didn't take stays in the pipe
+    let part: Vec<u8> = pipe_part(w, p, k)
+    let c: i64 = 0
+    if kind == F_SO { c = so_give(mut w, y, move part, nb) }
+    else if kind == F_NET {
+        c = K.sendto(w.files[y].a.to_i32(), K.copy_in(w.bounce, part, k), k, 0, 0, 0)
+        if c < 0 { let e = host_error(); return if e == -11 { net_wait(mut w, y, OUT, nb_to) } else { e } }
+    } else if w.keep { w.out.push_bytes(part); c = k.to_i64() }
+    else { c = K.write(if w.files[y].a == 2 { 2 } else { 1 }, K.copy_in(w.bounce, part, k), k); if c < 0 { return nobody_reads(mut w) } }
+    if c > 0 { let _ = pipe_out(mut w, p, c.to_u64()) }
+    c
+}
+
+/// The program's memory into a pipe, as much as fits now, or a pipe into its memory.
+fn sys_vmsplice(mut w: World, fd: u64, va: u64, count: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    if flags & 0xfffffff0 != 0 { return -22 }
+    let f = open_of(w, fd)
+    if f == 0 { return -9 }
+    let out = w.files[f].flags & 3 != 0 || w.files[f].kind == F_WRITE_END
+    if !pipe_reads(w.files[f].kind) && !pipe_writes(w.files[f].kind) { return -9 }
+    let nb = flags & 2 != 0
+    if count > 1024 { return -22 }
+    let q = w.files[f].a
+    let parts: Vec<(u64, u64)> = []
+    let sum: u64 = 0
+    for i in 0..count {
+        let .Some(a) = get64(mut w, va + i * 16) else { return -14 }
+        let .Some(l) = get64(mut w, va + i * 16 + 8) else { return -14 }
+        if l > 0x7fffffffffffffff { return -22 }
+        l = std.num.min(l, 0x7ffff000 - sum)
+        sum += l
+        if l > 0 { parts.push((a, l)) }
+    }
+    if sum == 0 { return 0 }
+    if !out {
+        let total: i64 = 0
+        for x in parts {
+            let k = pipe_read(mut w, q, x.0, x.1, nb || total > 0, false)
+            if k < 0 { return if total > 0 { total } else { k } }
+            total += k
+            if k.to_u64() < x.1 { break }
+        }
+        return total
+    }
+    if w.pipes[q].readers == 0 { return nobody_reads(mut w) }
+    let room = pipe_free(w, q)
+    if room == 0 { return if nb || w.files[f].flags & O_NONBLOCK != 0 { -11 } else { BLOCK } }
+    let all: Vec<u8> = []
+    for x in parts {
+        let i: u64 = 0
+        while i < x.1 && all.len() < room {
+            let h = user(mut w, x.0 + i, false)
+            if h == 0 { if all.len() == 0 { return -14 }; pipe_put(mut w, q, all); return all.len().to_i64() }
+            let k = std.num.min(std.num.min(x.1 - i, PG - (x.0 + i) % PG), room - all.len())
+            all.push_bytes(raw_bytes(h, k))
+            i += k
+        }
+    }
+    pipe_put(mut w, q, all)
+    all.len().to_i64()
+}
+
+/// Copies what waits in one pipe to another, and leaves it where it was.
+fn sys_tee(mut w: World, a: u64, b: u64, n: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    if flags & 0xfffffff0 != 0 { return -22 }
+    if n == 0 { return 0 }
+    let x = open_of(w, a); let y = open_of(w, b)
+    if x == 0 || y == 0 || !can_read(w, x) || !can_write(w, y) { return -9 }
+    if !pipe_reads(w.files[x].kind) || !pipe_writes(w.files[y].kind) || w.files[x].a == w.files[y].a { return -22 }
+    let s = w.files[x].a; let q = w.files[y].a
+    let nb = flags & 2 != 0 || (w.files[x].flags | w.files[y].flags) & O_NONBLOCK != 0
+    pipe_shut(mut w, s); pipe_shut(mut w, q)
+    if waiting(w, s) == 0 { return pipe_dry(w, s, nb) }
+    if w.pipes[q].readers == 0 { return nobody_reads(mut w) }
+    let room = pipe_free(w, q)
+    if room == 0 { return if nb { -11 } else { BLOCK } }
+    let k = std.num.min(std.num.min(n, waiting(w, s)), room)
+    let part: Vec<u8> = pipe_part(w, s, k)
+    let l = lent_too(mut w, s, k)
+    pipe_put(mut w, q, part)
+    lent_on(mut w, q, l, k)
+    k.to_i64()
+}

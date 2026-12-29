@@ -1,0 +1,258 @@
+/// Two ways to unpack that the standard library does not have: LZ4 in blocks, and LZMA as .xz keeps it. They work on the bytes they are given; what
+/// comes out never gets longer than asked, and bytes that make no sense end it with false.
+namespace kern
+
+/// One block of LZ4 from `a` to `z` in `b`. With `part` it is enough when `most` bytes came out, whatever follows.
+fn lz4_out(b: [u8], a: u64, z: u64, most: u64, part: bool, mut out: Vec<u8>) -> bool {
+    out.clear()
+    let i = a
+    if z > b.len() { return false }
+    while i < z {
+        let t = b[i].to_u64()
+        i += 1
+        let n = t >> 4
+        if n == 15 { while true { if i >= z { return false }; let c = b[i].to_u64(); i += 1; n += c; if c != 255 { break } } }
+        if n > z - i { return false }
+        let room = most - out.len()
+        if n > room { if !part { return false }; out.push_bytes(b[i..i + room]); return true }
+        if n > 0 { out.push_bytes(b[i..i + n]) }
+        i += n
+        if part && out.len() == most { return true }
+        // the last piece has no copy behind it
+        if i == z { return true }
+        if z - i < 2 { return false }
+        let far = b[i].to_u64() | b[i + 1].to_u64() << 8
+        i += 2
+        let m = t & 15
+        if m == 15 { while true { if i >= z { return false }; let c = b[i].to_u64(); i += 1; m += c; if c != 255 { break } } }
+        m += 4
+        if far == 0 || far > out.len() { return false }
+        let left = most - out.len()
+        if m > left { if !part { return false }; m = left }
+        again(mut out, far, m)
+        if part && out.len() == most { return true }
+    }
+    // nothing at all is how nothing is packed
+    out.len() > 0 || most == 0
+}
+/// Repeats `n` bytes that lie `far` back. They may run into each other.
+fn again(mut out: Vec<u8>, far: u64, n: u64) { let from_ = out.len() - far; for k in 0..n { let c = out[from_ + k]; out.push(c) } }
+
+/// The state of LZMA between symbols. `probs`: see the places below; `start`: where in what came out the dictionary begins.
+pub struct Lz { probs: Vec<u16>, lc: u64, lp: u64, pb: u64, state: u64, reps: [u64; 4], range: u64, code: u64, pos: u64, end: u64, short: bool, start: u64 }
+const LZ_MATCH: u64 = 0
+const LZ_REP: u64 = 192
+const LZ_REP0: u64 = 204
+const LZ_REP1: u64 = 216
+const LZ_REP2: u64 = 228
+const LZ_LONG: u64 = 240
+const LZ_SLOT: u64 = 432
+const LZ_SPEC: u64 = 688
+const LZ_ALIGN: u64 = 816
+const LZ_LEN: u64 = 832
+const LZ_RLEN: u64 = 1346
+const LZ_LIT: u64 = 1860
+
+fn Lz.new() -> Lz { Lz { probs: [], lc: 0, lp: 0, pb: 0, state: 0, reps: [0, 0, 0, 0], range: 0, code: 0, pos: 0, end: 0, short: false, start: 0 } }
+fn Lz.props(mut s: Lz, v: u64) -> bool {
+    if v >= 225 { return false }
+    s.lc = v % 9; s.lp = v / 9 % 5; s.pb = v / 45
+    s.lc + s.lp <= 4
+}
+fn Lz.fresh(mut s: Lz) { s.probs = Vec.filled(LZ_LIT + (768u64 << s.lc + s.lp), 1024u16); s.state = 0; s.reps = [0, 0, 0, 0] }
+/// The first five bytes of a stretch: a zero, then the code.
+fn Lz.open(mut s: Lz, b: [u8], a: u64, z: u64) -> bool {
+    if z < a || z - a < 5 || z > b.len() { return false }
+    s.range = 0xffffffff
+    s.code = b[a + 1].to_u64() << 24 | b[a + 2].to_u64() << 16 | b[a + 3].to_u64() << 8 | b[a + 4].to_u64()
+    s.pos = a + 5; s.end = z; s.short = false
+    true
+}
+@inline fn Lz.more(mut s: Lz, b: [u8]) {
+    if s.range < 1 << 24 {
+        s.range = s.range << 8 & 0xffffffff
+        let c: u64 = 0
+        if s.pos < s.end { c = b[s.pos].to_u64(); s.pos += 1 } else { s.short = true }
+        s.code = (s.code << 8 | c) & 0xffffffff
+    }
+}
+@inline fn Lz.bit(mut s: Lz, b: [u8], i: u64) -> u64 {
+    s.more(b)
+    let p = s.probs[i].to_u64()
+    let edge = (s.range >> 11) * p
+    if s.code < edge { s.range = edge; s.probs[i] = (p + (2048 - p >> 5)).to_u16(); 0 }
+    else { s.range -= edge; s.code -= edge; s.probs[i] = (p - (p >> 5)).to_u16(); 1 }
+}
+fn Lz.tree(mut s: Lz, b: [u8], at_: u64, bits: u64) -> u64 { let m: u64 = 1; for _ in 0..bits { m = m << 1 | s.bit(b, at_ + m) }; m - (1 << bits) }
+fn Lz.back(mut s: Lz, b: [u8], at_: u64, bits: u64) -> u64 { let m: u64 = 1; let v: u64 = 0; for i in 0..bits { let x = s.bit(b, at_ + m); m = m << 1 | x; v = v | x << i }; v }
+fn Lz.plain(mut s: Lz, b: [u8], bits: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..bits { s.more(b); s.range = s.range >> 1; let x: u64 = if s.code >= s.range { s.code -= s.range; 1 } else { 0 }; v = v << 1 | x }
+    v
+}
+fn Lz.length(mut s: Lz, b: [u8], at_: u64, side: u64) -> u64 {
+    if s.bit(b, at_) == 0 { return s.tree(b, at_ + 2 + side * 8, 3) }
+    if s.bit(b, at_ + 1) == 0 { return 8 + s.tree(b, at_ + 130 + side * 8, 3) }
+    16 + s.tree(b, at_ + 258, 8)
+}
+/// Goes on until `out` is `goal` long. With `part` a copy may be cut there; without it that is damage.
+fn Lz.run(mut s: Lz, b: [u8], goal: u64, part: bool, mut out: Vec<u8>) -> bool {
+    while out.len() < goal {
+        if s.short { return false }
+        let done = out.len() - s.start
+        let side = done & (1 << s.pb) - 1
+        if s.bit(b, LZ_MATCH + s.state * 16 + side) == 0 {
+            let was: u64 = if done > 0 { out[out.len() - 1].to_u64() } else { 0 }
+            let at_ = LZ_LIT + 768 * (((done & (1 << s.lp) - 1) << s.lc) + (was >> 8 - s.lc))
+            let m: u64 = 1
+            if s.state >= 7 {
+                if s.reps[0] >= done { return false }
+                let c = out[out.len() - s.reps[0] - 1].to_u64()
+                while m < 256 { let x = c >> 7 & 1; c = c << 1 & 255; let y = s.bit(b, at_ + (1 + x << 8) + m); m = m << 1 | y; if x != y { break } }
+            }
+            while m < 256 { m = m << 1 | s.bit(b, at_ + m) }
+            out.push((m & 255).to_u8())
+            s.state = if s.state < 4 { 0 } else if s.state < 10 { s.state - 3 } else { s.state - 6 }
+            continue
+        }
+        let n: u64 = 0
+        if s.bit(b, LZ_REP + s.state) != 0 {
+            if done == 0 { return false }
+            if s.bit(b, LZ_REP0 + s.state) == 0 {
+                if s.bit(b, LZ_LONG + s.state * 16 + side) == 0 {
+                    if s.reps[0] >= done { return false }
+                    s.state = if s.state < 7 { 9 } else { 11 }
+                    again(mut out, s.reps[0] + 1, 1)
+                    continue
+                }
+            } else {
+                let far: u64 = 0
+                if s.bit(b, LZ_REP1 + s.state) == 0 { far = s.reps[1] } else {
+                    if s.bit(b, LZ_REP2 + s.state) == 0 { far = s.reps[2] } else { far = s.reps[3]; s.reps[3] = s.reps[2] }
+                    s.reps[2] = s.reps[1]
+                }
+                s.reps[1] = s.reps[0]
+                s.reps[0] = far
+            }
+            n = s.length(b, LZ_RLEN, side)
+            s.state = if s.state < 7 { 8 } else { 11 }
+        } else {
+            s.reps[3] = s.reps[2]; s.reps[2] = s.reps[1]; s.reps[1] = s.reps[0]
+            n = s.length(b, LZ_LEN, side)
+            s.state = if s.state < 7 { 7 } else { 10 }
+            let slot = s.tree(b, LZ_SLOT + std.num.min(n, 3) * 64, 6)
+            let far = slot
+            if slot >= 4 {
+                let bits = (slot >> 1) - 1
+                far = (2 | slot & 1) << bits
+                if slot < 14 { far += s.back(b, LZ_SPEC + far - slot, bits) } else { far += s.plain(b, bits - 4) << 4; far += s.back(b, LZ_ALIGN, 4) }
+            }
+            if far == 0xffffffff { return false } // an end that nobody announced
+            s.reps[0] = far
+        }
+        n += 2
+        if s.reps[0] >= done { return false }
+        if n > goal - out.len() { if !part { return false }; n = goal - out.len() }
+        again(mut out, s.reps[0] + 1, n)
+    }
+    !s.short
+}
+/// A whole .xz file of one stream, as squashfs keeps its blocks. Its sums are not looked at, as Linux does it there too.
+fn xz_out(b: [u8], most: u64, mut s: Lz, mut out: Vec<u8>) -> bool {
+    out.clear()
+    let HEAD: [u8; 7] = [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0, 0]
+    if b.len() < 32 { return false }
+    for i in 0..7u64 { if b[i] != HEAD[i] { return false } }
+    let p: u64 = 12
+    let h = b[p].to_u64()
+    if h == 0 { return true } // no block at all: nothing was packed
+    let size = (h + 1) * 4
+    if p + size > b.len() { return false }
+    let flags = b[p + 1].to_u64()
+    if flags & 0x3f != 0 { return false } // more than one filter
+    let q = p + 2
+    for k in [0x40u64, 0x80] { if flags & k != 0 { while q < p + size && b[q] & 0x80 != 0 { q += 1 }; q += 1 } }
+    if q + 3 > p + size || b[q] != 0x21 || b[q + 1] != 1 { return false } // LZMA2 is the only one we have
+    p += size
+    let ready = false
+    while true {
+        if p >= b.len() { return false }
+        let c = b[p].to_u64()
+        p += 1
+        if c == 0 { return true }
+        if c == 1 || c == 2 {
+            if b.len() - p < 2 { return false }
+            let n = (b[p].to_u64() << 8 | b[p + 1].to_u64()) + 1
+            p += 2
+            if n > b.len() - p || n > most - out.len() { return false }
+            if c == 1 { s.start = out.len() }
+            out.push_bytes(b[p..p + n])
+            p += n
+            continue
+        }
+        if c < 0x80 || b.len() - p < 5 { return false }
+        let n = ((c & 0x1f) << 16 | b[p].to_u64() << 8 | b[p + 1].to_u64()) + 1
+        let k = (b[p + 2].to_u64() << 8 | b[p + 3].to_u64()) + 1
+        p += 4
+        if c >= 0xe0 { s.start = out.len() }
+        if c >= 0xc0 { if !s.props(b[p].to_u64()) { return false }; p += 1; ready = true } else if !ready { return false }
+        if c >= 0xa0 { s.fresh() }
+        if k > b.len() - p || n > most - out.len() || !s.open(b, p, p + k) || !s.run(b, out.len() + n, false, mut out) { return false }
+        p += k
+    }
+    false
+}
+/// LZO1X, as its stream is described in words: pieces of plain bytes and copies, where what a small number means depends on how many plain bytes came last.
+fn lzo_out(b: [u8], most: u64, mut out: Vec<u8>) -> bool {
+    out.clear()
+    let z = b.len()
+    if z < 3 { return false }
+    let i: u64 = 0
+    let last: u64 = 0 // 0 to 3 plain bytes, or 4 for more
+    if b[0] > 17 {
+        let n = b[0].to_u64() - 17
+        i = 1
+        if n > z - i || n > most { return false }
+        out.push_bytes(b[i..i + n]); i += n
+        last = std.num.min(n, 4)
+    }
+    while i < z {
+        let t = b[i].to_u64()
+        i += 1
+        let n: u64 = 0; let far: u64 = 0
+        // lengths that do not fit go on with zeros of 255 each and one byte more
+        let base: u64 = if t < 16 { if last == 0 { 15 } else { 0 } } else if t < 32 { 7 } else if t < 64 { 31 } else { 0 }
+        if base != 0 {
+            n = t & base
+            if n == 0 { n = base; while true { if i >= z { return false }; let c = b[i].to_u64(); i += 1; if c != 0 { n += c; break }; n += 255 } }
+        }
+        if t < 16 && last == 0 {
+            n += 3
+            if n > z - i || n > most - out.len() { return false }
+            out.push_bytes(b[i..i + n]); i += n
+            last = 4
+            continue
+        }
+        let s = t & 3
+        if t >= 16 && t < 64 {
+            if z - i < 2 { return false }
+            let v = b[i].to_u64() | b[i + 1].to_u64() << 8
+            i += 2
+            s = v & 3
+            n += 2
+            if t < 32 { far = 16384 + ((t & 8) << 11) + (v >> 2); if far == 16384 { return true } } else { far = (v >> 2) + 1 }
+        } else {
+            if i >= z { return false }
+            let h = b[i].to_u64()
+            i += 1
+            if t >= 64 { n = (t >> 5) + 1; far = (h << 3) + (t >> 2 & 7) + 1 }
+            else { n = if last == 4 { 3 } else { 2 }; far = (h << 2) + (t >> 2) + (if last == 4 { 2049 } else { 1 }) }
+        }
+        if far > out.len() || n > most - out.len() { return false }
+        again(mut out, far, n)
+        if s > z - i || s > most - out.len() { return false }
+        if s > 0 { out.push_bytes(b[i..i + s]); i += s }
+        last = s
+    }
+    false
+}

@@ -1,0 +1,45 @@
+node 0o20666 10 200
+features 0x7173 without a device EBADFD EBADFD EBADFD EBADFD False ['0x8']
+kinds ['EINVAL', (b'tun0', 3), (b'tun1', 1), (b'tap0', 2), (b'tun2', 4097), (b'tun3', 2049), (b'tap1', 6), (b'tun4', 3)] EINVAL (b'x0', 1) EINVAL EINVAL (b'0123456789abcde', 1)
+one (b'one', 4097) EBUSY EINVAL EBUSY EEXIST
+get b'one' 0x1001
+about ['65534', '0', '1500', '500', '0x1090', 'down', 'EINVAL', '0x1001', '-1', '-1'] 0 ['65534', '0', '1500', '500', '0x1091', 'unknown', '1', '0x1001', '-1', '-1']
+ping in 32 ('0x45', 0, 32, '0x0', 64, 1, True, True, '10.9.0.1', '10.9.0.2', (b'\x00\x00', b'\x00\x05\x00\x01data'))
+udp in 33 (b'hello', ('10.9.0.2', 77)) 4 ('0x45', 0, 32, '0x4000', 64, 17, True, True, '10.9.0.1', '10.9.0.2', ((5000, 77, 12), b'back'))
+port closed 29 ('0x45', 192, 57, '0x0', 64, 1, True, True, '10.9.0.1', '10.9.0.2', (b'\x03\x03', b'\x00\x00\x00\x00E\x00\x00\x1d\x00\x07\x00\x00@\x11f\xb5\n\t\x00\x02\n\t\x00\x01\x00M\x13\x89\x00\t_\xf1x'))
+ping out ('0x45', 0, 32, '0x4000', 64, 1, True, True, '10.9.0.1', '10.9.0.2', (b'\x08\x00', b'\x00\t\x00\x01data'))
+b"\x00\x00'3\x00\t\x00\x01data" None
+connected 10.9.0.1 1 ('10.9.0.1', '10.9.0.9')
+told that nobody is there ECONNREFUSED
+wrong ['EINVAL', 1, 'EINVAL', 'EINVAL', 19] None
+short read 30 48 True 0 ('0x45', 0, 48, '0x4000', 64, 17, True, True, '10.9.0.1', '10.9.0.2', ((5000, 77, 28), b'22222222222222222222'))
+off 0 EIO ENETUNREACH 0
+queue 512 [1, 1, 1, 1, 1, 1, 1, 1, 1]
+kept 9
+gone ENOENT ENETUNREACH
+with a head b'\x00\x00\x08\x00' ('10.8.0.1', '10.8.0.2') 36 b'\x00\x00\x08\x00' EINVAL
+cut b'\x01\x00\x08\x00'
+kept on 0 0 0 ['1', '6', '1500', '1000', '0x1002', 'down', 'EINVAL', '0x1802', '1000', '5']
+1 EINVAL EINVAL
+a user EPERM EPERM
+its owner (b'keep', 4098)
+0
+ENOENT
+tap (b'tap', 4098) ['1', '6', '1500']
+who has b'\xff\xff\xff\xff\xff\xff\x02\x00\x00\x00\x00\x01\x08\x06\x00\x01\x08\x00\x06\x04\x00\x01\x02\x00\x00\x00\x00\x01\n\x07\x00\x01\x00\x00\x00\x00\x00\x00\n\x07\x00\x02'
+then b'\x02\x00\x00\x00\x00\x02\x02\x00\x00\x00\x00\x01\x08\x00' ('10.7.0.1', '10.7.0.2', ((600, 9, 13), b'first'))
+b'next'
+asked b'\x02\x00\x00\x00\x00\x02\x02\x00\x00\x00\x00\x01\x08\x06\x00\x01\x08\x00\x06\x04\x00\x02\x02\x00\x00\x00\x00\x01\n\x07\x00\x01\x02\x00\x00\x00\x00\x02\n\x07\x00\x02'
+not mine None
+ping b'\x02\x00\x00\x00\x00\x02\x02\x00\x00\x00\x00\x01\x08\x00' (1, True, True, '10.7.0.1', '10.7.0.2', (b'\x00\x00', b'\x00\x03\x00\x01data'))
+neighbours [['10.7.0.2', '0x1', '0x2', '02:00:00:00:00:02', 'tap']]
+short EINVAL
+ifconfig [0, 0, 0] 0
+pieces [(596, 8192, True), (596, 8264, True), (76, 144, True)] 1 True
+full [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1] True
+two (b'mq', 4353) (b'mq', 4353) EINVAL
+0x1101
+bridge 0
+asked b'\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x02\x02\x00\x00\x00\x00\t\x08\x06\x00\x01\x08\x00\x06\x04\x00\x02\x02\x00\x00\x00\x00\t\n\x06\x00\x01\x02\x00\x00\x00\x00\x02\n\x06\x00\x02'
+left to sum 57 (b'hello', ('10.6.0.2', 70)) 6
+b'\x02\x00\x00\x00\x00\x02\x02\x00\x00\x00\x00\t\x08\x00' ('10.6.0.1', '10.6.0.2', ((71, 70, 14), b'answer'))

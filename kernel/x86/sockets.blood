@@ -1,0 +1,447 @@
+/// The names net.blood calls, answered the way macOS answers them: its numbers for errors and tcp_options, its shape of an address.
+/// Nothing here ever waits. What a program waits for is asked again when the kernel's idle loop (poll in machine.c) sees a change.
+namespace kern
+
+const FD0: i32 = 0x1000000
+/// Not a socket: ready when any of them changed.
+const FD_ANY: i32 = 0x1ffffff
+
+fn no(e: u64) -> i32 needs { K, std.Unsafe } { w32(K.errno(), e.to_u32()); -1 }
+fn plug_no(fd: i32) -> u64 needs { Nic, std.Unsafe } { if fd <= FD0 { return 0 }; let i = (fd - FD0).to_u64(); if tc_there(i) { i } else { 0 } }
+
+/// An address as macOS writes it. An error, or 0.
+fn addr_read(at_: u64, n: u32, fam: u8, mut hi: u64, mut lo: u64, mut port: u64) -> u64 needs { std.Unsafe } {
+    let f = r8(at_ + 1)
+    if f != fam { return if f == 2 || f == 30 { 47 } else { 22 } }
+    if n < (if f == 2 { 16u32 } else { 28 }) { return 22 }
+    port = nb16(at_ + 2)
+    if f == 2 { hi = 0; lo = v4(nb32(at_ + 4)) } else { hi = nb64(at_ + 8); lo = nb64(at_ + 16) }
+    0
+}
+fn addr_write(at_: u64, room_at: u64, fam: u8, hi: u64, lo: u64, port: u64) needs { K, std.Unsafe } {
+    if at_ == 0 || room_at == 0 { return }
+    let _ = K.fill(at_, 0, 28)
+    w8(at_, if fam == 2 { 16 } else { 28 }); w8(at_ + 1, fam); p16(at_ + 2, port)
+    if fam == 2 { p32(at_ + 4, lo & 0xffffffff); w32(room_at, 16) } else { p64(at_ + 8, hi); p64(at_ + 16, if is4(hi, lo) { lo & 0xffffffffffff } else { lo }); w32(room_at, 28) }
+}
+
+/// Whether two sockets of one kind on one port would both get what comes to some address.
+fn port_clash(a: Plug, b: Plug) -> bool {
+    let any_a = a.lh == 0 && a.ll & 0xffffffff == 0
+    let any_b = b.lh == 0 && b.ll & 0xffffffff == 0
+    let a4 = a.fam == 2 || !a.only6 && (any_a || is4(a.lh, a.ll))
+    let b4 = b.fam == 2 || !b.only6 && (any_b || is4(b.lh, b.ll))
+    let a6 = a.fam != 2 && !is4(a.lh, a.ll)
+    let b6 = b.fam != 2 && !is4(b.lh, b.ll)
+    if !(a4 && b4 || a6 && b6) { return false }
+    // what a container has in a tunnel is none of the machine's
+    if a.ll >> 55 != b.ll >> 55 && (a4 && b4) && (is4(a.lh, a.ll) && a.ll >> 55 != 0 || is4(b.lh, b.ll) && b.ll >> 55 != 0) { return false }
+    any_a || any_b || (a.lh == b.lh && a.ll == b.ll)
+}
+fn port_used(i: u64, s: Plug, port: u64) -> bool needs { Nic, std.Unsafe } {
+    let k = r32(nw(N_PORTS) + port_row(port) * 4).to_u64()
+    while k != 0 {
+        let o = so(k)
+        if k != i && o.lport == port && o.kind == s.kind && port_clash(s, o) && !(s.reuse_port && o.reuse_port) && !(s.reuse && o.reuse && (s.kind == 2 || o.state != T_LISTEN)) { return true }
+        k = o.pnext.to_u64()
+    }
+    false
+}
+/// A port nobody has. For a caller it is enough that the pair of ends is new.
+fn port_pick(i: u64, s: Plug, calling: bool) -> u64 needs { K, Nic, std.Unsafe } {
+    for turn in 0..2u64 {
+        if turn == 1 && !calling { break }
+        for k in 0..28232u64 {
+            let p = nw(N_PORT) + 1 + (if k == 0 { chance() % 7 } else { 0 })
+            if p > 60999 { p = 32768 + p % 1000 }
+            nset(N_PORT, p)
+            if turn == 0 { let o = r32(nw(N_PORTS) + port_row(p) * 4).to_u64(); let free = true; while o != 0 { let x = so(o); if x.lport == p && x.kind == s.kind { free = false; break }; o = x.pnext.to_u64() }; if free { return p } }
+            else if listener(s.lh, s.ll, p) == 0 && pair_find(s.ll, p, s.ph, s.pl, s.pport) == 0 { return p }
+        }
+    }
+    0
+}
+fn tc_open(family: i32, kind: i32, proto: i32) -> i32 needs { K, Nic, std.Unsafe } {
+    if r64(Nic.slots()) == 0 { return no(47) }
+    if kind == 1 && proto != 0 && proto != 6 || kind == 2 && proto != 0 && proto != 17 && (proto != 1 || family != 2) { return no(if kind == 2 && proto == 1 { 13 } else { 43 }) }
+    // 3: echoes to the outside, for raw.blood alone: what is sent is the message, what comes is the whole packet
+    let s = Plug { kind: if kind == 2 && proto == 1 { 3 } else { kind.to_u8() }, fam: family.to_u8() }
+    if kind == 2 { s.rlim = 212992; s.slim = 212992 }
+    let i = tc_new(s)
+    if i == 0 { return no(23) }
+    FD0 + i.to_i32()
+}
+fn tc_bind(i: u64, at_: u64, n: u32) -> i32 needs { K, Nic, std.Unsafe } {
+    let s = so(i)
+    let hi: u64 = 0; let lo: u64 = 0; let port: u64 = 0
+    let e = addr_read(at_, n, s.fam, mut hi, mut lo, mut port)
+    if e != 0 { return no(e) }
+    if s.lport != 0 || s.state != T_CLOSED { return no(22) }
+    if s.fam == 2 && lo == MAP4 { lo = 0 }
+    let any = hi | lo == 0 || (hi == 0 && lo == MAP4)
+    if !any && is4(hi, lo) { lo = if s.via != 0 { lo | ov_mine(s.via, 0, lo & 0xffffffff) << 48 } else { ov_own(lo) } }
+    if !any && !own_ip(hi, lo) && !(s.kind == 2 && is4(hi, lo) && (everybody(lo & 0xffffffff) || lo >> 28 & 15 == 14)) { return no(49) }
+    if s.only6 && is4(hi, lo) { return no(22) }
+    s.lh = hi; s.ll = lo
+    if port == 0 { port = port_pick(i, s, false); if port == 0 { return no(48) } } else if port_used(i, s, port) { return no(48) }
+    s.lport = port; s.bound = true
+    tc_put(i, s)
+    ports_in(i)
+    0
+}
+fn tc_listen(i: u64, n: i32) -> i32 needs { K, Nic, std.Unsafe } {
+    let s = so(i)
+    if s.kind != 1 { return no(45) }
+    if s.state != T_CLOSED && s.state != T_LISTEN || s.pport != 0 { return no(22) }
+    s.backlog = std.num.min(std.num.max(n, 0), 4096).to_u32()
+    if s.state == T_CLOSED {
+        if s.lport == 0 { s.lport = port_pick(i, s, false); if s.lport == 0 { return no(48) }; tc_put(i, s); ports_in(i); s = so(i) } else {
+            // two may share a port with SO_REUSEADDR, but only one may listen
+            let k = r32(nw(N_PORTS) + port_row(s.lport) * 4).to_u64()
+            while k != 0 { let o = so(k); if k != i && o.kind == 1 && o.lport == s.lport && o.state == T_LISTEN && port_clash(s, o) && !(s.reuse_port && o.reuse_port) { return no(48) }; k = o.pnext.to_u64() }
+        }
+        s.state = T_LISTEN
+    }
+    tc_put(i, s)
+    0
+}
+fn tc_accept(i: u64, at_: u64, room_at: u64) -> i32 needs { K, Nic, std.Unsafe } {
+    let s = so(i)
+    if s.state != T_LISTEN { return no(22) }
+    let k = s.head.to_u64()
+    if k == 0 { return no(35) }
+    let c = so(k)
+    s.head = c.qnext
+    if s.head == 0 { s.tail = 0 }
+    s.queued -= 1
+    tc_put(i, s)
+    c.qnext = 0; c.parent = 0; c.held_by = true
+    tc_put(k, c)
+    addr_write(at_, room_at, c.fam, c.ph, c.pl, c.pport)
+    FD0 + k.to_i32()
+}
+fn tc_connect(i: u64, at_: u64, n: u32) -> i32 needs { K, Nic, std.Unsafe } {
+    let s = so(i)
+    if s.kind == 2 && r8(at_ + 1) == 0 {
+        s.ph = 0; s.pl = 0; s.pport = 0
+        if !s.bound { s.lh = 0; s.ll = 0 }
+        tc_put(i, s)
+        return 0
+    }
+    if s.kind == 1 {
+        if s.state == T_SYN_SENT { return no(37) }
+        if s.state != T_CLOSED || s.pport != 0 { return no(56) }
+    }
+    let hi: u64 = 0; let lo: u64 = 0; let port: u64 = 0
+    let e = addr_read(at_, n, s.fam, mut hi, mut lo, mut port)
+    if e != 0 { return no(e) }
+    // "any" means this machine
+    if hi == 0 && lo == MAP4 { lo = v4(0x7f000001) } else if hi | lo == 0 { lo = 1 }
+    if s.only6 && is4(hi, lo) { return no(51) }
+    if s.kind == 1 && (port == 0 || is4(hi, lo) && (everybody(lo & 0xffffffff) || lo >> 28 & 15 == 14)) { return no(if port == 0 { 61 } else { 51 }) }
+    let bad: u64 = 0
+    lo = ov_to(s.via, hi, lo)
+    let own_ = way(hi, lo, mut bad)
+    if bad != 0 { return no(bad) }
+    if s.lh | s.ll == 0 || (s.lh == 0 && s.ll == MAP4) || (s.kind == 2 && !s.bound) { s.lh = 0; s.ll = own_ }
+    s.ph = hi; s.pl = lo; s.pport = port
+    if s.want != 0 && s.lport == 0 && lo >> 55 != 0 && is4(hi, lo) && (s.kind == 1 || !port_used(i, s, s.want)) { s.lport = s.want; tc_put(i, s); ports_in(i); s = so(i) }
+    if s.kind == 2 {
+        if s.lport == 0 { s.lport = port_pick(i, s, false); if s.lport == 0 { return no(35) }; tc_put(i, s); ports_in(i) } else { tc_put(i, s) }
+        return 0
+    }
+    if s.lport == 0 { s.lport = port_pick(i, s, true); if s.lport == 0 { return no(49) }; tc_put(i, s); ports_in(i) }
+    else { if pair_find(s.ll, s.lport, hi, lo, port) != 0 { return no(49) }; tc_put(i, s) }
+    pairs_in(i)
+    s = so(i)
+    s.una = 0x100000000 + (chance() & 0xffffffff)
+    s.nxt = s.una + 1; s.first_out = s.nxt
+    s.state = T_SYN_SENT; s.rscale = scale_for(); s.tries = 0
+    s.probe_at = Nic.since()
+    let _ = tcp_seg(i, mut s, s.una, 0, SYN)
+    s.due = Nic.since() + s.rto; soon(s.due)
+    tc_put(i, s)
+    ip_turn()
+    s = so(i)
+    if s.state == T_CLOSED && s.err != 0 { let e = s.err; s.err = 0; tc_put(i, s); return no(e) }
+    if s.state != T_SYN_SENT && s.state != T_SYN_GOT { 0 } else { no(36) }
+}
+/// After a failed call to somebody the socket can be used again.
+fn tc_ready(i: u64) -> i32 needs { Nic, std.Unsafe } {
+    let s = so(i)
+    let r: i32 = 0
+    if s.err != 0 { r = 13 }
+    if s.kind >= 2 { return r | (if s.first != 0 || s.shut & 1 != 0 { 1 } else { 0 }) | 4 }
+    if s.state == T_LISTEN { return if s.queued > 0 { 1 } else { 0 } }
+    if s.state == T_SYN_SENT || s.state == T_SYN_GOT { return 0 }
+    if s.state == T_CLOSED { return r | (if s.pport != 0 { 0x415 } else { 20 }) }
+    if s.rlen > 0 || s.fin_in || s.shut & 1 != 0 { r = r | 1 }
+    let room = less(s.slim, s.slen)
+    let can = s.shut & 2 != 0 || room >= s.slim / 3 && (s.scap > s.slen || nw(N_HELD) + 2 * s.scap + 8192 < nw(N_MOST))
+    if can { r = r | 4 } else if room >= s.slim / 3 { nset(N_LOGT, 1) }
+    if s.fin_in && can { r = r | 16 }
+    if s.fin_in && s.shut & 2 != 0 { r = r | 0x400 }
+    r
+}
+fn tc_send(i: u64, from_: u64, n: u64, at_: u64, addr_n: u32) -> i64 needs { K, Nic, std.Unsafe } {
+    let s = so(i)
+    if s.err != 0 { let e = s.err; s.err = 0; tc_put(i, s); return no(e).to_i64() }
+    if s.kind == 3 {
+        let hi: u64 = 0; let lo: u64 = 0; let port: u64 = 0
+        let e = if at_ == 0 { 39u64 } else { addr_read(at_, addr_n, s.fam, mut hi, mut lo, mut port) }
+        if e == 0 { e = if n > 65515 { 40 } else { echo_out(s, lo, from_, n) } }
+        ip_turn()
+        return if e != 0 { no(e).to_i64() } else { n.to_i64() }
+    }
+    if s.kind == 2 {
+        let hi = s.ph; let lo = s.pl; let port = s.pport
+        if s.shut & 2 != 0 { return no(32).to_i64() }
+        if at_ != 0 {
+            let e = addr_read(at_, addr_n, s.fam, mut hi, mut lo, mut port)
+            if e != 0 { return no(e).to_i64() }
+            if port == 0 { return no(22).to_i64() }
+            if hi == 0 && lo == MAP4 { lo = v4(0x7f000001) } else if hi | lo == 0 { lo = 1 }
+        } else if port == 0 { return no(39).to_i64() }
+        if n > 65507 { return no(40).to_i64() }
+        if s.lport == 0 { s.lport = port_pick(i, s, false); if s.lport == 0 { return no(35).to_i64() }; tc_put(i, s); ports_in(i); s = so(i) }
+        let e = udp_wire(s, hi, lo, port, from_, n)
+        ip_turn()
+        return if e != 0 { no(e).to_i64() } else { n.to_i64() }
+    }
+    if s.pour != 0 { pour_end(mut s); tc_goes(i, mut s); s = so(i) }
+    if s.state == T_SYN_SENT || s.state == T_SYN_GOT { return no(35).to_i64() }
+    if s.shut & 2 != 0 || (s.state != T_OPEN && s.state != T_CLOSE_WAIT) { return no(32).to_i64() }
+    let k = std.num.min(n, less(s.slim, s.slen))
+    if k == 0 { return if n == 0 { 0 } else { no(35).to_i64() } }
+    if s.slen + k > s.scap && !ring_grow(mut s.sbuf, mut s.scap, mut s.sat, s.slen, s.slen + k) { k = std.num.min(k, s.scap - s.slen); if k == 0 { tc_put(i, s); return no(35).to_i64() } }
+    ring_copy(s.sbuf, s.scap, s.sat, s.slen, from_, k, true)
+    s.slen += k
+    // after a long silence the old speed says nothing any more
+    if s.nxt == s.una && s.srtt > 0 && Nic.since() > s.heard + s.rto && s.cwnd > 10 * s.mss { s.cwnd = 10 * s.mss }
+    tcp_out(i, mut s)
+    tc_put(i, s)
+    ip_turn()
+    k.to_i64()
+}
+fn tc_take(i: u64, to: u64, n: u64, flags: i32, at_: u64, room_at: u64) -> i64 needs { K, Nic, std.Unsafe } {
+    let s = so(i)
+    let peek = flags & 2 != 0
+    if s.kind >= 2 {
+        if s.err != 0 { let e = s.err; s.err = 0; tc_put(i, s); return no(e).to_i64() }
+        let b = s.first
+        if b == 0 { return if s.shut & 1 != 0 { 0 } else { no(35).to_i64() } }
+        let k = std.num.min(n, r64(b + 8))
+        let _ = K.copy(to, b + 40, k)
+        addr_write(at_, room_at, s.fam, r64(b + 16), r64(b + 24), r64(b + 32))
+        if !peek { s.first = r64(b); if s.first == 0 { s.last = 0 }; let t = r64(b + 8) + 72; s.held -= t; nset(N_HELD, less(nw(N_HELD), t)); Nic.give(b); tc_put(i, s) }
+        return k.to_i64()
+    }
+    if flags & 1 != 0 { return no(22).to_i64() }
+    if s.state == T_LISTEN || s.state == T_CLOSED && s.pport == 0 { return no(57).to_i64() }
+    if s.rlen == 0 {
+        if s.fin_at != 0 && s.rnxt >= s.fin_at { return 0 } // the end was read before the reset came: that one is for who asks for the error or writes
+        if s.err != 0 { let e = s.err; s.err = 0; tc_put(i, s); return no(e).to_i64() }
+        if s.shut & 1 != 0 || s.state == T_CLOSED { return 0 }
+        return no(35).to_i64()
+    }
+    let k = std.num.min(n, s.rlen)
+    ring_copy(s.rbuf, s.rcap, s.rat, 0, to, k, false)
+    if peek { return k.to_i64() }
+    tc_took(i, mut s, k)
+    k.to_i64()
+}
+/// The program has these bytes now.
+fn tc_took(i: u64, mut s: Plug, k: u64) needs { K, Nic, std.Unsafe } {
+    s.rat = (s.rat + k) % s.rcap
+    s.rlen -= k
+    s.taken += k
+    // whoever empties it this fast gets a bigger one
+    if s.taken >= s.rlim && s.rlim < RCV_MOST && !s.fixed_ && nw(N_HELD) < nw(N_MOST) / 2 { s.rlim *= 2; s.taken = 0 }
+    if s.state >= T_OPEN && !s.fin_in {
+        let edge = s.rnxt + less(std.num.min(s.rlim, 65535u64 << s.rscale), s.rlen)
+        if edge >= s.redge + std.num.min(s.rlim / 4, 4 * s.mss) || s.redge <= s.rnxt + s.mss && edge > s.redge + s.mss { let _ = tcp_seg(i, mut s, s.nxt, 0, ACK) }
+    }
+    tc_put(i, s)
+    Nic.kick()
+}
+fn tc_shutdown(i: u64, how: i32) -> i32 needs { K, Nic, std.Unsafe } {
+    let s = so(i)
+    if s.kind == 2 { if s.pport == 0 { return no(57) }; s.shut = s.shut | (if how == 0 { 1u8 } else if how == 1 { 2 } else { 3 }); tc_put(i, s); return 0 }
+    if s.pour != 0 { pour_end(mut s) }
+    if s.state < T_OPEN { return no(57) }
+    if how != 1 { s.shut = s.shut | 1 }
+    if how != 0 { s.shut = s.shut | 2; tcp_out(i, mut s) }
+    tc_put(i, s)
+    ip_turn()
+    0
+}
+fn tc_close(i: u64) needs { K, Nic, std.Unsafe } {
+    let s = so(i)
+    if s.kind >= 2 || s.state == T_CLOSED || s.state == T_SYN_SENT || s.state == T_SYN_GOT { tc_drop(i); return }
+    if s.state == T_LISTEN {
+        for k in 1..nw(N_TOP) {
+            if k == i || !tc_there(k) { continue }
+            let c = so(k)
+            if c.parent.to_u64() != i { continue }
+            if c.state >= T_OPEN { tcp_reset(k, mut c) }
+            c.parent = 0
+            tc_put(k, c)
+            tc_drop(k)
+        }
+        tc_drop(i)
+        ip_turn()
+        return
+    }
+    s.held_by = false
+    if s.pour != 0 { pour_end(mut s) }
+    if s.rlen > 0 || s.linger == 0 { tcp_reset(i, mut s); tc_put(i, s); tc_drop(i); ip_turn(); return }
+    s.shut = 3
+    if s.state == T_WAIT { tcp_empty(mut s); tc_put(i, s); return }
+    if s.state == T_FIN2 { s.due = Nic.since() + 60000 * MS; soon(s.due) }
+    tcp_out(i, mut s)
+    tc_put(i, s)
+    ip_turn()
+}
+fn tc_set(i: u64, level: i32, name: i32, at_: u64, n: u32) -> i32 needs { K, Nic, std.Unsafe } {
+    let s = so(i)
+    let v = if n >= 4 { r32(at_).to_u64() } else if n > 0 { r8(at_).to_u64() } else { 0 }
+    let on = v != 0
+    if level == 0xffff {
+        if name == 4 { s.reuse = on } else if name == 0x200 { s.reuse_port = on } else if name == 8 { s.keep = on; if on && s.state >= T_OPEN { soon(Nic.since() + s.idle) } } else if name == 0x20 { s.wide = on }
+        else if name == 0x1001 { s.slim = std.num.max(std.num.min(v, 212992) * 2, 4608); s.fixed_ = true }
+        else if name == 0x1002 { s.rlim = std.num.max(std.num.min(v, 212992) * 2, 2304); s.fixed_ = true }
+        else if name == 0x1080 { s.linger = if on && n >= 8 { r32(at_ + 4).to_i64() } else { -1 } }
+        else if name == 0x7001 { s.via = v } else if name == 0x7002 { s.want = v }
+        else if name == 0x1022 || name == 0x10 || name == 0x100 || name == 0x1004 { } else { return no(42) }
+    } else if level == 6 {
+        if s.kind != 1 { return no(42) }
+        if name == 1 { s.nodelay = on; if on && s.state >= T_OPEN { tcp_out(i, mut s) } }
+        else if name == 2 { if v < 88 || v > 32767 { return no(22) }; if s.state >= T_OPEN { s.mss = std.num.min(s.mss, v) } }
+        else if name == 0x10 || name == 0x101 { if v == 0 || v > 32767 { return no(22) }; if name == 0x10 { s.idle = v * 1000000000 } else { s.gap = v * 1000000000 }; if s.keep && s.state >= T_OPEN { soon(Nic.since()) } }
+        else if name == 0x102 { if v == 0 || v > 127 { return no(22) }; s.probes = v } else { return no(42) }
+    } else if level == 0 || level == 41 {
+        if level == 41 && name == 27 { if s.lport != 0 { return no(22) }; s.only6 = on }
+        else if name == 4 { let t = v & 0xffffffff; if t == 0xffffffff { s.ttl = 64 } else if t == 0 || t > 255 { return no(22) } else { s.ttl = t } }
+        else if level == 0 && name == 3 { s.tos = v & 255 }
+    } else { return no(42) }
+    tc_put(i, s)
+    0
+}
+@inline fn one_if(x: bool) -> u64 { if x { 1 } else { 0 } }
+/// Linux's number for the state of a connection.
+@inline fn tc_state(st: u8) -> u8 { match st { 1 => 10, 2 => 2, 3 => 3, 4 => 1, 5 => 4, 6 => 5, 7 => 11, 8 => 6, 9 => 8, 10 => 9, _ => 7 } }
+/// Linux's struct tcp_info (232 bytes, all 0 before) as far as we know it. What nobody counts here stays 0: bytes and pieces so far, repeats in all, rates, times of the last sending.
+fn tc_info(s: Plug, p: u64) needs { Nic, std.Unsafe } {
+    let mss = std.num.max(s.mss, 1); let up = s.state >= T_OPEN
+    w8(p, tc_state(s.state))
+    if s.state == T_LISTEN { w32(p + 24, s.queued); w32(p + 28, s.backlog); return }
+    w8(p + 1, if s.rec == 1 { 3 } else if s.rec == 2 { 4 } else { 0 })
+    w8(p + 2, std.num.min(s.tries, 255).to_u8()); w8(p + 3, std.num.min(s.probed, 255).to_u8()); w8(p + 4, std.num.min(s.tries, 255).to_u8())
+    if up {
+        let scaled = s.sscale != 0 || s.rscale != 0
+        w8(p + 5, (if s.stamps { 1u8 } else { 0 }) | (if s.sacks { 2u8 } else { 0 }) | (if scaled { 4u8 } else { 0 }))
+        w8(p + 6, (s.sscale & 15 | (s.rscale & 15) << 4).to_u8())
+    }
+    w32(p + 8, (s.rto / 1000).to_u32()); w32(p + 12, if up { 40000 } else { 0 })
+    w32(p + 16, s.mss.to_u32()); w32(p + 20, s.mss.to_u32())
+    let out = s.nxt - std.num.min(s.nxt, s.una)
+    w32(p + 24, ((out + mss - 1) / mss).to_u32())
+    if up && s.heard != 0 { let ago = ((Nic.since() - std.num.min(Nic.since(), s.heard)) / MS).to_u32(); w32(p + 52, ago); w32(p + 56, ago) }
+    let mtu = nw(N_MTU)
+    w32(p + 60, mtu.to_u32()); w32(p + 64, s.rlim.to_u32())
+    w32(p + 68, (s.srtt / 1000).to_u32()); w32(p + 72, (s.rvar / 1000).to_u32())
+    w32(p + 76, if s.ssth >= 0x7fffffff * mss { 0x7fffffff } else { (s.ssth / mss).to_u32() })
+    w32(p + 80, std.num.max(s.cwnd / mss, 1).to_u32()); w32(p + 84, (mtu - (if s.fam == 2 { 40u64 } else { 60 })).to_u32()); w32(p + 88, 3)
+    w32(p + 144, (s.slen - std.num.min(s.slen, out)).to_u32())
+    w32(p + 228, std.num.min(s.wnd, 0xffffffff).to_u32())
+}
+fn tc_get(i: u64, level: i32, name: i32, at_: u64, room_at: u64) -> i32 needs { K, Nic, std.Unsafe } {
+    let s = so(i)
+    let v: u64 = 0
+    if level == 6 && name == 0x10b { if s.kind != 1 { return no(42) }; tc_info(s, at_); w32(room_at, 232); return 0 }
+    if level == 0xffff {
+        if name == 0x1007 { v = s.err; s.err = 0; tc_put(i, s) } else if name == 4 { v = one_if(s.reuse) } else if name == 0x200 { v = one_if(s.reuse_port) } else if name == 8 { v = one_if(s.keep) } else if name == 0x20 { v = one_if(s.wide) }
+        else if name == 2 { v = one_if(s.state == T_LISTEN) } else if name == 0x1008 { v = s.kind.to_u64() }
+        else if name == 0x1001 { v = if s.kind == 1 && !s.fixed_ && s.state < T_OPEN { 16384 } else { s.slim } } else if name == 0x1002 { v = if s.kind == 1 && !s.fixed_ && s.state < T_OPEN { 131072 } else { s.rlim } }
+        else if name == 0x1080 { w32(at_, if s.linger >= 0 { 1 } else { 0 }); w32(at_ + 4, std.num.max(s.linger, 0).to_u32()); w32(room_at, 8); return 0 }
+        else if name == 0x1004 { v = 1 } else if name == 0x10 || name == 0x100 { } else { return no(42) }
+    } else if level == 6 {
+        if name == 1 { v = one_if(s.nodelay) } else if name == 2 { v = s.mss } else if name == 0x10 { v = s.idle / 1000000000 } else if name == 0x101 { v = s.gap / 1000000000 } else if name == 0x102 { v = s.probes } else { return no(42) }
+    } else if level == 0 || level == 41 {
+        if level == 41 && name == 27 { v = one_if(s.only6) } else if name == 4 { v = s.ttl } else if level == 0 && name == 3 { v = s.tos }
+    } else { return no(42) }
+    w32(at_, v.to_u32()); w32(room_at, 4)
+    0
+}
+/// Before the machine is switched off: what programs sent and closed still goes out, for a few seconds at most.
+fn ip_drain() needs { K, Nic, std.Unsafe } {
+    if r64(Nic.slots()) == 0 { return }
+    let end = Nic.since() + 5000 * MS
+    while Nic.since() < end {
+        ip_turn()
+        let owing = false
+        for i in 1..nw(N_TOP) { if tc_there(i) { let s = so(i); if s.kind == 1 && s.state >= T_OPEN && s.state != T_FIN2 && s.state != T_WAIT && (s.slen > 0 || s.fin_seq != 0 && s.una <= s.fin_seq) && !own_ip(s.ph, s.pl) { owing = true } } }
+        if !owing { return }
+        let _ = K.poll(0, 0, 5)
+    }
+}
+
+// ---- the names
+@export("socket") pub fn c_socket(family: i32, kind: i32, proto: i32) -> i32 { provide { std.Unsafe } { provide { K } { provide { Nic } { tc_open(family, kind, proto) } } } }
+@export("bind") pub fn c_bind(fd: i32, at_: u64, n: u32) -> i32 { provide { std.Unsafe } { provide { K } { provide { Nic } { let i = plug_no(fd); if i == 0 { no(9) } else { tc_bind(i, at_, n) } } } } }
+@export("listen") pub fn c_listen(fd: i32, n: i32) -> i32 { provide { std.Unsafe } { provide { K } { provide { Nic } { let i = plug_no(fd); if i == 0 { no(9) } else { tc_listen(i, n) } } } } }
+@export("accept") pub fn c_accept(fd: i32, at_: u64, n: u64) -> i32 { provide { std.Unsafe } { provide { K } { provide { Nic } { ip_turn(); let i = plug_no(fd); if i == 0 { no(9) } else { tc_accept(i, at_, n) } } } } }
+@export("connect") pub fn c_connect(fd: i32, at_: u64, n: u32) -> i32 { provide { std.Unsafe } { provide { K } { provide { Nic } { let i = plug_no(fd); if i == 0 { no(9) } else { tc_connect(i, at_, n) } } } } }
+@export("getsockname") pub fn c_getsockname(fd: i32, at_: u64, n: u64) -> i32 { provide { std.Unsafe } { provide { K } { provide { Nic } { let i = plug_no(fd); if i == 0 { return no(9) }; let s = so(i); addr_write(at_, n, s.fam, s.lh, s.ll, s.lport); 0 } } } }
+@export("getpeername") pub fn c_getpeername(fd: i32, at_: u64, n: u64) -> i32 { provide { std.Unsafe } { provide { K } { provide { Nic } { let i = plug_no(fd); if i == 0 { return no(9) }; let s = so(i); if s.pport == 0 || s.kind == 1 && s.state < T_OPEN { return no(57) }; addr_write(at_, n, s.fam, s.ph, s.pl, s.pport); 0 } } } }
+@export("sendto") pub fn c_sendto(fd: i32, from_: u64, n: u64, flags: i32, at_: u64, addr_n: u32) -> i64 { provide { std.Unsafe } { provide { K } { provide { Nic } { ip_turn(); let i = plug_no(fd); if i == 0 { no(9).to_i64() } else { tc_send(i, from_, n, at_, addr_n) } } } } }
+@export("recvfrom") pub fn c_recvfrom(fd: i32, to: u64, n: u64, flags: i32, at_: u64, room_at: u64) -> i64 { provide { std.Unsafe } { provide { K } { provide { Nic } { ip_turn(); let i = plug_no(fd); if i == 0 { no(9).to_i64() } else { tc_take(i, to, n, flags, at_, room_at) } } } } }
+@export("setsockopt") pub fn c_setsockopt(fd: i32, level: i32, name: i32, at_: u64, n: u32) -> i32 { provide { std.Unsafe } { provide { K } { provide { Nic } { let i = plug_no(fd); if i == 0 { no(9) } else { tc_set(i, level, name, at_, n) } } } } }
+@export("getsockopt") pub fn c_getsockopt(fd: i32, level: i32, name: i32, at_: u64, n: u64) -> i32 { provide { std.Unsafe } { provide { K } { provide { Nic } { let i = plug_no(fd); if i == 0 { no(9) } else { tc_get(i, level, name, at_, n) } } } } }
+@export("shutdown") pub fn c_shutdown(fd: i32, how: i32) -> i32 { provide { std.Unsafe } { provide { K } { provide { Nic } { let i = plug_no(fd); if i == 0 { no(9) } else { tc_shutdown(i, how) } } } } }
+@export("kern_so_close") pub fn c_so_close(fd: i32) -> i32 { provide { std.Unsafe } { provide { K } { provide { Nic } { let i = plug_no(fd); if i != 0 { tc_close(i) }; 0 } } } }
+@export("kern_so_ready") pub fn c_so_ready(fd: i32) -> i32 { provide { std.Unsafe } { provide { K } { provide { Nic } { if fd == FD_ANY { return if r64(Nic.slots()) != 0 && nw(N_LOGN) + nw(N_LOGT) != 0 { 1 } else { 0 } }; let i = plug_no(fd); if i == 0 { 0x20 } else { tc_ready(i) } } } } }
+@export("kern_ip_turn") pub fn c_ip_turn() { provide { std.Unsafe } { provide { K } { provide { Nic } { ip_turn() } } } }
+@export("kern_ip_due") pub fn c_ip_due() -> u64 { provide { std.Unsafe } { provide { K } { provide { Nic } { if r64(Nic.slots()) == 0 { NEVER } else { nw(N_DUE) } } } } }
+/// The card for card.blood: 0 whether there is one, 1 address, 2 mask, 3 gate, 4 its own address, 5 longest packet, 6 to 9 bytes and packets in and out.
+@export("kern_card_ask") pub fn c_card_ask(what: u64) -> u64 { provide { std.Unsafe } { provide { Nic } {
+    if r64(Nic.slots()) == 0 { return 0 }
+    match what { 0 => nw(N_CARD), 1 => nw(N_IP), 2 => nw(N_MASK), 3 => nw(N_GATE), 4 => nb16(r64(Nic.slots()) + N_MAC * 8) << 32 | nb32(r64(Nic.slots()) + N_MAC * 8 + 2), 5 => nw(N_MTU), 6 | 7 | 8 | 9 => Nic.told(what - 6), _ => 0 }
+} } }
+@export("kern_card_tell") pub fn c_card_tell(ip: u64, mask: u64, gate: u64, mtu: u64) { provide { std.Unsafe } { provide { Nic } { nset(N_IP, ip); nset(N_MASK, mask); nset(N_GATE, gate); nset(N_MTU, std.num.min(std.num.max(mtu, 576), 1500)); if ip == 0 { for k in 0..ARPS { w32(nw(N_ARP) + k * 64 + 4, 0) } } } } }
+/// One row of the connections for /proc/net/tcp and udp: 0 nothing there, 1 a socket (UDP: its state plus 64), 2 there are no more. To `to`: Linux's number of its state, family, both addresses with
+/// their ports, bytes not acknowledged and not read, which timer runs, when it rings (hundredths of a second), how often it did, the wait before a repeat, the window, and what it is called here.
+@export("kern_net_row") pub fn c_net_row(i: u64, to: u64) -> u64 { provide { std.Unsafe } { provide { Nic } {
+    if r64(Nic.slots()) == 0 || i >= nw(N_TOP) { return 2 }
+    if !tc_there(i) { return 0 }
+    let s = so(i)
+    if s.kind > 2 { return 0 }
+    if s.kind == 2 {
+        let v = [if s.pport != 0 { 65u64 } else { 71 }, (if s.fam == 2 { 2u64 } else { 10 }), s.lh, s.ll, s.lport, s.ph, s.pl, s.pport, 0, s.held]
+        for k in 0..16u64 { w64(to + k * 8, if k < 10 { v[k] } else { 0 }) }
+        return 1
+    }
+    let st = tc_state(s.state).to_u64()
+    let calls = s.state == T_SYN_SENT || s.state == T_SYN_GOT
+    let sent = if calls { 1 } else if s.state == T_FIN1 || s.state == T_CLOSING || s.state == T_LAST_ACK { s.slen + 1 } else { s.slen }
+    let timer: u64 = if s.state == T_WAIT { 3 } else if s.due != 0 && s.nxt != s.una || calls { 1 } else { 0 }
+    let now = Nic.since()
+    let v = [st, (if s.fam == 2 { 2u64 } else { 10 }), s.lh, s.ll, s.lport, s.ph, s.pl, s.pport, sent, s.rlen + (if s.fin_at != 0 && s.rnxt >= s.fin_at && s.state != T_WAIT { 1 } else { 0 }), timer, (if timer != 0 && s.due > now { (s.due - now) / 10000000 } else { 0 }), s.tries, s.rto / 10000000, s.cwnd / std.num.max(s.mss, 1), FD0.to_u64() + i]
+    for k in 0..16u64 { w64(to + k * 8, v[k]) }
+    1
+} } }
+/// Whether the log holds anything.
+@export("kern_net_new") pub fn c_net_new() -> u64 { provide { std.Unsafe } { provide { Nic } { nw(N_LOGN) | nw(N_LOGT) } } }
+/// The sockets that changed since the last time go to `to` (room for LOGS), as `tc_log` wrote them. More than LOGS: too many, or everybody has to look.
+@export("kern_net_log") pub fn c_net_log(to: u64) -> u64 { provide { std.Unsafe } { provide { Nic } {
+    if r64(Nic.slots()) == 0 { return 0 }
+    let n = if nw(N_LOGT) != 0 { LOGS + 1 } else { nw(N_LOGN) }
+    if n <= LOGS { for k in 0..n { w32(to + k * 4, r32(nw(N_LOG) + k * 4)) } }
+    nset(N_LOGN, 0); nset(N_LOGT, 0)
+    n
+} } }
+/// One more address of the machine, not the card's; 0: none any more.
+@export("kern_card_also") pub fn c_card_also(ip: u64) { provide { std.Unsafe } { provide { Nic } { if r64(Nic.slots()) != 0 { if ip == 0 { nset(N_ALSO, 0) } else if nw(N_ALSO) < 40 { nset(N_ALSO + 1 + nw(N_ALSO), ip); nset(N_ALSO, nw(N_ALSO) + 1) } } } } }
+@export("kern_card_mac") pub fn c_card_mac(mac: u64) { provide { std.Unsafe } { provide { Nic } { if r64(Nic.slots()) != 0 { p16(r64(Nic.slots()) + N_MAC * 8, mac >> 32 & 0xffff); p32(r64(Nic.slots()) + N_MAC * 8 + 2, mac & 0xffffffff) } } } }
+/// Whether the network should have a turn even if no device said anything: frames for ourselves lie there, or a time is up.
+@export("kern_ip_owed") pub fn c_ip_owed() -> i32 { provide { std.Unsafe } { provide { K } { provide { Nic } { if r64(Nic.slots()) == 0 { 0 } else if nw(N_LOOP) != 0 || Nic.since() >= nw(N_DUE) { 1 } else { 0 } } } } }

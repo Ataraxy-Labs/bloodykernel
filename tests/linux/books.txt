@@ -1,0 +1,63 @@
+acct ENOENT EISDIR EACCES ENOTDIR EFAULT 0
+off 0
+bytes 256
+1 3 0 768 0 0 2 1 True True b'pyth'
+17 3 0 9 0 0 3 1 True True b'pyth'
+0 3 0 0 0 0 4 1 True True b'true'
+0 3 0 0 0 0 1 0 True True b'pyth'
+set 0 42 136 None
+set 0 42 136 EADDRINUSE
+set 0 42 136 ENODEV
+set 0 42 136 EINVAL
+set 0 42 136 EINVAL
+set 0 42 8 EINVAL
+set 0 45 136 EADDRNOTAVAIL
+set 0 45 136 EADDRNOTAVAIL
+set 0 35 8 EADDRINUSE
+set 0 35 8 ENODEV
+set 0 36 8 EADDRNOTAVAIL
+set 0 35 3 EINVAL
+no way ENETUNREACH
+set 0 32 4 EADDRNOTAVAIL
+set 0 32 4 None
+sent 5
+got (b'hello', '127.0.0.1')
+other address nothing
+interface 127.0.0.1
+set 0 45 136 None
+sent 5
+left nothing
+set 0 42 136 None
+set 0 35 8 EPROTO
+set 0 45 136 EADDRNOTAVAIL
+set 0 45 136 None
+place ['EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF']
+long name EINVAL
+null ['ENOTSOCK', 'ENOTSOCK', 'ENOTSOCK', 'ENOTSOCK', 'ENOTSOCK', 'ENOTSOCK', 'ENOTSOCK', 'ENOTSOCK', 'ENOTSOCK', 'ENOTSOCK', 'ENOTSOCK']
+draft 0 (b'rw', 0, 0) 0
+draft 0 (b'rw', b'x', 0) EINVAL
+draft 1 (b'sync', b'false', 0) 0
+draft 1 (b'sync', 0, 0) EINVAL
+draft 2 (b'sync', b'x', 1) 0
+draft 2 (b'sync', b'x', 0) EINVAL
+draft 3 (b'sync', b'/tmp', 0) 0
+draft 3 (b'sync', b'/tmp', -5) EINVAL
+draft 4 (b'sync', b'', -100) 0
+draft 5 (b'sync', 0, 14) 0
+draft 5 (b'sync', 0, 99) EBADF
+draft 5 (b'sync', b'x', 14) EINVAL
+draft 3 (b'size', b'/tmp', -100) EINVAL
+draft 0 (b'nosuch', 0, 0) EINVAL
+draft 9 (0, 0, 0) ENOTSUP
+draft 6 (0, 0, 0) 0
+draft 6 (0, 0, 0) EBUSY
+[0, 0, 0, 0, 0, 0, 0]
+b'm/b' 0 True True False
+b'm/b/p' 0 True True False
+b'm/a' 0 False False True
+list True EINVAL EINVAL
+root there True
+stranger EPERM EPERM 5
+onto a descriptor ENOENT
+/tmp/b/ro ENOTSUP
+/bin/true ENOTSUP

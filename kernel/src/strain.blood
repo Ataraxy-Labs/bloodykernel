@@ -1,0 +1,278 @@
+/// How long programs were held up: by others on the processor, by a full memory, by the disk. That is /proc/pressure and the pressure files of
+/// each group (Linux calls it PSI), with alarms that go off when it was too long. Here too: tasks that a limit makes sit still for a while,
+/// for memory.high and io.max.
+///
+/// Nothing is counted until somebody opens one of the files. From then on every change of program looks who has to wait.
+namespace kern
+
+/// One kind of strain in one group: when it holds (some, all), how long it did in ns, the averages in millionths and what they had seen
+@derive(Copy) pub struct Strain { now_some: bool = false, now_full: bool = false, some: u64 = 0, full: u64 = 0, avg: [u64; 6] = [0, 0, 0, 0, 0, 0], met_some: u64 = 0, met_full: u64 = 0 }
+/// An alarm: of which open file, group and kind; `full` for all and not some; goes off after `most` ns within `span`
+@derive(Copy) pub struct StrainBell { file: u64, group: u32, kind: u64, full: bool, most: u64, span: u64, from_: u64, had: u64, rang: u64 = 0, rings: bool = false }
+/// What a group may ask of one disk and what it did: bytes and requests, read and written
+@derive(Copy) pub struct DiskUse { dev: u32, most: [u64; 4] = [NO_END, NO_END, NO_END, NO_END], did: [u64; 4] = [0, 0, 0, 0], free_at: [u64; 4] = [0, 0, 0, 0] }
+
+const STRAIN_NAMES: [str; 3] = ["cpu", "memory", "io"]
+const STRAIN_STEP: u64 = 2000000000
+/// What is left of an average after two seconds, of a million: for 10, 60 and 300 seconds.
+const STRAIN_KEEP: [u64; 3] = [818731, 967216, 993356]
+
+fn strain_start(mut w: World) needs { K } { if !w.strains { w.strains = true; w.strain_at = quiet_clock(w); w.strain_avg_at = w.strain_at; capped_look(mut w) } }
+/// Whether the look at limits before each choice has anything to do.
+fn capped_look(mut w: World) needs { K } { w.capped = w.strains || w.rests_on || w.sp.groups.any({ x => x.live && x.quota != NO_END }); w.cap_now = quiet_clock(w) }
+
+/// Whether another look is worth its time: it goes over everybody who waits and over all groups.
+@inline fn strain_due(w: World, now: u64) -> bool { w.tasks.len() + w.sp.groups.len() <= 100 || now >= w.strain_at + 1000000 || now < w.strain_at }
+/// Counts the time since the last look with what held then, and looks again.
+fn strain_look(mut w: World, now: u64) needs { K, std.Unsafe } {
+    let d = now - std.num.min(now, w.strain_at)
+    w.strain_at = now
+    let n = w.sp.groups.len()
+    // for each group: who runs, who waits for a processor, for memory, for a disk
+    let sums: Vec<u32> = Vec.filled(n * 4, 0)
+    near_look(mut w, now)
+    for x in w.near {
+        let i = x.to_u64()
+        let t = w.tasks[i]
+        if t.state == 2 || t.frozen || t.proc == 0 { continue }
+        let runs = if w.many { t.on != 0 } else { i == w.cur && w.loaded && t.state == 0 }
+        if t.state == 1 && !t.paged && !stirred(w, i, now) && t.rest <= now { continue }
+        let what: u64 = if t.rest > now { if t.rest_io { 3 } else { 2 } } else if runs { 0 } else { 1 }
+        let g = w.procs[t.proc].own.group
+        while true { sums[g.to_u64() * 4 + what] += 1; if g == 0 { break }; g = w.sp.groups[g.to_u64()].up }
+    }
+    for k in 0..n {
+        if !w.sp.groups[k].live { continue }
+        if w.sp.groups[k].strain.len() == 0 { for _ in 0..3 { w.sp.groups[k].strain.push(Strain {}) } }
+        let runs = sums[k * 4]; let waits = sums[k * 4 + 1]
+        for q in 0..3u64 {
+            let s = w.sp.groups[k].strain[q]
+            if s.now_some { s.some += d }
+            if s.now_full { s.full += d }
+            let held = sums[k * 4 + 1 + q]
+            s.now_some = held > 0 && !w.sp.groups[k].calm
+            // all of the machine never waits for a processor: one of them has it
+            s.now_full = s.now_some && runs == 0 && (if q == 0 { k != 0 } else { waits == 0 })
+            w.sp.groups[k].strain[q] = s
+        }
+    }
+    if now < w.strain_avg_at + STRAIN_STEP { return }
+    let steps = std.num.min((now - w.strain_avg_at) / STRAIN_STEP, 2000)
+    let whole = now - w.strain_avg_at
+    w.strain_avg_at = now
+    for k in 0..n {
+        for q in 0..w.sp.groups[k].strain.len() {
+            let s = w.sp.groups[k].strain[q]
+            let part = [std.num.min((s.some - s.met_some) * 1000 / (whole / 1000), 1000000), std.num.min((s.full - s.met_full) * 1000 / (whole / 1000), 1000000)]
+            s.met_some = s.some; s.met_full = s.full
+            for z in 0..6u64 { for _ in 0..steps { s.avg[z] = (s.avg[z] * STRAIN_KEEP[z % 3] + part[z / 3] * (1000000 - STRAIN_KEEP[z % 3])) / 1000000 } }
+            w.sp.groups[k].strain[q] = s
+        }
+    }
+}
+fn strain_cents(v: u64) -> str { let c = (v + 50) / 100; let r = c % 100; "${c / 100}.${if r < 10 { "0" } else { "" }}$r" }
+fn strain_text(mut w: World, g: u64, q: u64) -> str needs { K, std.Unsafe } {
+    strain_start(mut w)
+    let now = quiet_clock(w)
+    strain_look(mut w, now)
+    let s = w.sp.groups[g].strain[q]
+    let o = ""
+    for z in 0..2u64 { o.push("${if z == 0 { "some" } else { "full" }} avg10=${strain_cents(s.avg[z * 3])} avg60=${strain_cents(s.avg[z * 3 + 1])} avg300=${strain_cents(s.avg[z * 3 + 2])} total=${(if z == 0 { s.some } else { s.full }) / 1000}\n") }
+    o
+}
+/// "some 150000 1000000" written to a pressure file: from now on poll tells when it was held up for so many us within so many.
+fn strain_bell(mut w: World, f: u64, g: u32, q: u64, v: str) -> i64 needs { K, std.Unsafe } {
+    let p: Vec<str> = []
+    for x in std.text.replace(v, "\t", " ").split(" ") { if x != "" { p.push(x.clone()) } }
+    if p.len() != 3 || (p[0] != "some" && p[0] != "full") || !digits(p[1]) || !digits(p[2]) { return -22 }
+    let most = plain_number(p[1]) * 1000; let span_ = plain_number(p[2]) * 1000
+    if g == 0 && q == 0 && p[0] == "full" { return -22 }
+    if span_ < 500000000 || span_ > 10000000000 || most == 0 || most > span_ { return -22 }
+    if span_ % 2000000000 != 0 && !opener_right(w, w.files[f].by, 0, 24) { return -22 } // an ordinary user has whole steps of two seconds
+    if w.gongs.any({ x => x.file == f }) { return -16 }
+    strain_start(mut w)
+    let now = quiet_clock(w)
+    strain_look(mut w, now)
+    let s = w.sp.groups[g.to_u64()].strain[q]
+    let full = p[0] == "full"
+    w.gongs.push(StrainBell { file: f, group: g, kind: q, full, most, span: span_, from_: now, had: if full { s.full } else { s.some } })
+    w.events += 1
+    0
+}
+/// Looks after the alarms. When the next look is due while somebody waits for one.
+fn strain_bells(mut w: World, now: u64, next0: u64) -> u64 {
+    let next = next0
+    for i in 0..w.gongs.len() {
+        let b = w.gongs[i]
+        let s = w.sp.groups[b.group.to_u64()].strain[b.kind]
+        let sum = if b.full { s.full } else { s.some }
+        if sum - std.num.min(sum, b.had) >= b.most && (b.rang == 0 || now >= b.rang + b.span) { b.rang = now; b.rings = true; b.from_ = now; b.had = sum; w.events += 1 }
+        else if now >= b.from_ + b.span { b.from_ = now; b.had = sum }
+        w.gongs[i] = b
+        let look = now + std.num.max(b.span / 10, 50000000)
+        if next == 0 || look < next { next = look }
+    }
+    next
+}
+fn bell_rings(w: World, f: u64) -> u32 { for b in w.gongs { if b.file == f { return if b.rings { 2 } else { 0 } } }; 10 }
+fn bell_heard(mut w: World, f: u64) { for i in 0..w.gongs.len() { if w.gongs[i].file == f { w.gongs[i].rings = false } } }
+/// Which kind of strain an open file tells about: its group and kind.
+fn strain_file(mut w: World, f: u64) -> Option<(u32, u64)> needs { K, std.Unsafe } {
+    let ino = w.files[f].ino
+    if ino & PROC != 0 { let p = std.text.from_utf8_lossy(proc_path(w, ino)); if !p.starts_with("/proc/pressure/") { return .None }; for q in 0..3u64 { if p.ends_with(STRAIN_NAMES[q]) { return .Some((0, q)) } }; return .None }
+    let n = w.node(ino)
+    if n.pipe & 0xff000000 != GMARK { return .None }
+    let name = GFILES[(n.pipe & 0xffff).to_u64()].0.clone()
+    for q in 0..3u64 { if name == "${STRAIN_NAMES[q]}.pressure" { return .Some((group_of_file(w, ino), q)) } }
+    .None
+}
+
+// ---- tasks that sit still for a while
+
+/// The running task goes on in `d` ns, not before.
+fn rest_for(mut w: World, d: u64, disk: bool) needs { K } {
+    if d < 100000 || w.fixed { return }
+    let now = quiet_clock(w)
+    let t = w.cur
+    w.tasks[t].rest = std.num.max(w.tasks[t].rest, now + d)
+    w.tasks[t].rest_io = disk
+    w.rests_on = true; w.poke = true; w.yielded = true; w.stir += 1
+    capped_look(mut w)
+}
+/// Those whose time is over go on. When the next one does.
+fn rests_over(mut w: World, now: u64, next0: u64) -> u64 needs { K } {
+    let next = next0
+    let some = false
+    for i in 0..w.tasks.len() {
+        let r = w.tasks[i].rest
+        if r == 0 { continue }
+        if r <= now || w.tasks[i].state == 2 { w.tasks[i].rest = 0; w.events += 1; w.stir += 1; continue }
+        some = true
+        if next == 0 || r < next { next = r }
+    }
+    if !some { w.rests_on = false; capped_look(mut w) }
+    next
+}
+/// A group has more than memory.high allows: it is told so, and who takes more waits longer the further it is above.
+fn over_high(mut w: World, g0: u32, n: u64) needs { K, std.Unsafe } {
+    let g = g0
+    let worst: u64 = 0
+    while g != 0 {
+        let k = g.to_u64()
+        let most = w.sp.groups[k].mem[1]
+        if most != NO_END && w.sp.groups[k].used * PG > most {
+            w.sp.groups[k].fresh += n
+            // Linux takes pages by the 64 as well before it looks
+            if w.sp.groups[k].fresh >= 64 {
+                w.sp.groups[k].fresh = 0
+                high_told(mut w, g)
+                let over = (w.sp.groups[k].used * PG - most) * 1000 / std.num.max(most, PG)
+                worst = std.num.max(worst, std.num.min(over * over * 4000, 2000000000))
+            }
+        }
+        g = w.sp.groups[k].up
+    }
+    if worst != 0 { rest_for(mut w, worst, false) }
+}
+fn high_told(mut w: World, g0: u32) needs { K, std.Unsafe } { let g = g0; w.sp.groups[g.to_u64()].high_own += 1; while g != 0 { let k = g.to_u64(); w.sp.groups[k].highs += 1; if w.listen { group_changed(mut w, g, "memory.events") }; g = w.sp.groups[k].up }; w.events += 1 }
+
+// ---- disks
+
+fn disk_known(w: World, dev: u32) -> bool { (dev >> 8 == 7 && (dev & 255).to_u64() < loops_here(w)) || w.drives.contains(dev) }
+/// The running program had `n` bytes read from or written to a disk (`kind` 0 and 1). Past what its group may, it waits until that is made up for.
+fn pay_disk(mut w: World, dev: u32, kind: u64, n: u64) needs { K } {
+    if !w.counting || n == 0 || w.cur >= w.tasks.len() { return }
+    let g = w.procs[me(w)].own.group
+    let now = quiet_clock(w)
+    let until = now
+    while g != 0 {
+        let k = g.to_u64()
+        let at_: Option<u64> = .None
+        for i in 0..w.sp.groups[k].disks.len() { if w.sp.groups[k].disks[i].dev == dev { at_ = .Some(i) } }
+        if at_.is_none() { w.sp.groups[k].disks.push(DiskUse { dev }); at_ = .Some(w.sp.groups[k].disks.len() - 1) }
+        if at_ is .Some(i) {
+            let u = w.sp.groups[k].disks[i]
+            for z in [(kind, n), (kind + 2, 1u64)] {
+                u.did[z.0] += z.1
+                if u.most[z.0] != NO_END { u.free_at[z.0] = std.num.max(u.free_at[z.0], now) + z.1 * 1000000 / std.num.max(u.most[z.0], 1) * 1000 + z.1 * 1000000 % std.num.max(u.most[z.0], 1) * 1000 / std.num.max(u.most[z.0], 1); until = std.num.max(until, u.free_at[z.0]) }
+            }
+            w.sp.groups[k].disks[i] = u
+        }
+        g = w.sp.groups[k].up
+    }
+    if until > now { rest_for(mut w, until - now, true) }
+}
+fn disk_name(d: u32) -> str { "${d >> 8}:${d & 255}" }
+fn io_stat(w: World, g: u64) -> str { let o = ""; for u in w.sp.groups[g].disks { if u.did[2] + u.did[3] != 0 { o.push("${disk_name(u.dev)} rbytes=${u.did[0]} wbytes=${u.did[1]} rios=${u.did[2]} wios=${u.did[3]} dbytes=0 dios=0\n") } }; o }
+const DISK_KEYS: [str; 4] = ["rbps", "wbps", "riops", "wiops"]
+fn io_most(w: World, g: u64) -> str {
+    let o = ""
+    for u in w.sp.groups[g].disks { if u.most[0] & u.most[1] & u.most[2] & u.most[3] == NO_END { continue }
+        o.push(disk_name(u.dev)); for z in 0..4u64 { o.push(" ${DISK_KEYS[z]}=${if u.most[z] == NO_END { "max" } else { "${u.most[z]}" }}") }; o.push("\n") }
+    o
+}
+/// The number of a disk out of "7:0"; an error when nothing has it.
+fn io_disk(w: World, s: str) -> i64 {
+    let p = s.split(":")
+    if p.len() != 2 || !digits(p[0]) || !digits(p[1]) { return -22 }
+    let a = plain_number(p[0]); let b = plain_number(p[1])
+    if a > 255 || b > 255 || !disk_known(w, (a << 8 | b).to_u32()) { return -19 }
+    (a << 8 | b).to_i64()
+}
+fn io_set(mut w: World, g: u64, v: str) -> i64 {
+    let q: Vec<str> = []
+    for x in v.split(" ") { if x != "" { q.push(x.clone()) } }
+    if q.len() == 0 { return -22 }
+    let d = io_disk(w, q[0]); if d < 0 { return d }
+    let most: [u64; 4] = [NO_END, NO_END, NO_END, NO_END]
+    let at_: Option<u64> = .None
+    for i in 0..w.sp.groups[g].disks.len() { if w.sp.groups[g].disks[i].dev == d.to_u32() { at_ = .Some(i); most = w.sp.groups[g].disks[i].most } }
+    for x in q[1..] {
+        let kv = x.split("=")
+        if kv.len() != 2 { return -22 }
+        let hit = false
+        let n = if kv[1] == "max" { NO_END } else { if !digits(kv[1]) { return -22 }; plain_number(kv[1]) }
+        if n == 0 { return -34 }
+        for z in 0..4u64 { if kv[0] == DISK_KEYS[z] { most[z] = n; hit = true } }
+        if !hit { return -22 }
+    }
+    if at_ is .Some(i) { w.sp.groups[g].disks[i].most = most; w.sp.groups[g].disks[i].free_at = [0, 0, 0, 0] } else { w.sp.groups[g].disks.push(DiskUse { dev: d.to_u32(), most }) }
+    0
+}
+
+// ---- the processor by weight
+
+/// How much of the processor each group's programs should have when all want some, in parts of a million, as the weights say. Made anew 100 times a second.
+fn shares_look(mut w: World, now: u64) {
+    if now < w.shares_at + 10000000 && now >= w.shares_at { return }
+    w.shares_at = now
+    let n = w.sp.groups.len()
+    let own_: Vec<u64> = Vec.filled(n, 0); let busy: Vec<bool> = Vec.filled(n, false); let sum: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..w.tasks.len() {
+        let t = w.tasks[i]
+        if t.proc == 0 || t.frozen || t.state == 2 || (t.state == 1 && t.cpu == t.busy_cpu) { continue }
+        let g = w.procs[t.proc].own.group.to_u64()
+        let c = t.cpu
+        w.tasks[i].busy_cpu = c
+        own_[g] += worth(w, i)
+        while true { busy[g] = true; if g == 0 { break }; g = w.sp.groups[g].up.to_u64() }
+    }
+    for g in 0..n { sum[g] = own_[g] }
+    for g in 1..n { if w.sp.groups[g].live && busy[g] { sum[w.sp.groups[g].up.to_u64()] += group_worth(w, g) } }
+    for g in 0..n {
+        // from the top down: what the group gets of all, and what one point of its own programs' worth is then
+        let part: u64 = 1000000
+        let x = g
+        while x != 0 { let u = w.sp.groups[x].up.to_u64(); let own = group_worth(w, x); part = part * own / std.num.max(sum[u] + (if w.sp.groups[x].live && busy[x] { 0 } else { own }), 1); x = u }
+        w.sp.groups[g].share = std.num.max(part, 1)
+        w.sp.groups[g].share_of = std.num.max(sum[g], 1)
+    }
+}
+/// The weight 100 is worth as much as one program of nice 0.
+fn group_worth(w: World, g: u64) -> u64 { if w.sp.groups[g].lazy { 3 } else { std.num.max(w.sp.groups[g].weight * 1024 / 100, 1) } }
+/// Time that task `i` ran, as it counts for its turn: a small share makes it count for more.
+fn weighed(w: World, i: u64, d: u64) -> u64 {
+    let g = w.procs[w.tasks[i].proc].own.group.to_u64()
+    let part = std.num.max(w.sp.groups[g].share * worth(w, i) / w.sp.groups[g].share_of, 1)
+    d * 1000000 / part
+}

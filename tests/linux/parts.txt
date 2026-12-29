@@ -1,0 +1,31 @@
+watch 1 2 ENOENT
+create [(1, '0x100', False, 'a', 16), (1, '0x20', False, 'a', 16), (1, '0x8', False, 'a', 16)]
+write [(1, '0x20', False, 'a', 16), (1, '0x2', False, 'a', 16), (1, '0x8', False, 'a', 16)]
+read [(1, '0x20', False, 'a', 16), (1, '0x1', False, 'a', 16), (1, '0x10', False, 'a', 16)]
+chmod [(1, '0x4', False, 'a', 16)]
+rename [(1, '0x40', True, 'a', 16), (1, '0x80', True, 'b', 16)]
+truncate [(1, '0x2', False, 'b', 16)]
+mkdir [(1, '0x40000100', False, 'd', 16)]
+rmdir [(1, '0x40000200', False, 'd', 16)]
+unlink [(1, '0x200', False, 'b', 16)]
+old gone [(2, '0x4', False, '', 0), (2, '0x400', False, '', 0), (2, '0x8000', False, '', 0), (1, '0x200', False, 'old', 16)]
+poll False
+poll True
+rm 0 [(1, '0x8000', False, '', 0)] EINVAL
+chroot (['hi', 'link', 'sub'], 'inside', 'inside', False, '/', '/sub')
+outside True
+chroot file ENOTDIR ENOENT
+mount [0, 0, 0, [], ['new'], 'EBUSY', 0, (['hi', 'link', 'sub'], 'inside'), True, ['b', 'm', 'r', 'w'], 'EBUSY', 0, ['under'], 'EINVAL', 'ENOENT', 'ENOTDIR', ['/b']]
+outside [] ['under']
+pivot (0, ['f', 'old'], 'new top', True, 0, [])
+sem True ENOENT EINVAL
+0 2 1 EAGAIN 2 0 EFBIG
+undo (0, 7) 2
+wakes 0 0 0
+late EAGAIN True
+set 0 9 ERANGE 0 EINVAL
+splice 5000 True 300 b'\n\x0b\x0c' 5000
+9 b'to a file'
+11 b'to a socket'
+EINVAL EINVAL ESPIPE EAGAIN
+0

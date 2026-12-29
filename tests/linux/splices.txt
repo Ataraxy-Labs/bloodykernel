@@ -1,0 +1,36 @@
+file 10 b'0123456789' 10
+place 4 9 b'5678' 10
+from zero 7
+from null EINVAL
+from full 7
+from event EINVAL
+from folder EINVAL
+from write only EBADF
+from path EBADF
+from write end EBADF
+from same pipe EINVAL
+14
+to file 2
+to append EINVAL
+to null 2
+to zero 2
+to full EINVAL
+to event EINVAL
+to folder EBADF
+to path EBADF
+to read end EBADF
+no pipe EINVAL flags EINVAL nothing 0 place on a pipe ESPIPE
+b'world, hello' b'he'
+empty EAGAIN
+proc 6 b'Linux\n'
+out 65536
+full pipe EAGAIN bad EBADF
+drain 65536 65538
+tee 5 b'twice' b'twice' EBADF EINVAL
+at ESPIPE ESPIPE ESPIPE 1 EBADF
+ahead 0 EINVAL EBADF EINVAL
+range [0, 'ESPIPE', 'EINVAL', 'EINVAL', 'EINVAL', 'ESPIPE', 'EBADF']
+advice [0, 0, 0, 0, 0, 0, 22, 22] 29
+send from [3, 3, 'EINVAL', 'EINVAL', 'EINVAL'] 6
+True
+True True True

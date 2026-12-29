@@ -1,0 +1,198 @@
+/// What a copy read of its parent, so that we can tell later whether anything it read has changed.
+/// A fact is a question and the answer the copy got the first time it asked. A result still stands when every
+/// question, asked again of the new parent, gets the same answer.
+namespace kern
+
+const Q_NAME: u32 = 1 // folder a, name: what is there (also "nothing"), of what kind, and who may use it
+const Q_STAT: u32 = 2 // file a: size, times, rights, links
+const Q_READ: u32 = 3 // file a, bytes pos.. of up to len: how many there are, and what they say
+const Q_LIST: u32 = 4 // folder a: its names in order
+const Q_PATH: u32 = 5 // folder a: where it is, and what is above it
+const Q_MEM: u32 = 6 // program a, page pos: what the parent had in memory there
+@derive(Copy) pub struct Fact { kind: u32, a: u32, pos: u64, len: u64, name: u64, value: u64 }
+pub struct Rec { facts: Vec<Fact>, seen: std.Map<u64, u64>, first: std.Map<u64, u64>, never: str, heap: Heap }
+fn Rec.none() -> Rec { Rec { facts: [], seen: std.Map.new<u64, u64>(), first: std.Map.new<u64, u64>(), never: "", heap: Heap { all: [], wait: [], rows: [] } } }
+
+/// Whether a file was there before this copy began. What a copy made itself is no fact about its parent.
+@inline fn old_ino(w: World, ino: u32) -> bool { ino & PROC == 0 && ino != 0 && (w.base_ino == 0 || ino < w.base_ino) }
+fn never(mut w: World, why: str) { if w.rec.never.len() == 0 { w.rec.never = why.clone() } }
+
+fn hash_bytes(h: u64, p: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let x = mix(h, n)
+    let i: u64 = 0
+    while i + 8 <= n { x = mix(x, r64(p + i)); i += 8 }
+    while i < n { x = mix(x, r8(p + i).to_u64()); i += 1 }
+    x
+}
+/// Takes one fact down unless this question was asked before. `ask` finds the answer.
+fn fact_key(kind: u32, a: u32, pos: u64, len: u64, name: [u8]) -> u64 {
+    let k = mix(mix(mix(kind.to_u64() << 32 | a.to_u64(), pos), len), name.len())
+    for c in name { k = mix(k, c.to_u64()) }
+    k
+}
+fn put_fact(mut w: World, kind: u32, a: u32, pos: u64, len: u64, name: [u8], value: u64) needs { K, std.Unsafe } {
+    let k = fact_key(kind, a, pos, len, name)
+    if w.rec.seen.contains(k) { return }
+    let _ = w.rec.seen.insert(k, 1)
+    let at_ = if name.len() == 0 { 0 } else { w.rec.heap.bytes(name) }
+    let v = if w.rec.first.lookup(fact_key(kind, a, 0, 0, [])) is .Some(x) && (kind == Q_STAT || kind == Q_LIST) { x } else { value }
+    w.rec.facts.push(Fact { kind, a, pos, len: if kind == Q_NAME { name.len() } else { len }, name: at_, value: v })
+}
+
+// the answers, asked the same way of a running copy and of a new parent
+fn say_name(mut w: World, ino: u32) -> u64 needs { K, std.Unsafe } {
+    if ino == 0 { return 0 }
+    if ino & PROC != 0 { return ino.to_u64() }
+    let n = w.node(ino)
+    mix(mix(mix(ino.to_u64(), n.kind.to_u64()), n.mode.to_u64()), n.uid.to_u64() << 32 | n.gid.to_u64())
+}
+fn say_stat(mut w: World, ino: u32) -> u64 needs { K, std.Unsafe } {
+    let n = w.node(ino)
+    let h = mix(mix(mix(mix(mix(say_name(mut w, ino), n.size), n.mtime), n.atime), n.ctime), n.nlink.to_u64() << 32 | n.rdev.to_u64())
+    if n.link != 0 { hash_bytes(h, n.link, n.size) } else { h }
+}
+/// The bytes of a file in [pos, pos+len), as far as it goes.
+fn say_read(mut w: World, ino: u32, pos: u64, len: u64) -> u64 needs { K, std.Unsafe } {
+    let size = w.node(ino).size
+    let n = if pos >= size { 0 } else { std.num.min(len, size - pos) }
+    let h = mix(7, n)
+    let done: u64 = 0
+    while done < n {
+        let f = page_of(mut w, ino, (pos + done) / PG)
+        if f == 0 { return 1 }
+        let k = std.num.min(n - done, PG - (pos + done) % PG)
+        h = hash_bytes(h, at(w, f) + (pos + done) % PG, k)
+        done += k
+    }
+    h
+}
+fn say_list(mut w: World, dir: u32) -> u64 needs { K, std.Unsafe } {
+    let n = w.node(dir)
+    if !n.loaded { load_dir(mut w, dir) }
+    let d = w.nodes.get(dir.to_u64()).first
+    let h: u64 = 3
+    while d != 0 { let e = w.dents.get(d.to_u64()); h = mix(mix(hash_bytes(h, e.name, e.len.to_u64()), e.ino.to_u64()), e.seq.to_u64()); d = e.sib }
+    h
+}
+fn say_path(mut w: World, ino: u32) -> u64 needs { K, std.Unsafe } {
+    let h = parent_of(w, ino).to_u64()
+    for c in path_of(w, ino) { h = mix(h, c.to_u64()) }
+    mix(h, say_name(mut w, ino))
+}
+
+fn note_name(mut w: World, dir: u32, name: [u8], ino: u32) needs { K, std.Unsafe } { if old_ino(w, dir) { let v = say_name(mut w, ino); put_fact(mut w, Q_NAME, dir, 0, 0, name, v) } }
+fn note_stat(mut w: World, ino: u32) needs { K, std.Unsafe } { if old_ino(w, ino) { let v = say_stat(mut w, ino); put_fact(mut w, Q_STAT, ino, 0, 0, [], v) } }
+fn note_list(mut w: World, dir: u32) needs { K, std.Unsafe } { if old_ino(w, dir) { let v = say_list(mut w, dir); put_fact(mut w, Q_LIST, dir, 0, 0, [], v) } }
+fn note_path(mut w: World, dir: u32) needs { K, std.Unsafe } { if old_ino(w, dir) { let v = say_path(mut w, dir); put_fact(mut w, Q_PATH, dir, 0, 0, [], v) } }
+/// `done` bytes were read at `pos`, `want` had been asked for: if fewer came, the end of the file was seen too.
+fn note_read(mut w: World, ino: u32, pos: u64, done: u64, want: u64) needs { K, std.Unsafe } {
+    if !old_ino(w, ino) { return }
+    let len = if done < want { done + 1 } else { want }
+    let v = say_read(mut w, ino, pos, len)
+    put_fact(mut w, Q_READ, ino, pos, len, [], v)
+}
+/// A copy is about to change something: what it was before is kept, in case the copy asks later.
+fn before_change(mut w: World, ino: u32) needs { K, std.Unsafe } {
+    if !old_ino(w, ino) || w.base_ino == 0 { return }
+    let k = fact_key(Q_STAT, ino, 0, 0, [])
+    if w.rec.first.contains(k) { return }
+    let v = say_stat(mut w, ino)
+    let _ = w.rec.first.insert(k, v)
+    if w.node(ino).kind == N_DIR { let l = say_list(mut w, ino); let _ = w.rec.first.insert(fact_key(Q_LIST, ino, 0, 0, []), l) }
+}
+/// The first touch of a page the parent had in memory.
+fn note_mem(mut w: World, m: u64, va: u64) needs { K, std.Unsafe } {
+    let b = w.mms[m].base
+    if b == 0 { return }
+    let e = entry_under(w, b, va)
+    if e & 1 != 0 { put_fact(mut w, Q_MEM, w.mms[m].origin, va, 0, [], frame_of(e)) }
+}
+fn entry_under(w: World, root: u64, va: u64) -> u64 needs { std.Unsafe } {
+    let g = gig_at(w, root, va >> 30)
+    if g == 0 { return 0 }
+    let a = r64(g)
+    if a == 0 { return 0 }
+    let b = r64(at(w, frame_of(a)) + (va >> 21 & 511) * 8)
+    if b == 0 { return 0 }
+    r64(at(w, frame_of(b)) + (va >> 12 & 511) * 8)
+}
+/// Texts under /proc that are the same whatever the machine does, or follow from the program's own state.
+fn note_proc(mut w: World, ino: u32, _text: [u8]) {
+    if pr_what(ino) >= P_NSFILE || pr_what(ino) < P_TEXT { never(mut w, "it read a container file under /proc"); return }
+    if pr_what(ino) >= P_INFO { if pr_what(ino) == P_TABLE && table_at(ino).1 == 'f' && w.knobs.len() == 0 { return }; never(mut w, "it read ${table_path(w, ino)}"); return }
+    let t = TEXTS[(pr_what(ino) - P_TEXT).to_u64()].1.clone()
+    for k in ["cmdline", "environ", "comm", "mounts", "cgroup", "oom_score_adj", "cpuinfo", "version", "filesystems", "hostname", "osrelease", "ostype", "pid_max", "threads-max", "cap_last_cap", "overcommit_memory", "max_map_count", "file-max", "meminfo", "boot_id"] { if k == t { return } }
+    if (t == "uptime" || t == "uuid") && w.fixed { return }
+    never(mut w, "it read /proc/.../$t")
+}
+fn note_chance(mut w: World) { if !w.fixed { never(mut w, "it read random bytes") } }
+fn note_clock(mut w: World) { if !w.fixed { never(mut w, "it read the clock") } }
+
+/// Everything a parent's programs carry in the kernel: registers, open files, mapped ranges, signals. Two parents must agree on all of it.
+fn state_print(mut w: World) -> u64 needs { K, std.Unsafe } {
+    let h: u64 = 11
+    for i in 1..w.procs.len() {
+        if w.procs[i].state == 2 { continue }
+        let p = w.procs[i].clone()
+        let v = [i, p.pid.to_u64(), p.ppid.to_u64(), p.pgid.to_u64(), p.sid.to_u64(), p.mm, p.umask.to_u64(), p.state.to_u64(), p.status.to_u64(), p.pending, p.uid.to_u64(), p.euid.to_u64(), p.suid.to_u64(), p.gid.to_u64(), p.egid.to_u64(), p.sgid.to_u64(), p.alarm, p.alarm_every, p.fsize, p.nofile, p.exit_sig.to_u64(), p.timers.len(), p.infos.len()]
+        for x in v { h = mix(h, x) }
+        for g in p.groups { h = mix(h, g.to_u64()) }
+        for a in p.acts { h = mix(mix(mix(h, a.handler), a.flags), a.mask) }
+        for t in p.timers { h = mix(mix(mix(h, t.at), t.every), t.value) }
+        for c in p.line { h = mix(h, c.to_u64()) }
+        for c in p.env { h = mix(h, c.to_u64()) }
+        h = mix(h, say_path(mut w, p.cwd))
+        h = mix(h, say_name(mut w, p.exe))
+        for x in p.fds {
+            h = mix(h, x.file.to_u64() << 1 | (if x.cloexec { 1 } else { 0 }))
+            if x.file == 0 { continue }
+            let f = w.files[x.file.to_u64()].clone()
+            h = mix(mix(mix(mix(mix(h, f.kind.to_u64()), f.pos), f.flags.to_u64()), f.a), f.b)
+            for c in f.text { h = mix(h, c.to_u64()) }
+            for q in f.list { h = mix(mix(h, q.fd.to_u64()), q.data) }
+            if f.ino != 0 { h = mix(h, say_name(mut w, f.ino)) }
+            if f.kind == F_READ_END || f.kind == F_WRITE_END || f.kind == F_PAIR { let q = w.pipes[f.a].clone(); h = mix(mix(mix(h, q.readers.to_u64()), q.writers.to_u64()), q.data.len() - q.from_); for c in q.data[q.from_..] { h = mix(h, c.to_u64()) } }
+        }
+        if p.state == 0 { for r in w.mms[p.mm].maps.clone() { h = mix(mix(mix(mix(mix(h, r.start), r.end), r.prot.to_u64() << 8 | r.flags.to_u64()), r.ino.to_u64()), r.off) }; h = mix(h, w.mms[p.mm].brk) }
+    }
+    for i in 0..w.tasks.len() {
+        let t = w.tasks[i].clone()
+        if t.state == 2 { continue }
+        for x in [i, t.tid.to_u64(), t.proc, t.mask, t.pending, t.alt, t.clear_tid, t.robust, t.futex, t.futex_bits.to_u64(), t.limit] { h = mix(h, x) }
+        for k in 0..F_BYTES / 8 { if k < 34 || k == 36 || k == 38 || k == 39 || (k >= 64 && k < 128) { h = mix(h, t.regs[k]) } }
+    }
+    for s in w.socks {
+        if !s.live { continue }
+        for x in [s.fam.to_u64(), s.typ.to_u64(), s.st.to_u64(), s.peer, s.have, s.me.lo, s.me.port.to_u64(), s.to.lo, s.to.port.to_u64(), s.snd, s.rcv, s.came.len(), s.err.to_u64(), if s.rd { 1u64 } else { 0u64 }, if s.wr { 1u64 } else { 0u64 }] { h = mix(h, x) }
+        for m in s.list { h = mix(h, m.data.len() - m.at); for c in m.data[m.at..] { h = mix(h, c.to_u64()) } }
+        for c in s.name { h = mix(h, c.to_u64()) }
+        for o in s.opts { h = mix(mix(h, o.0), o.1) }
+    }
+    for k in w.knobs { h = mix(h, k.0.to_u64()); for c in k.1 { h = mix(h, c.to_u64()) } }
+    for l in w.locks { h = mix(mix(mix(h, l.ino.to_u64()), l.owner), l.from_) }
+    h
+}
+/// The answer the world `v` gives to a question now. For memory: whether the page is still the same as in frame `f.value`.
+fn ask_again(mut v: World, parent: World, f: Fact) -> bool needs { K, std.Unsafe } {
+    if f.kind == Q_MEM {
+        let m = f.a.to_u64()
+        if m >= parent.mms.len() || parent.mms[m].users == 0 { return false }
+        let e = entry_under(parent, parent.mms[m].root, f.pos)
+        if e & 1 == 0 { return false }
+        return frame_of(e) == f.value || K.cmp(at(v, frame_of(e)), at(v, f.value), PG) == 0
+    }
+    if f.a.to_u64() >= v.nodes.len { return false }
+    if f.kind == Q_NAME { let name = raw_bytes(f.name, f.len); let i = lookup(mut v, f.a, name); return say_name(mut v, i) == f.value }
+    if f.kind == Q_STAT { return say_stat(mut v, f.a) == f.value }
+    if f.kind == Q_READ { return say_read(mut v, f.a, f.pos, f.len) == f.value }
+    if f.kind == Q_LIST { return say_list(mut v, f.a) == f.value }
+    if f.kind == Q_PATH { return say_path(mut v, f.a) == f.value }
+    false
+}
+fn fact_text(mut w: World, f: Fact) -> str needs { K, std.Unsafe } {
+    if f.kind == Q_MEM { return "memory page ${hex8(f.pos)}" }
+    let p = std.text.from_utf8_lossy(path_of(w, f.a))
+    if f.kind == Q_NAME { return "name $p/${std.text.from_utf8_lossy(raw_bytes(f.name, f.len))}" }
+    if f.kind == Q_READ { return "bytes ${f.pos}+${f.len} of $p" }
+    if f.kind == Q_STAT { "size and times of $p" } else if f.kind == Q_LIST { "listing of $p" } else { "place of $p" }
+}

@@ -1,0 +1,299 @@
+/// What programs that run other people's commands need to hold them in: call filters whose doubtful calls another program answers (seccomp_unotify(2)), and
+/// filters, landlock walls and "no new rights" that hold for one thread only, as in Linux, until it starts a program or makes one.
+/// Written from the manual pages seccomp(2), seccomp_unotify(2) and landlock(7).
+namespace kern
+
+/// The end of a filter where its questions come out. `id` never comes twice. When the file is closed the whole cage goes, and who still waits hears that there is no such call.
+pub struct Cage { id: u32, file: u32, stubborn: bool = false, asks: Vec<Ask> }
+/// One question. st: 0 nobody has read it, 1 somebody has, 2 it is answered.
+@derive(Copy) pub struct Ask { id: u64, task: u32, tid: u32, st: u8 = 0, go: bool = false, err: i32 = 0, val: i64 = 0, nr: u32, pc: u64, six: [u64; 6] }
+
+const F_CAGE: u8 = 29
+const NO_CAGE: u64 = 0xffffffff
+
+/// Whether any filter holds the current program or thread. Only asked while there are filters at all.
+fn caged(w: World, p: u64) -> bool { w.procs[p].strict || w.procs[p].filters.len() > 0 || w.tasks[w.cur].cage.len() > 0 }
+/// No new rights: for the whole program, or this thread only.
+fn no_more(w: World, p: u64) -> bool { w.procs[p].no_new_privs || w.tasks[w.cur].no_more }
+fn crowd(w: World, p: u64) -> bool { let n: u64 = 0; for x in w.tasks { if x.proc == p && x.state != 2 { n += 1 } }; n > 1 }
+fn no_more_set(mut w: World, p: u64) { if crowd(w, p) { let t = w.cur; w.tasks[t].no_more = true; w.thread_rules = true } else { w.procs[p].no_new_privs = true } }
+
+/// The last word of every filter is not a step: above, a number no other filter has, below, the cage its questions go to (0: none). No jump leads there, `filter_add` sees to that.
+@inline fn cage_word(code: Vec<u64>) -> u64 { code[code.len() - 1] }
+/// The strictest answer of all filters, the newest first, and the cage of the one that gave it.
+fn judged(w: World, nr: u64, mut whose: u32) -> u32 needs { std.Unsafe } {
+    let best: u32 = 0x7fff0000
+    let t = w.cur; let p = me(w)
+    whose = 0
+    let k = w.tasks[t].cage.len()
+    while k > 0 { k -= 1; let r = filter_run(w, w.tasks[t].cage[k], nr); if (r & 0xffff0000).to_i32() < (best & 0xffff0000).to_i32() { best = r; whose = (cage_word(w.tasks[t].cage[k]) & 0xffffffff).to_u32() } }
+    k = w.procs[p].filters.len()
+    while k > 0 { k -= 1; let r = filter_run(w, w.procs[p].filters[k], nr); if (r & 0xffff0000).to_i32() < (best & 0xffff0000).to_i32() { best = r; whose = (cage_word(w.procs[p].filters[k]) & 0xffffffff).to_u32() } }
+    best
+}
+fn cage_at(w: World, id: u32) -> u64 { if id != 0 { for i in 0..w.cages.len() { if w.cages[i].id == id { return i } } }; NO_CAGE }
+/// Whether whoever asked still waits for the answer. One that was cut short by a signal, or is gone, does not.
+fn ask_lives(w: World, x: Ask) -> bool { let t = x.task.to_u64(); t < w.tasks.len() && w.tasks[t].tid == x.tid && w.tasks[t].state == 1 && w.tasks[t].asking == x.id }
+fn cage_tidy(mut w: World, c: u64) { let i = w.cages[c].asks.len(); while i > 0 { i -= 1; let x = w.cages[c].asks[i]; if !ask_lives(w, x) { let _ = w.cages[c].asks.try_remove(i) } } }
+
+/// A filter wants somebody else to decide. The call waits, and is asked again whenever something happens; nothing in the answer: it is to be made after all.
+fn cage_ask(mut w: World, id: u32, nr: u64) -> Option<i64> needs { std.Unsafe } {
+    let t = w.cur
+    let c = cage_at(w, id)
+    if c == NO_CAGE { w.tasks[t].asking = 0; return .Some(-38) }
+    let mine = w.tasks[t].asking
+    if mine != 0 {
+        for i in 0..w.cages[c].asks.len() {
+            let x = w.cages[c].asks[i]
+            if x.id != mine { continue }
+            if x.st != 2 { return .Some(BLOCK) }
+            let _ = w.cages[c].asks.try_remove(i)
+            w.tasks[t].asking = 0
+            // only now does the call begin: it may want to wait until a time of its own, which whoever looks for work has not counted yet and has to hear of
+            if x.go { w.tasks[t].let_by = true; w.tasks[t].state = 0; w.events += 1; w.stir += 1; return .None }
+            return .Some(if x.err != 0 { x.err.to_i64() } else if x.val == BLOCK { -38 } else { x.val })
+        }
+    }
+    cage_tidy(mut w, c)
+    w.ask_n += 1
+    let x = Ask { id: w.ask_n, task: t.to_u32(), tid: w.tasks[t].tid, nr: asked_nr(w, nr).to_u32(), pc: r64(w.c.frame + F_PC), six: [0, 0, 0, 0, 0, 0] }
+    for i in 0..6u64 { x.six[i] = said_arg(w, i) }
+    w.tasks[t].asking = x.id
+    w.cages[c].asks.push(x)
+    w.events += 1
+    .Some(BLOCK)
+}
+/// Whether a signal has to wait: the filter asked for it, somebody has read the question, and none of the signals ends the program.
+fn cage_keeps(w: World, t: u64) -> bool {
+    let id = w.tasks[t].asking
+    if id == 0 { return false }
+    let kept = false
+    for c in w.cages { if c.stubborn { for x in c.asks { if x.id == id && x.st == 1 { kept = true } } } }
+    if !kept { return false }
+    let p = w.tasks[t].proc
+    let left = due(w, t)
+    while left != 0 { let s = left.trailing_zeros().to_u32() + 1; left = left & (left - 1); if s == 9 || w.procs[p].acts[s.to_u64()].handler == 0 { return false } }
+    true
+}
+/// Whether anybody lives behind this cage's filter.
+fn cage_used(w: World, id: u32) -> bool {
+    for t in w.tasks { if t.state != 2 { for q in t.cage { if (cage_word(q) & 0xffffffff).to_u32() == id { return true } } } }
+    for p in w.procs { if p.state == 0 { for q in p.filters { if (cage_word(q) & 0xffffffff).to_u32() == id { return true } } } }
+    false
+}
+fn cage_ready(w: World, f: u64) -> u32 {
+    let id = w.files[f].a.to_u32()
+    let c = cage_at(w, id)
+    if c == NO_CAGE { return 16 }
+    let r: u32 = 0
+    for x in w.cages[c].asks { if ask_lives(w, x) { if x.st == 0 { r = r | 1 } else if x.st == 1 { r = r | 4 } } }
+    if r == 0 && !cage_used(w, id) { 16 } else { r }
+}
+fn cage_closed(mut w: World, f: u64) { let c = cage_at(w, w.files[f].a.to_u32()); if c != NO_CAGE { let _ = w.cages.try_remove(c); w.events += 1 } }
+
+fn cage_ioctl(mut w: World, f: u64, c: u64, v: u64) -> i64 needs { K, std.Unsafe } {
+    let id = w.files[f].a.to_u32()
+    let k = cage_at(w, id)
+    if k == NO_CAGE { return -22 }
+    cage_tidy(mut w, k)
+    let s = w.small + 1024
+    if c == 0xc0502100 {
+        // the next question. What it goes into has to be empty
+        if !from_user(mut w, s, v, 80) { return -14 }
+        for i in 0..10u64 { if r64(s + i * 8) != 0 { return -22 } }
+        for i in 0..w.cages[k].asks.len() {
+            let x = w.cages[k].asks[i]
+            if x.st != 0 { continue }
+            let _ = K.fill(s, 0, 80)
+            w64(s, x.id); w32(s + 8, pid_seen(w, x.tid)); w32(s + 16, x.nr); w32(s + 20, MACHINE_AUDIT.to_u32()); w64(s + 24, x.pc)
+            for j in 0..6u64 { w64(s + 32 + j * 8, x.six[j]) }
+            if !to_user(mut w, v, s, 80) { return -14 }
+            w.cages[k].asks[i].st = 1
+            w.events += 1
+            return 0
+        }
+        return if cage_used(w, id) { BLOCK } else { -2 }
+    }
+    if c == 0xc0182101 {
+        if !from_user(mut w, s, v, 24) { return -14 }
+        let no = r64(s); let val = r64(s + 8).to_i64(); let err = r32(s + 16).to_i32(); let how = r32(s + 20)
+        if how & ~1u32 != 0 || (how & 1 != 0 && (err != 0 || val != 0)) { return -22 }
+        for i in 0..w.cages[k].asks.len() {
+            if w.cages[k].asks[i].id != no { continue }
+            if w.cages[k].asks[i].st != 1 { return -115 }
+            w.cages[k].asks[i].st = 2; w.cages[k].asks[i].val = val; w.cages[k].asks[i].err = err; w.cages[k].asks[i].go = how & 1 != 0
+            w.events += 1
+            return 0
+        }
+        return -2
+    }
+    if c == 0x40082102 || c == 0x80082102 {
+        let .Some(no) = get64(mut w, v) else { return -14 }
+        for x in w.cages[k].asks { if x.id == no && x.st == 1 { return 0 } }
+        return -2
+    }
+    if c == 0x40082104 { return if v & ~1u64 != 0 { -22 } else { 0 } } // whom to wake where: a wish, and we wake as we do
+    if c & 0xffff == 0x2103 { return cage_gives(mut w, k, v, c >> 16 & 0x3fff) }
+    -22
+}
+/// A file of ours becomes one of whoever asked.
+fn cage_gives(mut w: World, k: u64, v: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    if n < 24 || n >= PG { return -22 }
+    let s = w.small + 1024
+    if !from_user(mut w, s, v, 24) { return -14 }
+    let no = r64(s); let how = r32(s + 8); let from_ = r32(s + 12); let to = r32(s + 16); let mark = r32(s + 20)
+    let more = zeros_after(mut w, v, 24, n)
+    if more < 0 { return more }
+    if mark & ~0x80000u32 != 0 || how & ~3u32 != 0 || (to != 0 && how & 1 == 0) { return -22 }
+    let f = open_of(w, from_.to_u64())
+    if f == 0 || w.files[f].kind == F_PATH { return -9 }
+    for i in 0..w.cages[k].asks.len() {
+        let x = w.cages[k].asks[i]
+        if x.id != no { continue }
+        if x.st != 1 { return -115 }
+        let t = x.task.to_u64(); let p = w.tasks[t].proc
+        w.files[f].refs += 1
+        // for a moment through the other's eyes; a thread of its may be opening files on another processor just now, so its space is taken first (opens.blood)
+        let back = w.cur
+        if w.many { let m = w.procs[p].mm; space_take(mut w, m); opens_due(mut w, m) }
+        w.cur = t
+        let own_ = w.tasks[t].own_files || w.tasks[t].own_fs || w.tasks[t].own_ns
+        if own_ { own_swap(mut w, t) }
+        let r: i64 = 0
+        if how & 1 != 0 {
+            let b = to.to_u64()
+            if b >= w.procs[p].nofile { file_drop(mut w, f); r = -9 } else {
+                if b < w.procs[p].fds.len() && w.procs[p].fds[b].file != 0 { let _ = fd_close(mut w, p, b) }
+                while w.procs[p].fds.len() <= b { w.procs[p].fds.push(Fd {}) }
+                board_off(w, p, b)
+                w.procs[p].fds[b] = Fd { file: f.to_u32(), cloexec: mark != 0 }
+                r = b.to_i64()
+            }
+        } else { r = fd_new(mut w, f, mark != 0, 0) }
+        if own_ { own_swap(mut w, t) }
+        w.cur = back
+        if w.many { space_take(mut w, w.procs[w.tasks[back].proc].mm) }
+        if w.group_on { mirror(mut w, p) }
+        w.stir += 1; w.events += 1
+        if r >= 0 && how & 2 != 0 { w.cages[k].asks[i].st = 2; w.cages[k].asks[i].val = r; w.cages[k].asks[i].err = 0; w.cages[k].asks[i].go = false }
+        return r
+    }
+    -2
+}
+
+/// A filter that was read and looked over comes into force: 1 for all threads, 8 with a cage, 16 a thread that has others of its own is no number but an error, 32 see `stubborn`.
+fn cage_add(mut w: World, move code0: Vec<u64>, flags: u64) -> i64 needs { K, std.Unsafe } {
+    let t = w.cur; let p = me(w)
+    let code: Vec<u64> = move code0
+    // all that hold this thread together have a limit, and each counts four steps more than it has
+    let sum: u64 = code.len()
+    for q in w.procs[p].filters { sum += q.len() + 3 }
+    for q in w.tasks[t].cage { sum += q.len() + 3 }
+    if sum > 32768 { return -12 }
+    if flags & 8 != 0 {
+        for q in w.procs[p].filters { if cage_at(w, (cage_word(q) & 0xffffffff).to_u32()) != NO_CAGE { return -16 } }
+        for q in w.tasks[t].cage { if cage_at(w, (cage_word(q) & 0xffffffff).to_u32()) != NO_CAGE { return -16 } }
+    }
+    let many_ = crowd(w, p)
+    if flags & 1 != 0 && many_ {
+        // the others may have what this one has, or the first of it, and nothing else
+        for i in 0..w.tasks.len() {
+            if i == t || w.tasks[i].proc != p || w.tasks[i].state == 2 { continue }
+            let ok = w.tasks[i].cage.len() <= w.tasks[t].cage.len()
+            if ok { for j in 0..w.tasks[i].cage.len() { if cage_word(w.tasks[i].cage[j]) != cage_word(w.tasks[t].cage[j]) { ok = false } } }
+            if !ok { return if flags & 16 != 0 { -3 } else { pid_seen(w, w.tasks[i].tid).to_i64() } }
+        }
+    }
+    let id: u32 = 0
+    let fd: i64 = 0
+    if flags & 8 != 0 {
+        w.cage_n += 1
+        id = w.cage_n
+        let f = file_new(mut w, F_CAGE, 0, 2)
+        w.files[f].a = id.to_u64()
+        fd = fd_new(mut w, f, true, 0)
+        if fd < 0 { return fd }
+        w.cages.push(Cage { id, file: f.to_u32(), stubborn: flags & 32 != 0, asks: [] })
+    }
+    w.filter_n += 1
+    code.push(w.filter_n.to_u64() << 32 | id.to_u64())
+    if !many_ || flags & 1 != 0 {
+        let first: Vec<Vec<u64>> = w.tasks[t].cage.clone()
+        for q in first { w.procs[p].filters.push(q.clone()) }
+        if flags & 1 != 0 && w.tasks[t].no_more { w.procs[p].no_new_privs = true }
+        for i in 0..w.tasks.len() { if w.tasks[i].proc == p { w.tasks[i].cage = [] } }
+        w.procs[p].filters.push(move code)
+    } else { w.tasks[t].cage.push(move code); w.thread_rules = true }
+    w.filters_on = true
+    w.stir += 1
+    fd
+}
+/// Task `i` was just made by `t`: a thread has what its maker had, a program of its own has it for good.
+fn apart_born(mut w: World, t: u64, i: u64) {
+    let a: Vec<Vec<u64>> = w.tasks[t].cage.clone(); let b: Vec<Wall> = w.tasks[t].walls.clone(); let c = w.tasks[t].no_more
+    let p = w.tasks[i].proc
+    if p == w.tasks[t].proc { w.tasks[i].cage = move a; w.tasks[i].walls = move b; w.tasks[i].no_more = c; return }
+    for q in a { w.procs[p].filters.push(q.clone()) }
+    for q in b { w.procs[p].walls.push(q.clone()) }
+    if c { w.procs[p].no_new_privs = true }
+}
+/// This thread is all that is left of its program, which now becomes another one.
+fn apart_over(mut w: World, t: u64) {
+    let p = w.tasks[t].proc
+    let a: Vec<Vec<u64>> = w.tasks[t].cage.clone(); let b: Vec<Wall> = w.tasks[t].walls.clone()
+    for q in a { w.procs[p].filters.push(q.clone()) }
+    for q in b { w.procs[p].walls.push(q.clone()) }
+    if w.tasks[t].no_more { w.procs[p].no_new_privs = true }
+    w.tasks[t].cage = []; w.tasks[t].walls = []; w.tasks[t].no_more = false
+}
+/// The two lines of /proc/PID/status, for the program's first thread.
+fn cage_text(w: World, i: u64) -> str {
+    let n = w.procs[i].filters.len()
+    for t in w.tasks { if t.proc == i && t.state != 2 && t.tid == w.procs[i].pid { n += t.cage.len() } }
+    "Seccomp:\t${if w.procs[i].strict { 1u32 } else if n > 0 { 2u32 } else { 0u32 }}\nSeccomp_filters:\t$n\n"
+}
+
+/// Rules of landlock nobody needs any more: their file is closed and no program lives behind them. Looked for only when there are many, so that a machine that runs
+/// a command behind walls every second for weeks keeps none of them.
+fn walls_sweep(mut w: World) needs { K, std.Unsafe } {
+    if w.rulesets.len() < w.walls_look { return }
+    let busy: u64 = 0
+    for r in 0..w.rulesets.len() {
+        if w.rulesets[r].gone { continue }
+        let no = (r + 1).to_u32()
+        let used = w.files.any({ f => f.refs > 0 && f.kind == F_LOCK && f.a == r })
+        if !used { for p in w.procs { if p.state != 2 { for q in p.walls { if q.set == no { used = true } } } } }
+        if !used { for t in w.tasks { if t.state != 2 { for q in t.walls { if q.set == no { used = true } } } } }
+        if used { busy += 1; continue }
+        let l: Vec<(u32, u64)> = std.mem.take(mut w.rulesets[r].rules)
+        for x in l { release_ino(mut w, x.0) }
+        w.rulesets[r].ports = []
+        w.rulesets[r].gone = true
+    }
+    w.walls_look = std.num.max(busy * 2, 32)
+}
+
+/// Programs started by the first thread of a program: /proc/PID/task/TID/children. Those that other threads started are counted there too.
+fn children_text(w: World, tid: u32) -> str {
+    let s = ""
+    if proc_index(w, tid) is .Some(i) { if w.procs[i].pid == tid { for x in w.procs { if x.ppid == tid && x.state != 2 { let n = pid_in(w, w.sp.view, x.pid); if n != 0 { s.push("$n ") } } } } }
+    s
+}
+
+// ---- who listens where: with a hundred thousand folders watched, a change must not go through the list of them all
+/// A bit for every number of a file that has a listener. Bits are not taken away, only made anew when the table grows or nobody listens; one too many costs a look at the list.
+fn ear_noted(mut w: World, ino: u32) {
+    if w.ears.len() == 0 || w.ear_bits.len() * 8 < w.ears.len() + 1 {
+        let n: u64 = 64
+        while n * 4 < w.ears.len() + 1 { n *= 2 }
+        w.ear_bits = Vec.filled(n, 0)
+        for k in 0..w.ears.len() { let i = w.ears[k].ino.to_u64() & (n * 64 - 1); w.ear_bits[i / 64] = w.ear_bits[i / 64] | 1u64 << (i % 64) }
+    }
+    let i = ino.to_u64() & (w.ear_bits.len() * 64 - 1)
+    w.ear_bits[i / 64] = w.ear_bits[i / 64] | 1u64 << (i % 64)
+}
+@inline fn ear_near(w: World, ino: u32) -> bool {
+    if w.ears.len() == 0 || w.ear_bits.len() == 0 { return false }
+    let i = ino.to_u64() & (w.ear_bits.len() * 64 - 1)
+    w.ear_bits[i / 64] >> (i % 64) & 1 != 0
+}

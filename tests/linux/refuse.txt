@@ -1,0 +1,23 @@
+acct EPERM
+acct file EPERM
+kexec_load EPERM
+kexec_file_load ENOSYS
+init_module EPERM
+delete_module EPERM
+finit_module EPERM
+swapon EPERM
+swapoff EPERM
+perf_event_open EACCES
+bpf EINVAL
+syslog EPERM
+syslog size EPERM
+quotactl ENODEV
+quotactl_fd ENOSYS
+reboot EPERM
+reboot off EPERM
+map_shadow_stack ENOSYS
+settimeofday EPERM
+clock_settime EPERM
+vhangup EPERM
+NO NUMBER 999
+no such call ENOSYS

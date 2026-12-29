@@ -1,0 +1,65 @@
+/// The virtio card that carries vsock packets between this machine and its host (virtio.c has the rings).
+namespace kern
+
+const VS_SLOT: u64 = 16384 // what one place of the ring takes
+const VS_KEPT: u64 = 8     // places that data leaves free, for what has to be said besides
+
+fn vs_put(head: Vec<u8>, data: [u8]) needs { K } {
+    let at_: u64 = 0
+    while true {
+        let n = std.num.min(data.len() - at_, VS_SLOT)
+        let p = K.vsk_slot()
+        let last = at_ + n == data.len()
+        let h: Vec<u8> = head[0..24].to_vec()
+        put_le(mut h, n, 4); h.push_bytes(head[28..44])
+        if !last { h[32] = 0 } // only the last piece ends a message
+        let _ = K.copy_in(p, h, 44)
+        if n > 0 { let d: Vec<u8> = data[at_..at_ + n].to_vec(); let _ = K.copy_in(p + 64, d, n) }
+        K.vsk_send(n)
+        at_ += n
+        if last { return }
+    }
+}
+fn vs_need(n: u64) -> u64 { std.num.max((n + VS_SLOT - 1) / VS_SLOT, 1) }
+/// Sends one packet: 44 bytes that vs_head wrote, and what goes with them, in as many pieces as it takes.
+fn vs_emit(mut w: World, head: Vec<u8>, data: [u8]) needs { K } {
+    if w.vs.late.len() > 0 || K.vsk_spare() < vs_need(data.len()) { w.vs.late.push((head.clone(), data.to_vec())); return }
+    vs_put(head, data)
+    K.vsk_kick()
+}
+/// Room for that many bytes on their way out.
+fn vs_room(mut w: World) -> u64 needs { K } {
+    let n = K.vsk_spare()
+    if w.vs.late.len() > 0 || n <= VS_KEPT { w.vs.full = true; 0 } else { (n - VS_KEPT) * VS_SLOT }
+}
+/// Looks for the card, once.
+fn vs_start(mut w: World, line: u64) needs { K, std.Unsafe } {
+    let cid: u64 = 0
+    let how = K.vsk_start(line, w.small + 2048)
+    if how == 0 { return }
+    cid = r64(w.small + 2048)
+    if cid < 3 || cid >= VS_ANY { return }
+    w.vs.cid = cid; w.vs.seq = how == 2
+    let dev = made_dev(mut w)
+    let i = make_node(mut w, dev, b"vsock", N_CHAR, 0x1b6)
+    let n = w.node(i); n.rdev = VS_DEV; w.set_node(i, n)
+}
+/// What came since the last look, under the lock.
+fn vs_turn(mut w: World) needs { K, std.Unsafe } {
+    if w.vs.cid == 0 { return }
+    if K.vsk_heard() != 0 { let c = K.vsk_cid(); if c >= 3 && c < VS_ANY { w.vs.cid = c }; w.vs.late = []; vs_reset(mut w) }
+    while w.vs.late.len() > 0 && K.vsk_spare() >= vs_need(w.vs.late[0].1.len()) { let x = w.vs.late[0]; vs_put(x.0, x.1); let _ = w.vs.late.try_remove(0); if w.vs.late.len() == 0 { K.vsk_kick() } }
+    // to the end: nothing would remind us of what is left
+    while true {
+        let p = K.vsk_take(w.small + 2048)
+        if p == 0 { break }
+        let n = r64(w.small + 2048)
+        let h = raw_bytes(p, 44)
+        let len = rt_le(h, 24, 4)
+        // the packet says how long it is, and the card how much it wrote: both must hold
+        if n >= 44 && len <= n - 44 && len <= 4032 { let d: Vec<u8> = if len > 0 { raw_bytes(p + 64, len) } else { [] }; vs_heard(mut w, h, d) }
+        K.vsk_done()
+    }
+    K.vsk_kick()
+    if w.vs.full && w.vs.late.len() == 0 && K.vsk_spare() > VS_KEPT { w.vs.full = false; for x in w.vs.far.clone() { so_stir(mut w, x.sock) } }
+}

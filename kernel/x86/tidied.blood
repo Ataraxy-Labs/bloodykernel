@@ -1,0 +1,101 @@
+/// What an idle machine does with pages that programs gave back, when there is no balloon that takes them (spare.blood): it clears them and puts them in order, so that a snapshot
+/// holds zeros where nobody has anything, and so that new pages come from few pieces of 2 MB instead of from everywhere.
+///
+/// What this reads and who may change it: the rows below and `free`, only with the one lock. A page in them has no user, no table shows it and no processor remembers it: `free` only
+/// gets pages that were `forgotten`. It is only done by the seat that is about to sleep for all, while no other seat runs a program: a little, then it looks for work again.
+namespace kern
+
+pub struct Tidy { off: bool = false, tease: u64 = 0
+    /// one bit for each page that waits; how many wait in each piece of 2 MB; how many in all
+    bits: Vec<u64>, per: Vec<u32>, n: u64 = 0
+    /// the pieces, the one with the most pages last; done with `free`, the clearing goes on
+    order: Vec<u32>, going: bool = false
+    /// cleared pages: the last of them lie in the pieces that have the fewest free ones, and go first
+    clean: Vec<u32>
+    calls: u64 = 0, at: u64 = 0
+}
+fn Tidy.none() -> Tidy { Tidy { bits: [], per: [], order: [], clean: [] } }
+/// Fewer than this are not worth getting up for.
+const TIDY_LEAST: u64 = 256
+const TIDY_WAIT: u64 = 200000000
+/// So many in one go: written down, or cleared. 64 pages are some 30 us.
+const TIDY_ROW: u64 = 4096
+const TIDY_WASH: u64 = 64
+
+@inline fn tidy_pages(w: World) -> u64 { w.disks.tidy.n + w.disks.tidy.clean.len() }
+/// A cleared page, once `free` is empty; 0: there is none. What was used last goes first: it is warm, and the cleared ones stay zeros as long as they can.
+@inline fn tidy_take(mut w: World) -> u64 needs { std.Unsafe } { if w.free.len() != 0 || tidy_pages(w) == 0 { 0 } else { tidy_give(mut w) } }
+fn tidy_give(mut w: World) -> u64 needs { std.Unsafe } {
+    if w.disks.tidy.clean.try_pop() is .Some(f) {
+        w32(w.side.refs + f.to_u64() * 4, 1)
+        w8(w.side.code + f.to_u64(), 0)
+        w.was_dirty = false
+        w.frames_made += 1
+        return f.to_u64()
+    }
+    // somebody needs them in the middle of it: back to `free` they go, a piece at a time
+    for b in 0..w.disks.tidy.per.len() { if w.disks.tidy.per[b] != 0 { while tidy_next(mut w, b) is .Some(f) { w.free.push(f) }; break } }
+    0
+}
+/// Takes the next page that waits in piece `b`.
+fn tidy_next(mut w: World, b: u64) -> Option<u32> {
+    if w.disks.tidy.per[b] == 0 { return .None }
+    for i in b * 8..b * 8 + 8 {
+        let m = w.disks.tidy.bits[i]
+        if m == 0 { continue }
+        let k: u64 = 0
+        while m >> k & 1 == 0 { k += 1 }
+        w.disks.tidy.bits[i] = m & ~(1u64 << k)
+        w.disks.tidy.per[b] -= 1
+        w.disks.tidy.n -= 1
+        return .Some((i * 64 + k).to_u32())
+    }
+    .None
+}
+/// Nobody runs. When it wants to go on, 0 for never. `mine`: this seat is the one that sleeps for all; otherwise it only says when.
+fn tidy_turn(mut w: World, now: u64, mine: bool) -> u64 needs { K, std.Unsafe } {
+    if w.disks.tidy.off || w.disks.spare_.on != 2 || w.fixed || w.forked || w.rec_on || w.ended { return 0 }
+    let busy = w.disks.tidy.n > 0 || w.disks.tidy.going
+    if !busy && w.free.len() < TIDY_LEAST { w.disks.tidy.at = 0; return 0 }
+    // a machine that stops for a moment between two calls is not idle
+    if w.disks.tidy.at == 0 || w.calls > w.disks.tidy.calls + 64 { w.disks.tidy.calls = w.calls; w.disks.tidy.at = now + TIDY_WAIT; return w.disks.tidy.at }
+    if now < w.disks.tidy.at { return w.disks.tidy.at }
+    if !mine { return now + 1 }
+    if !w.disks.tidy.going {
+        let k: u64 = 0
+        while k < TIDY_ROW {
+            let .Some(f) = w.free.try_pop() else { break }
+            let p = f.to_u64()
+            while w.disks.tidy.per.len() <= p / 512 { w.disks.tidy.per.push(0); for _ in 0..8u64 { w.disks.tidy.bits.push(0) } }
+            w.disks.tidy.bits[p / 64] = w.disks.tidy.bits[p / 64] | 1u64 << p % 64
+            w.disks.tidy.per[p / 512] += 1
+            w.disks.tidy.n += 1
+            k += 1
+        }
+        if w.free.len() > 0 { return now + 1 }
+        let rows: Vec<u32> = []
+        for b in 0..w.disks.tidy.per.len() { if w.disks.tidy.per[b] != 0 { rows.push(b.to_u32()) } }
+        let many_ = in_order(rows.len(), { a, b => w.disks.tidy.per[rows[a].to_u64()] > w.disks.tidy.per[rows[b].to_u64()] })
+        w.disks.tidy.order = []
+        for i in many_ { w.disks.tidy.order.push(rows[i]) }
+        w.disks.tidy.going = true
+        return now + 1
+    }
+    let k: u64 = 0
+    while k < TIDY_WASH && w.disks.tidy.order.len() > 0 {
+        let b = w.disks.tidy.order[w.disks.tidy.order.len() - 1].to_u64()
+        let got = tidy_next(mut w, b)
+        let .Some(f) = got else { let _ = w.disks.tidy.order.try_pop(); continue }
+        if w.disks.tidy.tease != 1 { let _ = K.fill(at(w, f.to_u64()), 0, PG) }
+        w.disks.tidy.clean.push(f)
+        k += 1
+    }
+    if w.disks.tidy.order.len() > 0 { return now + 1 }
+    w.disks.tidy.going = false
+    w.disks.tidy.at = 0
+    // what came free meanwhile has its own wait
+    if w.free.len() < TIDY_LEAST { return 0 }
+    w.disks.tidy.calls = w.calls
+    w.disks.tidy.at = now + TIDY_WAIT
+    w.disks.tidy.at
+}

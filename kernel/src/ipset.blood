@@ -1,0 +1,719 @@
+/// Sets of addresses, ports and nets (ipset), which rules of iptables ask with `-m set` and fill with `-j SET`.
+///
+/// Subsystem 6 of the netfilter socket, protocols 6 and 7. A set belongs to one network and is known by a number, which rules keep, and a name.
+/// A type that isn't here is refused by name. As rules only see the first packet of a connection, counters count connections.
+namespace kern
+
+/// One member. `till`: when it goes, 0 for never. `set`: the member of a list of sets. `next`: the one after it at the same place of the table, from 1.
+pub struct SetEl { used: bool = true, ip: Ad = Ad {}, two: Ad = Ad {}, port: u32 = 0, proto: u32 = 0, cidr: u32 = 0, no: bool = false, set: u32 = 0,
+    till: u64 = 0, packs: u64 = 0, bytes: u64 = 0, mark: u64 = 0, prio: u32 = 0, queue: u32 = 0, note: Vec<u8> = [], next: u32 = 0 }
+/// `ext`: 1 timeout, 2 counters, 4 comment, 8 skbinfo, 16 forceadd. `lo`, `hi`: the ports of a bitmap; `lo` is the size of a list.
+/// `lens`: how many members there are with each length of net.
+pub struct IpSet { id: u32, name: str, kind: u64, rev: u32, fam: u32, ext: u32 = 0, timeout: u32 = 0, most: u32 = 65536, size: u32 = 1024, bucket: u32 = 12, init: u32 = 0,
+    netmask: u32 = 0, mask: Ad = Ad {}, masked: bool = false, lo: u32 = 0, hi: u32 = 0, n: u64 = 0, all: Vec<SetEl> = [], heads: Vec<u32> = [], free: Vec<u32> = [], lens: Vec<u32> = [] }
+/// What is said about a member besides itself. ASIS: leave the counters.
+pub struct SetSay { timeout: u32 = 0, packs: u64 = ASIS, bytes: u64 = ASIS, mark: u64 = 0, prio: u32 = 0, queue: u32 = 0, note: Vec<u8> = [] }
+/// What a packet does to a set, done when its walk is over. how: 0 adds, 1 takes away, 2 counts.
+pub struct SetDo { net: u64, id: u32, how: u32, e: SetEl, exist: bool = false, timeout: u32 = 0, bytes: u64 = 0 }
+/// What a rule asks: how many dimensions, which of them from the sender, and flags; the counters it compares.
+@derive(Copy) pub struct SetAsk { dim: u64 = 0, flags: u64 = 0, cmd: u64 = 0, timeout: u32 = 0xffffffff, pop: u64 = 0, pval: u64 = 0, bop: u64 = 0, bval: u64 = 0 }
+const ASIS: u64 = 0xffffffffffffffff
+const NO_SET: u32 = 65535
+/// So many members may all sets of all networks have together: they lie in the kernel's own memory.
+const SETS_MOST: u64 = 262144
+
+/// Name, last revision, dimensions, features (1 address, 2 port, 8 second address, 16 names, 128 nomatch).
+fn set_kinds() -> Vec<(str, u32, u64, u32)> { [("hash:ip", 6, 1, 1), ("hash:net", 7, 1, 129), ("hash:ip,port", 7, 2, 3), ("hash:net,port", 8, 2, 131), ("hash:ip,port,ip", 6, 3, 11), ("hash:ip,port,net", 8, 3, 139), ("bitmap:port", 3, 1, 2), ("list:set", 3, 1, 16)] }
+const SET_PORT: u64 = 6
+const SET_LIST: u64 = 7
+/// Does the type have nets, and which address is one?
+fn set_nets(k: u64) -> bool { k == 1 || k == 3 || k == 5 }
+
+// ---- members
+
+fn set_host(s: IpSet) -> u32 { if s.fam == 10 { 128 } else { 32 } }
+fn set_masked(a: Ad, len: u32, host: u32) -> Ad {
+    if host == 32 { let v = a.lo & 0xffffffff; return Ad { lo: V4 | (if len == 0 { 0 } else if len >= 32 { v } else { v & (0xffffffffu64 << (32 - len).to_u64() & 0xffffffff) }) } }
+    if len >= 128 { return Ad { hi: a.hi, lo: a.lo } }
+    if len > 64 { return Ad { hi: a.hi, lo: a.lo & (ASIS << (128 - len).to_u64()) } }
+    Ad { hi: if len == 0 { 0 } else if len == 64 { a.hi } else { a.hi & (ASIS << (64 - len).to_u64()) }, lo: 0 }
+}
+/// The net of that length a member stands for: its second address, if it has one.
+fn set_cut(k: u64, mut e: SetEl, len: u32, host: u32) { if k == 5 { e.two = set_masked(e.two, len, host) } else { e.ip = set_masked(e.ip, len, host) }; e.cidr = len }
+fn set_same(a: SetEl, b: SetEl) -> bool { a.ip.lo == b.ip.lo && a.ip.hi == b.ip.hi && a.port == b.port && a.proto == b.proto && a.cidr == b.cidr && a.two.lo == b.two.lo && a.two.hi == b.two.hi && a.set == b.set }
+fn set_spot(s: IpSet, e: SetEl) -> u64 { mix(mix(mix(mix(mix(1, e.ip.hi), e.ip.lo), e.two.hi), e.two.lo), e.port.to_u64() << 32 | e.proto.to_u64() << 16 | e.cidr.to_u64()) >> 7 & (s.heads.len() - 1) }
+/// Where the member is, from 1; 0: not there.
+fn set_find(s: IpSet, e: SetEl) -> u64 {
+    if s.heads.len() == 0 { return 0 }
+    let i = s.heads[set_spot(s, e)].to_u64()
+    while i != 0 { if set_same(s.all[i - 1], e) { return i }; i = s.all[i - 1].next.to_u64() }
+    0
+}
+fn set_gone(e: SetEl, now: u64) -> bool { e.till != 0 && now >= e.till }
+fn set_copy(e: SetEl) -> SetEl { SetEl { used: e.used, ip: e.ip, two: e.two, port: e.port, proto: e.proto, cidr: e.cidr, no: e.no, set: e.set, till: e.till, packs: e.packs, bytes: e.bytes, mark: e.mark, prio: e.prio, queue: e.queue, note: e.note.clone(), next: e.next } }
+fn set_says(mut e: SetEl, x: SetSay, ext: u32, now: u64) {
+    if ext & 2 != 0 { if x.packs != ASIS { e.packs = x.packs }; if x.bytes != ASIS { e.bytes = x.bytes } }
+    if ext & 4 != 0 { e.note = x.note.clone() }
+    if ext & 8 != 0 { e.mark = x.mark; e.prio = x.prio; e.queue = x.queue }
+    if ext & 1 != 0 { e.till = if x.timeout == 0 { 0 } else { now + x.timeout.to_u64() * 1000000000 } }
+}
+/// Takes away the member at `i` (from 1).
+fn set_drop(mut s: IpSet, i: u64) {
+    let p = set_spot(s, s.all[i - 1])
+    let nx = s.all[i - 1].next
+    if s.heads[p].to_u64() == i { s.heads[p] = nx } else {
+        let k = s.heads[p].to_u64()
+        while k != 0 { let q = s.all[k - 1].next.to_u64(); if q == i { s.all[k - 1].next = nx; break }; k = q }
+    }
+    if s.lens.len() > 0 { let c = s.all[i - 1].cidr.to_u64(); s.lens[c] -= 1 }
+    s.all[i - 1] = SetEl { used: false }
+    s.free.push(i.to_u32()); s.n -= 1
+}
+fn set_sweep(mut s: IpSet, now: u64) {
+    if s.ext & 1 == 0 { return }
+    if s.kind == SET_LIST { s.all.retain({ e => !set_gone(e, now) }); s.n = s.all.len(); return }
+    for i in 0..s.all.len() { if s.all[i].used && set_gone(s.all[i], now) { set_drop(mut s, i + 1) } }
+}
+fn set_empty(mut s: IpSet) { s.all = []; s.heads = []; s.free = []; s.n = 0; for i in 0..s.lens.len() { s.lens[i] = 0 } }
+/// Adds a member. `held`: how many members all sets have.
+fn set_put(mut s: IpSet, e0: SetEl, x: SetSay, exist: bool, now: u64, held: u64) -> i32 {
+    let i = set_find(s, e0)
+    if i != 0 && set_gone(s.all[i - 1], now) { set_drop(mut s, i); i = 0 }
+    if i != 0 {
+        if !exist { return -4103 }
+        s.all[i - 1].no = e0.no
+        set_says(mut s.all[i - 1], x, s.ext, now)
+        return 0
+    }
+    if s.kind != SET_PORT && s.n >= s.most.to_u64() {
+        set_sweep(mut s, now)
+        if s.n >= s.most.to_u64() {
+            if s.ext & 16 == 0 || s.n == 0 { return -4352 }
+            let k = mix(now, s.n) % s.all.len()
+            while !s.all[k].used { k = (k + 1) % s.all.len() }
+            set_drop(mut s, k + 1)
+        }
+    }
+    if held >= SETS_MOST { return -12 }
+    if s.heads.len() <= s.n {
+        s.heads = Vec.filled(if s.heads.len() == 0 { 64 } else { s.heads.len() * 2 }, 0)
+        for k in 0..s.all.len() { if s.all[k].used { let p = set_spot(s, s.all[k]); s.all[k].next = s.heads[p]; s.heads[p] = (k + 1).to_u32() } }
+    }
+    let e = set_copy(e0)
+    set_says(mut e, x, s.ext, now)
+    let p = set_spot(s, e)
+    e.next = s.heads[p]
+    if s.lens.len() > 0 { s.lens[e.cidr.to_u64()] += 1 }
+    let at_: u64 = 0
+    if s.free.try_pop() is .Some(k) { at_ = k.to_u64(); s.all[at_ - 1] = move e } else { s.all.push(move e); at_ = s.all.len() }
+    s.heads[p] = at_.to_u32()
+    s.n += 1
+    while s.n > s.size.to_u64() * 4 { s.size = s.size * 2 }
+    0
+}
+fn set_take(mut s: IpSet, e: SetEl, now: u64) -> i32 { let i = set_find(s, e); if i == 0 { return -4103 }; let old = set_gone(s.all[i - 1], now); set_drop(mut s, i); if old { -4103 } else { 0 } }
+fn sets_held(w: World) -> u64 { let n: u64 = 0; for x in w.sp.nets { for s in x.isets { n += s.n } }; n }
+
+// ---- the sets of a network
+
+fn set_named(w: World, n: u64, name: str) -> Option<u64> { for i in 0..w.sp.nets[n].isets.len() { if w.sp.nets[n].isets[i].name == name { return .Some(i) } }; .None }
+fn set_by(w: World, n: u64, id: u32) -> Option<u64> { for i in 0..w.sp.nets[n].isets.len() { if w.sp.nets[n].isets[i].id == id { return .Some(i) } }; .None }
+/// Rules are checked against the numbers of the sets there are.
+fn set_ids(mut w: World, n: u64) { let o: Vec<u32> = []; for s in w.sp.nets[n].isets { o.push(s.id) }; w.sp.nets[n].fw.ids = o }
+/// The sets a match or target names, with the dimensions it asks of each.
+fn set_wants(what: str, rev: u64, b: Vec<u8>) -> Vec<(u32, u64)> {
+    let o: Vec<(u32, u64)> = []
+    if what == "set" { o.push((le_at(b, 0, 2).to_u32(), if rev == 0 { if le_at(b, 24, 4) != 0 { 7 } else { 1 } } else { le_at(b, 2, 1) })) }
+    if what == "SET" {
+        let step: u64 = if rev == 0 { 32 } else { 4 }
+        for k in 0..(if rev == 3 { 3u64 } else { 2u64 }) { let id = le_at(b, k * step, 2).to_u32(); if id != NO_SET { o.push((id, if rev == 0 { if le_at(b, k * step + 24, 4) != 0 { 7 } else { 1 } } else { le_at(b, k * step + 2, 1) })) } }
+    }
+    o
+}
+/// May a rule say this? The sets have to be there, and what can't be done is refused.
+fn set_rule(ids: Vec<u32>, table: str, what: str, rev: u64, b: Vec<u8>) -> i32 {
+    if what != "set" && what != "SET" { return 0 }
+    if what == "SET" && rev == 3 && le_at(b, 8, 2) != 65535 {
+        if table != "mangle" { return -22 }
+        if le_at(b, 12, 4) & 0x600 != 0 { return -95 } // packets have no priority and no queue here
+    }
+    for x in set_wants(what, rev, b) { if !ids.any({ y => y == x.0 }) { return -2 }; if x.1 > 6 { return -34 } }
+    0
+}
+/// Every match and target of a table of the older iptables: its name, revision and bytes.
+fn ot_parts(t: OldTable) -> Vec<(str, u64, Vec<u8>)> {
+    let o: Vec<(str, u64, Vec<u8>)> = []
+    let s = ot_shape(t.fam)
+    let at_: u64 = 0
+    while at_ + s.1 < t.b.len() {
+        let to = le_at(t.b, at_ + s.0, 2); let next = le_at(t.b, at_ + s.0 + 2, 2)
+        if next == 0 { break }
+        let m = s.1
+        while m <= to { let l = le_at(t.b, at_ + m, 2); if l < 32 { break }; let name = ot_name(t.b, at_ + m + 2, 29); if name == "set" || name == "SET" { o.push((name, le_at(t.b, at_ + m + 31, 1), some_of(t.b, at_ + m + 32, l - 32))) }; m += l }
+        at_ += next
+    }
+    o
+}
+fn set_table(t: OldTable, ids: Vec<u32>) -> i64 { for x in ot_parts(t) { let e = set_rule(ids, t.name, x.0, x.1, x.2); if e != 0 { return e.to_i64() } }; 0 }
+/// Who holds which set: rules and lists. One number for each time.
+fn set_uses(w: World, n: u64) -> Vec<u32> {
+    let o: Vec<u32> = []
+    for s in w.sp.nets[n].isets { if s.kind == SET_LIST { for e in s.all { o.push(e.set) } } }
+    for r in w.sp.nets[n].fw.rules { for x in nf_parts(r.does) { if x.0 == "match" || x.0 == "target" { for y in set_wants(name_in(x.1, 1), n32(x.1, 2), attr_of(x.1, 3) ?? []) { o.push(y.0) } } } }
+    for t in w.sp.nets[n].fw.old { for x in ot_parts(t) { for y in set_wants(x.0, x.1, x.2) { o.push(y.0) } } }
+    o
+}
+
+// ---- packets
+
+fn set_cmp(op: u64, have: u64, v: u64) -> bool { match op { 0 => true, 1 => have == v, 2 => have != v, 3 => have < v, 4 => have > v, _ => false } }
+fn asks_src(q: SetAsk, d: u64) -> bool { q.flags >> d & 1 != 0 }
+/// The packet as a member of that type. None: it has no such thing.
+fn set_of(s: IpSet, p: Pkt, q: SetAsk) -> Option<SetEl> {
+    let host = set_host(s)
+    let port_at: u64 = if s.kind == SET_PORT { 1 } else { 2 }
+    let e = SetEl {}
+    if s.kind >= 2 && s.kind != SET_LIST {
+        if p.proto == 0 { return .None }
+        let with_ = p.proto == 6 || p.proto == 17 || p.proto == 132 || p.proto == 136
+        e.port = if with_ { if asks_src(q, port_at) { p.src.port } else { p.dst.port } } else if p.proto == 1 { 0x800 } else if p.proto == 58 { 0x8000 } else { 0 }
+        if s.kind == SET_PORT { return if (p.proto == 6 || p.proto == 17) && e.port >= s.lo && e.port <= s.hi { .Some(e) } else { .None } }
+        e.proto = p.proto
+    }
+    let a = if asks_src(q, 1) { p.src } else { p.dst }
+    e.ip = Ad { hi: a.hi, lo: a.lo }
+    if s.masked { e.ip = Ad { hi: e.ip.hi & s.mask.hi, lo: e.ip.lo & s.mask.lo } }
+    if (s.kind == 0 || s.kind == 2) && is_any(e.ip) { return .None }
+    if s.kind == 4 || s.kind == 5 { let b = if asks_src(q, 3) { p.src } else { p.dst }; e.two = Ad { hi: b.hi, lo: b.lo } }
+    if set_nets(s.kind) { e.cidr = host }
+    .Some(e)
+}
+/// What this packet did to the member before: 1 added, 2 taken away.
+fn set_did(p: Pkt, n: u64, id: u32, e: SetEl) -> u32 { let r: u32 = 0; for x in p.sets { if x.net == n && x.id == id && x.how < 2 && set_same(x.e, e) { r = x.how + 1 } }; r }
+/// Whether what else is known about a member fits, and that it was asked for.
+fn set_fits(n: u64, s: IpSet, i: u64, mut p: Pkt, q: SetAsk, mut mark: u64) -> bool {
+    if set_gone(s.all[i], p.dice) { return false }
+    if s.ext & 2 != 0 {
+        let more = q.cmd & 8 == 0
+        let len = pkt_head(p, 1).len() + pkt_head(p, 2).len()
+        if more { p.sets.push(SetDo { net: n, id: s.id, how: 2, e: set_copy(s.all[i]), bytes: len }) }
+        if q.cmd & 32 != 0 && !(set_cmp(q.pop, s.all[i].packs + (if more { 1 } else { 0 }), q.pval) && set_cmp(q.bop, s.all[i].bytes + (if more { len } else { 0 }), q.bval)) { return false }
+    }
+    if s.ext & 8 != 0 { mark = s.all[i].mark }
+    true
+}
+/// Is the packet in the set? 1 yes, 0 no, -39: in a net marked nomatch.
+fn set_test(w: World, n: u64, id: u32, mut p: Pkt, q0: SetAsk, mut mark: u64) -> i32 {
+    let .Some(k) = set_by(w, n, id) else { return 0 }
+    let s = w.sp.nets[n].isets[k]
+    let q = q0
+    if q.dim < set_kinds()[s.kind].2 || (s.fam != 0 && s.fam != (if is_v4(p.dst) { 2 } else { 10 })) { return 0 }
+    let r: i32 = 0
+    if s.kind == SET_LIST {
+        q.cmd = q.cmd & ~32u64
+        if q.cmd & 16 != 0 { q.cmd = q.cmd | 8 }
+        for i in 0..s.all.len() { if set_test(w, n, s.all[i].set, mut p, q, mut mark) > 0 && set_fits(n, s, i, mut p, q0, mut mark) { r = 1; break } }
+        return r
+    }
+    let .Some(e) = set_of(s, p, q) else { return 0 }
+    if set_nets(s.kind) {
+        let host = set_host(s)
+        let had = p.sets.any({ x => x.net == n && x.id == id && x.how < 2 })
+        let len = host
+        while len > 0 && r == 0 {
+            if s.lens[len.to_u64()] > 0 || had {
+                p.steps += 1
+                let c = set_copy(e)
+                set_cut(s.kind, mut c, len, host)
+                let did = if had { set_did(p, n, id, c) } else { 0 }
+                let i = set_find(s, c)
+                if did == 1 && i == 0 { r = 1 } else if did != 2 && i != 0 && set_fits(n, s, i - 1, mut p, q, mut mark) { r = if s.all[i - 1].no { -39 } else { 1 } }
+            }
+            len -= 1
+        }
+    } else {
+        let did = set_did(p, n, id, e)
+        let i = set_find(s, e)
+        if did == 1 && (i == 0 || set_gone(s.all[i - 1], p.dice)) { r = 1 } else if did != 2 && i != 0 && set_fits(n, s, i - 1, mut p, q, mut mark) { r = 1 }
+    }
+    if q.cmd & 128 != 0 && set_kinds()[s.kind].3 & 128 != 0 { r = -r }
+    r
+}
+/// `-j SET`: adds the packet to a set or takes it out. A list gives it to the first of its sets that takes it.
+fn set_change(w: World, n: u64, id: u32, mut p: Pkt, q: SetAsk, del: bool) -> i32 {
+    let .Some(k) = set_by(w, n, id) else { return -2 }
+    let s = w.sp.nets[n].isets[k]
+    if q.dim < set_kinds()[s.kind].2 || (s.fam != 0 && s.fam != (if is_v4(p.dst) { 2 } else { 10 })) { return -4102 }
+    if s.kind == SET_LIST { for x in s.all { if !set_gone(x, p.dice) && set_change(w, n, x.set, mut p, q, del) == 0 { return 0 } }; return 0 }
+    let .Some(e) = set_of(s, p, q) else { return -22 }
+    if set_nets(s.kind) { let host = set_host(s); let len = host; while len > 0 && s.lens[len.to_u64()] == 0 { len -= 1 }; set_cut(s.kind, mut e, if len == 0 { host } else { len }, host) }
+    let i = set_find(s, e)
+    let did = set_did(p, n, id, e)
+    let there = did == 1 || (did == 0 && i != 0 && !set_gone(s.all[i - 1], p.dice))
+    if del && !there || !del && there && q.cmd & 1 == 0 { return -4103 }
+    if !del && !there && s.kind != SET_PORT && s.n >= s.most.to_u64() && s.ext & 17 == 0 { return -4352 }
+    p.sets.push(SetDo { net: n, id, how: if del { 1 } else { 0 }, e, exist: q.cmd & 1 != 0, timeout: if q.timeout == 0xffffffff { s.timeout } else { std.num.min(q.timeout, 2147483) }, bytes: pkt_head(p, 1).len() + pkt_head(p, 2).len() })
+    0
+}
+/// After the walk: what the packet did stays.
+fn sets_keep(mut w: World, p: Pkt) {
+    for x in p.sets {
+        if x.net >= w.sp.nets.len() { continue }
+        let .Some(k) = set_by(w, x.net, x.id) else { continue }
+        if x.how == 2 {
+            let i: u64 = 0
+            if w.sp.nets[x.net].isets[k].kind == SET_LIST { for j in 0..w.sp.nets[x.net].isets[k].all.len() { if w.sp.nets[x.net].isets[k].all[j].set == x.e.set { i = j + 1 } } } else { i = set_find(w.sp.nets[x.net].isets[k], x.e) }
+            if i != 0 { w.sp.nets[x.net].isets[k].all[i - 1].packs += 1; w.sp.nets[x.net].isets[k].all[i - 1].bytes += x.bytes }
+        } else if x.how == 1 { let _ = set_take(mut w.sp.nets[x.net].isets[k], x.e, p.dice) }
+        else { let held = sets_held(w); let _ = set_put(mut w.sp.nets[x.net].isets[k], x.e, SetSay { timeout: x.timeout, packs: 1, bytes: x.bytes }, x.exist, p.dice, held) }
+    }
+}
+/// The older way of saying dimensions: one word each.
+fn set_old(b: Vec<u8>, at_: u64) -> SetAsk {
+    let q = SetAsk { flags: if le_at(b, at_ + 4, 4) & 4 != 0 { 1 } else { 0 } }
+    for i in 0..5u64 { let f = le_at(b, at_ + 4 + i * 4, 4); if f == 0 { break }; q.dim += 1; if f & 1 != 0 { q.flags = q.flags | 1 << q.dim } }
+    q
+}
+fn set_new(b: Vec<u8>, at_: u64) -> SetAsk { SetAsk { dim: le_at(b, at_ + 2, 1), flags: le_at(b, at_ + 3, 1) } }
+/// `-m set`.
+fn set_match(w: World, n: u64, mut p: Pkt, rev: u64, b: Vec<u8>) -> bool {
+    let q = if rev == 0 { set_old(b, 0) } else { set_new(b, 0) }
+    if rev == 1 || rev == 2 { q.cmd = q.flags & 128 }
+    if rev >= 3 {
+        q.cmd = le_at(b, 40, 4)
+        let o: u64 = if rev == 3 { 0 } else { 8 }; let v: u64 = 8 - o
+        q.pop = le_at(b, 8 + o, 1); q.pval = le_at(b, 8 + v, 8); q.bop = le_at(b, 24 + o, 1); q.bval = le_at(b, 24 + v, 8)
+        if q.pop != 0 || q.bop != 0 { q.cmd = q.cmd | 32 }
+    }
+    let mark: u64 = 0
+    (set_test(w, n, le_at(b, 0, 2).to_u32(), mut p, q, mut mark) > 0) != (q.flags & 1 != 0)
+}
+/// `-j SET`.
+fn set_target(w: World, n: u64, mut p: Pkt, rev: u64, b: Vec<u8>) {
+    let step: u64 = if rev == 0 { 32 } else { 4 }
+    let add = if rev == 0 { set_old(b, 0) } else { set_new(b, 0) }
+    let del = if rev == 0 { set_old(b, 32) } else { set_new(b, 4) }
+    if rev >= 2 { add.cmd = le_at(b, if rev == 2 { 8 } else { 12 }, 4); add.timeout = le_at(b, if rev == 2 { 12 } else { 16 }, 4).to_u32() }
+    if le_at(b, 0, 2) != 65535 { let _ = set_change(w, n, le_at(b, 0, 2).to_u32(), mut p, add, false) }
+    if le_at(b, step, 2) != 65535 { let _ = set_change(w, n, le_at(b, step, 2).to_u32(), mut p, del, true) }
+    if rev == 3 && le_at(b, 8, 2) != 65535 {
+        let q = set_new(b, 8)
+        let mark: u64 = 0
+        let hit = (set_test(w, n, le_at(b, 8, 2).to_u32(), mut p, q, mut mark) > 0) != (q.flags & 1 != 0)
+        if hit && le_at(b, 12, 4) & 0x100 != 0 { p.mark = p.mark & ~(mark & 0xffffffff).to_u32() ^ (mark >> 32).to_u32() }
+    }
+}
+
+// ---- the netfilter socket
+
+/// The parts of a message, or what is wrong with them. `words`: those that have to say that their bytes come in the order of the net.
+fn set_attrs(m: Vec<u8>, from_: u64, words: u64, mut bad: i32) -> Vec<(u32, Vec<u8>)> {
+    let k = from_
+    while k + 4 <= m.len() {
+        let l = (nl_get(m, k) & 0xffff).to_u64(); let t = nl_get(m, k) >> 16
+        if l < 4 || k + l > m.len() { break }
+        if (t & 0x3fff) < 64 && words >> (t & 0x3fff).to_u64() & 1 != 0 { let q = (t & 0x3fff); let need: u64 = if q == 4 || q == 5 || q == 29 { 2 } else if q == 24 || q == 25 || q == 27 { 8 } else { 4 }; if t & 0x4000 == 0 || l - 4 < need { bad = -4097 } }
+        k += (l + 3) / 4 * 4
+    }
+    nl_attrs(m, from_)
+}
+fn bit_of(v: [u64]) -> u64 { let o: u64 = 0; for x in v { o = o | 1 << x }; o }
+fn be_at(a: Vec<(u32, Vec<u8>)>, k: u32) -> u32 { (be_in(a, k) & 0xffffffff).to_u32() }
+fn has_at(a: Vec<(u32, Vec<u8>)>, k: u32) -> bool { attr_of(a, k).is_some() }
+fn u8_at(a: Vec<(u32, Vec<u8>)>, k: u32) -> u32 { if attr_of(a, k) is .Some(v) { if v.len() > 0 { v[0].to_u32() } else { 0 } } else { 0 } }
+/// The address in an attribute, for that family.
+fn set_addr(a: Vec<(u32, Vec<u8>)>, k: u32, host: u32) -> Option<Ad> {
+    let v = attr_of(nl_attrs(attr_of(a, k) ?? [], 0), if host == 32 { 1 } else { 2 }) ?? []
+    if v.len() != (host / 8).to_u64() { return .None }
+    .Some(ad_of(v))
+}
+fn net_attr(mut b: Vec<u8>, kind: u16, v: Vec<u8>) { nl_attr(mut b, kind | 0x4000, v) }
+fn addr_attr(mut b: Vec<u8>, kind: u16, a: Ad) { let v = bytes_of(a); let o: Vec<u8> = []; net_attr(mut o, if v.len() == 4 { 1 } else { 2 }, v); nf_nest(mut b, kind, o) }
+fn set_msg(mut w: World, f: u64, cmd: u32, multi: bool, seq: u32, body: Vec<u8>) { let b: Vec<u8> = [2, 0, 0, 0]; b.push_bytes(body); nl_put(mut w, f, 0x600 | cmd, if multi { 2 } else { 0 }, seq, b) }
+/// An error, with the whole message it is about: ipset looks up the line of its input there. `line`: at that place, for one of many.
+fn set_error(mut w: World, f: u64, seq: u32, e: i32, m: Vec<u8>, line: u32) {
+    let c = m.clone()
+    if line != 0 { let k: u64 = 20; while k + 8 <= c.len() { let l = (nl_get(c, k) & 0xffff).to_u64(); if l < 4 { break }; if nl_get(c, k) >> 16 & 0x3fff == 9 { let v = le32(line); for i in 0..4u64 { c[k + 4 + i] = v[i] } }; k += (l + 3) / 4 * 4 } }
+    let b = le32(e.to_u32()); b.push_bytes(c); nl_put(mut w, f, 2, 0, seq, b)
+}
+fn left_secs(e: SetEl, now: u64) -> u32 { if e.till == 0 { 0 } else { let s = (e.till.saturating_sub(now) / 1000000000).to_u32(); if s == 0 { 1 } else { s } } }
+
+fn set_head(s: IpSet, refs: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let el: u64 = 48 + (if s.ext & 1 != 0 { 8 } else { 0 }) + (if s.ext & 2 != 0 { 16 } else { 0 }) + (if s.ext & 4 != 0 { 8 } else { 0 }) + (if s.ext & 8 != 0 { 16 } else { 0 })
+    if s.kind == SET_PORT { net_attr(mut b, 4, port_bytes(s.lo)); net_attr(mut b, 5, port_bytes(s.hi)) }
+    else if s.kind == SET_LIST { net_attr(mut b, 23, be32(s.lo)) }
+    else {
+        net_attr(mut b, 18, be32(s.size)); net_attr(mut b, 19, be32(s.most))
+        if s.netmask != 0 { nl_attr(mut b, 20, [s.netmask.to_u8()]) } else if s.masked { addr_attr(mut b, 12, s.mask) }
+        if s.rev == set_kinds()[s.kind].1 { nl_attr(mut b, 21, [s.bucket.to_u8()]); net_attr(mut b, 17, be32(s.init)) }
+    }
+    net_attr(mut b, 25, be32(refs)); net_attr(mut b, 26, be32((200 + s.n * el).to_u32())); net_attr(mut b, 24, be32(s.n.to_u32()))
+    if s.ext & 1 != 0 { net_attr(mut b, 6, be32(s.timeout)) }
+    let fl: u32 = (if s.ext & 2 != 0 { 8 } else { 0 }) | (if s.ext & 4 != 0 { 16 } else { 0 }) | (if s.ext & 8 != 0 { 64 } else { 0 }) | (if s.ext & 16 != 0 { 32 } else { 0 })
+    if fl != 0 { net_attr(mut b, 8, be32(fl)) }
+    b
+}
+fn set_member(w: World, n: u64, s: IpSet, e: SetEl, now: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    if s.kind == SET_LIST { nl_attr(mut b, 18, zs(if set_by(w, n, e.set) is .Some(k) { w.sp.nets[n].isets[k].name.clone() } else { "" })) }
+    else if s.kind == SET_PORT { net_attr(mut b, 4, port_bytes(e.port)) }
+    else {
+        addr_attr(mut b, 1, e.ip)
+        if s.kind >= 4 { addr_attr(mut b, 20, e.two) }
+        if s.kind >= 2 { net_attr(mut b, 4, port_bytes(e.port)); nl_attr(mut b, 7, [e.proto.to_u8()]) }
+        if set_nets(s.kind) { nl_attr(mut b, if s.kind == 5 { 21 } else { 3 }, [e.cidr.to_u8()]); if e.no { net_attr(mut b, 8, be32(4)) } }
+    }
+    if s.ext & 1 != 0 { net_attr(mut b, 6, be32(left_secs(e, now))) }
+    if s.ext & 2 != 0 { net_attr(mut b, 24, be64(e.bytes)); net_attr(mut b, 25, be64(e.packs)) }
+    if s.ext & 4 != 0 && e.note.len() > 0 { let v = e.note.clone(); v.push(0); nl_attr(mut b, 26, v) }
+    if s.ext & 8 != 0 { if e.mark != 0 { net_attr(mut b, 27, be64(e.mark)) }; if e.prio != 0 { net_attr(mut b, 28, be32(e.prio)) }; if e.queue != 0 { net_attr(mut b, 29, port_bytes(e.queue)) } }
+    b
+}
+/// `list` and `save`: messages of a size every reader has room for.
+fn set_dump(mut w: World, f: u64, n: u64, seq: u32, proto: u8, only: str, flags: u32, now: u64) {
+    let uses = set_uses(w, n)
+    for round in 0..2u64 { for k in 0..w.sp.nets[n].isets.len() {
+        let is_list = w.sp.nets[n].isets[k].kind == SET_LIST
+        let name = w.sp.nets[n].isets[k].name.clone()
+        // lists come last: the sets they name have to be there when it is read back
+        if (only != "" && name != only) || is_list != (round == 1) { continue }
+        let b: Vec<u8> = []
+        nl_attr(mut b, 1, [proto]); nl_attr(mut b, 2, zs(name))
+        let first_ = b.clone()
+        if flags & 2 != 0 { set_msg(mut w, f, 7, true, seq, b); continue }
+        let id = w.sp.nets[n].isets[k].id
+        let refs = uses.count({ x => x == id }).to_u32()
+        nl_attr(mut b, 3, zs(set_kinds()[w.sp.nets[n].isets[k].kind].0)); nl_attr(mut b, 5, [w.sp.nets[n].isets[k].fam.to_u8()]); nl_attr(mut b, 4, [w.sp.nets[n].isets[k].rev.to_u8()])
+        if proto > 6 { net_attr(mut b, 11, port_bytes(id)) }
+        nf_nest(mut b, 7, set_head(w.sp.nets[n].isets[k], refs))
+        if flags & 4 != 0 { set_msg(mut w, f, 7, true, seq, b); continue }
+        let order: Vec<u32> = []
+        let ports = w.sp.nets[n].isets[k].kind == SET_PORT
+        if ports { for q in w.sp.nets[n].isets[k].lo..w.sp.nets[n].isets[k].hi + 1 { let i = set_find(w.sp.nets[n].isets[k], SetEl { port: q }); if i != 0 { order.push((i - 1).to_u32()) } } } else { for i in 0..w.sp.nets[n].isets[k].all.len() { if w.sp.nets[n].isets[k].all[i].used { order.push(i.to_u32()) } } }
+        let some_: Vec<u8> = []
+        for i in order {
+            if set_gone(w.sp.nets[n].isets[k].all[i.to_u64()], now) { continue }
+            let e = set_member(w, n, w.sp.nets[n].isets[k], w.sp.nets[n].isets[k].all[i.to_u64()], now)
+            if b.len() + some_.len() + e.len() > 3800 && some_.len() > 0 { nf_nest(mut b, 8, some_); set_msg(mut w, f, 7, true, seq, b); b = first_.clone(); some_ = [] }
+            nf_nest(mut some_, 7, e)
+        }
+        nf_nest(mut b, 8, some_)
+        set_msg(mut w, f, 7, true, seq, b)
+    } }
+    nl_put(mut w, f, 3, 2, seq, le32(0))
+}
+
+fn set_create(mut w: World, n: u64, a: Vec<(u32, Vec<u8>)>, exist: bool, now: u64) -> i32 {
+    if !has_at(a, 2) || !has_at(a, 3) || !has_at(a, 4) || !has_at(a, 5) { return -4097 }
+    let name = name_in(a, 2); let typ = name_in(a, 3); let fam = u8_at(a, 5); let rev = u8_at(a, 4)
+    let kinds = set_kinds()
+    let kind: u64 = 99
+    for i in 0..kinds.len() { if kinds[i].0 == typ && rev <= kinds[i].1 { kind = i } }
+    if kind == 99 { return -4098 }
+    let bad: i32 = 0
+    let c = set_attrs(attr_of(a, 7) ?? [], 0, bit_of([4, 5, 6, 8, 17, 18, 19, 23]), mut bad)
+    if bad != 0 { return bad }
+    let s = IpSet { id: 0, name: name.clone(), kind, rev, fam }
+    let fl = be_at(c, 8)
+    s.ext = (if has_at(c, 6) { 1 } else { 0 }) | (if fl & 8 != 0 { 2 } else { 0 }) | (if fl & 16 != 0 { 4 } else { 0 }) | (if fl & 64 != 0 { 8 } else { 0 }) | (if fl & 32 != 0 { 16 } else { 0 })
+    s.timeout = std.num.min(be_at(c, 6), 2147483)
+    if kind == SET_PORT {
+        if !has_at(c, 4) || !has_at(c, 5) { return -4097 }
+        s.fam = 0; s.lo = be_at(c, 4); s.hi = be_at(c, 5)
+        if s.lo > s.hi { let x = s.lo; s.lo = s.hi; s.hi = x }
+    } else if kind == SET_LIST { s.lo = if has_at(c, 23) { std.num.max(be_at(c, 23), 4) } else { 8 } }
+    else {
+        if fam != 2 && fam != 10 { return -4106 }
+        let host = set_host(s)
+        if kind == 0 || kind == 2 {
+            if has_at(c, 20) { let m = u8_at(c, 20); if m == 0 || m > host { return -4105 }; if m < host { s.netmask = m; s.masked = true; s.mask = set_masked(if host == 32 { Ad { lo: V4 | 0xffffffff } } else { Ad { hi: ASIS, lo: ASIS } }, m, host) } }
+            if has_at(c, 12) { if has_at(c, 20) { return -4115 }; let .Some(m) = set_addr(c, 12, host) else { return -4105 }; if is_any(m) { return -4105 }; s.mask = m; s.masked = true }
+        }
+        if has_at(c, 18) { let v = std.num.max(be_at(c, 18), 64); if v > 0x4000000 { return -12 }; s.size = 64; while s.size < v { s.size = s.size * 2 } }
+        if has_at(c, 19) { s.most = be_at(c, 19) }
+        s.init = if has_at(c, 17) { be_at(c, 17) } else { (mix(now, w.sp.nets[n].isets.len() + n * 65536) & 0xffffffff).to_u32() }
+        if has_at(c, 21) { let v = u8_at(c, 21); s.bucket = if v < 2 { 2 } else if v > 12 { 12 } else { v + v % 2 } }
+        if set_nets(kind) { s.lens = Vec.filled(host.to_u64() + 1, 0) }
+    }
+    if set_named(w, n, name) is .Some(k) {
+        let o = w.sp.nets[n].isets[k]
+        let same = o.kind == s.kind && o.ext & 15 == s.ext & 15 && o.timeout == s.timeout && o.lo == s.lo && o.hi == s.hi && (kind >= SET_PORT || (o.most == s.most && o.netmask == s.netmask && o.masked == s.masked && o.mask.hi == s.mask.hi && o.mask.lo == s.mask.lo))
+        return if exist && same { 0 } else { -17 }
+    }
+    if w.sp.nets[n].isets.len() >= 65534 { return -4099 }
+    while set_by(w, n, s.id).is_some() { s.id += 1 }
+    w.sp.nets[n].isets.push(move s)
+    set_ids(mut w, n)
+    0
+}
+
+/// What is said about a member besides itself.
+fn set_extra(s: IpSet, a: Vec<(u32, Vec<u8>)>, mut x: SetSay) -> i32 {
+    x.timeout = s.timeout
+    if has_at(a, 6) { if s.ext & 1 == 0 { return -4107 }; x.timeout = std.num.min(be_at(a, 6), 2147483) }
+    if has_at(a, 24) || has_at(a, 25) { if s.ext & 2 == 0 { return -4111 }; if has_at(a, 24) { x.bytes = be_in(a, 24) }; if has_at(a, 25) { x.packs = be_in(a, 25) } }
+    if attr_of(a, 26) is .Some(v) { if s.ext & 4 == 0 { return -4112 }; let t: Vec<u8> = []; for c in v { if c == 0 { break }; t.push(c) }; if t.len() > 255 { return -4097 }; x.note = t }
+    if (has_at(a, 27) || has_at(a, 28) || has_at(a, 29)) && s.ext & 8 == 0 { return -4114 }
+    x.mark = be_in(a, 27); x.prio = be_at(a, 28); x.queue = be_at(a, 29)
+    0
+}
+fn set_is(s: IpSet, c: SetEl, now: u64) -> i32 { let i = set_find(s, c); if i == 0 || set_gone(s.all[i - 1], now) { 0 } else if s.all[i - 1].no { -39 } else { 1 } }
+/// One member: added (0), taken away (1), asked for (2). For the last 1 is yes, and -39 a net marked nomatch.
+fn set_do(mut s: IpSet, how: u32, e: SetEl, x: SetSay, exist: bool, now: u64, held: u64) -> i32 {
+    if how == 0 { return set_put(mut s, e, x, exist, now, held) }
+    if how == 1 { return set_take(mut s, e, now) }
+    let host = set_host(s)
+    if !set_nets(s.kind) || e.cidr != host { return set_is(s, e, now) }
+    let len = host
+    while len > 0 { if s.lens[len.to_u64()] > 0 { let c = set_copy(e); set_cut(s.kind, mut c, len, host); let k = set_is(s, c, now); if k != 0 { return k } }; len -= 1 }
+    0
+}
+/// The longest net that begins at `from_` and ends before `to`: its length, and its last address.
+fn net_step(from_: u64, to: u64) -> (u32, u64) {
+    for i in 1..32u32 { let rest = 0xffffffffu64 >> i.to_u64(); if from_ & rest != 0 { continue }; if from_ | rest <= to { return (i, from_ | rest) } }
+    (32, from_)
+}
+fn set_list(mut w: World, n: u64, k: u64, how: u32, a: Vec<(u32, Vec<u8>)>, exist: bool, now: u64) -> i32 {
+    if !has_at(a, 18) { return -4097 }
+    let x = SetSay {}
+    let bad = set_extra(w.sp.nets[n].isets[k], a, mut x)
+    if bad != 0 { return bad }
+    let .Some(q) = set_named(w, n, name_in(a, 18)) else { return -4352 }
+    let id = w.sp.nets[n].isets[q].id
+    if w.sp.nets[n].isets[q].kind == SET_LIST { return -4353 }
+    let before = be_at(a, 8) & 1 != 0
+    if before && !has_at(a, 19) { return -4354 }
+    let near_ = has_at(a, 19)
+    let ref_: u32 = NO_SET
+    if near_ { let .Some(r) = set_named(w, n, name_in(a, 19)) else { return -4355 }; ref_ = w.sp.nets[n].isets[r].id }
+    if how != 2 { set_sweep(mut w.sp.nets[n].isets[k], now) }
+    let ids: Vec<u32> = []
+    for e in w.sp.nets[n].isets[k].all { if !set_gone(e, now) { ids.push(e.set) } }
+    let at_ = ids.len(); let by = ids.len()
+    for i in 0..ids.len() { if ids[i] == id { at_ = i }; if ids[i] == ref_ { by = i } }
+    let there = at_ < ids.len()
+    let right = !near_ || (there && by < ids.len() && (if before { at_ + 1 == by } else { by + 1 == at_ }))
+    if how == 2 { return if there && right { 1 } else { 0 } }
+    if how == 1 {
+        if !there { return if near_ { -4357 } else { -4103 } }
+        if !right { return -4357 }
+        let _ = w.sp.nets[n].isets[k].all.try_remove(at_)
+        w.sp.nets[n].isets[k].n -= 1
+        return 0
+    }
+    if near_ && by == ids.len() { return -4357 }
+    let ext = w.sp.nets[n].isets[k].ext
+    if there { if !exist { return -4103 }; set_says(mut w.sp.nets[n].isets[k].all[at_], x, ext, now); return 0 }
+    if sets_held(w) >= SETS_MOST { return -12 }
+    let e = SetEl { set: id }
+    set_says(mut e, x, ext, now)
+    let place = if !near_ { ids.len() } else if before { by } else { by + 1 }
+    let o: Vec<SetEl> = []
+    for i in 0..ids.len() { if i == place { o.push(set_copy(e)) }; o.push(set_copy(w.sp.nets[n].isets[k].all[i])) }
+    if place == ids.len() { o.push(set_copy(e)) }
+    w.sp.nets[n].isets[k].n = o.len()
+    w.sp.nets[n].isets[k].all = o
+    0
+}
+/// `add`, `del` and `test` as they are written: one member, or ranges of addresses and ports.
+fn set_user(mut w: World, n: u64, k: u64, how: u32, a: Vec<(u32, Vec<u8>)>, exist: bool, now: u64) -> i32 {
+    let kind = w.sp.nets[n].isets[k].kind
+    if kind == SET_LIST { return set_list(mut w, n, k, how, a, exist, now) }
+    let held = sets_held(w) - w.sp.nets[n].isets[k].n
+    let x = SetSay {}
+    let bad = set_extra(w.sp.nets[n].isets[k], a, mut x)
+    let e = SetEl {}
+    if kind == SET_PORT {
+        if !has_at(a, 4) { return -4097 }
+        let lo = w.sp.nets[n].isets[k].lo; let hi = w.sp.nets[n].isets[k].hi
+        let p = be_at(a, 4); let q = if has_at(a, 5) && how != 2 { be_at(a, 5) } else { p }
+        if p < lo || p > hi { return -4352 }
+        if bad != 0 { return bad }
+        if p > q { let y = p; p = q; q = y }
+        if p < lo || q > hi { return -4352 }
+        while p <= q {
+            let h = held + w.sp.nets[n].isets[k].n
+            let r = set_do(mut w.sp.nets[n].isets[k], how, SetEl { port: p }, x, exist, now, h)
+            if how == 2 { return r }
+            if r != 0 && !(r == -4103 && exist) { return r }
+            p += 1
+        }
+        return 0
+    }
+    let host = set_host(w.sp.nets[n].isets[k])
+    let v4 = host == 32
+    let ports = kind >= 2; let nets = set_nets(kind)
+    if !has_at(a, 1) || (ports && !has_at(a, 4)) || (kind >= 4 && !has_at(a, 20)) { return -4097 }
+    let no_ip: i32 = if v4 { -4109 } else { -4110 }
+    if !v4 && (has_at(a, 2) || has_at(a, 22)) { return -4356 } // ranges are only for IPv4
+    let .Some(ip) = set_addr(a, 1, host) else { return no_ip }
+    if bad != 0 { return bad }
+    e.ip = ip
+    if kind >= 4 { let .Some(b) = set_addr(a, 20, host) else { return no_ip }; e.two = b }
+    let len = if has_at(a, 3) { u8_at(a, 3) } else { host }
+    if len == 0 || len > host || (!v4 && kind != 1 && kind != 3 && len != host) { return -4104 }
+    let len2 = if has_at(a, 21) { u8_at(a, 21) } else { host }
+    if kind == 5 && (len2 == 0 || len2 > host) { return -4104 }
+    if w.sp.nets[n].isets[k].masked { let m = w.sp.nets[n].isets[k].mask; e.ip = Ad { hi: e.ip.hi & m.hi, lo: e.ip.lo & m.lo } }
+    if (kind == 0 || kind == 2) && is_any(e.ip) { return if kind == 0 { -4353 } else { -22 } }
+    let port_to: u32 = 0
+    if ports {
+        e.port = be_at(a, 4)
+        if !has_at(a, 7) { return -4355 }
+        e.proto = u8_at(a, 7)
+        if e.proto == 0 { return -4354 }
+        let with_ = e.proto == 6 || e.proto == 17 || e.proto == 132 || e.proto == 136
+        if !with_ && e.proto != (if v4 { 1 } else { 58 }) { e.port = 0 }
+        port_to = if with_ && has_at(a, 5) && how != 2 { be_at(a, 5) } else { e.port }
+        if port_to < e.port { let y = e.port; e.port = port_to; port_to = y }
+    }
+    let nomatch = nets && be_at(a, 8) & 4 != 0
+    e.no = nomatch
+    if nets { set_cut(kind, mut e, if kind == 5 { len2 } else { len }, host) }
+    if how == 2 {
+        let r = set_do(mut w.sp.nets[n].isets[k], 2, e, x, false, now, 0)
+        return if nomatch { -r } else { r }
+    }
+    // from here on addresses are numbers; those of IPv6 stand still
+    let lo = e.ip.lo & 0xffffffff; let hi = lo
+    let step: u64 = 1
+    if v4 && kind != 1 && kind != 3 {
+        if has_at(a, 2) { let .Some(b) = set_addr(a, 2, host) else { return no_ip }; hi = b.lo & 0xffffffff; if kind == 0 && hi == 0 { return -4353 }; if hi < lo { let y = lo; lo = hi; hi = y } }
+        else if has_at(a, 3) { lo = set_masked(e.ip, len, 32).lo & 0xffffffff; hi = lo | (0xffffffffu64 >> len.to_u64()) }
+        if kind == 0 && w.sp.nets[n].isets[k].netmask != 0 { step = 1u64 << (32 - w.sp.nets[n].isets[k].netmask).to_u64() }
+    }
+    // a range of nets: as few as cover it
+    let split = v4 && ((kind != 5 && nets && has_at(a, 2)) || (kind == 5 && has_at(a, 22)))
+    let nlo: u64 = 0; let nhi: u64 = 0
+    if split {
+        nlo = (set_addr(a, if kind == 5 { 20 } else { 1 }, host) ?? Ad {}).lo & 0xffffffff
+        let .Some(b) = set_addr(a, if kind == 5 { 22 } else { 2 }, host) else { return no_ip }
+        nhi = b.lo & 0xffffffff
+        if nhi < nlo { let y = nlo; nlo = nhi; nhi = y }
+        if nlo == 0 && nhi == 0xffffffff { return -4357 }
+    }
+    let from_port = e.port
+    let done: u64 = 0
+    let i = lo
+    while i <= hi {
+        if v4 && !(split && kind != 5) { e.ip = if hi == lo { e.ip } else { Ad { lo: V4 | i } } }
+        let at_ = nlo
+        while true {
+            let last = at_
+            if split { let y = net_step(at_, nhi); last = y.1; if kind == 5 { e.two = Ad { lo: V4 | at_ } } else { e.ip = Ad { lo: V4 | at_ } }; e.cidr = y.0 }
+            for p in from_port..port_to + 1 {
+                e.port = p
+                // every one of them is walked while the machine waits
+                done += 1
+                if done > 4194304 { return -34 }
+                let h = held + w.sp.nets[n].isets[k].n
+                let r = set_do(mut w.sp.nets[n].isets[k], how, e, x, exist, now, h)
+                if r != 0 && !(r == -4103 && exist) { return r }
+            }
+            if !split || last >= nhi { break }
+            at_ = last + 1
+        }
+        i += step
+    }
+    0
+}
+
+/// A message for subsystem 6.
+fn set_take_msg(mut w: World, f: u64, n: u64, m: Vec<u8>, now: u64) {
+    let cmd = nl_get(m, 4) & 255; let flags = nl_get(m, 4) >> 16; let seq = nl_get(m, 8)
+    let bad: i32 = 0
+    let a = set_attrs(m, 20, bit_of([6, 11]), mut bad)
+    let exist = flags & 0x200 == 0
+    let proto = u8_at(a, 1)
+    let name = name_in(a, 2)
+    let e: i32 = 0
+    if cmd == 0 || cmd > 15 { e = if cmd == 0 { -95 } else { -22 } }
+    else if bad != 0 || !has_at(a, 1) || (cmd != 1 && proto < 6) || (cmd >= 14 && proto != 7) { e = -4097 }
+    else { for k in [2u32, 3] { if attr_of(a, k) is .Some(v) { if v.len() == 0 || v.len() > 32 || v[v.len() - 1] != 0 { e = -22 } } } }
+    let at_: Option<u64> = if e == 0 && has_at(a, 2) { set_named(w, n, name) } else { .None }
+    if e == 0 && !has_at(a, 2) && (cmd == 5 || cmd == 6 || (cmd >= 9 && cmd <= 12) || cmd == 14) { e = -4097 }
+    if e == 0 && at_.is_none() && has_at(a, 2) && cmd != 2 && cmd != 1 && !(cmd == 3 && exist) && cmd != 13 && cmd != 15 { e = -2 }
+    if e != 0 { set_error(mut w, f, seq, e, m, 0); return }
+    let o: Vec<u8> = []
+    match cmd {
+        1 => { nl_attr(mut o, 1, [7]); nl_attr(mut o, 10, [6]); set_msg(mut w, f, 1, false, seq, o) }
+        2 => { e = set_create(mut w, n, a, exist, now) }
+        3 => {
+            let uses = set_uses(w, n)
+            if at_ is .Some(k) { let id = w.sp.nets[n].isets[k].id; if uses.any({ x => x == id }) { e = -4100 } else { let _ = w.sp.nets[n].isets.try_remove(k) } }
+            else if !has_at(a, 2) { if uses.len() > 0 { e = -4100 } else { w.sp.nets[n].isets = [] } }
+            set_ids(mut w, n)
+        }
+        4 => { for k in 0..w.sp.nets[n].isets.len() { if !has_at(a, 2) || w.sp.nets[n].isets[k].name == name { set_empty(mut w.sp.nets[n].isets[k]) } } }
+        5 | 6 => {
+            let k = at_ ?? 0
+            let to = name_in(a, 3)
+            let other = set_named(w, n, to)
+            if !has_at(a, 3) { e = -4097 }
+            else if cmd == 5 { let id = w.sp.nets[n].isets[k].id; if set_uses(w, n).any({ x => x == id }) { e = -4108 } else if other.is_some() { e = -4101 } else { w.sp.nets[n].isets[k].name = to } }
+            else if other is .Some(j) {
+                if set_kinds()[w.sp.nets[n].isets[k].kind].3 != set_kinds()[w.sp.nets[n].isets[j].kind].3 || w.sp.nets[n].isets[k].fam != w.sp.nets[n].isets[j].fam { e = -4102 }
+                else {
+                    // number and name stay together, and get what the other one held
+                    let id = w.sp.nets[n].isets[k].id
+                    w.sp.nets[n].isets[k].id = w.sp.nets[n].isets[j].id; w.sp.nets[n].isets[k].name = to
+                    w.sp.nets[n].isets[j].id = id; w.sp.nets[n].isets[j].name = name.clone()
+                }
+            } else { e = -4101 }
+        }
+        7 | 8 => { set_dump(mut w, f, n, seq, proto.to_u8(), name, be_at(a, 6), now); return }
+        9 | 10 | 11 => {
+            let k = at_ ?? 0
+            let words = bit_of([4, 5, 6, 8, 24, 25, 27, 28, 29])
+            let many = has_at(a, 8)
+            if many == has_at(a, 7) || (many && (!has_at(a, 9) || cmd == 11)) { e = -4097 }
+            else {
+                let todo: Vec<Vec<u8>> = []
+                if many { for x in nl_attrs(attr_of(a, 8) ?? [], 0) { if x.0 != 7 { e = -4097 }; todo.push(x.1.clone()) } } else { todo.push(attr_of(a, 7) ?? []) }
+                for d in todo {
+                    if e != 0 { break }
+                    let q = set_attrs(d, 0, words, mut e)
+                    if e != 0 { break }
+                    let r = set_user(mut w, n, k, cmd - 9, q, exist, now)
+                    if cmd == 11 { if r <= 0 { e = if r == 0 || r == -39 || r == -1 { -4103 } else { r } }; break }
+                    if r != 0 && !(r == -4103 && exist) { e = r; if has_at(a, 9) && has_at(q, 9) && word_in(q, 9) != 0 { set_error(mut w, f, seq, e, m, word_in(q, 9)); return } }
+                }
+            }
+        }
+        12 => { let k = at_ ?? 0; nl_attr(mut o, 1, [proto.to_u8()]); nl_attr(mut o, 2, zs(name)); nl_attr(mut o, 3, zs(set_kinds()[w.sp.nets[n].isets[k].kind].0)); nl_attr(mut o, 5, [w.sp.nets[n].isets[k].fam.to_u8()]); nl_attr(mut o, 4, [w.sp.nets[n].isets[k].rev.to_u8()]); set_msg(mut w, f, 12, false, seq, o) }
+        13 => {
+            let t = name_in(a, 3); let rev: u32 = 99
+            for x in set_kinds() { if x.0 == t { rev = x.1 } }
+            if !has_at(a, 3) || !has_at(a, 5) { e = -4097 } else if rev == 99 { e = -4098 } else { nl_attr(mut o, 1, [proto.to_u8()]); nl_attr(mut o, 3, zs(t)); nl_attr(mut o, 5, [u8_at(a, 5).to_u8()]); nl_attr(mut o, 4, [rev.to_u8()]); nl_attr(mut o, 10, [0]); set_msg(mut w, f, 13, false, seq, o) }
+        }
+        14 => { let k = at_ ?? 0; nl_attr(mut o, 1, [7]); nl_attr(mut o, 5, [w.sp.nets[n].isets[k].fam.to_u8()]); net_attr(mut o, 11, port_bytes(w.sp.nets[n].isets[k].id)); set_msg(mut w, f, 14, false, seq, o) }
+        _ => { if !has_at(a, 11) { e = -4097 } else if set_by(w, n, be_at(a, 11)) is .Some(k) { nl_attr(mut o, 1, [7]); nl_attr(mut o, 2, zs(w.sp.nets[n].isets[k].name)); set_msg(mut w, f, 15, false, seq, o) } else { e = -2 } }
+    }
+    if e != 0 { set_error(mut w, f, seq, e, m, 0) } else if flags & 4 != 0 { nl_error(mut w, f, seq, 0, m) }
+}
+/// getsockopt SO_IP_SET: how iptables finds the number of a name, and back.
+fn set_opt(mut w: World, n: u64, va: u64, len: u64, len_at: u64) -> i64 needs { K, std.Unsafe } {
+    if !right_in(w, w.sp.nets[n].owner, 12) { return -1 }
+    if len < 4 || len > 4096 { return -22 }
+    let .Some(b) = user_bytes(mut w, va, len) else { return -14 }
+    let op = le_at(b, 0, 4)
+    if op < 0x100 { if len < 8 { return -22 }; if le_at(b, 4, 4) < 6 { return -71 } }
+    match op {
+        0x100 => { if len != 8 { return -22 }; ot_put(mut b, 4, 7, 4) }
+        6 | 8 => {
+            let at_: u64 = if op == 6 { 8 } else { 12 }
+            if len != at_ + 32 { return -22 }
+            let k = set_named(w, n, c_word(some_of(b, at_, 31)))
+            ot_put(mut b, at_, if k is .Some(i) { w.sp.nets[n].isets[i].id.to_u64() } else { 65535 }, 2)
+            if op == 8 { if k is .Some(i) { ot_put(mut b, 8, w.sp.nets[n].isets[i].fam.to_u64(), 4) } }
+        }
+        7 => {
+            if len != 40 { return -22 }
+            let name = std.bytes.of_str(if set_by(w, n, le_at(b, 8, 2).to_u32()) is .Some(k) { w.sp.nets[n].isets[k].name.clone() } else { "" })
+            for i in 0..32u64 { b[8 + i] = if i < name.len() { name[i] } else { 0 } }
+        }
+        _ => return -74
+    }
+    if put_bytes(mut w, va, b) && len_put(mut w, len_at, len.to_u32()) { 0 } else { -14 }
+}

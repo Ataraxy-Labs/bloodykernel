@@ -1,0 +1,466 @@
+/// /proc and /sys: made up when looked at. The number of such a node says what it is: 6 bits of kind, 12 of descriptor, 13 of process.
+/// A name real Linux has and we don't make stops the program, so nothing reads as missing that isn't.
+namespace kern
+
+const P_ROOT: u32 = 0
+const P_SYS: u32 = 1
+const P_SELF: u32 = 2
+const P_TSELF: u32 = 3
+const P_PID: u32 = 4
+const P_FDS: u32 = 5
+const P_FD: u32 = 6
+const P_EXE: u32 = 7
+const P_CWD: u32 = 8
+const P_ROOTL: u32 = 9
+const P_TASKS: u32 = 10
+const P_TASK: u32 = 11
+const P_MOUNTL: u32 = 12
+const P_DIRS: u32 = 13 // 13.. are plain folders, numbered as in FOLDERS
+const P_TEXT: u32 = 20 // 20..61 are texts, numbered as in TEXTS; 60 and 61 are in procmore.blood, 62 and 63 in spaces.blood
+
+/// (folder it is in, name, what it is). Folder 4 is a process, 11 one of its threads.
+const FOLDERS: [(u32, str); 6] = [(0, "sys"), (13, "kernel"), (13, "vm"), (13, "fs"), (14, "random"), (13, "net")]
+const TEXTS: [(u32, str); 36] = [(0, "meminfo"), (0, "cpuinfo"), (0, "stat"), (0, "uptime"), (0, "loadavg"), (0, "version"), (0, "filesystems"),
+    (4, "maps"), (4, "status"), (4, "stat"), (4, "cmdline"), (4, "environ"), (4, "comm"), (4, "mounts"), (4, "statm"), (4, "cgroup"), (4, "limits"), (4, "mountinfo"), (4, "oom_score_adj"),
+    (14, "hostname"), (14, "osrelease"), (14, "ostype"), (14, "pid_max"), (14, "version"), (14, "threads-max"), (17, "uuid"), (17, "boot_id"), (15, "overcommit_memory"), (15, "max_map_count"), (16, "file-max"), (14, "cap_last_cap"), (4, "auxv"), (4, "smaps"), (14, "overflowuid"), (14, "overflowgid"), (4, "mem")]
+
+
+@inline fn pr(what: u32, pid: u32, fd: u32) -> u32 { PROC | what | fd << 6 | pid << 18 }
+@inline fn pr_what(i: u32) -> u32 { i & 63 }
+@inline fn pr_pid(i: u32) -> u32 { i >> 18 & 0x1fff }
+@inline fn pr_fd(i: u32) -> u32 { i >> 6 & 0xfff }
+
+/// Root of the user space a network belongs to.
+fn net_root(w: World, net: u32) -> (u32, u32) { let u = w.sp.nets[net.to_u64()].owner.to_u64(); if u == 0 { (0, 0) } else { (map_in(w.sp.users[u].umap, 0) ?? 0, map_in(w.sp.users[u].gmap, 0) ?? 0) } }
+fn proc_node(w: World, ino: u32) -> Node {
+    let k = pr_what(ino)
+    if k == P_SYS && pr_fd(ino) > 2 { return place_node(w, ino) }
+    if k >= P_NSFILE { return more_node(w, ino) }
+    let own_: (u32, u32) = (0, 0)
+    if pr_pid(ino) != 0 && k != P_ROOT && k != P_SYS { if proc_index(w, pid_whole(w, pr_pid(ino))) is .Some(i) { if w.procs[i].dumpable == 1 || k == P_PID || k == P_TASKS || k == P_TASK || (k == P_FDS && w.tasks.len() > 0 && i == me(w)) { own_ = (w.procs[i].euid, w.procs[i].egid) } } }
+    if k >= P_INFO { let n = table_node(w, ino); if k == P_TABLE && w.sp.any && table_at(ino).0.starts_with("/proc/sys/net/") { own_ = net_root(w, my_net(w)); return Node { uid: own_.0, gid: own_.1, ..n } }; return if pr_pid(ino) != 0 { Node { uid: own_.0, gid: own_.1, ..n } } else { n } }
+    let folder = k == P_ROOT || k == P_SYS || k == P_PID || k == P_FDS || k == P_TASKS || k == P_TASK || (k >= P_DIRS && k < P_TEXT)
+    let link = k == P_SELF || k == P_TSELF || k == P_FD || k == P_EXE || k == P_CWD || k == P_ROOTL || k == P_MOUNTL
+    let writable = k >= P_TEXT && proc_writable(TEXTS[(k - P_TEXT).to_u64()].1)
+    let links: u32 = 1
+    if k == P_TASKS { links = 2; if proc_index(w, pid_whole(w, pr_pid(ino))) is .Some(i) { for t in w.tasks { if t.proc == i && t.state != 2 { links += 1 } } } }
+    else if k == P_PID { links = 9 } else if k == P_TASK { links = 7 } else if k == P_FDS { links = 2 }
+    Node { nlink: links, kind: if folder { N_DIR } else if link { N_LINK } else { N_FILE }, mode: if folder { if k == P_FDS { 0x140 } else { 0x16d } } else if link { 0x1ff } else if k >= P_TEXT && TEXTS[(k - P_TEXT).to_u64()].1 == "mem" { 0x180 } else if k >= P_TEXT && (TEXTS[(k - P_TEXT).to_u64()].1 == "environ" || TEXTS[(k - P_TEXT).to_u64()].1 == "auxv") { 0x100 } else if writable { 0x1a4 } else { 0x124 }, uid: own_.0, gid: own_.1, mtime: quiet_boot(w), atime: quiet_boot(w), ctime: quiet_boot(w), size: 0 }
+}
+fn proc_writable(t: str) -> bool { t == "comm" || t == "max_map_count" || t == "oom_score_adj" || t == "hostname" || t == "threads-max" || t == "pid_max" || t == "overcommit_memory" || t == "max_map_count" || t == "file-max" }
+fn quiet_boot(w: World) -> u64 { w.boot }
+
+/// A process by its number. Nodes hold its place instead (`no`), which no two living ones share.
+fn proc_index(w: World, pid: u32) -> Option<u64> {
+    for i in 0..w.procs.len() { if w.procs[i].pid == pid && w.procs[i].state != 2 { return .Some(i) } }
+    .None
+}
+/// The number of the living process with this place in /proc; the place of a thread that isn't the first stands for its process. 0: nobody has it.
+fn pid_whole(w: World, no: u32) -> u32 {
+    if no == 0 { return 0 }
+    for p in w.procs { if p.no == no && p.state != 2 { return p.pid } }
+    for t in w.tasks { if t.no == no && t.state != 2 { return w.procs[t.proc].pid } }
+    0
+}
+/// The same for a path that is told: one who is gone goes by its place, which for small numbers is the number.
+fn pid_told(w: World, no: u32) -> u32 { let p = pid_whole(w, no); if p != 0 { p } else { no } }
+/// The process a number means, if it is one of its threads as well.
+fn pid_owner(w: World, n: u32) -> Option<u64> { if proc_index(w, n) is .Some(i) { return .Some(i) }; for t in w.tasks { if t.tid == n && t.state != 2 { return .Some(t.proc) } }; .None }
+/// The thread that files under task/ speak of; none for the first one and for a process.
+fn thread_of(w: World, low: u32) -> Option<u64> {
+    if low == 0 { return .None }
+    for t in 0..w.tasks.len() { if w.tasks[t].no == low && w.tasks[t].state != 2 { return if w.procs[w.tasks[t].proc].pid == w.tasks[t].tid { .None } else { .Some(t) } } }
+    .None
+}
+/// Whether a node speaks of one process.
+fn pr_of_one(i: u32) -> bool {
+    let k = pr_what(i)
+    i & PROC != 0 && pr_pid(i) != 0 && (k >= P_PID && k <= P_TASK || k == P_INFO || k == P_TABLE || k == P_MORE || k >= P_TEXT && k < P_INFO && TEXTS[(k - P_TEXT).to_u64()].0 == P_PID)
+}
+/// Somebody has a node of /proc in hand: an open file, a folder to stand in, a mount.
+fn proc_named(mut w: World, ino: u32) {
+    if !pr_of_one(ino) { return }
+    if w.pid_named.len() == 0 { w.pid_named = Vec.filled(128, 0) }
+    let k = pr_pid(ino).to_u64()
+    w.pid_named[k / 64] = w.pid_named[k / 64] | 1u64 << (k % 64)
+}
+/// A place is given out again. What is still in hand spoke of one who is gone, and goes on doing so: nobody ever has place 0.
+fn proc_left(mut w: World, low: u32) {
+    let k = low.to_u64()
+    w.pid_named[k / 64] = w.pid_named[k / 64] & ~(1u64 << (k % 64))
+    for i in 0..w.files.len() { if w.files[i].refs > 0 { w.files[i].ino = pr_gone(w.files[i].ino, low) } }
+    for i in 0..w.procs.len() { w.procs[i].cwd = pr_gone(w.procs[i].cwd, low); w.procs[i].top = pr_gone(w.procs[i].top, low) }
+    for i in 0..w.tasks.len() { w.tasks[i].cwd = pr_gone(w.tasks[i].cwd, low); w.tasks[i].top = pr_gone(w.tasks[i].top, low) }
+    for i in 0..w.mnts.len() { w.mnts[i].root = pr_gone(w.mnts[i].root, low); w.mnts[i].at = pr_gone(w.mnts[i].at, low) }
+    if w.knobs.len() > 0 { knobs_drop(mut w, low) }
+}
+fn pr_gone(i: u32, low: u32) -> u32 { if i & PROC != 0 && pr_pid(i) == low && pr_of_one(i) { i & ~(0x1fffu32 << 18) } else { i } }
+fn number(name: [u8]) -> Option<u32> {
+    if name.len() == 0 || name.len() > 7 || (name[0] == '0' && name.len() > 1) { return .None }
+    let n: u32 = 0
+    for c in name { if c < '0' || c > '9' { return .None }; n = n * 10 + (c - '0').to_u32() }
+    .Some(n)
+}
+
+fn proc_lookup(mut w: World, dir: u32, name: [u8]) -> u32 needs { K, std.Unsafe } {
+    opens_all(mut w)
+    let k = pr_what(dir)
+    let pid = pr_pid(dir)
+    let full_ = pid_whole(w, pid)
+    let text = std.text.from_utf8_lossy(name)
+    // an empty folder, as on a Linux where nobody mounted it, but for the groups
+    if k == P_SYS {
+        if pr_fd(dir) > 2 { return place_find(mut w, place_of(w, dir).1, text) }
+        if pr_fd(dir) == 0 && (text == "block" || text == "bus" && w.all || text == "devices" || text == "kernel" || text == "class" && (w.all || w.nets_on)) { return place_find(mut w, "/sys", text) }
+        if pr_fd(dir) == 0 { return if text == "fs" && w.quick { pr(P_SYS, 0, 1) } else { 0 } }
+        if pr_fd(dir) == 1 && text == "cgroup" { groups_shown(mut w); return pr(P_SYS, 0, 2) }
+        return 0
+    }
+    if (k == P_PID || k == P_TASK || k == P_TASKS || k == P_FDS) && proc_index(w, full_).is_none() { return 0 } // the folder of one who is gone
+    if k == P_MORE || k == P_PID || k == P_TASK || k == P_DIRS || k == P_ROOT { let x = more_lookup(w, dir, text); if x != 0 { return x } }
+    if k == P_MORE { return 0 }
+    if k == P_TABLE && text == "xt_recent" && w.nets_on && table_at(dir).0 == "/proc/#/net" { return place_find(mut w, "/proc/net", text) }
+    if k == P_TABLE { let x = table_find(w, dir, text); return if x == 0 && w.nets_on && one_of(table_at(dir).0, NAMED_BY_DEVICE) { place_find(mut w, table_at(dir).0.clone(), text) } else { x } }
+    if k == P_ROOT {
+        if text == "self" { return pr(P_SELF, 0, 0) }
+        if text == "thread-self" { return pr(P_TSELF, 0, 0) }
+        if text == "mounts" { return pr(P_MOUNTL, 0, 0) }
+        if number(name) is .Some(n0) {
+            let n = pid_real_in(w, w.sp.view, n0)
+            if n == NO_PID { return 0 }
+            if proc_index(w, n) is .Some(i) { return pr(P_PID, w.procs[i].no, 0) }
+            // a thread is found by its own number too, though no list shows it: libdispatch looks after its workers that way
+            for t in w.tasks { if t.tid == n && t.state != 2 { return pr(P_PID, t.no, 0) } }
+            return 0
+        }
+    }
+    if k == P_PID || k == P_TASK {
+        w.by_task = k == P_TASK
+        if text == "fd" { return pr(P_FDS, pid, 0) }
+        if text == "exe" { return pr(P_EXE, pid, 0) }
+        if text == "cwd" { return pr(P_CWD, pid, 0) }
+        if text == "root" { return pr(P_ROOTL, pid, 0) }
+        if text == "task" && k == P_PID { return pr(P_TASKS, pid, 0) }
+    }
+    if k == P_TASKS {
+        if number(name) is .Some(n0) { let n = pid_real_in(w, w.sp.view, n0); for t in w.tasks { if t.tid == n && t.state != 2 && w.procs[t.proc].pid == full_ { return pr(P_TASK, t.no, 0) } } }
+        return 0
+    }
+    if k == P_FDS {
+        if proc_index(w, full_) is .Some(i) {
+            if number(name) is .Some(n) { if n < 4096 && fd_seen(w, i, n.to_u64()) != 0 { return pr(P_FD, pid, n) } }
+        }
+        return 0
+    }
+    let in_ = if k == P_TASK { P_PID } else { k }
+    for i in 0..FOLDERS.len() { if FOLDERS[i].0 == in_ && FOLDERS[i].1 == text { return pr(P_DIRS + i.to_u32(), 0, 0) } }
+    for i in 0..TEXTS.len() { if TEXTS[i].0 == in_ && TEXTS[i].1 == text { return pr(P_TEXT + i.to_u32(), pid, 0) } }
+    let more = table_find(w, dir, text)
+    if more != 0 { return more }
+    0
+}
+fn proc_parent(w: World, ino: u32) -> u32 {
+    let k = pr_what(ino)
+    if k == P_SYS && pr_fd(ino) > 2 {
+        let q = place_of(w, ino)
+        let b = std.bytes.of_str(q.1)
+        while b.len() > 0 && b[b.len() - 1] != '/' { b.truncate(b.len() - 1) }
+        if b.len() < 2 { return PROC | P_SYS }
+        let up = std.text.from_utf8_lossy(b[..b.len() - 1])
+        for i in 0..SETTINGS.len() { if SETTINGS[i].0 == up { return pr(P_TABLE, 0, (TABLE.len() + i).to_u32()) } }
+        for i in 0..w.places.len() { if w.places[i].0 == q.0 && w.places[i].1 == up { return pr(P_SYS, 0, i.to_u32() + 3) } }
+        return PROC | P_SYS
+    }
+    if k == P_SYS && pr_fd(ino) > 0 { return pr(P_SYS, 0, pr_fd(ino) - 1) }
+    if k == P_MORE && pr_fd(ino) >= 60 { return PROC }
+    if k == P_MORE && pr_fd(ino) >= 40 { return if pr_fd(ino) == 40 { pr(P_DIRS, 0, 0) } else { pr(P_MORE, 0, 40) } }
+    if k == P_MORE { return if pr_fd(ino) >= 16 { pr(P_MORE, pr_pid(ino), 1) } else { pr(P_PID, pr_pid(ino), 0) } }
+    if k >= P_INFO { return table_parent(w, ino) }
+    if k == P_FDS || k == P_TASKS { return pr(P_PID, pr_pid(ino), 0) }
+    if k == P_TASK { return pr(P_TASKS, if thread_of(w, pr_pid(ino)) is .Some(t) { w.procs[w.tasks[t].proc].no } else { pr_pid(ino) }, 0) }
+    if k >= P_DIRS && k < P_TEXT { let f = FOLDERS[(k - P_DIRS).to_u64()].0; return pr(f, 0, 0) }
+    if k >= P_TEXT && k < P_NSFILE { let f = TEXTS[(k - P_TEXT).to_u64()].0; return pr(f, if f == P_PID { pr_pid(ino) } else { 0 }, 0) }
+    if k == P_FD || k == P_EXE || k == P_CWD || k == P_ROOTL { return if k == P_FD { pr(P_FDS, pr_pid(ino), 0) } else { pr(P_PID, pr_pid(ino), 0) } }
+    if k == P_PID { PROC } else { w.root }
+}
+fn proc_path(w: World, ino: u32) -> Vec<u8> {
+    let k = pr_what(ino)
+    if k >= P_NSFILE { return std.bytes.of_str(more_path(w, ino)) }
+    if k == P_SYS && pr_fd(ino) > 2 { return std.bytes.of_str(place_of(w, ino).1) }
+    if k == P_SYS && pr_fd(ino) > 0 { return if pr_fd(ino) == 1 { b"/sys/fs" } else { b"/sys/fs/cgroup" } }
+    let pid = pid_in(w, w.sp.view, if (k == P_PID || k == P_TASKS) && thread_of(w, pr_pid(ino)) is .Some(t) { w.tasks[t].tid } else { pid_told(w, pr_pid(ino)) })
+    let s = if k >= P_INFO { table_path(w, ino) } else if k == P_ROOT { "/proc" } else if k == P_SYS { "/sys" } else if k == P_SELF { "/proc/self" } else if k == P_TSELF { "/proc/thread-self" } else if k == P_PID { "/proc/$pid" } else if k == P_FDS { "/proc/$pid/fd" }
+        else if k == P_FD { "/proc/$pid/fd/${pr_fd(ino)}" } else if k == P_TASKS { "/proc/$pid/task" } else if k == P_TASK { "/proc/$pid/task/${if thread_of(w, pr_pid(ino)) is .Some(t) { pid_in(w, w.sp.view, w.tasks[t].tid) } else { pid }}" } else if k == P_EXE { "/proc/$pid/exe" } else if k == P_CWD { "/proc/$pid/cwd" } else if k == P_ROOTL { "/proc/$pid/root" }
+        else if k == P_MOUNTL { "/proc/mounts" } else if k >= P_TEXT {
+            let t = TEXTS[(k - P_TEXT).to_u64()]
+            if t.0 == P_PID { "/proc/$pid/${t.1}" } else { "${std.text.from_utf8_lossy(proc_path(w, pr(t.0, 0, 0)))}/${t.1}" }
+        } else { let f = FOLDERS[(k - P_DIRS).to_u64()]; "${std.text.from_utf8_lossy(proc_path(w, pr(f.0, 0, 0)))}/${f.1}" }
+    std.bytes.of_str(s)
+}
+/// Links in /proc that lead straight to a node, without a name being looked up. 0 when the link is only text.
+fn proc_jump(mut w: World, ino: u32) -> u32 needs { K, std.Unsafe } {
+    let k = pr_what(ino)
+    w.jump_m = 0
+    if k == P_MORE { return ns_jump(w, ino) }
+    if proc_index(w, pid_whole(w, pr_pid(ino))) is .Some(i) {
+        if k == P_FD {
+            let f = fd_seen(w, i, pr_fd(ino).to_u64())
+            let x = w.files[f].ino
+            w.jump_m = w.files[f].m
+            if x != 0 { return x }
+            if (w.files[f].kind == F_READ_END || w.files[f].kind == F_WRITE_END) && w.pipes[w.files[f].a].node != 0 { let k = w.pipes[w.files[f].a].node; let n = w.node(k); if n.kind == N_FIFO && n.pipe.to_u64() == w.files[f].a + 1 { return k } }
+            return ino // opening it means sharing what is behind it; open_path knows
+        }
+        if k == P_EXE { w.jump_m = w.procs[i].own.exe_m; return w.procs[i].exe }
+        if k == P_CWD { let c = cwd_seen(w, i); w.jump_m = c.1; return c.0 }
+        w.jump_m = w.procs[i].own.top_m
+        if k == P_ROOTL { return if w.procs[i].top == 0 { w.root } else { w.procs[i].top } }
+    }
+    0
+}
+/// Links of a process that lead to what is its own: only for who may look into it, to read as well as to follow.
+fn link_open(w: World, ino: u32) -> bool {
+    let k = pr_what(ino)
+    if k != P_FD && k != P_EXE && k != P_CWD && k != P_ROOTL && !(k == P_MORE && pr_fd(ino) >= 16 && pr_fd(ino) < 40) { return true }
+    if proc_index(w, pid_whole(w, pr_pid(ino))) is .Some(i) { may_watch(w, i, false) } else { true }
+}
+/// Files of a process that show its memory or what it does: 0, or the error for who may not look into it, whatever the mode says.
+fn proc_shut(w: World, ino: u32) -> i64 {
+    let k = pr_what(ino)
+    if pr_pid(ino) == 0 || k < P_TEXT || k >= P_NSFILE { return 0 }
+    let name = if k == P_INFO { "fdinfo" } else if k == P_TABLE { last_part(table_at(ino).0) } else { TEXTS[(k - P_TEXT).to_u64()].1.clone() }
+    let calls = name == "syscall" || name == "personality"
+    if !calls && name != "environ" && name != "auxv" && name != "maps" && name != "smaps" && name != "smaps_rollup" && name != "numa_maps" && name != "pagemap" && name != "io" && name != "fdinfo" { return 0 }
+    let .Some(i) = proc_index(w, pid_whole(w, pr_pid(ino))) else { return 0 }
+    if may_watch(w, i, false) { 0 } else if calls { -1 } else { -13 }
+}
+fn proc_link(mut w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
+    let k = pr_what(ino)
+    if k == P_MORE { let x = ns_jump(w, ino); return if x == 0 { [] } else { std.bytes.of_str(ns_name(x)) } }
+    let pid = pid_in(w, w.sp.view, w.procs[me(w)].pid)
+    if pid == 0 && (k == P_SELF || k == P_TSELF) { return [] }
+    if k == P_SELF { return std.bytes.of_str("$pid") }
+    if k == P_TSELF { let t = pid_in(w, w.sp.view, w.tasks[w.cur].tid); return std.bytes.of_str("$pid/task/$t") }
+    if k == P_MOUNTL { return std.bytes.of_str("self/mounts") }
+    if k == P_TABLE { return std.bytes.of_str(table_at(ino).3) }
+    if proc_index(w, pid_whole(w, pr_pid(ino))) is .Some(i) {
+        if k == P_FD {
+            let id = fd_seen(w, i, pr_fd(ino).to_u64())
+            let f = w.files[id].kind
+            if w.files[id].ino != 0 { let x = w.files[id].ino; if x & PROC != 0 && pr_what(x) == P_NSFILE { return std.bytes.of_str(ns_name(x)) }; return path_m(w, w.files[id].m, x) }
+            let n = odd_no(w, id)
+            return std.bytes.of_str(if f == F_READ_END || f == F_WRITE_END { "pipe:[$n]" } else if f == F_PAIR || f == F_NET || f == F_SO { "socket:[$n]" } else if f == F_HOST { "pipe:[$n]" } else if f == F_COUNT { "anon_inode:[eventfd]" } else if f == F_EPOLL { "anon_inode:[eventpoll]" } else if f == F_PERF { "anon_inode:[perf_event]" } else if f == F_TABLE { "anon_inode:bpf-map" } else if f == F_PROG || f == F_CODE { "anon_inode:bpf-prog" } else if f == F_EARS { "anon_inode:inotify" } else if f == F_SIGNAL { "anon_inode:[signalfd]" } else if f == F_URING { "anon_inode:[io_uring]" } else if f == F_UFFD { "anon_inode:[userfaultfd]" } else if f == F_FAN { "anon_inode:[fanotify]" } else if f == F_LOCK { "anon_inode:[landlock-ruleset]" } else if f == F_CAGE { "anon_inode:seccomp notify" } else if f == F_PIDFD { "pidfd:[$n]" } else { "anon_inode:[timerfd]" })
+        }
+        if k == P_EXE {
+            // the mount it was started from; when that is gone with its space, whichever shows the file now
+            let m = w.procs[i].own.exe_m
+            return path_m(w, if m.to_u64() < w.mnts.len() && w.mnts[m.to_u64()].live { m } else { 0 }, w.procs[i].exe)
+        }
+        if k == P_CWD { let c = cwd_seen(w, i); return path_m(w, c.1, c.0) }
+        if k == P_ROOTL { return if w.procs[i].top == 0 { b"/" } else { path_m(w, w.procs[i].own.top_m, w.procs[i].top) } }
+    }
+    std.bytes.of_str("")
+}
+/// The path of a place as the current program sees it.
+fn path_m(w: World, m: u32, ino: u32) -> Vec<u8> needs { K, std.Unsafe } { if !w.mounted || m == 0 { return path_of(w, ino) }; let whole = true; place_path(w, m, ino, top_mnt(w), top(w), mut whole) }
+/// /sys/fs/cgroup is a mount like any other, made when somebody first looks for it.
+fn groups_shown(mut w: World) needs { K, std.Unsafe } {
+    if w.sp.groups[0].dir != 0 && w.mounted { for q in w.mnts { if q.at == pr(P_SYS, 0, 2) { return } } }
+    lay_out(mut w)
+    let r = group_folder(mut w, 0)
+    let sb = sb_new(mut w, "cgroup2", "cgroup", "", r)
+    w.sbs[sb.to_u64()].user = 0
+    hold_ino(mut w, r)
+    cover(mut w, pr(P_SYS, 0, 2))
+    for i in 1..w.mnts.len() { if w.mnts[i].live && w.mnts[i].root == PROC | P_SYS { let s = w.mnts[i].space; w.mnts.push(Mnt { space: s, up: i.to_u32(), at: pr(P_SYS, 0, 2), root: r, sb, flags: 14, loose: w.mnts[i].loose }) } }
+}
+/// The names in a /proc folder, with the node each leads to.
+fn proc_list(mut w: World, dir: u32) -> Vec<(str, u32)> needs { K, std.Unsafe } {
+    let out: Vec<(str, u32)> = []
+    let k = pr_what(dir)
+    let pid = pr_pid(dir)
+    let full_ = pid_whole(w, pid)
+    if k == P_SYS && pr_fd(dir) > 2 { return place_list(mut w, place_of(w, dir).1) }
+    if k == P_SYS { if pr_fd(dir) == 0 { out = place_list(mut w, "/sys") }; if w.quick && pr_fd(dir) == 0 { out.push(("fs", pr(P_SYS, 0, 1))) }; if pr_fd(dir) == 1 { groups_shown(mut w); out.push(("cgroup", pr(P_SYS, 0, 2))) }; return out }
+    if k == P_MORE { return more_list(dir) }
+    let view = w.sp.view
+    if k == P_TABLE { table_list(w, dir, mut out); if w.nets_on && table_at(dir).0 == "/proc/#/net" { let i = place_find(mut w, "/proc/net", "xt_recent"); if i != 0 { out.push(("xt_recent", i)) } }; if w.nets_on && one_of(table_at(dir).0, NAMED_BY_DEVICE) { for x in place_list(mut w, table_at(dir).0.clone()) { out.push(x.clone()) } }; return out }
+    let in_ = if k == P_TASK { P_PID } else { k }
+    if k == P_FDS {
+        if proc_index(w, full_) is .Some(i) { for f in 0..std.num.min(fds_seen(w, i), 4096) { if fd_seen(w, i, f) != 0 { out.push(("$f", pr(P_FD, pid, f.to_u32()))) } } }
+        return out
+    }
+    if k == P_TASKS { for t in w.tasks { if t.state != 2 && w.procs[t.proc].pid == full_ { out.push(("${pid_in(w, view, t.tid)}", pr(P_TASK, t.no, 0))) } }; return out }
+    if k == P_ROOT {
+        let all: Vec<u64> = []
+        for p in w.procs { if p.state != 2 { let n = pid_in(w, view, p.pid); if n != 0 { all.push(n.to_u64() << 32 | p.no.to_u64()) } } }
+        for i in in_order(all.len(), { a, b => all[a] > all[b] }) { let x = all[i]; out.push(("${x >> 32}", pr(P_PID, (x & 0x1fff).to_u32(), 0))) }
+    }
+    for i in 0..FOLDERS.len() { if FOLDERS[i].0 == in_ { out.push((FOLDERS[i].1.clone(), pr(P_DIRS + i.to_u32(), 0, 0))) } }
+    for i in 0..TEXTS.len() { if TEXTS[i].0 == in_ { out.push((TEXTS[i].1.clone(), pr(P_TEXT + i.to_u32(), pid, 0))) } }
+    if k == P_ROOT { out.push(("self", pr(P_SELF, 0, 0))); out.push(("thread-self", pr(P_TSELF, 0, 0))); out.push(("mounts", pr(P_MOUNTL, 0, 0))) }
+    if k == P_DIRS || k == P_ROOT { for x in more_list(dir) { out.push((x.0.clone(), x.1)) } }
+    if in_ == P_PID { for x in more_list(dir) { out.push((x.0.clone(), x.1)) }; out.push(("fd", pr(P_FDS, pid, 0))); out.push(("exe", pr(P_EXE, pid, 0))); out.push(("cwd", pr(P_CWD, pid, 0))); out.push(("root", pr(P_ROOTL, pid, 0))); if k == P_PID { out.push(("task", pr(P_TASKS, pid, 0))) } }
+    table_list(w, dir, mut out)
+    out
+}
+
+fn hex8(n: u64) -> str { let b: Vec<u8> = []; let k: u64 = 64; while k > 0 { k -= 4; let d = n >> k & 15; if b.len() > 0 || d != 0 || k < 32 { b.push(std.enc.hex_digit_lower(d)) } }; std.text.from_utf8_lossy(b) }
+fn pad(s: str, n: u64) -> str { let o = s.clone(); while o.len() < n { o.push(" ") }; o }
+const RELEASE: str = "6.17.8-blood"
+const VERSION: str = "#1 SMP PREEMPT Blood"
+
+/// Memory a program has in use, in pages.
+fn in_use(w: World, m: u64) -> u64 needs { K, std.Unsafe } {
+    let n: u64 = 0
+    for v in w.mms[m].maps {
+        let va = v.start
+        // a table at a time: programs ask for this all the time (node before every large piece of work)
+        while va < v.end {
+            let stop = std.num.min(v.end, (va >> 21) + 1 << 21)
+            let q = look(w, m, va)
+            if q == 0 { va = past_empty(w, m, va); continue }
+            if w.sums_on { n += here_in(q, (stop - va + PG - 1) / PG); va = stop; continue }
+            if q != 0 { let k = (stop - va + PG - 1) / PG; for i in 0..k { n += r64(q + i * 8) & 1 } }
+            va = stop
+        }
+    }
+    n
+}
+/// How many descriptors there is room for: 64, and then doubled as needed.
+fn fd_room(n: u64) -> u64 { let k: u64 = 64; while k < n { k *= 2 }; k }
+fn proc_text(mut w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
+    if pr_what(ino) == P_SYS { if knob(w, ino) is .Some(v) { return v }; let q = place_of(w, ino); if q.1.starts_with("/sys/block/") { return std.bytes.of_str(block_text(w, q.1)) }; return std.bytes.of_str(place_what(w, q.0, q.1).1) }
+    if pr_what(ino) >= P_INFO { return table_text(mut w, ino) }
+    if w.knobs.len() > 0 { if knob(w, ino) is .Some(v) { return v } }
+    let k = (pr_what(ino) - P_TEXT).to_u64()
+    let name = TEXTS[k].1.clone()
+    let where_ = TEXTS[k].0
+    let s = ""
+    if where_ == P_PID {
+        let .Some(i) = proc_index(w, pid_whole(w, pr_pid(ino))) else { return [] }
+        let m = w.procs[i].mm
+        let dead = w.procs[i].state != 0
+        let comm = ""
+        let threads: u64 = 0
+        let state = "Z" // the first thread's: whoever can go on is R, on a processor or not
+        for t in 0..w.tasks.len() { if w.tasks[t].proc == i && w.tasks[t].state != 2 { if threads == 0 { comm = w.tasks[t].name.clone() }; threads += 1; if w.tasks[t].tid == w.procs[i].pid { state = if t == w.cur || w.tasks[t].on != 0 || w.tasks[t].state == 0 { "R" } else { "S" } } } }
+        // a file of one thread: its own name, number and state
+        let one = thread_of(w, pr_pid(ino))
+        if one is .Some(t) { comm = w.tasks[t].name.clone(); state = if t == w.cur || w.tasks[t].on != 0 || w.tasks[t].state == 0 { "R" } else { "S" } }
+        if w.procs[i].halted != 0 { state = "T" }
+        let watched: u32 = 0
+        for t in w.tasks { if t.proc == i && t.state != 2 && t.by != 0 { watched = t.by; if t.stop != 0 && t.tid == (if one is .Some(o) { w.tasks[o].tid } else { w.procs[i].pid }) { state = "t" } } }
+        if dead { state = "Z" }
+        let term = "0 -1"
+        for y in 0..w.ttys.len() { if w.ttys[y].live && w.ttys[y].sid == w.procs[i].sid && w.ttys[y].sid != 0 { term = "${w.ttys[y].dev} ${w.ttys[y].front}" } }
+        let view = w.sp.view
+        let p = pid_in(w, view, w.procs[i].pid)
+        let tid = if one is .Some(t) { pid_in(w, view, w.tasks[t].tid) } else { p }
+        if name == "cmdline" { return if dead { [] } else { line_now(mut w, i) } }
+        if name == "auxv" { return if dead { [] } else { w.procs[i].aux.clone() } }
+        if name == "environ" { let o = w.procs[i].own; return if dead { [] } else if o.arg_at == 0 { w.procs[i].env.clone() } else { far_bytes(mut w, m, o.env_at, o.env_end) } }
+        if name == "comm" { return std.bytes.of_str("$comm\n") }
+        if name == "mounts" { return std.bytes.of_str(mount_text(w, i, false)) }
+        if name == "mountinfo" { return std.bytes.of_str(mount_text(w, i, true)) }
+        if name == "cgroup" { return std.bytes.of_str("0::${group_path(w, w.procs[i].own.group, w.sp.cgs[w.procs[me(w)].own.cg.to_u64()].group)}\n") }
+        if name == "oom_score_adj" { return std.bytes.of_str("0\n") }
+        if name == "limits" { return std.bytes.of_str(limits_text(w, i)) }
+        if name == "maps" || name == "smaps" {
+            if dead { return [] }
+            if w.many { space_take(mut w, m) }
+            for v in w.mms[m].maps {
+                let file = if is_code(w, v.ino) { 0 } else { v.ino }
+                let l = "${hex8(v.start)}-${hex8(v.end)} ${if v.prot & R != 0 { "r" } else { "-" }}${if v.prot & W != 0 { "w" } else { "-" }}${if v.prot & X != 0 { "x" } else { "-" }}${if v.flags & SHARED != 0 { "s" } else { "p" }} ${hex8(if file != 0 { v.off } else { 0 })} 00:00 $file "
+                let tail = map_name(mut w, m, v)
+                s.push(if tail.len() > 0 { "${pad(l, 73)}$tail\n" } else { "$l\n" })
+                if name == "smaps" { s.push(smap(w, m, v.start, v.end, v.ino, v.flags)) }
+            }
+            return std.bytes.of_str(s)
+        }
+        let size: u64 = 0
+        if !dead { for v in w.mms[m].maps { size += (v.end - v.start) / PG } }
+        let rss = if dead { 0 } else { in_use(w, m) }
+        let q = pid_in(w, view, w.procs[i].ppid)
+        if name == "statm" { return std.bytes.of_str("$size $rss 0 0 0 $rss 0\n") }
+        let rank: u32 = 0; let urgent: u32 = 0
+        let seat: u32 = 0
+        if name == "stat" { if task_named(w, if one is .Some(t) { w.tasks[t].tid.to_u64() } else { w.procs[i].pid.to_u64() }) is .Some(k) { seat = w.tasks[k].seat; rank = rank_of(w, k); urgent = w.tasks[k].plan } }
+        let spots = if name == "stat" && !dead && may_watch(w, i, false) { (w.procs[i].own.arg_at, w.procs[i].own.env_at, w.procs[i].own.env_end) } else { (0u64, 0u64, 0u64) }
+        if name == "stat" { return std.bytes.of_str("$tid ($comm) $state $q ${pid_in(w, view, w.procs[i].pgid)} ${pid_in(w, view, w.procs[i].sid)} $term 4194304 ${if one is .Some(t) { w.tasks[t].faults } else { w.procs[i].had[0] }} ${w.procs[i].had_kids[0]} 0 0 ${ticks_row(mut w, one, i)} ${if urgent == 6 { -101 } else if rank != 0 { -1 - rank.to_i64() } else { 20 + w.procs[i].nice.to_i64() }} ${w.procs[i].nice} $threads 0 ${w.procs[i].since.saturating_sub(w.boot) / 10000000} ${size * PG} $rss 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 $seat $rank $urgent 0 0 0 0 0 0 ${spots.0} ${spots.1} ${spots.1} ${spots.2} 0\n") }
+        let long = if state == "R" { "R (running)" } else if state == "T" { "T (stopped)" } else if state == "t" { "t (tracing stop)" } else if state == "Z" { "Z (zombie)" } else { "S (sleeping)" }
+        let who = mine_seen(w, i, one)
+        return std.bytes.of_str("Name:\t$comm\nUmask:\t0022\nState:\t$long\nTgid:\t$p\nNgid:\t0\nPid:\t$tid\nPPid:\t$q\nTracerPid:\t$watched\nUid:\t${uid_seen(w, who.uid)}\t${uid_seen(w, who.euid)}\t${uid_seen(w, who.suid)}\t${uid_seen(w, if who.fsu == 0xffffffff { who.euid } else { who.fsu })}\nGid:\t${gid_seen(w, who.gid)}\t${gid_seen(w, who.egid)}\t${gid_seen(w, who.sgid)}\t${gid_seen(w, if who.fsg == 0xffffffff { who.egid } else { who.fsg })}\nFDSize:\t${fd_room(w.procs[i].fds.len())}\nGroups:\t${groups_row(w, who.groups)} \nVmPeak:\t${size * 4} kB\nVmSize:\t${size * 4} kB\nVmLck:\t${if dead { 0 } else { locked(w, m) / 1024 }} kB\nVmHWM:\t${rss * 4} kB\nVmRSS:\t${rss * 4} kB\n${more_status(w, i, one, rss, threads)}${rights_text(w, i, who)}${cpus_text(w, i)}")
+    }
+    if name == "meminfo" { s = meminfo(mut w) }
+    if name == "cpuinfo" { for k in 0..cpus(w) { s.push(cpu_text(w, k)) } }
+    if name == "stat" { let t = uptime(mut w) / 10000000; s = "${stat_rows(mut w, t)}intr 0\nctxt ${w.switches}\nbtime ${w.boot.wrapping_add(w.shift.to_u64()) / 1000000000}\nprocesses ${w.next_pid}\nprocs_running ${running(w)}\nprocs_blocked 0\n" }
+    if name == "uptime" { if w.many { charge_others(mut w) }; let t = clock(mut w).wrapping_sub(boot_of(w, 7)) / 10000000; let c = t % 100; s = "${t / 100}.${if c < 10 { "0" } else { "" }}$c ${hundredths((t * cpus(w)).saturating_sub(w.spent / 10000000))}\n" }
+    if name == "loadavg" { s = "0.00 0.00 0.00 1/${w.procs.len()} ${w.next_pid - 1}\n" }
+    if name == "version" && where_ == 0 { s = "Linux version $RELEASE (blood) $VERSION\n" }
+    if name == "version" && where_ != 0 { s = "$VERSION\n" }
+    if name == "filesystems" { s = "nodev\tproc\nnodev\ttmpfs\nnodev\toverlay\nnodev\tsysfs\nnodev\tramfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tmqueue\nnodev\tcgroup2\nnodev\ttracefs\nnodev\tbinfmt_misc\n${disk_kinds()}" }
+    if name == "hostname" { let h = std.text.from_utf8_lossy(host_of(w, w.procs[me(w)].own.uts)); s = "$h\n" }
+    if name == "osrelease" { s = "$RELEASE\n" }
+    if name == "ostype" { s = "Linux\n" }
+    if name == "pid_max" { s = "4194304\n" }
+    if name == "overflowuid" || name == "overflowgid" { s = "65534\n" }
+    if name == "threads-max" { s = "31500\n" }
+    if name == "cap_last_cap" { s = "40\n" }
+    if name == "overcommit_memory" { s = "0\n" }
+    if name == "max_map_count" { s = "65530\n" }
+    if name == "file-max" { s = "1048576\n" }
+    if name == "uuid" || name == "boot_id" {
+        if name == "boot_id" && w.boot_a == 0 { w.boot_a = random_word(mut w); w.boot_b = random_word(mut w) } // the bare machine: at the first question, when the generator surely has its seed
+        let a = if name == "uuid" { random_word(mut w) } else { w.boot_a }
+        let b = if name == "uuid" { random_word(mut w) } else { w.boot_b }
+        if w.rec_on && name == "uuid" { note_chance(mut w) }
+        s = "${hex8(a >> 32)}-${hex8(a >> 16 & 0xffff)[4..]}-4${hex8(a & 0xfff)[5..]}-a${hex8(b >> 48 & 0xfff)[5..]}-${hex8(b >> 16 & 0xffffffff)}${hex8(b & 0xffff)[4..]}\n"
+    }
+    std.bytes.of_str(s)
+}
+
+/// /proc/PID shows the tables of the program's first thread. The thread whose place they are kept in now, if it isn't the process's.
+fn seen_in(w: World, i: u64, files: bool) -> Option<u64> {
+    if !w.group_on || w.by_task || w.tasks.len() == 0 { return .None }
+    let c = w.cur
+    let in_ = w.tasks[c].proc == i && w.tasks[c].own_in
+    let l = c
+    for t in 0..w.tasks.len() { if w.tasks[t].proc == i && w.tasks[t].state != 2 && w.tasks[t].tid == w.procs[i].pid { l = t; break } }
+    if l != c && (if files { w.tasks[l].own_files } else { w.tasks[l].own_fs }) { return .Some(l) }
+    if l != c && in_ && (if files { w.tasks[c].own_files } else { w.tasks[c].own_fs }) { return .Some(c) }
+    .None
+}
+fn fds_seen(w: World, i: u64) -> u64 { if seen_in(w, i, true) is .Some(t) { w.tasks[t].fds.len() } else { w.procs[i].fds.len() } }
+fn fd_seen(w: World, i: u64, n: u64) -> u64 { if n >= fds_seen(w, i) { 0 } else if seen_in(w, i, true) is .Some(t) { w.tasks[t].fds[n].file.to_u64() } else { w.procs[i].fds[n].file.to_u64() } }
+fn cwd_seen(w: World, i: u64) -> (u32, u32) { if seen_in(w, i, false) is .Some(t) { (w.tasks[t].cwd, w.tasks[t].cwd_m) } else { (w.procs[i].cwd, w.procs[i].own.cwd_m) } }
+/// The other groups of a program as its status file lists them.
+fn groups_row(w: World, l: Vec<u32>) -> str { let s = ""; for g in l { if s != "" { s.push(" ") }; s.push("${gid_seen(w, g)}") }; s }
+/// Signals that wait, for all programs of this user together, as Linux counts them.
+fn sigs_queued(w: World, uid: u32) -> u64 {
+    let n: u64 = 0
+    for p in w.procs { if p.state == 0 && p.uid == uid { n += p.infos.len() } }
+    for t in w.tasks { if t.state != 2 && t.infos.len() > 0 && w.procs[t.proc].uid == uid { n += t.infos.len() } }
+    n
+}
+/// What /proc/PID/status says of memory and signals beyond the sums.
+fn more_status(w: World, i: u64, one: Option<u64>, rss: u64, threads: u64) -> str needs { std.Unsafe } {
+    let m = w.procs[i].mm
+    let data: u64 = 0; let code: u64 = 0; let lib: u64 = 0; let stack: u64 = 0; let file: u64 = 0
+    if w.procs[i].state == 0 {
+        let first = true
+        for v in w.mms[m].maps {
+            let n = (v.end - v.start) / 1024
+            if v.ino == 0 { if v.prot & W != 0 { data += n }; stack = n } else { file += n; if v.prot & W == 0 { if first { code = n; first = false } else { lib += n } } }
+        }
+        data = data.saturating_sub(stack)
+        file = std.num.min(file, rss * 2)
+    }
+    let t: Option<u64> = one
+    if t.is_none() { for x in 0..w.tasks.len() { if w.tasks[x].proc == i && w.tasks[x].state != 2 { t = .Some(x); break } } }
+    let pend: u64 = 0; let mask: u64 = w.procs[i].last_mask
+    if t is .Some(x) { pend = w.tasks[x].pending; mask = w.tasks[x].mask }
+    let ign: u64 = 0; let got: u64 = 0
+    for k in 1..65u64 { if k < w.procs[i].acts.len() { let h = w.procs[i].acts[k].handler; if h == 1 { ign = ign | 1u64 << (k - 1) } else if h != 0 { got = got | 1u64 << (k - 1) } } }
+    "RssAnon:\t${rss * 4 - std.num.min(file, rss * 4)} kB\nRssFile:\t${std.num.min(file, rss * 4)} kB\nRssShmem:\t0 kB\nVmData:\t$data kB\nVmStk:\t$stack kB\nVmExe:\t$code kB\nVmLib:\t$lib kB\nVmPTE:\t${rss / 128 + 4} kB\nVmSwap:\t${if w.procs[i].state != 0 { 0 } else { swap_count(w, m, 0, LIMIT) * 4 }} kB\nCoreDumping:\t0\nTHP_enabled:\t1\nThreads:\t$threads\nSigQ:\t${sigs_queued(w, w.procs[i].uid)}/${limit_of(w, i, 11).0}\nSigPnd:\t${hex16(pend)}\nShdPnd:\t${hex16(if w.procs[i].state == 0 { w.procs[i].pending } else { 0 })}\nSigBlk:\t${hex16(mask)}\nSigIgn:\t${hex16(ign)}\nSigCgt:\t${hex16(got)}\n"
+}

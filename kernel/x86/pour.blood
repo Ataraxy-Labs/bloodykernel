@@ -1,0 +1,194 @@
+/// What a program sends goes from its memory straight into the ring of its connection, and what came straight out of it. Before, every byte went through a buffer of 64 KB in between.
+///
+/// A long send (64 KB and more still to go) is copied with the gate open. The turn sets a place aside in the ring behind what lies there, writes on the seat's page where it is, and ends with the
+/// call unanswered: the task waits, but stays on this seat. The seat copies (`pour`), and comes back for its next turn at once: that one counts the bytes in, sends, and sets the next piece aside.
+/// Nobody sees bytes that are not counted in yet, for the ring ends before them.
+///
+/// The word at R_STATE goes: 0 nothing, 1 set aside, 2 being copied, 3 copied, 4 copied and counted in by somebody else.
+/// - Whoever has the gate and wants the end of the ring (another sender, shutdown, close, a reset) ends the pour first (`pour_end`): from 1 it goes to 0 and nothing was copied; at 2 it waits, at most
+///   as long as one piece takes. The copier has its space's lock before it goes from 1 to 2, only tries for it, and never asks for the gate meanwhile. So nobody waits in a circle.
+/// - The place in the ring stays where it is while others take from its front: front plus length is the same afterwards. The ring only grows in a send, which ends the pour first.
+/// - Where a page is missing, or the program may not read it, or the space's lock is taken, fewer bytes are copied. The rest goes the short way with the gate shut, which also knows the errors.
+/// pour=off: the gate stays shut while bytes are copied. straight=off: through the buffer, as before.
+namespace kern
+
+const S_POUR: u64 = 80640
+const R_STATE: u64 = 0
+const R_GOT: u64 = 8
+const R_SOCK: u64 = 16
+const R_AT: u64 = 24 // two stretches of the ring: where, how long
+const R_VA: u64 = 56
+const R_N: u64 = 64
+const R_WAITS: u64 = 72
+const R_MINE: u64 = 80 // the seat has a call to go on with, whatever has become of the pour
+const POUR_LEAST: u64 = 65536
+const POUR_MOST: u64 = 262144
+const SPANS: u64 = 1600 // in w.small
+
+// ---- with the gate shut: the ring's side
+fn pour_end(mut s: Plug) needs { K, std.Unsafe } {
+    let r = s.pour
+    if r == 0 { return }
+    s.pour = 0
+    if K.swap32(1, 0, r) || r32(r) == 0 { return }
+    while K.swap32(2, 2, r) { let _ = K.add(0, r + R_WAITS) }
+    if K.swap32(3, 4, r) { s.slen += r64(r + R_GOT) }
+}
+/// Room for up to `n` bytes in the ring; its one or two stretches go to `to`. As many as fit, or what a send would answer.
+fn tc_room(i: u64, n: u64, to: u64) -> i64 needs { K, Nic, std.Unsafe } {
+    let s = so(i)
+    // whoever counts it in sends it, too: this call may find the ring full and go to sleep
+    if s.pour != 0 { pour_end(mut s); tc_goes(i, mut s); s = so(i) }
+    if s.kind != 1 { return no(45).to_i64() }
+    if s.err != 0 { let e = s.err; s.err = 0; tc_put(i, s); return no(e).to_i64() }
+    if s.state == T_SYN_SENT || s.state == T_SYN_GOT { return no(35).to_i64() }
+    if s.shut & 2 != 0 || (s.state != T_OPEN && s.state != T_CLOSE_WAIT) { return no(32).to_i64() }
+    let k = std.num.min(n, less(s.slim, s.slen))
+    if k == 0 { return no(35).to_i64() }
+    if s.slen + k > s.scap && !ring_grow(mut s.sbuf, mut s.scap, mut s.sat, s.slen, s.slen + k) { k = std.num.min(k, s.scap - s.slen) }
+    tc_put(i, s)
+    if k == 0 { return no(35).to_i64() }
+    spans(s.sbuf, s.scap, s.sat + s.slen, k, to)
+    k.to_i64()
+}
+fn spans(buf: u64, cap: u64, at_: u64, n: u64, to: u64) needs { std.Unsafe } {
+    let p = at_ % cap
+    let one = std.num.min(n, cap - p)
+    w64(to, buf + p); w64(to + 8, one); w64(to + 16, buf); w64(to + 24, n - one)
+}
+/// `k` bytes lie there now.
+fn tc_sent(i: u64, k: u64) needs { K, Nic, std.Unsafe } {
+    let s = so(i)
+    s.slen += k
+    tc_goes(i, mut s)
+}
+fn tc_goes(i: u64, mut s: Plug) needs { K, Nic, std.Unsafe } {
+    // after a long silence the old speed says nothing any more
+    if s.nxt == s.una && s.srtt > 0 && Nic.since() > s.heard + s.rto && s.cwnd > 10 * s.mss { s.cwnd = 10 * s.mss }
+    tcp_out(i, mut s)
+    tc_put(i, s)
+    ip_turn()
+}
+/// What came and is not read, up to `n` bytes, where it lies; 0 at the end of the stream, or what a read would answer.
+fn tc_has(i: u64, n: u64, to: u64) -> i64 needs { K, Nic, std.Unsafe } {
+    let s = so(i)
+    if s.kind != 1 { return no(45).to_i64() }
+    if s.rlen == 0 { return tc_take(i, to, n, 0, 0, 0) }
+    let k = std.num.min(n, s.rlen)
+    spans(s.rbuf, s.rcap, s.rat, k, to)
+    k.to_i64()
+}
+@export("kern_so_room") pub fn c_so_room(fd: i32, n: u64, to: u64) -> i64 { provide { std.Unsafe } { provide { K } { provide { Nic } { ip_turn(); let i = plug_no(fd); if i == 0 { no(9).to_i64() } else { tc_room(i, n, to) } } } } }
+@export("kern_so_sent") pub fn c_so_sent(fd: i32, k: u64) { provide { std.Unsafe } { provide { K } { provide { Nic } { let i = plug_no(fd); if i != 0 { tc_sent(i, k) } } } } }
+@export("kern_so_has") pub fn c_so_has(fd: i32, n: u64, to: u64) -> i64 { provide { std.Unsafe } { provide { K } { provide { Nic } { ip_turn(); let i = plug_no(fd); if i == 0 { no(9).to_i64() } else { tc_has(i, n, to) } } } } }
+@export("kern_so_took") pub fn c_so_took(fd: i32, k: u64) { provide { std.Unsafe } { provide { K } { provide { Nic } { let i = plug_no(fd); if i != 0 { let s = so(i); tc_took(i, mut s, k) } } } } }
+@export("kern_so_pour") pub fn c_so_pour(fd: i32, r: u64) { provide { std.Unsafe } { provide { Nic } { let i = plug_no(fd); if i != 0 { let s = so(i); s.pour = r; w64(r + R_SOCK, i); tc_put(i, s) } } } }
+/// The pour of this page is over: counted in and sent. How many bytes it brought.
+@export("kern_so_poured") pub fn c_so_poured(r: u64) -> u64 { provide { std.Unsafe } { provide { K } { provide { Nic } {
+    let i = r64(r + R_SOCK)
+    if tc_there(i) { let s = so(i); if s.pour == r { pour_end(mut s); tc_goes(i, mut s) } }
+    let got = r64(r + R_GOT)
+    w64(r + R_SOCK, 0); w64(r + R_GOT, 0); w32(r, 0)
+    got
+} } } }
+
+// ---- with the gate shut: the call's side
+/// A piece of what is to be sent. How many bytes went; -1 with the host's error; -2 the old way; -3 the call waits while its seat copies; else an error.
+fn net_put(mut w: World, f: u64, parts: [(u64, u64)], done: u64, sum: u64) -> i64 needs { K, std.Unsafe } {
+    if !w.straight { return -2 }
+    let h = w.files[f].a.to_i32()
+    let to = w.small + SPANS
+    let pour_ = w.may_pour && !w.pour_dry && sum - done >= POUR_LEAST
+    let k = K.so_room(h, std.num.min(sum - done, if pour_ { POUR_MOST } else { 65536 }), to)
+    if k < 0 { return -1 }
+    if pour_ && pour_ask(mut w, h, parts, done, k.to_u64(), to) { return -3 }
+    let n = parts_ring(mut w, parts, done, std.num.min(k.to_u64(), 65536), to, false)
+    if n > 0 { K.so_sent(h, n.to_u64()) }
+    n
+}
+/// A piece of what came. As `net_put`; `peek`: it stays there.
+fn net_pull(mut w: World, f: u64, parts: [(u64, u64)], done: u64, want: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    if !w.straight || flags & 1 != 0 { return -2 }
+    let h = w.files[f].a.to_i32()
+    let to = w.small + SPANS
+    let k = K.so_has(h, want, to)
+    if k <= 0 { return k }
+    let n = parts_ring(mut w, parts, done, k.to_u64(), to, true)
+    if n > 0 && flags & 2 == 0 { K.so_took(h, n.to_u64()) }
+    n
+}
+fn parts_ring(mut w: World, parts: [(u64, u64)], done: u64, n: u64, to: u64, out: bool) -> i64 needs { K, std.Unsafe } {
+    let a = r64(to); let one = std.num.min(n, r64(to + 8)); let b = r64(to + 16)
+    let x = parts_move(mut w, parts, done, one, a, out)
+    if x < 0 || x.to_u64() < one || one == n { return x }
+    let y = parts_move(mut w, parts, done + one, n - one, b, out)
+    if y < 0 { x } else { x + y }
+}
+fn pour_ask(mut w: World, h: i32, parts: [(u64, u64)], done: u64, k: u64, to: u64) -> bool needs { K, std.Unsafe } {
+    let r = w.seats[w.who].page + S_POUR
+    if r32(r) != 0 { return false }
+    let left = done
+    for x in parts {
+        if left >= x.1 { left -= x.1; continue }
+        let n = std.num.min(x.1 - left, k)
+        let va = x.0.wrapping_add(left)
+        if n < 32768 || va >= LIMIT || n > LIMIT - va { return false }
+        w64(r + R_GOT, 0); w64(r + R_VA, va); w64(r + R_N, n)
+        for j in 0..4u64 { w64(r + R_AT + j * 8, r64(to + j * 8)) }
+        // the ring's pages come as they are first touched, and only whoever has the gate may have one made
+        pages_there(r64(to), std.num.min(n, r64(to + 8)))
+        if n > r64(to + 8) { pages_there(r64(to + 16), n - r64(to + 8)) }
+        K.so_pour(h, r)
+        w32(r, 1)
+        w.pour_ = true
+        return true
+    }
+    false
+}
+fn pages_there(a: u64, n: u64) needs { K } { let p = a / PG * PG; while p < a + n { let _ = K.add(0, p); p += PG } }
+/// The seat does something else first: nothing is copied, and the call is asked again.
+fn pour_off(mut w: World) needs { K, std.Unsafe } { w.pour_ = false; let _ = K.so_poured(w.seats[w.who].page + S_POUR); w.stir += 1 }
+@inline fn pour_on(mut w: World, k: u64) needs { std.Unsafe } { w.pour_ = false; w.seats[k].pouring = true; w64(w.seats[k].page + S_POUR + R_MINE, 1) }
+/// Back from copying: the bytes count, and the call goes on where it was.
+fn poured(mut w: World) needs { K, std.Unsafe } {
+    let t = w.cur
+    let got = K.so_poured(w.seats[w.who].page + S_POUR)
+    if !w.loaded || w.tasks[t].state == 2 { return }
+    w.tasks[t].done += got
+    w.tick_ = 0
+    w.calls += 1
+    // what could not be copied that way is copied the short way, up to where the call waits or ends
+    w.pour_dry = got == 0
+    let nr = r64(w.c.frame + 64)
+    step(mut w)
+    w.pour_dry = false
+    watch_news(mut w, t, nr)
+    if w.timer_on && K.ticks() > w.timer_at { w.yielded = true }
+}
+
+// ---- with the gate open
+/// Copies what the last turn set aside. `clean`: nobody has to forget pages first.
+fn pour(page: u64, clean: bool) needs { K, std.Unsafe } {
+    let r = page + S_POUR
+    let s = r64(page + S_SPACE)
+    w64(r + R_MINE, 0)
+    if !clean || s == 0 || r64(page + S_KEEP + K_HOST) == 0 || !K.swap32(0, 1, s) { let _ = K.swap32(1, 3, r); return }
+    w64(page + S_NEAR, 1)
+    if K.swap32(1, 2, r) {
+        let va = r64(r + R_VA)
+        let n = r64(r + R_N)
+        let one = r64(r + R_AT + 8)
+        let done: u64 = 0
+        while done < n {
+            let to = if done < one { r64(r + R_AT) + done } else { r64(r + R_AT + 16) + (done - one) }
+            let k = std.num.min(n - done, PG - (va + done) % PG)
+            if done < one { k = std.num.min(k, one - done) }
+            if !user_near(page, s, va, done, to, k, false) { break }
+            done += k
+        }
+        w64(r + R_GOT, done)
+        let _ = K.swap32(2, 3, r)
+    }
+    w64(page + S_NEAR, 0)
+    let _ = K.swap32(1, 0, s)
+}

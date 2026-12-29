@@ -1,0 +1,342 @@
+/// Memory of the bare machine: pages come from the bottom of each stretch the monitor gave us, the kernel's own memory from the top. When little is
+/// left, pages of files that the disk has as well go first; when that is not enough, the biggest program goes, as Linux does it.
+namespace kern
+
+/// `pool.next` is where machine.c keeps the stretches: how many, then where each begins and ends.
+fn pool_next(mut pool: Pool) -> u64 needs { std.Unsafe } {
+    let s = pool.next
+    if r64(s + 136) < r64(s + 144) { let lo = r64(s + 136); w64(s + 136, lo + CHUNK * PG); return lo / PG }
+    let i = r64(s)
+    while i > 0 { i -= 1; let lo = r64(s + 8 + i * 16); if lo + CHUNK * PG <= r64(s + 16 + i * 16) { w64(s + 8 + i * 16, lo + CHUNK * PG); return lo / PG } }
+    0
+}
+/// All pages come from the same rows here, so that one a file gave back can be a program's next.
+@inline fn file_frame(mut w: World) -> u64 needs { K, std.Unsafe } { frame_dirty(mut w) }
+fn side_for(top: u64) -> Side needs { K } { let n = top / PG; Side { owner: fresh(n / CHUNK * 4 + 4), refs: fresh(n * 4), code: fresh(n), grp: fresh(n * 4), twin: fresh(n * 4) } }
+
+fn pages_left(w: World) -> u64 needs { std.Unsafe } {
+    // pages other processors have yet to forget count: whoever needs them waits for that (frame_dirty)
+    let n = w.free.len() + spare_pages(w) + w.limbo.len() + w.resting.len() + w.pool.back.len() * CHUNK + (w.end - w.next) + wide_left(w)
+    let s = w.pool.next
+    for i in 0..r64(s) { n += less(r64(s + 16 + i * 16), r64(s + 8 + i * 16)) / PG }
+    n
+}
+fn mem_total(w: World) -> u64 { w.disks.total * PG }
+fn mem_free(w: World) -> u64 needs { std.Unsafe } { pages_left(w) * PG }
+fn mem_row(name: str, v: u64) -> str { let s = "$name:"; while s.len < 16 { s.push(" ") }; let n = "$v"; let k = n.len; while k < 8 { s.push(" "); k += 1 }; "$s$n kB\n" }
+/// Pages of files of the disks. The row is walked for it, because pages of files that are gone are still in it until somebody comes by. A long row
+/// is walked ten times a second at most and what came since is added: node asks before every large piece of work, and Linux's own number lags too.
+fn files_in(mut w: World) -> u64 needs { K, std.Unsafe } {
+    let len = w.disks.queue.len()
+    let now = K.ticks()
+    if len - w.disks.head > 4096 && w.disks.head == w.disks.seen_head && len >= w.disks.seen_len && w.disks.seen_at != 0 && now - w.disks.seen_at < 2400000 { return w.disks.seen + len - w.disks.seen_len }
+    let n: u64 = 0
+    let was: u64 = 0xffffffffffffffff
+    let room: u64 = 0
+    let pages: u64 = 0
+    for q in w.disks.head..len {
+        let x = w.disks.queue[q]
+        if x >> 32 != was { was = x >> 32; let z = w.nodes.get(w.disks.kept[was].node.to_u64()); pages = z.pages; room = if z.disk.to_u64() == was + 1 && pages != 0 { z.room } else { 0 } }
+        let i = x & 0xffffffff
+        if i >= room { continue }
+        // as `pg` finds it, without asking for the file each time
+        let c = if room <= FLAT { pages } else { r64(pages + i / 1024 * 8) }
+        if c != 0 && r32(c + (if room <= FLAT { i } else { i % 1024 }) * 4) != 0 { n += 1 }
+    }
+    w.disks.seen = n; w.disks.seen_head = w.disks.head; w.disks.seen_len = len; w.disks.seen_at = now
+    n
+}
+fn meminfo(mut w: World) -> str needs { K, std.Unsafe } {
+    let free = (pages_left(w) + K.kern_spares()) * 4
+    let loose = K.kern_loose() * 4
+    let files = std.num.min(files_in(mut w) * 4, less(w.disks.total * 4, free))
+    let all = w.disks.total * 4
+    let dirty: u64 = 0
+    for e in w.disks.all { dirty += e.dirties * 4 }
+    let used = less(all, free + files)
+    "${mem_row("MemTotal", all)}${mem_row("MemFree", free)}${mem_row("MemAvailable", std.num.min(all, free + files + loose))}${mem_row("Buffers", 0)}${mem_row("Cached", std.num.min(files + ram_kb(w), less(all, free)))}${mem_row("SwapCached", 0)}${mem_row("Active", used)}${mem_row("Inactive", files)}${mem_row("SwapTotal", swap_kb(w))}${mem_row("SwapFree", swap_kb(w) - swap_used(w))}${mem_row("Dirty", dirty)}${more_rows(w, all, files)}"
+}
+fn ram_kb(w: World) -> u64 { let n: u64 = 0; for x in w.sbs { n += x.used * 4 }; n }
+fn more_rows(w: World, all: u64, files: u64) -> str needs { K, std.Unsafe } {
+    let c = counted(w)
+    let s = ""
+    let zero: u64 = 0
+    for x in [("Active(anon)", c.anon), ("Inactive(anon)", zero), ("Active(file)", zero), ("Inactive(file)", files), ("AnonHugePages", wide_all(w)), ("Writeback", zero), ("AnonPages", c.anon), ("Mapped", c.mapped), ("Shmem", ram_kb(w)), ("KReclaimable", zero), ("Slab", c.slab), ("SReclaimable", zero), ("SUnreclaim", c.slab), ("Unevictable", c.locked), ("Mlocked", c.locked),
+        ("CommitLimit", all / 2), ("Committed_AS", c.asked)] { s.push(mem_row(x.0, x.1)) }
+    s
+}
+/// What stays free for the call that is going on: no single one takes more than this before we look again.
+@inline fn reserve(w: World) -> u64 { std.num.min(std.num.max(w.disks.total / 32, 1024), 65536) }
+
+/// Whether it is soon time to look for room. Up to then nobody has to ask before it takes a few pages.
+@inline fn room_near(w: World) -> bool { w.frames_made + 1024 >= w.disks.look_at }
+@inline fn room_due(w: World) -> bool { w.frames_made >= w.disks.look_at }
+/// Called before every missing page and every call; nearly always there is nothing to do. True when the program that is running had to go.
+@inline fn room_short(mut w: World) -> bool needs { K, std.Unsafe } { if w.swap_due.len() == 0 && w.frames_made < w.disks.look_at && w.calls & 63 != 0 && K.kern_short() == 0 { return false }; look_for_room(mut w) }
+/// Whether `n` more pages can be had without anybody having to go.
+fn room_for(mut w: World, n: u64) -> bool needs { K, std.Unsafe } { let want = n + reserve(w) * 2; let left = pages_left(w); if left < want { left = squeeze(mut w, want, true) }; for _ in 0..3 { if left < want { reclaim(mut w, want - left, true); left = pages_left(w) } }; left >= want } // more than once: the lists we keep of pages may grow meanwhile and take some of it
+/// In the middle of a long copy: pages of files that the disk has as well go, no program does.
+fn room_ask(mut w: World) needs { K, std.Unsafe } { let keep = reserve(w); let left = pages_left(w); if left < keep * 2 { reclaim(mut w, keep * 3 - left, left < keep) } }
+/// In the middle of a long read or write, before page `i` of the file, with `done` bytes behind it. False: it ends here with what it has, for nothing more can be thrown out; whoever
+/// asked goes on with its next call, before which room is made in the other ways too. Without this a preadv2 into memory that was there already took all that is left.
+fn room_on(mut w: World, i: u64, done: u64) -> bool needs { K, std.Unsafe } {
+    if i % 64 != 63 { return true }
+    let keep = reserve(w)
+    let left = pages_left(w)
+    if left >= keep / 4 * 3 { return true }
+    if w.frames_made >= w.disks.tired { reclaim(mut w, keep * 3 - left, true); left = pages_left(w); if left < keep { w.disks.tired = w.frames_made + 1024 } }
+    left >= keep / 3 || done == 0
+}
+/// Whether a long call has to end here with what it has: no program can be made to go in the middle of one.
+fn room_tight(w: World) -> bool needs { std.Unsafe } { pages_left(w) < reserve(w) }
+/// Asked wherever a call reaches for a page of the program that isn't there yet: has it taken more than one may while little is left? The page is then out of reach, the call ends with what
+/// it has, and `front` makes room. Without this one read of 1 GB from /dev/zero took the whole machine.
+@inline fn call_full(mut w: World) -> bool needs { std.Unsafe } { if w.disks.call_from == 0 || w.frames_made < w.disks.look_at || w.frames_made < w.disks.call_from + 512 { return false }; full_now(mut w) }
+fn full_now(mut w: World) -> bool needs { std.Unsafe } { if pages_left(w) >= reserve(w) / 2 { return false }; w.disks.call_full = true; true }
+/// Such a call has ended. If it had nothing to show yet, room is made, for which a program may have to go, and it is done again: what it brought in is still there.
+fn full_again(mut w: World, nr: u64, r0: i64) -> i64 needs { K, std.Unsafe } {
+    let r = r0
+    while w.disks.call_full {
+        w.disks.call_full = false
+        if r != -14 { return r }
+        if look_for_room(mut w) { return 0 }
+        w.disks.call_from = w.frames_made + 1
+        r = front_go(mut w, nr)
+        w.disks.call_from = 0
+    }
+    r
+}
+/// Not one page is left in the middle of a call, though `reserve` is kept for it. Pages of files can't go now, whoever called may hold one; what the kernel gave back within itself can.
+/// If that is nothing either the machine ends with a word, as Linux's does when nobody can be made to go: a page that doesn't exist is never handed out.
+fn none_left(mut w: World) -> u64 needs { K, std.Unsafe } {
+    K.kern_squeeze()
+    let n: u64 = 0
+    while n < 64 && K.kern_spares() > 0 {
+        let f = K.kern_page_out() / PG
+        w32(w.side.owner + f / CHUNK * 4, w.id); w32(w.side.refs + f * 4, 0); w8(w.side.code + f, 0)
+        w.free.push(f.to_u32()); n += 1
+    }
+    let f = take(mut w.free, mut w.next, mut w.end, w.side, w.id, mut w.pool, mut w.chunks, mut w.was_dirty, mut w.chunk_dirty)
+    if f == 0 { K.no_room() }
+    f
+}
+fn look_for_room(mut w: World) -> bool needs { K, std.Unsafe } {
+    if w.swap_due.len() > 0 { swap_groups(mut w) }
+    let keep = reserve(w)
+    let left = pages_left(w)
+    // first what the kernel itself no longer needs, then pages of files
+    if left < keep * 2 { rings_back(mut w); pieces_drop(mut w) }
+    if left < keep * 2 { left = squeeze(mut w, keep * 2, left < keep) }
+    // when that did not bring enough, it is not asked again for every few calls
+    if left < keep || (left < keep * 2 && w.frames_made >= w.disks.tired) { reclaim(mut w, keep * 3 - left, left < keep); left = pages_left(w); w.disks.tired = if left < keep * 2 { w.frames_made + 1024 } else { 0 } }
+    let gone = false
+    let short = left < keep
+    // pages of files that went and had to be read again, over and over: the programs need more than there is, though something can always be thrown out
+    let files = w.disks.queue.len() - w.disks.head
+    if files > w.disks.total / 16 { w.disks.back = 0 }
+    if left < keep * 2 && w.disks.back > 2 * std.num.max(files, 1024) { w.disks.back = 0; short = true }
+    // old pages of programs, where there is somewhere to write them
+    if short || left < keep * 2 { if swap_out(mut w, keep * 3 - std.num.min(left, keep * 2), 0) > 0 { left = pages_left(w); w.disks.back = 0; short = left < keep } }
+    if short && blocks_drop(mut w) { left = squeeze(mut w, keep * 2, true); short = left < keep }
+    // once a program has to go, as many go as it takes for some air: ending just enough each time leaves everybody at the edge, where all that
+    // happens is that pages of files go and are read again
+    if short { while left < keep * 2 { if !oom(mut w) { break }; gone = true; left = squeeze(mut w, keep * 2, true) } }
+    own_share(mut w)
+    w.disks.look_at = w.frames_made + std.num.max(less(left, keep) / 2, 16)
+    // whoever ends may take its tasks out of the list
+    gone && (w.ended || w.cur >= w.tasks.len() || w.tasks[w.cur].state != 0)
+}
+/// The kernel's own memory comes from the same pages: so many lie ready for what a call may need, and what is too much goes back.
+fn ours_least(w: World) -> u64 { std.num.min(std.num.max(w.disks.total / 32, 1024), 8192) }
+fn own_share(mut w: World) needs { K, std.Unsafe } {
+    let least = ours_least(w)
+    K.kern_least(least / 2)
+    let have = K.kern_left()
+    while have < least {
+        if w.free.len() == 0 && spare_pages(w) == 0 && w.pool.back.len() == 0 && w.pool.wide.len() == 0 && w.end == w.next { break } // the rest lies between us and the programs, and counts already
+        let f = frame_dirty(mut w)
+        if f == 0 { break }
+        K.kern_page_in(at(w, f))
+        have += 1
+    }
+}
+/// What the kernel gave back within itself becomes pages for everybody. Until `want` are left.
+/// What is loose lies in pieces between things that stay, and going through all of it to find that out takes long: without `must` that is done again
+/// only when clearly more is loose than what stayed the last time. Without this a machine whose memory was full of pipes and sockets did nothing else.
+fn squeeze(mut w: World, want: u64, must: bool) -> u64 needs { K, std.Unsafe } {
+    let least = ours_least(w)
+    let loose = K.kern_loose()
+    w.disks.stayed = std.num.min(w.disks.stayed, loose)
+    if K.kern_spares() + loose > least + want / 8 && loose > want / 8 && (must || loose > w.disks.stayed + want / 8) { K.kern_squeeze(); w.disks.stayed = K.kern_loose() }
+    let left = pages_left(w)
+    while K.kern_spares() > least && left < want * 2 {
+        let f = K.kern_page_out() / PG
+        w32(w.side.owner + f / CHUNK * 4, w.id)
+        w32(w.side.refs + f * 4, 0)
+        w8(w.side.code + f, 0)
+        w.free.push(f.to_u32())
+        left += 1
+    }
+    left
+}
+/// Takes every page of a file of a disk out of every program's view. Who still wants one comes by for it, and those nobody came for are the ones to go.
+/// Tables that several programs share are changed where they are: all of them show the same.
+fn unshow_files(mut w: World) needs { K, std.Unsafe } {
+    for m in 0..w.mms.len() {
+        if w.mms[m].users == 0 { continue }
+        for i in 0..w.mms[m].maps.len() {
+            let v = w.mms[m].maps[i]
+            if v.ino == 0 || v.ino & PROC != 0 { continue }
+            let z = w.nodes.get(v.ino.to_u64())
+            if z.disk == 0 || z.pages == 0 { continue }
+            space_take(mut w, m)
+            let va = v.start
+            while va < v.end {
+                let q = look(w, m, va)
+                if q == 0 { va = past_empty(w, m, va); continue }
+                let e = r64(q)
+                let k = (v.off + (va - v.start)) / PG
+                va += PG
+                if e & 1 == 0 || k >= z.room || pg(z, k).to_u64() != frame_of(e) { continue }
+                w64(q, 0)
+                drop_frame(mut w, frame_of(e))
+            }
+        }
+    }
+    forget_all(w)
+    // what another processor still writes there must be seen before the page counts as unchanged
+    if w.many { settle(mut w, 0); forget_now(mut w) }
+}
+/// Gives back about `want` pages of files, the ones that came first before the others. Pages that programs have in view go last, and only when `in_view`: everybody has to come by for them again.
+fn reclaim(mut w: World, want: u64, in_view: bool) needs { K, std.Unsafe } {
+    let got: u64 = 0
+    for round in 0..(if in_view { 3u64 } else { 2u64 }) {
+        if round == 1 { let _ = disk_all(mut w, false) }
+        if round == 2 { unshow_files(mut w) }
+        let n = w.disks.queue.len() - w.disks.head
+        while n > 0 && got < want {
+            n -= 1
+            let x = w.disks.queue[w.disks.head]
+            w.disks.head += 1
+            let s = x >> 32
+            let i = x & 0xffffffff
+            let ino = w.disks.kept[s].node
+            let z = w.nodes.get(ino.to_u64())
+            let f = if z.disk.to_u64() != s + 1 || i >= z.room || z.pages == 0 { 0 } else { pg(z, i).to_u64() }
+            if f == 0 { list_clear(mut w, s, i); continue }
+            let dirty = i / 64 < w.disks.kept[s].dirty.len() && w.disks.kept[s].dirty[i / 64] >> i % 64 & 1 != 0
+            // without a place on the disk it can only stay
+            let stuck = dirty || w.disks.kept[s].ino == 0 || (i + 1) * PG > z.host_len + PG || z.host_len == 0
+            if stuck || round < 2 && users(w, f) > 1 { w.disks.queue.push(x); continue }
+            if users(w, f) > 1 { w.disks.queue.push(x); continue }
+            pg_put(mut w, z, i, 0)
+            list_clear(mut w, s, i)
+            while w.disks.kept[s].gone_.len() <= i / 64 { w.disks.kept[s].gone_.push(0) }
+            w.disks.kept[s].gone_[i / 64] = w.disks.kept[s].gone_[i / 64] | 1u64 << i % 64
+            drop_frame(mut w, f)
+            got += 1
+        }
+        if w.disks.head > 65536 && w.disks.head > w.disks.queue.len() / 2 { let h = w.disks.head; w.disks.queue.drop_front(h); w.disks.head = 0 }
+        if got >= want { return }
+    }
+}
+fn list_clear(mut w: World, s: u64, i: u64) { if i / 64 < w.disks.kept[s].listed.len() { w.disks.kept[s].listed[i / 64] = w.disks.kept[s].listed[i / 64] & ~(1u64 << i % 64) } }
+/// Page `i` of a file of a disk is in memory: remembers when it came.
+fn listed(mut w: World, s: u64, i: u64) {
+    while w.disks.kept[s].listed.len() <= i / 64 { w.disks.kept[s].listed.push(0) }
+    let b = 1u64 << i % 64
+    if w.disks.kept[s].listed[i / 64] & b != 0 { return }
+    w.disks.kept[s].listed[i / 64] = w.disks.kept[s].listed[i / 64] | b
+    if i / 64 < w.disks.kept[s].gone_.len() && w.disks.kept[s].gone_[i / 64] & b != 0 { w.disks.back += 1; w.disks.kept[s].gone_[i / 64] = w.disks.kept[s].gone_[i / 64] & ~b }
+    w.disks.queue.push(s << 32 | i)
+}
+/// How many pages this program has in view, its tables included.
+fn weight(w: World, m: u64) -> u64 needs { std.Unsafe } {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < GIGS {
+        let g = gig_at(w, w.mms[m].root, i)
+        if g == 0 { i = next_top(i); continue }
+        let a = r64(g)
+        i += 1
+        if a == 0 { continue }
+        for j in 0..512u64 {
+            let b = r64(at(w, frame_of(a)) + j * 8)
+            if b == 0 { continue }
+            n += 1
+            if is_wide(b) { n += 512; continue }
+            let l3 = at(w, frame_of(b))
+            for k in 0..512u64 { let e = r64(l3 + k * 8); if e & 1 != 0 { n += 1 } }
+        }
+    }
+    n
+}
+/// The biggest program ends, with everybody who shares its memory. The first one only when nobody else is left.
+fn oom(mut w: World) -> bool needs { K, std.Unsafe } {
+    let best = w.procs.len()
+    let most: u64 = 0
+    // the first row is only a parent for the first program
+    for p in 1..w.procs.len() {
+        if w.procs[p].state != 0 { continue }
+        // what the program said of itself in /proc/PID/oom_score_adj counts as it does within a container
+        let adj = oom_adj_of(w, w.procs[p].no)
+        if adj == -1000 && p != w.main { continue }
+        let size = weight(w, w.procs[p].mm).to_i64() + 1 + adj * (w.disks.total / 1000).to_i64()
+        let n = if p == w.main { 0 } else if size < 1 { 1 } else { size.to_u64() }
+        if best == w.procs.len() || n > most { best = p; most = n }
+    }
+    if best == w.procs.len() { return false }
+    let m = w.procs[best].mm
+    if most == 0 { most = weight(w, m) }
+    oom_killed(mut w, best, true)
+    say_disk("out of memory: killed process ${w.procs[best].pid} with ${most * 4} kB (the kernel itself has ${K.blk_used() / 1024} kB, files ${(w.disks.queue.len() - w.disks.head) * 4} kB)")
+    for p in 1..w.procs.len() { if p < w.procs.len() && w.procs[p].state == 0 && w.procs[p].mm == m { exit_proc(mut w, p, 9) } }
+    w.events += 1
+    true
+}
+/// A long read or write of a file in parts, with a look at the memory between them. BLOCK and everything else is the caller's.
+fn in_parts(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
+    let part = reserve(w) / 4 * PG
+    let f = open_of(w, arg(w, 0))
+    if f == 0 { return disk_call(mut w, nr) }
+    let what = w.files[f].kind
+    if what != F_REG && what != F_ZERO && what != F_FULL && what != F_RANDOM { return disk_call(mut w, nr) }
+    let frame_ = w.c.frame
+    if nr == 65 || nr == 66 || nr == 69 || nr == 70 {
+        // of a list, as many as fit; a single long one becomes a plain call
+        let v = arg(w, 1); let c = arg(w, 2)
+        if c == 0 || c > 1024 { return disk_call(mut w, nr) }
+        let sum: u64 = 0
+        let k: u64 = 0
+        for i in 0..c { let .Some(l) = get64(mut w, v.wrapping_add(i * 16 + 8)) else { return -14 }; if l >> 63 != 0 { return disk_call(mut w, nr) }; sum = sum.saturating_add(l); if sum <= part { k += 1 } }
+        if sum <= part { return disk_call(mut w, nr) }
+        if k > 0 { w64(frame_ + 16, k); let r = disk_call(mut w, nr); w64(frame_ + 16, c); return r }
+        let .Some(b) = get64(mut w, v) else { return -14 }
+        let .Some(l) = get64(mut w, v + 8) else { return -14 }
+        w64(frame_ + 8, b); w64(frame_ + 16, l)
+        let r = in_parts(mut w, nr - 2)
+        w64(frame_ + 8, v); w64(frame_ + 16, c)
+        return r
+    }
+    let at_ = arg(w, 1); let n = arg(w, 2); let off = arg(w, 3)
+    if n <= part || n >> 63 != 0 { return disk_call(mut w, nr) }
+    let whole = std.num.min(n, 0x7ffff000)
+    let done: u64 = 0
+    let r: i64 = 0
+    while done < whole {
+        if done > 0 && room_short(mut w) { return 0 }
+        let k = std.num.min(part, whole - done)
+        w64(frame_ + 8, at_ + done); w64(frame_ + 16, k)
+        if nr >= 67 { w64(frame_ + 24, off + done) }
+        r = disk_call(mut w, nr)
+        if r <= 0 { break }
+        done += r.to_u64()
+        if r.to_u64() < k { break }
+    }
+    w64(frame_ + 8, at_); w64(frame_ + 16, n); w64(frame_ + 24, off)
+    if done > 0 { done.to_i64() } else { r }
+}
+/// /sys/devices/system/node/node0/meminfo says parts of /proc/meminfo: counted when it is opened, told when it is read.
+fn node_look(mut w: World, ino: u32) needs { K, std.Unsafe } { if place_of(w, ino).1.ends_with("/node0/meminfo") { w.disks.node_said = meminfo(mut w) } else if place_of(w, ino).1.ends_with("/node0/vmstat") { w.disks.node_said = vmstat_text(w) } }
+fn node_said(w: World) -> str { w.disks.node_said.clone() }
+fn node_told(w: World) -> str { w.disks.node_said.clone() }

@@ -1,0 +1,59 @@
+ENODATA ENODATA ok EINVAL ENOTSUP ok EINVAL EACCES ok
+['EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL']
+ok ENODATA 0o640 []
+ok [(1, 6, -1), (4, 6, -1), (16, 4, -1), (32, 0, -1)] 0o640 ['system.posix_acl_access']
+ok ok [(1, 7, -1), (2, 6, 1000), (2, 0, 1001), (4, 5, -1), (8, 3, 2000), (16, 6, -1), (32, 4, -1)] 0o764 True
+1000 9 () (True, True, False, 'ok')
+1001 9 () (False, False, False, 'EACCES')
+1002 0 () (True, False, False, 'EACCES')
+1002 2000 () (False, True, False, 'EACCES')
+1002 9 (2000,) (False, True, False, 'EACCES')
+1002 9 (0, 2000) (True, True, False, 'EACCES')
+1003 9 () (True, False, False, 'EACCES')
+1001 2000 () (False, False, False, 'EACCES')
+[(1, 6, -1), (2, 6, 1000), (2, 0, 1001), (4, 5, -1), (8, 3, 2000), (16, 4, -1), (32, 0, -1)] (True, False, False, 'EACCES')
+[(1, 6, -1), (2, 6, 1000), (2, 0, 1001), (4, 5, -1), (8, 3, 2000), (16, 0, -1), (32, 4, -1)] (True, False, False, 'EACCES') (True, False, False, 'EACCES')
+strange ('EPERM', 'EPERM', (1, 6, -1)) ENOTSUP ENOTSUP
+remove ok ok ok 0o604 ENODATA
+ok 0o755 ENODATA [(1, 7, -1), (2, 7, 1005), (4, 5, -1), (16, 7, -1), (32, 1, -1)] ['system.posix_acl_default']
+d/s 0o771 [(1, 7, -1), (2, 7, 1005), (4, 5, -1), (16, 7, -1), (32, 1, -1)] False
+d/n 0o660 [(1, 6, -1), (2, 7, 1005), (4, 5, -1), (16, 6, -1), (32, 0, -1)] True
+d/p 0o660 [(1, 6, -1), (2, 7, 1005), (4, 5, -1), (16, 6, -1), (32, 0, -1)] True
+d/m 0o600 [(1, 6, -1), (2, 7, 1005), (4, 5, -1), (16, 0, -1), (32, 0, -1)] True
+nameless 0o100660 1
+ok
+0o640 ENODATA 0o750 ENODATA [(1, 7, -1), (4, 5, -1), (32, 0, -1)]
+ok ENODATA
+0o600
+ENODATA ENODATA ok EINVAL ENOTSUP ok EINVAL EACCES ok
+['EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL']
+ok ENODATA 0o640 []
+ok [(1, 6, -1), (4, 6, -1), (16, 4, -1), (32, 0, -1)] 0o640 ['system.posix_acl_access']
+ok ok [(1, 7, -1), (2, 6, 1000), (2, 0, 1001), (4, 5, -1), (8, 3, 2000), (16, 6, -1), (32, 4, -1)] 0o764 True
+1000 9 () (True, True, False, 'ok')
+1001 9 () (False, False, False, 'EACCES')
+1002 0 () (True, False, False, 'EACCES')
+1002 2000 () (False, True, False, 'EACCES')
+1002 9 (2000,) (False, True, False, 'EACCES')
+1002 9 (0, 2000) (True, True, False, 'EACCES')
+1003 9 () (True, False, False, 'EACCES')
+1001 2000 () (False, False, False, 'EACCES')
+[(1, 6, -1), (2, 6, 1000), (2, 0, 1001), (4, 5, -1), (8, 3, 2000), (16, 4, -1), (32, 0, -1)] (True, False, False, 'EACCES')
+[(1, 6, -1), (2, 6, 1000), (2, 0, 1001), (4, 5, -1), (8, 3, 2000), (16, 0, -1), (32, 4, -1)] (True, False, False, 'EACCES') (True, False, False, 'EACCES')
+strange ('EPERM', 'EPERM', (1, 6, -1)) ENOTSUP ENOTSUP
+remove ok ok ok 0o604 ENODATA
+ok 0o755 ENODATA [(1, 7, -1), (2, 7, 1005), (4, 5, -1), (16, 7, -1), (32, 1, -1)] ['system.posix_acl_default']
+d/s 0o771 [(1, 7, -1), (2, 7, 1005), (4, 5, -1), (16, 7, -1), (32, 1, -1)] False
+d/n 0o660 [(1, 6, -1), (2, 7, 1005), (4, 5, -1), (16, 6, -1), (32, 0, -1)] True
+d/p 0o660 [(1, 6, -1), (2, 7, 1005), (4, 5, -1), (16, 6, -1), (32, 0, -1)] True
+d/m 0o600 [(1, 6, -1), (2, 7, 1005), (4, 5, -1), (16, 0, -1), (32, 0, -1)] True
+nameless 0o100660 1
+ok
+0o640 ENODATA 0o750 ENODATA [(1, 7, -1), (4, 5, -1), (32, 0, -1)]
+ok ENODATA
+0o600
+Traceback (most recent call last):
+  File "/p/lists.py", line 41, in <module>
+    for n in range(235,240): ctypes.set_errno(0); print(n,L.syscall(m86(n),0,0,0,0,0,0),errno.errorcode[ctypes.get_errno()],end=' ')
+                                                                                        ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+KeyError: 0

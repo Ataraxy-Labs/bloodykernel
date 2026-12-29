@@ -1,0 +1,18 @@
+64 MB of a program True
+32 MB of a file True
+missing []
+MemTotal:  28
+[]
+cpus True '\n' True ['cpu']
+topology 0
+ 0
+ True False False False
+address_bits 64 0o100444
+cpu_byteorder little 0o100444
+fscaps 1 0o100444
+True True False
+/proc/sys/kernel True
+/proc/sys/fs True
+/proc/self True
+/proc True
+13

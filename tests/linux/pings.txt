@@ -1,0 +1,40 @@
+made ['EPROTONOSUPPORT', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'EINVAL'] ['EPROTONOSUPPORT', 'ok'] ok EPROTONOSUPPORT EPROTONOSUPPORT ok
+names ('0.0.0.0', 1) 3 1
+sent 13
+(69, 64, 1, 33, 0, '127.0.0.1', '127.0.0.1', b'\x08\x00', b'\x00M\x00\x01hello', ('127.0.0.1', 0))
+(69, 64, 1, 33, 0, '127.0.0.1', '127.0.0.1', b'\x00\x00', b'\x00M\x00\x01hello', ('127.0.0.1', 0))
+None
+bad sum 10 (69, 64, 1, 30, 0, '127.0.0.1', '127.0.0.1', b'\x08\x00', b'\x00\x01\x00\x01xx', ('127.0.0.1', 0)) None
+no place EDESTADDRREQ EMSGSIZE 
+sieve (69, 64, 1, 33, 0, '127.0.0.1', '127.0.0.1', b'\x00\x00', b'\x00N\x00\x01hello', ('127.0.0.1', 0)) None b'\x00\x01\x00\x00'
+ttl, tos 9 16
+64 16
+own head 1 EINVAL
+32 (69, 33, 1, 32, 0, '127.0.0.1', '127.0.0.1', b'\x08\x00', b'\x00P\x00\x02mine', ('127.0.0.1', 0)) (69, 64, 1, 32, 0, '127.0.0.1', '127.0.0.1', b'\x00\x00', b'\x00P\x00\x02mine', ('127.0.0.1', 0)) None
+joined ('127.0.0.1', 5) ('127.0.0.1', 1) 13 (69, 64, 1, 33, 0, '127.0.0.1', '127.0.0.1', b'\x08\x00', b'\x00Q\x00\x01hello', ('127.0.0.1', 0)) (69, 64, 1, 33, 0, '127.0.0.1', '127.0.0.1', b'\x00\x00', b'\x00Q\x00\x01hello', ('127.0.0.1', 0))
+bound ok ('127.0.0.2', 1)
+None
+(69, 9, 1, 33, 0, '127.0.0.1', '127.0.0.2', b'\x08\x00', b'\x00R\x00\x02hello', ('127.0.0.1', 0))
+any number 3 b'abc' b'abc' None
+nobody there 1 b'\x03\x03' b'none' ECONNREFUSED
+by hand (b'hi', ('127.0.0.1', 5000)) b'hi'
+ping ('0.0.0.0', 0) EINVAL EINVAL EINVAL 13
+b'\x00\x00' True b'\x00\x05hello' 0 ('127.0.0.1', 0) None
+its number ok ('127.0.0.1', 4321) ok 13
+True
+ok
+six 13
+b'\x80\x00' b'\x00\x07\x00\x01hello' b'\x81\x00' b'\x00\x07\x00\x01hello' ('::1', 0) True
+13 b'\x00\x03hello'
+a user EPERM ok
+new network EACCES ['1', '0']
+ENETUNREACH
+13 True
+hops [(41, 52, b'@\x00\x00\x00')]
+pair 0
+its side 0
+13 (69, 64, 1, 33, 0, '10.77.0.2', '10.77.0.1', b'\x00\x00', b'\x00\x05\x00\x01hello', ('10.77.0.2', 0))
+13 ('10.77.0.2', 0)
+closed there b'\x03\x03' ('10.77.0.2', 0) b'gone'
+over there [(69, 64, 1, 33, 0, '10.77.0.1', '10.77.0.2', b'\x08\x00', b'\x00\x05\x00\x01hello', ('10.77.0.1', 0)), (69, 64, 1, 33, 0, '10.77.0.1', '10.77.0.2', b'\x08\x00', b'\x10\xe1\x00\x02hello', ('10.77.0.1', 0)), None]
+command 0 0 True

@@ -1,0 +1,1074 @@
+/// Containers: programs that have their own users, process numbers, names, shared memory, network, groups and clock.
+/// Inside the kernel every number is the first space's. They are turned into the program's own when a call comes in and when an answer goes out,
+/// and only for programs that left the first space: everybody else pays one look at a flag.
+namespace kern
+
+/// Where a program is, one number for each kind of space. 0 is the first.
+@derive(Copy) pub struct Own { cwd_m: u32 = 0, top_m: u32 = 0, exe_m: u32 = 0, user: u32 = 0, pid: u32 = 0, kids: u32 = 0, uts: u32 = 0, ipc: u32 = 0, net: u32 = 0, cg: u32 = 0, time: u32 = 0, later: u32 = 0, group: u32 = 0,
+    /// has the rights of a root in its own user space, and those above the first 32: in force, and allowed
+    full: bool = false, hi: u32 = 0, hip: u32 = 0, bound: u64 = 0x1ffffffffff, ambient: u64 = 0, inh: u64 = 0, keep: bool = false, oom_least: i32 = 0,
+    /// the user and group files see when setfsuid and setfsgid named another than the acting one
+    fsu: u32 = 0xffffffff, fsg: u32 = 0xffffffff,
+    /// where the arguments begin in its memory, where they end and the environment begins, and where that ends
+    arg_at: u64 = 0, env_at: u64 = 0, env_end: u64 = 0 }
+pub struct Users { up: u32, uid: u32, gid: u32, umap: Vec<(u32, u32, u32)>, gmap: Vec<(u32, u32, u32)>, groups: bool = true, uset: bool = false, gset: bool = false, maxes: Vec<(u32, u64)> = [],
+    /// whether the one who made it could give files rights: only then may it be root in here under root's own number
+    gives: bool = false }
+pub struct Pids { up: u32, owner: u32, first: u32 = 0, next: u32 = 1, dead: bool = false, nums: Vec<(u32, u32)> }
+pub struct Uts { host: Vec<u8>, domain: Vec<u8>, owner: u32 }
+pub struct Nets { owner: u32, on: bool = false, addrs: Vec<(u32, Vec<u8>, u32)>,
+    /// devices other than the loopback, their addresses, and the ways out (links.blood)
+    links: Vec<Link>, ips: Vec<Ip>, ways: Vec<Way>, next: u32 = 2, lo_mtu: u32 = 65536, fw: Fw, queues: Vec<Queue>, mp_paths: Vec<MpPath>, mp_take: u32 = 0, mp_more: u32 = 2,
+    /// sets of addresses (ipset.blood)
+    isets: Vec<IpSet> = [] }
+pub struct Cgs { owner: u32, group: u32 }
+pub struct Times { owner: u32, mono: i64 = 0, boot: i64 = 0, used: bool = false, page: u32 = 0 }
+pub struct Group { up: u32, name: str, live: bool = true, dir: u32 = 0, subs: u32 = 0, pids_max: u64 = NO_END, pids_peak: u64 = 0, hits: u64 = 0, mem: [u64; 4] = [NO_END, NO_END, 0, 0], cpu: str, weight: u64 = 100, frozen: bool = false, progs: Vec<u32>,
+    // pages in use, those of files among them, the most there ever were; what happened (see tell_group); whether it ends as a whole
+    used: u64 = 0, files: u64 = 0, top: u64 = 0, swap: u64 = 0, swap_max: u64 = NO_END, stuck: u64 = 0, events: [u64; 4] = [0, 0, 0, 0], together: bool = false,
+    // processor time in all, how much of it each period may have, and how this period stands (limits.blood)
+    time: u64 = 0, quota: u64 = NO_END, period: u64 = 100000000, spent: u64 = 0, left_at: u64 = 0, shut: u64 = 0, turns: u64 = 0, stops: u64 = 0, out: u64 = 0,
+    // cpuset: the processors asked for (0: as the group above), those asked for alone, memory nodes, and which kind of partition
+    cpus: u64 = 0, alone: u64 = 0, mems: bool = false, part: u32 = 0,
+    // a fork was refused here: said once
+    barred: bool = false,
+    // memory.high: how often, how often because of its own programs, pages since; how many groups may lie below and how deep
+    highs: u64 = 0, high_own: u64 = 0, fresh: u64 = 0, most_below: u64 = NO_END, most_deep: u64 = NO_END,
+    // cpu.max.burst: what may be saved up and is, how often it was used and how much; cpu.idle; its share by weight (strain.blood)
+    burst: u64 = 0, saved: u64 = 0, bursts: u64 = 0, burst_time: u64 = 0, lazy: bool = false, share: u64 = 1000000, share_of: u64 = 1,
+    // forks refused below it, how it was held up, whether that is not counted, its disks and io.weight, and who began memory.peak anew: (file, most since)
+    hits_own: u64 = 0, strain: Vec<Strain>, calm: bool = false, disks: Vec<DiskUse>, io_weight: u64 = 100, peaks: Vec<(u64, u64)>, froze_at: u64 = 0, froze: u64 = 0 }
+pub struct Spaces { any: bool = false, init: bool = false, view: u32 = 0, owners: Vec<u32>, users: Vec<Users>, pids: Vec<Pids>, uts: Vec<Uts>, ipcs: Vec<u32>, nets: Vec<Nets>, cgs: Vec<Cgs>, times: Vec<Times>, groups: Vec<Group>, codes: Vec<Vec<u64>>, tables: Vec<Chart>, progs: Vec<Prog>, bpf_ids: u32 = 0, tb_held: u64 = 0,
+    /// shared memory, semaphores and queues that don't belong to the first space: (number, space)
+    things: Vec<(u32, u32)>,
+    /// numbers of each kind that are free again (tidy.blood), and how many were taken since that was last looked at
+    spare: Vec<Vec<u32>>, spare_groups: Vec<u32>, since: u32 = 0,
+    /// who made each space, by kind and number, and whether any limit was ever set (most.blood)
+    makers: Vec<Vec<u32>> = [], maxed: bool = false,
+    /// nsdelegate: nobody moves programs across the border of a view of the groups
+    border: bool = true
+    /// some group was given only some of the processors
+    cut: bool = false }
+
+const NO_END: u64 = 0xffffffffffffffff
+const NOBODY: u32 = 65534
+const P_NSFILE: u32 = 62
+const P_MORE: u32 = 63
+const NS_NAMES: [str; 10] = ["mnt", "user", "pid", "uts", "ipc", "net", "cgroup", "time", "pid_for_children", "time_for_children"]
+const NS_BITS: [u64; 8] = [0x20000, 0x10000000, 0x20000000, 0x4000000, 0x8000000, 0x40000000, 0x2000000, 0x80]
+const NEW_ANY: u64 = 0x7e020080
+const NS_FIRST: [u64; 8] = [4026531841, 4026531837, 4026531836, 4026531838, 4026531839, 4026531840, 4026531835, 4026531834]
+
+fn Spaces.first() -> Spaces {
+    Spaces { owners: [0], users: [Users { up: 0, uid: 0, gid: 0, umap: [(0, 0, 0xffffffff)], gmap: [(0, 0, 0xffffffff)], uset: true, gset: true }], pids: [Pids { up: 0, owner: 0, nums: [] }], uts: [Uts { host: [], domain: [], owner: 0 }], ipcs: [0],
+        nets: [Nets { owner: 0, on: true, addrs: [], links: [], ips: [], ways: [], fw: no_fw(), queues: [], mp_paths: [] }], cgs: [Cgs { owner: 0, group: 0 }], times: [Times { owner: 0, used: true }], groups: [Group { up: 0, name: "", cpu: "max 100000", progs: [], strain: [], disks: [], peaks: [] }], codes: [], tables: [], progs: [], things: [], spare: [], spare_groups: [] }
+}
+
+// ---- rights
+
+/// kern run --privileged: the first program has every right, as in a container that runs Docker itself.
+fn all_rights(mut w: World) needs { K, std.Unsafe } {
+    w.all = true
+    // the kernel's own /dev, not a folder of that name on the root disk; and once: a second start on the same disk made the name there twice
+    let dev = made_dev(mut w)
+    if dev != 0 && lookup(mut w, dev, b"kmsg") == 0 { let i = make_node(mut w, dev, b"kmsg", N_CHAR, 0x1a4); let n = w.node(i); n.rdev = 0x10b; w.set_node(i, n) }
+    for i in 0..w.procs.len() { w.procs[i].caps = 0xffffffff; w.procs[i].permitted = 0xffffffff; w.procs[i].own.hi = 0x1ff; w.procs[i].own.hip = 0x1ff }
+    lo_switch(mut w, 0, true)
+}
+@inline fn boss(p: Proc) -> bool { if p.own.user == 0 { p.euid == 0 || (p.own.full && p.caps != 0) } else { p.own.full } }
+/// Whether what it was permitted still counts, though it may not be taken up now.
+@inline fn fs_user(p: Proc) -> u32 { if p.own.fsu == 0xffffffff { p.euid } else { p.own.fsu } }
+@inline fn fs_group(p: Proc) -> u32 { if p.own.fsg == 0xffffffff { p.egid } else { p.own.fsg } }
+@inline fn holds(p: Proc) -> bool { p.own.full || (p.own.user == 0 && p.euid == 0) }
+/// Whether the current program has a right over things that belong to user space `owner`.
+fn right_in(w: World, owner: u32, bit0: u32) -> bool {
+    let p = w.procs[me(w)]
+    // the first root isn't given the rights over network, clock and file handles; over a space it was allowed to make, it has them all the same
+    // (one started with every right has each of them itself, and what it gave away is gone)
+    let bit = if p.own.user == 0 && !w.all && (bit0 == 2 || bit0 == 12 || bit0 == 15 || bit0 == 19 || bit0 == 23 || bit0 == 24 || bit0 == 25) { 21 } else { bit0 }
+    let u = owner
+    while true {
+        if u == p.own.user { return boss(p) && (if bit < 32 { p.caps >> bit & 1 != 0 } else { (p.own.user == 0 && !w.all && p.caps >> 21 & 1 != 0) || p.own.hi >> (bit - 32) & 1 != 0 }) }
+        if u == 0 { return false }
+        // whoever made a user space has every right in it
+        if w.sp.users[u.to_u64()].up == p.own.user && w.sp.users[u.to_u64()].uid == p.euid { return true }
+        u = w.sp.users[u.to_u64()].up
+    }
+    false
+}
+fn opener_now(w: World) -> Opener {
+    let p = w.procs[me(w)]
+    Opener { uid: fs_user(p), gid: fs_group(p), user: p.own.user, cg: p.own.cg, rights: if !boss(p) { 0 } else if p.own.user == 0 && !w.all { p.caps.to_u64() | (if p.caps >> 21 & 1 != 0 { 0x1ff03889004u64 } else { 0 }) } else { p.caps.to_u64() | p.own.hi.to_u64() << 32 } }
+}
+/// The same as right_in for the program that opened a file (Linux's file_ns_capable): a strong program can be talked into writing to what a weak one opened.
+fn opener_right(w: World, o: Opener, owner: u32, bit: u32) -> bool {
+    let u = owner
+    while true {
+        if u == o.user { return o.rights >> bit & 1 != 0 }
+        if u == 0 { return false }
+        if w.sp.users[u.to_u64()].up == o.user && w.sp.users[u.to_u64()].uid == o.uid { return true }
+        u = w.sp.users[u.to_u64()].up
+    }
+    false
+}
+/// Root's power over a file: only where its owners have a name in the program's space.
+@inline fn power(w: World, n: Node) -> bool { let p = w.procs[me(w)]; if n.uid == 0xffffffff || n.gid == 0xffffffff { false } else if p.own.user == 0 { p.euid == 0 || (p.own.full && p.caps & 2 != 0) } else { p.own.full && map_out(w.sp.users[p.own.user.to_u64()].umap, n.uid).is_some() && map_out(w.sp.users[p.own.user.to_u64()].gmap, n.gid).is_some() } }
+
+/// One of root's rights over a file: 0 to give it away, 1 to do what its mode forbids, 2 to read and look all the same, 3 to be as good as its owner, 4 to keep the marks.
+@inline fn power_of(w: World, n: Node, bit: u32) -> bool { let p = w.procs[me(w)]; boss(p) && p.caps >> bit & 1 != 0 && n.uid != 0xffffffff && n.gid != 0xffffffff && (p.own.user == 0 || (map_out(w.sp.users[p.own.user.to_u64()].umap, n.uid).is_some() && map_out(w.sp.users[p.own.user.to_u64()].gmap, n.gid).is_some())) }
+
+// ---- numbers
+
+fn map_out(m: Vec<(u32, u32, u32)>, id: u32) -> Option<u32> { for x in m { if id >= x.1 && id - x.1 < x.2 { return .Some(x.0 + (id - x.1)) } }; .None }
+fn map_in(m: Vec<(u32, u32, u32)>, id: u32) -> Option<u32> { for x in m { if id >= x.0 && id - x.0 < x.2 { return .Some(x.1 + (id - x.0)) } }; .None }
+@inline fn uid_seen(w: World, id: u32) -> u32 { if !w.sp.any || w.tasks.len() == 0 { id } else { let u = w.procs[me(w)].own.user; if u == 0 { if id == 0xffffffff { NOBODY } else { id } } else { map_out(w.sp.users[u.to_u64()].umap, id) ?? NOBODY } } }
+@inline fn gid_seen(w: World, id: u32) -> u32 { if !w.sp.any || w.tasks.len() == 0 { id } else { let u = w.procs[me(w)].own.user; if u == 0 { if id == 0xffffffff { NOBODY } else { id } } else { map_out(w.sp.users[u.to_u64()].gmap, id) ?? NOBODY } } }
+/// The first space's number for one the program names; all ones when it has no such.
+fn uid_real(w: World, id: u32) -> u32 { let u = w.procs[me(w)].own.user; if u == 0 || id == 0xffffffff { id } else { map_in(w.sp.users[u.to_u64()].umap, id) ?? 0xffffffff } }
+fn gid_real(w: World, id: u32) -> u32 { let u = w.procs[me(w)].own.user; if u == 0 || id == 0xffffffff { id } else { map_in(w.sp.users[u.to_u64()].gmap, id) ?? 0xffffffff } }
+
+fn pid_in(w: World, s: u32, pid: u32) -> u32 { if s == 0 || pid == 0 { return pid }; for x in w.sp.pids[s.to_u64()].nums { if x.0 == pid { return x.1 } }; 0 }
+@inline fn pid_seen(w: World, pid: u32) -> u32 { if !w.sp.any { pid } else { let s = w.procs[me(w)].own.pid; if s == 0 { pid } else { pid_in(w, s, pid) } } }
+const NO_PID: u32 = 0x3fffffff
+fn pid_real_in(w: World, s: u32, n: u32) -> u32 { if s == 0 || n == 0 { return n }; for x in w.sp.pids[s.to_u64()].nums { if x.1 == n { return x.0 } }; NO_PID }
+fn pid_arg(w: World, s: u32, v: u64) -> u64 {
+    let n = v.to_i32()
+    if n == 0 || n == -1 || n == -2147483648 { return v }
+    if n < 0 { (0 - pid_real_in(w, s, (0 - n).to_u32()).to_i64()).to_u64() } else { pid_real_in(w, s, n.to_u32()).to_u64() }
+}
+/// A new task gets a number in its space and in every one around it.
+fn pid_join(mut w: World, tid: u32, s0: u32) {
+    let s = s0.to_u64()
+    while s != 0 {
+        let n = w.sp.pids[s].next
+        let again = w.want_in != 0 && s == s0.to_u64()
+        if again { n = w.want_in; w.want_in = 0 } else if w.pid_moved { while w.sp.pids[s].nums.any({ x => x.1 == n && pid_used(w, x.0) }) { n += 1 } }
+        if again || w.pid_moved { w.sp.pids[s].nums.retain({ x => x.1 != n }) }
+        w.sp.pids[s].next = std.num.max(n + 1, w.sp.pids[s].next)
+        w.sp.pids[s].nums.push((tid, n))
+        if w.sp.pids[s].first == 0 { w.sp.pids[s].first = tid }
+        s = w.sp.pids[s].up.to_u64()
+    }
+    // numbers of those long gone
+    let k = s0.to_u64()
+    if k != 0 && w.sp.pids[k].nums.len() > 512 && w.sp.pids[k].next % 256 == 0 {
+        let live: Vec<u32> = []
+        for t in w.tasks { if t.state != 2 { live.push(t.tid) } }
+        for p in w.procs { if p.state != 2 { live.push(p.pid); live.push(p.pgid); live.push(p.sid) } }
+        live.push(tid)
+        w.sp.pids[k].nums.retain({ x => live.contains(x.0) })
+    }
+}
+/// Whether somebody still goes by this number.
+fn pid_used(w: World, n: u32) -> bool { w.tasks.any({ t => t.tid == n && t.state != 2 }) || w.procs.any({ p => p.state != 2 && (p.pid == n || p.pgid == n || p.sid == n) }) }
+/// Whether space `s` is `outer`, or lies in it.
+fn pid_within(w: World, s0: u32, outer: u32) -> bool { let s = s0; while true { if s == outer { return true }; if s == 0 { return false }; s = w.sp.pids[s.to_u64()].up }; false }
+/// The first program of a space gets no signal from inside that it didn't ask for, and only the two hard ones from outside.
+fn first_in(w: World, p: u64) -> bool { let s = w.procs[p].own.pid; s != 0 && w.sp.pids[s.to_u64()].first == w.procs[p].pid }
+fn shielded(w: World, target: u64, sig: u32) -> bool {
+    let s = w.procs[target].own.pid
+    if s == 0 || w.sp.pids[s.to_u64()].first != w.procs[target].pid || sig == 0 || sig >= 65 { return false }
+    let own_ = w.procs[target].acts[sig.to_u64()].handler == 0
+    let from_in = pid_within(w, w.procs[me(w)].own.pid, s)
+    // held back for now: it may ask for it before it takes it
+    if sig != 9 && sig != 19 { let held_back = true; for t in w.tasks { if t.proc == target && t.state != 2 && t.mask & bit(sig) == 0 { held_back = false } }; if held_back { return false } }
+    own_ && (from_in || (sig != 9 && sig != 19))
+}
+
+/// One call of a program that isn't in the first space of users or processes: its numbers are changed on the way in and out.
+fn boxed_call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
+    let f = w.c.frame
+    let p = me(w)
+    let s = w.procs[p].own.pid
+    let u = w.procs[p].own.user
+    // a filter judges what the program itself wrote, and so does the handler of its trap: both come before any number is changed
+    let on = w.filters_on
+    if on && caged(w, p) { if filtered(mut w, nr) is .Some(v) { return v } }
+    let old: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    for i in 0..6u64 { old[i] = r64(f + i * 8) }
+    if s != 0 {
+        match nr {
+            129 | 130 | 138 | 260 | 155 | 156 | 261 | 118 | 119 | 120 | 121 | 122 | 123 | 127 | 274 | 275 | 434 | 270 | 271 | 100 | 238 | 239 => w64(f, pid_arg(w, s, old[0])),
+            131 | 240 | 154 | 272 => { w64(f, pid_arg(w, s, old[0])); w64(f + 8, pid_arg(w, s, old[1])) }
+            117 => w64(f + 8, pid_arg(w, s, old[1])),
+            95 => if old[0] == 1 || old[0] == 2 { w64(f + 8, pid_arg(w, s, old[1])) },
+            140 | 141 => if old[0] == 0 || old[0] == 1 { w64(f + 8, pid_arg(w, s, old[1])) },
+            _ => {}
+        }
+    }
+    let rc: i64 = 0
+    if u != 0 {
+        let us: [bool; 6] = [false, false, false, false, false, false]
+        let gs = us
+        let from_ = if nr == 55 { 1u64 } else if nr == 54 { 2 } else { 0 }
+        let must = nr == 146 || nr == 144
+        match nr {
+            145 => { us[0] = true; us[1] = true }
+            146 | 151 => us[0] = true,
+            147 => { us[0] = true; us[1] = true; us[2] = true }
+            144 | 152 => gs[0] = true,
+            143 => { gs[0] = true; gs[1] = true }
+            149 => { gs[0] = true; gs[1] = true; gs[2] = true }
+            54 | 55 => { us[from_] = true; gs[from_ + 1] = true }
+            _ => {}
+        }
+        for i in 0..4u64 { if us[i] || gs[i] {
+            let v = old[i].to_u32()
+            let r = if us[i] { uid_real(w, v) } else { gid_real(w, v) }
+            if r == 0xffffffff && (v != 0xffffffff || must) && nr != 151 && nr != 152 { rc = -22 }
+            w64(f + i * 8, r.to_u64())
+        } }
+        if (nr == 140 || nr == 141) && old[0] == 2 { w64(f + 8, uid_real(w, old[1].to_u32()).to_u64()) }
+    }
+    if rc == 0 {
+        w.filters_on = false // it has been asked
+        rc = call(mut w, nr)
+        w.filters_on = w.filters_on || on // the call itself may have been the one that brings a filter
+    }
+    // calls that set the registers themselves (exec, the return from a handler) take no such numbers, and are left alone
+    if nr != 139 && nr != 221 && nr != 281 && nr != 93 && nr != 94 { for i in 0..6u64 { w64(f + i * 8, old[i]) } }
+    if rc > 0 && s != 0 && (nr == 220 || nr == 435 || nr == 260 || nr == 155 || nr == 156 || nr == 157 || nr == 172 || nr == 173 || nr == 178 || nr == 96) { rc = pid_in(w, s, rc.to_u32()).to_i64() }
+    if rc >= 0 && u != 0 { if nr == 174 || nr == 175 || nr == 151 { rc = uid_seen(w, rc.to_u32()).to_i64() } else if nr == 176 || nr == 177 || nr == 152 { rc = gid_seen(w, rc.to_u32()).to_i64() } }
+    rc
+}
+
+// ---- new spaces
+
+fn full_rights(mut o: Own) { o.full = true; o.hi = 0x1ff; o.hip = 0x1ff }
+/// What is seen by a program that asks for new spaces. Nothing changes when the answer is an error.
+/// A number of this kind that is free, or 0 for a new one.
+fn spare(mut w: World, kind: u64) -> u64 { if w.sp.spare.len() == 0 { return 0 }; (w.sp.spare[kind].try_pop() ?? 0).to_u64() }
+fn split(mut w: World, mut o: Own, p: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    if flags & NEW_ANY == 0 { return 0 }
+    w.sp.since += 1
+    if w.sp.since > 32 { tidy(mut w) }
+    if w.sp.users.len() > 8000 || w.sp.pids.len() > 8000 || w.sp.owners.len() > 8000 || w.sp.nets.len() > 8000 { return -28 }
+    let id = w.procs[p].euid
+    if flags & 0x10000000 != 0 {
+        if most_split(mut w, o.user, id, flags) { return -28 } // all at once, before anything is made: it frees what nobody holds yet
+        if uid_seen_by(w, o.user, w.procs[p].euid).is_none() || map_out(w.sp.users[o.user.to_u64()].gmap, w.procs[p].egid).is_none() { return -1 }
+        let ok = w.sp.users[o.user.to_u64()].groups
+        let v = Users { up: o.user, uid: w.procs[p].euid, gid: w.procs[p].egid, umap: [], gmap: [], groups: ok, gives: has_right(w, 31) }; let k = spare(mut w, 1); if k != 0 { w.sp.users[k] = move v } else { w.sp.users.push(move v); k = w.sp.users.len() - 1 }; o.user = k.to_u32()
+        full_rights(mut o)
+        whos_void(mut w) // its number may have been another one's
+    } else if !right_in(w, o.user, 21) { return -1 } else if most_split(mut w, o.user, id, flags) { return -28 }
+    let u = o.user
+    if flags & 0x20000000 != 0 { let v = Pids { up: o.kids, owner: u, nums: [] }; let k = spare(mut w, 2); if k != 0 { w.sp.pids[k] = move v } else { w.sp.pids.push(move v); k = w.sp.pids.len() - 1 }; o.kids = k.to_u32(); most_made(mut w, 2, k, id) }
+    if flags & 0x4000000 != 0 { let h = host_of(w, o.uts); let d = domain_of(w, o.uts); let v = Uts { host: h, domain: d, owner: u }; let k = spare(mut w, 3); if k != 0 { w.sp.uts[k] = move v } else { w.sp.uts.push(move v); k = w.sp.uts.len() - 1 }; o.uts = k.to_u32(); most_made(mut w, 3, k, id) }
+    if flags & 0x8000000 != 0 { let v = u; let k = spare(mut w, 4); if k != 0 { w.sp.ipcs[k] = move v } else { w.sp.ipcs.push(move v); k = w.sp.ipcs.len() - 1 }; o.ipc = k.to_u32(); most_made(mut w, 4, k, id) }
+    if flags & 0x40000000 != 0 { let v = Nets { owner: u, addrs: [], links: [], ips: [], ways: [], fw: no_fw(), queues: [], mp_paths: [] }; let k = spare(mut w, 5); if k != 0 { w.sp.nets[k] = move v } else { w.sp.nets.push(move v); k = w.sp.nets.len() - 1 }; if w.knobs.len() > 0 { knobs_net(mut w, k.to_u32()) }; o.net = k.to_u32(); most_made(mut w, 5, k, id) }
+    if flags & 0x2000000 != 0 { let v = Cgs { owner: u, group: o.group }; let k = spare(mut w, 6); if k != 0 { w.sp.cgs[k] = move v } else { w.sp.cgs.push(move v); k = w.sp.cgs.len() - 1 }; o.cg = k.to_u32(); most_made(mut w, 6, k, id) }
+    if flags & 0x80 != 0 { let t = o.time.to_u64(); let v = Times { owner: u, mono: w.sp.times[t].mono, boot: w.sp.times[t].boot }; let k = spare(mut w, 7); if k != 0 { w.sp.times[k] = move v } else { w.sp.times.push(move v); k = w.sp.times.len() - 1 }; o.later = k.to_u32(); most_made(mut w, 7, k, id) }
+    w.sp.any = true
+    0
+}
+fn uid_seen_by(w: World, u: u32, id: u32) -> Option<u32> { map_out(w.sp.users[u.to_u64()].umap, id) }
+/// Whether a table of descriptors as large as this program's may no longer be made.
+fn fds_many(w: World, p: u64) -> bool {
+    if w.knobs.len() == 0 { return false }
+    let k = w.procs[p].fds.len()
+    while k > 0 && w.procs[p].fds[k - 1].file == 0 { k -= 1 }
+    (k + 63) / 64 * 64 > setting(w, "/proc/sys/fs/nr_open", 1073741816)
+}
+fn sys_unshare(mut w: World, flags: u64) -> i64 needs { K, std.Unsafe } {
+    let p = me(w)
+    if flags & ~(NEW_ANY | 0x50f00u64) != 0 { return -22 }
+    let live: u64 = 0
+    for t in w.tasks { if t.proc == p && t.state != 2 { live += 1 } }
+    if live > 1 && flags & 0x10010900 != 0 { return -22 }
+    if flags & 0x400 != 0 && (live > 1 || others_with(w, p, true)) && fds_many(w, p) { return -24 }
+    let o = w.procs[p].own
+    // only one step into new process numbers at a time
+    if flags & 0x20000000 != 0 && o.kids != o.pid { return -22 }
+    let rc = split(mut w, mut o, p, flags)
+    if rc < 0 { return rc }
+    let user_new = o.user != w.procs[p].own.user
+    if flags & NEW_ANY != 0 { ns_apart(mut w) }
+    w.procs[p].own = o
+    if user_new { w.procs[p].caps = 0xffffffff; w.procs[p].permitted = 0xffffffff }
+    if flags & 0x400 != 0 { files_apart(mut w) }
+    if flags & 0x10020200 != 0 { fs_apart(mut w) }
+    if flags & 0x20000 != 0 { new_view(mut w, p, o.user) }
+    0
+}
+/// For clone: the child's spaces. `tid` is its number in the first one.
+fn born(mut w: World, mut c: Proc, p: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    let o = c.own
+    if flags & NEW_ANY != 0 { let rc = split(mut w, mut o, p, flags); if rc < 0 { return rc }; if o.user != c.own.user { c.caps = 0xffffffff; c.permitted = 0xffffffff } }
+    if o.kids != 0 && w.sp.pids[o.kids.to_u64()].dead { return -12 }
+    o.pid = o.kids
+    if o.later != o.time { o.time = o.later; w.sp.times[o.time.to_u64()].used = true }
+    c.own = o
+    0
+}
+/// The end of a program: a space of processes ends with its first one.
+fn space_over(mut w: World, p: u64) needs { K, std.Unsafe } {
+    let s = w.procs[p].own.pid
+    if s == 0 || w.sp.pids[s.to_u64()].first != w.procs[p].pid { return }
+    w.sp.pids[s.to_u64()].dead = true
+    for i in 1..w.procs.len() {
+        if i == p || w.procs[i].state == 2 || !pid_within(w, w.procs[i].own.pid, s) { continue }
+        // one that came in from outside is still its parent's to wait for
+        let up = proc_index(w, w.procs[i].ppid)
+        let out_ = if up is .Some(q) { !pid_within(w, w.procs[q].own.pid, s) } else { false }
+        exit_proc(mut w, i, 9)
+        if !out_ { reap(mut w, i) }
+    }
+}
+
+// ---- entering spaces
+
+/// What stands behind a file of a space: (kind, number), or none.
+fn ns_file(w: World, f: u64) -> Option<(u32, u32)> { let i = w.files[f].ino; if i & PROC != 0 && pr_what(i) == P_NSFILE { .Some((pr_fd(i), pr_pid(i))) } else { .None } }
+fn sys_setns(mut w: World, fd: u64, want: u64) -> i64 needs { K, std.Unsafe } {
+    let f = open_of(w, fd)
+    if f == 0 { return -9 }
+    let p = me(w)
+    let o = w.procs[p].own
+    let space = w.procs[p].space
+    let list: Vec<(u32, u32)> = []
+    let from_: Option<u64> = .None
+    if ns_file(w, f) is .Some(x) { if want != 0 && want != NS_BITS[x.0.to_u64()] { return -22 }; list.push(x) }
+    else if w.files[f].kind == F_PIDFD {
+        if want == 0 || want & ~NEW_ANY != 0 { return -22 }
+        let .Some(q) = pidfd_index(w, f) else { return -3 }
+        if w.procs[q].state != 0 { return -3 }
+        from_ = .Some(q)
+        let t = w.procs[q].own
+        for k in [1u32, 0, 3, 4, 2, 6, 5, 7] { if want & NS_BITS[k.to_u64()] != 0 { list.push((k, ns_of(w, q, k))) } }
+    } else { return -22 }
+    if from_ is .Some(q) { if !may_watch(w, q, true) { return -1 } }
+    let live: u64 = 0
+    for t in w.tasks { if t.proc == p && t.state != 2 { live += 1 } }
+    let was = w.procs[p].own
+    let user_new = false
+    for x in list {
+        let i = x.1.to_u64()
+        let owner = match x.0 { 0 => w.sp.owners[i], 1 => x.1, 2 => w.sp.pids[i].owner, 3 => w.sp.uts[i].owner, 4 => w.sp.ipcs[i], 5 => w.sp.nets[i].owner, 6 => w.sp.cgs[i].owner, _ => w.sp.times[i].owner }
+        let ok = if user_new && owner == o.user { true } else { right_in(w, owner, 21) }
+        if x.0 == 1 { if x.1 == was.user || live > 1 { return -22 }; if !ok { return -1 }; o.user = x.1; full_rights(mut o); user_new = true; continue }
+        if !ok || (x.0 != 6 && !user_new && !right_in(w, was.user, 21)) { return -1 }
+        // another tree of files also takes the right to change one's root
+        if x.0 == 0 && !user_new && !has_right(w, 18) { return -1 }
+        match x.0 {
+            0 => { if live > 1 && !w.tasks[w.cur].own_fs { return -22 }; space = i }
+            2 => { if !pid_within(w, x.1, was.pid) { return -22 }; o.kids = x.1 }
+            3 => o.uts = x.1, 4 => o.ipc = x.1, 5 => o.net = x.1, 6 => o.cg = x.1,
+            _ => { if live > 1 { return -87 }; o.later = x.1; o.time = x.1; w.sp.times[i].used = true }
+        }
+    }
+    ns_apart(mut w)
+    if space != w.procs[p].space || (list.len() > 0 && list.contains((0, space.to_u32()))) {
+        lay_out(mut w)
+        let m = root_mnt(w, space)
+        if m == 0 { return -22 }
+        let r = w.mnts[m.to_u64()].root
+        over(w, mut m, mut r)
+        hold_ino(mut w, r)
+        let old = w.procs[p].cwd
+        let left = w.procs[p].space
+        w.procs[p].space = space
+        w.procs[p].cwd = r; w.procs[p].top = r
+        o.cwd_m = m; o.top_m = m
+        release_ino(mut w, old)
+        w.procs[p].own = o
+        drop_view(mut w, left)
+    }
+    if o.time != was.time { let m = w.procs[p].mm; time_page(mut w, m, o.time) }
+    w.procs[p].own = o
+    if user_new { w.procs[p].caps = 0xffffffff; w.procs[p].permitted = 0xffffffff }
+    w.sp.any = true
+    0
+}
+/// The number of the space of this kind that a program is in.
+fn ns_of(w: World, q: u64, kind: u32) -> u32 { let o = w.procs[q].own; match kind { 0 => w.procs[q].space.to_u32(), 1 => o.user, 2 => o.pid, 3 => o.uts, 4 => o.ipc, 5 => o.net, 6 => o.cg, 7 => o.time, 8 => o.kids, _ => o.later } }
+fn ns_number(kind: u32, i: u32) -> u64 { if i == 0 { NS_FIRST[kind.to_u64()] } else { 4026532200 + i.to_u64() * 8 + kind.to_u64() } }
+fn ns_name(ino: u32) -> str { "${NS_NAMES[pr_fd(ino).to_u64()]}:[${ns_number(pr_fd(ino), pr_pid(ino))}]" }
+fn ns_ioctl(mut w: World, f: u64, c: u64, v: u64) -> i64 needs { K, std.Unsafe } {
+    let .Some(x) = ns_file(w, f) else { return -25 }
+    let i = x.1.to_u64()
+    let mine = w.procs[me(w)].own
+    match c {
+        0xb703 => NS_BITS[x.0.to_u64()].to_i64(),
+        0x8008b705 => if x.0 != 0 { -22 } else if put64(mut w, v, ns_number(0, x.1)) { 0 } else { -14 }, // the number statmount gives this space
+        0xb704 => { if x.0 != 1 { return -22 }; let u = uid_seen(w, w.sp.users[i].uid); if put32(mut w, v, u) { 0 } else { -14 } }
+        0xb701 | 0xb702 => {
+            let kind = x.0; let n: u32 = 0
+            if c == 0xb701 { n = match x.0 { 0 => w.sp.owners[i], 1 => { if i == 0 { return -1 }; w.sp.users[i].up }, 2 => w.sp.pids[i].owner, 3 => w.sp.uts[i].owner, 4 => w.sp.ipcs[i], 5 => w.sp.nets[i].owner, 6 => w.sp.cgs[i].owner, _ => w.sp.times[i].owner }; kind = 1 }
+            else { if x.0 != 1 && x.0 != 2 { return -22 }; if i == 0 { return -1 }; n = if x.0 == 1 { w.sp.users[i].up } else { w.sp.pids[i].up } }
+            if kind == 1 { let u = n; let ok = false; while true { if u == mine.user { ok = true; break }; if u == 0 { break }; u = w.sp.users[u.to_u64()].up }; if !ok { return -1 } } else if !pid_within(w, n, mine.pid) { return -1 }
+            let g = file_new(mut w, F_TEXT, pr(P_NSFILE, n, kind), 0)
+            fd_new(mut w, g, true, 0)
+        }
+        _ => -25
+    }
+}
+
+// ---- names
+
+fn host_of(w: World, u: u32) -> Vec<u8> { if u == 0 { w.host_name.clone() } else { w.sp.uts[u.to_u64()].host.clone() } }
+fn domain_of(w: World, u: u32) -> Vec<u8> { if u == 0 { w.domain.clone() } else { w.sp.uts[u.to_u64()].domain.clone() } }
+fn set_name(mut w: World, a: u64, n: u64, domain: bool) -> i64 needs { K, std.Unsafe } {
+    let u = w.procs[me(w)].own.uts
+    if !right_in(w, w.sp.uts[u.to_u64()].owner, 21) { return -1 }
+    if n > 64 { return -22 }
+    if !from_user(mut w, w.small, a, n) { return -14 }
+    let b = raw_bytes(w.small, n)
+    if u == 0 { if domain { w.domain = b } else { w.host_name = b } } else if domain { w.sp.uts[u.to_u64()].domain = b } else { w.sp.uts[u.to_u64()].host = b }
+    0
+}
+
+// ---- shared memory and its like
+
+/// Whether a thing of this number is in the program's space.
+@inline fn ours(w: World, id: u32) -> bool { if !w.sp.any { return true }; let s = w.procs[me(w)].own.ipc; for x in w.sp.things { if x.0 == id { return x.1 == s } }; s == 0 }
+fn made_here(mut w: World, id: u32) { let s = w.procs[me(w)].own.ipc; if s != 0 { w.sp.things.push((id, s)) } }
+
+// ---- clocks
+
+/// The moment the program's clocks count from. `kind` 7 is the one that also counts sleep.
+@inline fn boot_of(w: World, kind: u64) -> u64 { if !w.sp.any { return w.boot }; let t = w.procs[me(w)].own.time.to_u64(); if t == 0 { return w.boot }; w.boot.wrapping_sub((if kind == 7 || kind == 9 { w.sp.times[t].boot } else { w.sp.times[t].mono }).to_u64()) }
+/// Where in the page of code the way back from a signal stands: behind the vdso.
+const SIG_AT: u64 = 0xff0
+/// Whether that is the file behind the kernel's own two pages in a program, which programs see as [vdso] and [vvar] and not as a file.
+fn is_code(w: World, ino: u32) -> bool { ino != 0 && (ino == w.tramp || w.sp.any && w.sp.times.any({ x => x.page == ino })) }
+/// A program may move the vdso, as the ones that restore others do: signals come back through it, so the new place is noted.
+fn moved_code(mut w: World, m: u64, v: Range, from_: u64, to: u64) { if from_ == w.mms[m].vdso && v.off == 0 && is_code(w, v.ino) { w.mms[m].vdso = to } }
+/// Puts them into a program at `at_`.
+fn code_pages(mut w: World, m: u64, at_: u64, ino: u32) needs { K, std.Unsafe } {
+    hold_ino(mut w, ino)
+    add(mut w, m, Range { start: at_, end: at_ + PG, prot: R | X, flags: 0, ino, off: 0 })
+    if w.quick { hold_ino(mut w, ino); add(mut w, m, Range { start: at_ + PG, end: at_ + 2 * PG, prot: R, flags: NO_DUMP, ino, off: PG }) }
+}
+/// Programs with their own clock ask the kernel for the time: their page of code does nothing else.
+fn time_page(mut w: World, m: u64, t: u32) needs { K, std.Unsafe } {
+    if !w.quick { return }
+    let i = time_node(mut w, t)
+    for r in w.mms[m].maps.clone() { if r.ino != i && is_code(w, r.ino) {
+        let _ = unmap(mut w, m, r.start, r.end)
+        hold_ino(mut w, i)
+        add(mut w, m, Range { ino: i, ..r })
+    } }
+}
+fn time_node(mut w: World, t: u32) -> u32 needs { K, std.Unsafe } {
+    if t == 0 || (w.sp.times[t.to_u64()].mono == 0 && w.sp.times[t.to_u64()].boot == 0) { return w.tramp }
+    if w.sp.times[t.to_u64()].page != 0 { return w.sp.times[t.to_u64()].page }
+    let i = node_new(mut w, Node { kind: N_FILE, mode: 0x16d, nlink: 1 })
+    let head_ = w.tramp
+    let b = read_bytes(mut w, head_, 0, 2 * PG)
+    write_bytes(mut w, i, 0, b)
+    slow_clocks(mut w, i)
+    w.sp.times[t.to_u64()].page = i
+    i
+}
+
+// ---- /proc
+
+/// Names that are there for programs that hide them; the folders are empty.
+const OLD: [(u32, str); 6] = [(60, "bus"), (61, "fs"), (62, "irq"), (63, "timer_list"), (64, "keys"), (65, "sysrq-trigger")]
+const MORE: [(u32, str); 5] = [(1, "ns"), (2, "uid_map"), (3, "gid_map"), (4, "setgroups"), (5, "timens_offsets")]
+fn more_node(w: World, ino: u32) -> Node {
+    let k = pr_what(ino); let f = pr_fd(ino)
+    let t = quiet_boot(w)
+    let who: (u32, u32) = if k == P_MORE { if proc_index(w, pid_whole(w, pr_pid(ino))) is .Some(i) && w.procs[i].dumpable == 1 { (w.procs[i].euid, w.procs[i].egid) } else { (0, 0) } } else { (0, 0) }
+    Node { size: if k == P_MORE && f == 67 { config_size(w) } else { 0 }, kind: if k == P_NSFILE { N_FILE } else if f == 1 || f == 40 || (f >= 60 && f < 63) { N_DIR } else if f >= 16 && f < 40 { N_LINK } else { N_FILE }, mode: if k == P_NSFILE { 0x124 } else if f == 1 { 0x149 } else if f == 40 || (f >= 60 && f < 63) { 0x16d } else if f == 67 { 0x124 } else if f == 63 { 0x100 } else if f == 65 { 0x80 } else if f >= 16 && f < 40 { 0x1ff } else { 0x1a4 }, uid: who.0, gid: who.1, mtime: t, atime: t, ctime: t }
+}
+fn more_lookup(w: World, dir: u32, text: str) -> u32 {
+    let k = pr_what(dir)
+    if k == P_ROOT { if HAS_CONFIG && text == "config.gz" { return pr(P_MORE, 0, 67) }; for x in OLD { if x.1 == text { return pr(P_MORE, 0, x.0) } }; return 0 }
+    if k == P_DIRS { return if text == "user" { pr(P_MORE, 0, 40) } else { 0 } }
+    if k == P_MORE && pr_fd(dir) == 40 { for i in 0..MAXES.len() { if text == MAXES[i] { return pr(P_MORE, 0, 41 + i.to_u32()) } }; return 0 }
+    if k == P_PID { for x in MORE { if x.1 == text { return pr(P_MORE, pr_pid(dir), x.0) } }; return 0 }
+    if k == P_TASK { for x in MORE { if x.1 == text { return pr(P_MORE, pr_pid(dir), x.0) } }; return 0 }
+    if k == P_MORE && pr_fd(dir) == 1 { for i in 0..10u64 { if NS_NAMES[i] == text { return pr(P_MORE, pr_pid(dir), 16 + i.to_u32()) } } }
+    0
+}
+fn more_list(dir: u32) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    if pr_what(dir) == P_ROOT { if HAS_CONFIG { out.push(("config.gz", pr(P_MORE, 0, 67))) }; for x in OLD { out.push((x.1.clone(), pr(P_MORE, 0, x.0))) }; return out }
+    if pr_what(dir) == P_MORE && pr_fd(dir) >= 60 { return out }
+    if pr_what(dir) == P_DIRS { out.push(("user", pr(P_MORE, 0, 40))); return out }
+    if pr_what(dir) == P_MORE && pr_fd(dir) == 40 { for i in 0..MAXES.len() { out.push((MAXES[i].clone(), pr(P_MORE, 0, 41 + i.to_u32()))) }; return out }
+    if pr_what(dir) == P_MORE { for i in 0..10u64 { out.push((NS_NAMES[i].clone(), pr(P_MORE, pr_pid(dir), 16 + i.to_u32()))) } } else { for x in MORE { out.push((x.1.clone(), pr(P_MORE, pr_pid(dir), x.0))) } }
+    out
+}
+fn more_path(w: World, ino: u32) -> str {
+    if pr_what(ino) == P_NSFILE { return ns_name(ino) }
+    let f = pr_fd(ino)
+    let pid = pid_in(w, w.sp.view, pid_told(w, pr_pid(ino)))
+    if f == 67 { return "/proc/config.gz" }
+    for x in OLD { if f == x.0 { return "/proc/${x.1}" } }
+    if f >= 40 { return if f == 40 { "/proc/sys/user" } else { "/proc/sys/user/${MAXES[(f - 41).to_u64()]}" } }
+    if f >= 16 { return "/proc/$pid/ns/${NS_NAMES[(f - 16).to_u64()]}" }
+    for x in MORE { if x.0 == f { return "/proc/$pid/${x.1}" } }
+    ""
+}
+/// The space a link in /proc/PID/ns leads to.
+fn ns_jump(w: World, ino: u32) -> u32 {
+    if pr_fd(ino) < 16 || pr_fd(ino) >= 40 { return 0 }
+    let .Some(i) = proc_index(w, pid_whole(w, pr_pid(ino))) else { return 0 }
+    let k = pr_fd(ino) - 16
+    if k == 8 && w.procs[i].own.kids != w.procs[i].own.pid && w.sp.pids[w.procs[i].own.kids.to_u64()].first == 0 { return 0 }
+    pr(P_NSFILE, ns_of(w, i, k), if k == 8 { 2 } else if k == 9 { 7 } else { k })
+}
+fn wide(n: u64) -> str { let s = "$n"; let o = ""; for _ in s.len()..std.num.max(s.len(), 10) { o.push(" ") }; o.push(s); o }
+fn more_text(w: World, ino: u32) -> str needs { K } {
+    if pr_fd(ino) == 63 { return "Timer List Version: v0.10\nHRTIMER_MAX_CLOCK_BASES: 8\nnow at ${quiet_clock(w)} nsecs\n\n" }
+    if pr_fd(ino) >= 60 { return "" }
+    if pr_fd(ino) > 40 { return most_text(w, ino) }
+    let .Some(i) = proc_index(w, pid_whole(w, pr_pid(ino))) else { return "" }
+    let u = w.procs[i].own.user.to_u64()
+    let f = pr_fd(ino)
+    if f == 4 { return if w.sp.users[u].groups { "allow\n" } else { "deny\n" } }
+    if f == 5 { let t = w.sp.times[w.procs[i].own.later.to_u64()]; return "${named("monotonic")} ${clock_text(t.mono)}\n${named("boottime")} ${clock_text(t.boot)}\n" }
+    let me_ = w.procs[me(w)].own.user.to_u64()
+    let seen = if me_ == u { w.sp.users[u].up.to_u64() } else { me_ }
+    let out = ""
+    for x in if f == 2 { w.sp.users[u].umap } else { w.sp.users[u].gmap } {
+        let o = if u == 0 { x.1 } else { map_out(if f == 2 { w.sp.users[seen].umap } else { w.sp.users[seen].gmap }, x.1) ?? 0xffffffff }
+        out.push("${wide(x.0.to_u64())} ${wide(o.to_u64())} ${wide(x.2.to_u64())}\n")
+    }
+    out
+}
+fn named(s: str) -> str { pad(s, 10) }
+fn clock_text(v: i64) -> str { let s = if v >= 0 { v / 1000000000 } else { 0 - ((0 - v) + 999999999) / 1000000000 }; let n = v - s * 1000000000; "${wide_signed(s)} ${pad_left("$n", 9)}" }
+fn wide_signed(v: i64) -> str { pad_left("$v", 10) }
+fn pad_left(s: str, n: u64) -> str { let o = ""; for _ in s.len()..std.num.max(s.len(), n) { o.push(" ") }; o.push(s); o }
+
+/// Writing to one of the files above.
+fn more_write(mut w: World, ino: u32, b: Vec<u8>, by: Opener) -> i64 needs { std.Unsafe } {
+    if pr_fd(ino) >= 60 { return -1 }
+    if pr_fd(ino) >= 40 { return most_write(mut w, ino, b, by) }
+    let .Some(i) = proc_index(w, pid_whole(w, pr_pid(ino))) else { return -3 }
+    let f = pr_fd(ino)
+    let text = std.text.from_utf8_lossy(b)
+    let u = w.procs[i].own.user
+    let k = u.to_u64()
+    if f == 4 {
+        let v = std.text.trim(text) // who may was asked when it was opened (open_node)
+        if v == "deny" { if w.sp.users[k].gset && w.sp.users[k].groups { return -1 }; w.sp.users[k].groups = false; return b.len().to_i64() }
+        if v == "allow" { return if w.sp.users[k].groups { b.len().to_i64() } else { -1 } }
+        return -22
+    }
+    if f == 5 {
+        let t = w.procs[i].own.later.to_u64()
+        if !opener_right(w, by, w.sp.times[t].owner, 25) { return -1 }
+        if t == 0 || w.sp.times[t].used { return -13 }
+        for l in text.lines() {
+            let q: Vec<str> = []
+            for x in l.split(" ") { if x != "" { q.push(x.clone()) } }
+            if q.len() == 0 { continue }
+            if q.len() != 3 { return -22 }
+            let s = signed(q[1]); let n = signed(q[2])
+            if n < 0 || n > 999999999 { return -22 }
+            if s > 4000000000 || s < -4000000000 { return -34 }
+            let v = s * 1000000000 + n
+            if q[0] == "monotonic" || q[0] == "1" { w.sp.times[t].mono = v } else if q[0] == "boottime" || q[0] == "7" { w.sp.times[t].boot = v } else { return -22 }
+        }
+        return b.len().to_i64()
+    }
+    if f != 2 && f != 3 { return -22 }
+    let up = w.sp.users[k].up
+    if u == 0 || (if f == 2 { w.sp.users[k].uset } else { w.sp.users[k].gset }) { return -1 }
+    if by.user != u && by.user != up { return -1 }
+    if !opener_right(w, by, u, 21) { return -1 }
+    let list: Vec<(u32, u32, u32)> = []
+    for l in text.lines() {
+        let q: Vec<u64> = []
+        for x in std.text.replace(l, "\t", " ").split(" ") { if x != "" { if !digits(x) { return -22 }; q.push(plain_number(x)) } }
+        if q.len() != 3 || q[2] == 0 || q[0] + q[2] > 0xffffffff || q[1] + q[2] > 0xffffffff { return -22 }
+        for y in list { if (q[0] < (y.0 + y.2).to_u64() && y.0.to_u64() < q[0] + q[2]) || (q[1] < (y.1 + y.2).to_u64() && y.1.to_u64() < q[1] + q[2]) { return -22 } }
+        list.push((q[0].to_u32(), q[1].to_u32(), q[2].to_u32()))
+    }
+    if list.len() == 0 || list.len() > 340 { return -22 }
+    // one's own number alone may be given a name by anybody; more takes the right to be somebody else, outside
+    // both the one who writes and the one who opened it have to have it. Whoever hands on the outer root needs the right to give files rights as well
+    let id_right: u32 = if f == 2 { 7 } else { 6 }
+    let outside = right_in(w, up, id_right) && opener_right(w, by, up, id_right)
+    let mine = map_out(if f == 2 { w.sp.users[up.to_u64()].umap } else { w.sp.users[up.to_u64()].gmap }, if f == 2 { w.sp.users[k].uid } else { w.sp.users[k].gid })
+    let single = list.len() == 1 && list[0].2 == 1 && mine == .Some(list[0].1) && by.uid == w.sp.users[k].uid && (f == 2 || !w.sp.users[k].groups)
+    if !outside && !single { return -1 }
+    if f == 2 && list.any({ x => x.1 == 0 }) && !(if by.user == u { w.sp.users[k].gives } else { opener_right(w, by, up, 31) }) { return -1 }
+    let real: Vec<(u32, u32, u32)> = []
+    for x in list {
+        let m = if f == 2 { w.sp.users[up.to_u64()].umap.clone() } else { w.sp.users[up.to_u64()].gmap.clone() }
+        let hit = false
+        for y in m { if x.1 >= y.0 && x.1 - y.0 < y.2 && x.2 <= y.2 - (x.1 - y.0) { real.push((x.0, y.1 + (x.1 - y.0), x.2)); hit = true } }
+        if !hit { return -1 }
+    }
+    whos_void(mut w) // answers given before it had names for others
+    if f == 2 { w.sp.users[k].umap = real; w.sp.users[k].uset = true } else { w.sp.users[k].gmap = real; w.sp.users[k].gset = true }
+    b.len().to_i64()
+}
+fn digits(s: str) -> bool { for c in std.bytes.of_str(s) { if c < '0' || c > '9' { return false } }; s.len() > 0 && s.len() < 12 }
+fn signed(s: str) -> i64 { if s.starts_with("-") { 0 - plain_number(s).to_i64() } else { plain_number(s).to_i64() } }
+
+// ---- groups of programs with limits (cgroup v2)
+
+const GFILES: [(str, u32, bool); 62] = [("cgroup.controllers", 0, false), ("cgroup.procs", 0, true), ("cgroup.threads", 0, true), ("cgroup.subtree_control", 0, true), ("cgroup.max.depth", 0, true), ("cgroup.max.descendants", 0, true), ("cgroup.stat", 0, false), ("cgroup.pressure", 16, true), ("cpu.pressure", 0, true), ("memory.pressure", 0, true), ("io.pressure", 0, true),
+    ("cgroup.type", 16, true), ("cgroup.events", 16, false), ("cgroup.freeze", 16, true), ("cgroup.kill", 16, true), ("cpu.stat", 0, false), ("cpu.stat.local", 16, false),
+    ("memory.current", 1, false), ("memory.max", 1, true), ("memory.high", 1, true), ("memory.low", 1, true), ("memory.min", 1, true), ("memory.peak", 1, true), ("memory.events", 1, false), ("memory.events.local", 1, false), ("memory.stat", 1, false), ("memory.swap.max", 1, true), ("memory.swap.high", 1, true), ("memory.swap.current", 1, false), ("memory.swap.peak", 1, true), ("memory.swap.events", 1, false), ("memory.zswap.current", 1, false), ("memory.zswap.max", 1, true), ("memory.zswap.writeback", 1, true), ("memory.oom.group", 1, true), ("memory.reclaim", 1, true),
+    ("pids.current", 2, false), ("pids.max", 2, true), ("pids.peak", 2, false), ("pids.events", 2, false), ("pids.events.local", 2, false), ("cpu.max", 4, true), ("cpu.weight", 4, true), ("cpu.weight.nice", 4, true), ("cpu.idle", 4, true), ("cpu.max.burst", 4, true),
+    ("cpuset.cpus", 8, true), ("cpuset.cpus.effective", 8, false), ("cpuset.cpus.exclusive", 8, true), ("cpuset.cpus.exclusive.effective", 8, false), ("cpuset.cpus.partition", 8, true), ("cpuset.mems", 8, true), ("cpuset.mems.effective", 8, false),
+    ("io.stat", 32, false), ("io.max", 32, true), ("io.weight", 32, true), ("misc.current", 64, false), ("misc.max", 64, true), ("misc.peak", 64, false), ("misc.events", 64, false), ("misc.events.local", 64, false), ("misc.capacity", 0, false)]
+const CONTROLS: [(str, u32); 6] = [("cpuset", 8), ("cpu", 4), ("io", 32), ("memory", 1), ("pids", 2), ("misc", 64)]
+const ALL_CONTROLS: u32 = 111
+const GMARK: u32 = 0x47000000
+fn words_of(bits: u32) -> str { let o = ""; for x in CONTROLS { if bits & x.1 != 0 { if o != "" { o.push(" ") }; o.push(x.0) } }; o }
+fn group_files(mut w: World, g: u64) needs { K, std.Unsafe } {
+    let dir = w.sp.groups[g].dir
+    let on = if g == 0 { 0 } else { w.sp.groups[w.sp.groups[g].up.to_u64()].subs }
+    let now = quiet_clock(w)
+    for i in 0..GFILES.len() {
+        let x = GFILES[i]
+        let want = if x.0 == "misc.capacity" { g == 0 } else { x.1 == 0 || (x.1 == 16 && g != 0) || (g != 0 && x.1 != 16 && on & x.1 != 0) || (g == 0 && (x.0 == "cpuset.cpus.effective" || x.0 == "cpuset.mems.effective" || x.0 == "io.stat")) }
+        let name = std.bytes.of_str(x.0)
+        let there = lookup(mut w, dir, name)
+        if want && there == 0 { let own_ = w.node(dir); let n = node_new(mut w, Node { kind: N_FILE, mode: if x.0 == "cgroup.kill" || x.0 == "memory.reclaim" { 0x80 } else if x.2 { 0x1a4 } else { 0x124 }, pipe: GMARK | i.to_u32(), uid: own_.uid, gid: own_.gid, mtime: now, atime: now, ctime: now }); enter(mut w, dir, name, n) }
+        if !want && there != 0 { leave(mut w, dir, name); unlink_ino(mut w, there) }
+    }
+}
+fn group_folder(mut w: World, g: u32) -> u32 needs { K, std.Unsafe } {
+    if w.sp.groups[0].dir == 0 {
+        let now = quiet_clock(w)
+        let d = node_new(mut w, Node { kind: N_DIR, mode: 0x16d, uid: 0, gid: 0, mtime: now, atime: now, ctime: now, size: 4096 })
+        w.sp.groups[0].dir = d
+        w.sp.groups[0].subs = ALL_CONTROLS
+        group_files(mut w, 0)
+    }
+    w.sp.groups[g.to_u64()].dir
+}
+fn group_at(w: World, dir: u32) -> Option<u32> { if w.sp.groups[0].dir == 0 { return .None }; for i in 0..w.sp.groups.len() { if w.sp.groups[i].live && w.sp.groups[i].dir == dir { return .Some(i.to_u32()) } }; .None }
+/// Whether this program may put one of group `from_` into `g`: both within what it sees, the right to write in the group both lie in and in the new one, and no groups under that.
+fn group_may(mut w: World, from_: u32, g: u32) -> i64 needs { K, std.Unsafe } {
+    let seen = w.sp.cgs[w.procs[me(w)].own.cg.to_u64()].group
+    if w.sp.border && (!group_within(w, g, seen) || !group_within(w, from_, seen)) { return -2 }
+    let both = from_
+    while !group_within(w, g, both) { both = w.sp.groups[both.to_u64()].up }
+    for x in [both, g] {
+        let gate = lookup(mut w, w.sp.groups[x.to_u64()].dir, std.bytes.of_str("cgroup.procs"))
+        if gate != 0 && !may(w, w.node(gate), 2) { return -13 }
+    }
+    if g != 0 && w.sp.groups[g.to_u64()].subs != 0 { return -16 }
+    0
+}
+fn group_within(w: World, g0: u32, outer: u32) -> bool { let g = g0; while true { if g == outer { return true }; if g == 0 { return false }; g = w.sp.groups[g.to_u64()].up }; false }
+fn group_born(mut w: World, up: u32, name: [u8], dir: u32) needs { K, std.Unsafe } {
+    if w.many && !w.counting { charge_others(mut w) } // what they used before belongs to no group
+    w.counting = true
+    let v = Group { up, name: std.text.from_utf8_lossy(name), dir, cpu: "max 100000", progs: [], strain: [], disks: [], peaks: [] }
+    let k = (w.sp.spare_groups.try_pop() ?? 0).to_u64()
+    if k != 0 { w.sp.groups[k] = move v } else { w.sp.groups.push(move v); k = w.sp.groups.len() - 1 }
+    group_files(mut w, k)
+}
+fn group_gone(mut w: World, g: u32) -> i64 needs { K, std.Unsafe } {
+    for i in 0..w.sp.groups.len() { if w.sp.groups[i].live && i != 0 && w.sp.groups[i].up == g { return -16 } }
+    for p in w.procs { if p.state == 0 && p.own.group == g && p.pid != 1 { return -16 } }
+    let dir = w.sp.groups[g.to_u64()].dir
+    for x in GFILES { let n = std.bytes.of_str(x.0); let i = lookup(mut w, dir, n); if i != 0 { leave(mut w, dir, n); unlink_ino(mut w, i) } }
+    w.sp.groups[g.to_u64()].live = false
+    w.sp.since += 1
+    0
+}
+/// `may` for the program that opened a file.
+fn opener_may(w: World, o: Opener, n: Node, want: u32) -> bool {
+    let u = o.user.to_u64()
+    if (o.rights & 2 != 0 && (u == 0 || (map_out(w.sp.users[u].umap, n.uid).is_some() && map_out(w.sp.users[u].gmap, n.gid).is_some()))) { return true }
+    let p = w.procs[me(w)]
+    let bits = if o.uid == n.uid { n.mode >> 6 } else if o.gid == n.gid || (fs_user(p) == o.uid && p.groups.contains(n.gid)) { n.mode >> 3 } else { n.mode }
+    bits & 7 & want == want
+}
+fn group_count(w: World, g: u32) -> u64 { let n: u64 = 0; for t in w.tasks { if t.state != 2 && group_within(w, w.procs[t.proc].own.group, g) { n += 1 } }; n }
+/// Whether one more task fits, all the way up.
+fn group_room(mut w: World, g0: u32) -> bool needs { K } { let g = g0; while g != 0 { let k = g.to_u64(); if w.sp.groups[k].pids_max != NO_END && group_count(w, g) >= w.sp.groups[k].pids_max { w.sp.groups[k].hits += 1; if !w.sp.groups[g0.to_u64()].barred { w.sp.groups[g0.to_u64()].barred = true; let p = group_path(w, g0, 0); klog_say(mut w, 6, "cgroup: fork rejected by pids controller in $p") }; return false }; g = w.sp.groups[k].up }; true }
+fn group_path(w: World, g0: u32, base: u32) -> str {
+    let parts: Vec<str> = []
+    let ups = ""
+    let b = base
+    while !group_within(w, g0, b) { ups.push("/.."); b = w.sp.groups[b.to_u64()].up }
+    let g = g0
+    while g != b { parts.push(w.sp.groups[g.to_u64()].name.clone()); g = w.sp.groups[g.to_u64()].up }
+    let o = ups
+    let k = parts.len()
+    while k > 0 { k -= 1; o.push("/"); o.push(parts[k]) }
+    if o == "" { "/" } else { o }
+}
+fn group_of_file(w: World, ino: u32) -> u32 needs { std.Unsafe } { let n = w.nodes.get(ino.to_u64()); if n.dent == 0 { return 0 }; group_at(w, w.dents.get(n.dent.to_u64()).parent) ?? 0 }
+/// An open file of a group that was taken away: not one of the root group's.
+fn group_over(w: World, ino: u32) -> bool needs { std.Unsafe } { let n = w.nodes.get(ino.to_u64()); n.nlink == 0 && !tf_is(n) }
+fn or_max(v: u64) -> str { if v == NO_END { "max\n" } else { "$v\n" } }
+fn group_stat(mem: u64, fl: u64) -> str { let an = mem - std.num.min(mem, fl); "anon $an\nfile $fl\nkernel 0\nkernel_stack 0\npagetables 0\nsec_pagetables 0\npercpu 0\nsock 0\nvmalloc 0\nshmem $fl\nzswap 0\nzswapped 0\nfile_mapped 0\nfile_dirty 0\nfile_writeback 0\nswapcached 0\nanon_thp 0\nfile_thp 0\nshmem_thp 0\ninactive_anon $mem\nactive_anon 0\ninactive_file 0\nactive_file 0\nunevictable 0\nslab_reclaimable 0\nslab_unreclaimable 0\nslab 0\nworkingset_refault_anon 0\nworkingset_refault_file 0\nworkingset_activate_anon 0\nworkingset_activate_file 0\nworkingset_restore_anon 0\nworkingset_restore_file 0\nworkingset_nodereclaim 0\npgdemote_kswapd 0\npgdemote_direct 0\npgdemote_khugepaged 0\npgdemote_proactive 0\npgsteal_kswapd 0\npgsteal_direct 0\npgsteal_khugepaged 0\npgsteal_proactive 0\npgscan_kswapd 0\npgscan_direct 0\npgscan_khugepaged 0\npgscan_proactive 0\npgrefill 0\npgscan 0\npgsteal 0\npswpin 0\npswpout 0\npgfault 0\npgmajfault 0\npgactivate 0\npgdeactivate 0\npglazyfree 0\npglazyfreed 0\nswpin_zero 0\nswpout_zero 0\nzswpin 0\nzswpout 0\nzswpwb 0\nthp_fault_alloc 0\nthp_collapse_alloc 0\nthp_swpout 0\nthp_swpout_fallback 0\n" }
+fn group_text(mut w: World, ino: u32, f: u64) -> str needs { K, std.Unsafe } {
+    if tf_is(w.node(ino)) { return tf_text(mut w, ino) }
+    let g = group_of_file(w, ino)
+    let k = g.to_u64()
+    let name = GFILES[(w.node(ino).pipe & 0xffff).to_u64()].0.clone()
+    let mem = w.sp.groups[k].used * PG
+    let count = group_count(w, g)
+    w.sp.groups[k].pids_peak = std.num.max(w.sp.groups[k].pids_peak, count)
+    if name == "cgroup.controllers" { let on = if g == 0 { ALL_CONTROLS } else { w.sp.groups[w.sp.groups[k].up.to_u64()].subs }; return "${words_of(on)}\n" }
+    if name == "cgroup.subtree_control" { return "${words_of(w.sp.groups[k].subs)}\n" }
+    if name == "cgroup.procs" || name == "cgroup.threads" {
+        let o = ""
+        if name == "cgroup.procs" { for p in w.procs { if p.state == 0 && p.pid != 1 && p.own.group == g { o.push("${pid_seen(w, p.pid)}\n") } } }
+        else { for t in w.tasks { if t.state != 2 && w.procs[t.proc].own.group == g { o.push("${pid_seen(w, t.tid)}\n") } } }
+        return o
+    }
+    if name == "cgroup.max.depth" { return or_max(w.sp.groups[k].most_deep) }
+    if name == "cgroup.max.descendants" { return or_max(w.sp.groups[k].most_below) }
+    if name == "cgroup.pressure" { return if w.sp.groups[k].calm { "0\n" } else { "1\n" } }
+    for q in 0..3u64 { if name == "${STRAIN_NAMES[q]}.pressure" { return strain_text(mut w, k, q) } }
+    if name == "cpu.stat.local" { return "throttled_usec ${w.sp.groups[k].out / 1000}\n" }
+    if name == "cpu.idle" { return if w.sp.groups[k].lazy { "1\n" } else { "0\n" } }
+    if name == "cpu.weight.nice" { return "${nice_of(w.sp.groups[k].weight)}\n" }
+    if name == "cpu.max.burst" { return "${w.sp.groups[k].burst / 1000}\n" }
+    if name == "io.stat" { return io_stat(w, k) }
+    if name == "io.max" { return io_most(w, k) }
+    if name == "io.weight" { return "default ${w.sp.groups[k].io_weight}\n" }
+    if name.starts_with("misc.") { return "" }
+    if name.starts_with("memory.zswap.") { return if name == "memory.zswap.current" { "0\n" } else if name == "memory.zswap.max" { "max\n" } else { "1\n" } }
+    if name == "memory.swap.events" { return "high 0\nmax 0\nfail 0\n" }
+    if name == "memory.swap.peak" { return "0\n" }
+    if name == "memory.reclaim" { return "" }
+    if name == "cgroup.stat" { let n: u64 = 0; for i in 1..w.sp.groups.len() { if w.sp.groups[i].live && i != k && group_within(w, i.to_u32(), g) { n += 1 } }; return "nr_descendants $n\nnr_dying_descendants 0\n" }
+    if name == "cgroup.type" { return "domain\n" }
+    if name == "cgroup.events" { return "populated ${if count > 0 { 1u32 } else { 0 }}\nfrozen ${if w.sp.groups[k].frozen { 1u32 } else { 0 }}\n" }
+    if name == "cgroup.freeze" { return if w.sp.groups[k].frozen { "1\n" } else { "0\n" } }
+    if name == "cpu.stat" {
+        let _ = cpu_time(mut w)
+        let t = if g == 0 { let n: u64 = 0; for p in w.procs { n += p.cpu }; std.num.max(n, w.sp.groups[0].time) / 1000 } else { w.sp.groups[k].time / 1000 }
+        let o = "usage_usec $t\nuser_usec $t\nsystem_usec 0\nnice_usec 0\n"
+        if g != 0 && w.sp.groups[w.sp.groups[k].up.to_u64()].subs & 4 != 0 { o.push("nr_periods ${w.sp.groups[k].turns}\nnr_throttled ${w.sp.groups[k].stops}\nthrottled_usec ${w.sp.groups[k].out / 1000}\nnr_bursts ${w.sp.groups[k].bursts}\nburst_usec ${w.sp.groups[k].burst_time / 1000}\n") }
+        return o
+    }
+    if name == "memory.current" { return "$mem\n" }
+    if name == "memory.peak" { if f != 0 { for x in w.sp.groups[k].peaks { if x.0 == f { return "${x.1 * PG}\n" } } }; return "${w.sp.groups[k].top * PG}\n" }
+    if name == "memory.oom.group" { return if w.sp.groups[k].together { "1\n" } else { "0\n" } }
+    if name == "memory.max" { return or_max(w.sp.groups[k].mem[0]) }
+    if name == "memory.high" { return or_max(w.sp.groups[k].mem[1]) }
+    if name == "memory.low" { return or_max(w.sp.groups[k].mem[2]) }
+    if name == "memory.min" { return or_max(w.sp.groups[k].mem[3]) }
+    if name == "memory.events" || name == "memory.events.local" {
+        let e = w.sp.groups[k].events
+        if name == "memory.events.local" { for i in 1..w.sp.groups.len() { if w.sp.groups[i].up == g && i != k { for q in 0..4u64 { e[q] -= std.num.min(e[q], w.sp.groups[i].events[q]) } } } }
+        return "low 0\nhigh ${if name == "memory.events.local" { w.sp.groups[k].high_own } else { w.sp.groups[k].highs }}\nmax ${e[0]}\noom ${e[1]}\noom_kill ${e[2]}\noom_group_kill ${e[3]}\n"
+    }
+    if name == "memory.stat" { return group_stat(mem, w.sp.groups[k].files * PG) }
+    if name == "memory.swap.max" { return or_max(w.sp.groups[k].swap_max) }
+    if name == "memory.swap.high" { return "max\n" }
+    if name == "memory.swap.current" { return "${w.sp.groups[k].swap * PG}\n" }
+    if name == "pids.current" { return "$count\n" }
+    if name == "pids.peak" { return "${w.sp.groups[k].pids_peak}\n" }
+    if name == "pids.max" { return or_max(w.sp.groups[k].pids_max) }
+    if name == "pids.events" || name == "pids.events.local" { return "max ${w.sp.groups[k].hits}\n" }
+    if name == "cpu.max" { return "${w.sp.groups[k].cpu}\n" }
+    if name == "cpu.weight" { return "${w.sp.groups[k].weight}\n" }
+    if name == "cpuset.cpus" { return "${list_text(w.sp.groups[k].cpus)}\n" }
+    if name == "cpuset.cpus.effective" { return "${list_text(group_cpus(w, g))}\n" }
+    if name == "cpuset.cpus.exclusive" { return "${list_text(w.sp.groups[k].alone)}\n" }
+    if name == "cpuset.cpus.exclusive.effective" { return "\n" }
+    if name == "cpuset.mems" { return if w.sp.groups[k].mems { "0\n" } else { "\n" } }
+    if name == "cpuset.mems.effective" { return "0\n" }
+    if name == "cpuset.cpus.partition" {
+        // processors are not set apart here; Linux has words for a partition that did not come about
+        if w.sp.groups[k].part == 0 { return "member\n" }
+        return "${if w.sp.groups[k].part == 1 { "root" } else { "isolated" }} invalid (${if w.sp.groups[k].cpus | w.sp.groups[k].alone == 0 { "Invalid cpu list in cpuset.cpus.exclusive" } else { "Parent is not a partition root" }})\n"
+    }
+    ""
+}
+/// A number of bytes with K, M or G behind it.
+fn size_of(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 { return .None }
+    let c = b[b.len() - 1]
+    let x = if c == 'K' || c == 'k' { 1024u64 } else if c == 'M' || c == 'm' { 1048576 } else if c == 'G' || c == 'g' { 1 << 30 } else { 1 }
+    let d = if x == 1 { s.clone() } else { std.text.from_utf8_lossy(b[..b.len() - 1]) }
+    if !digits(d) { .None } else { .Some(plain_number(d).saturating_mul(x)) }
+}
+/// The nice value whose worth is nearest to a weight.
+fn nice_of(v: u64) -> i64 { let best: i64 = 0; let off: u64 = NO_END; for i in 0..40u64 { let x = (WORTH[i] * 100 + 512) / 1024; let d = if x > v { x - v } else { v - x }; if d < off { off = d; best = i.to_i64() - 20 } }; best }
+/// Somebody set a weight: from now on turns are counted by it, unless all have the same again.
+fn weights_look(mut w: World) needs { kern.K } { w.weighs = w.sp.groups.any({ x => x.live && (x.weight != 100 || x.lazy) }); w.shares_at = 0; if w.weighs { ranks_on(mut w) } }
+/// Whether one more group may be made in group `up`, by cgroup.max.descendants and cgroup.max.depth of all around it.
+fn group_fits(w: World, up: u32) -> bool {
+    let g = up
+    let deep: u64 = 1
+    while true {
+        let k = g.to_u64()
+        if deep > w.sp.groups[k].most_deep { return false }
+        if w.sp.groups[k].most_below != NO_END { let n: u64 = 0; for i in 1..w.sp.groups.len() { if w.sp.groups[i].live && i != k && group_within(w, i.to_u32(), g) { n += 1 } }; if n >= w.sp.groups[k].most_below { return false } }
+        if g == 0 { return true }
+        g = w.sp.groups[k].up; deep += 1
+    }
+    true
+}
+fn group_write(mut w: World, ino: u32, b: Vec<u8>, by: Opener, f: u64) -> i64 needs { K, std.Unsafe } {
+    if tf_is(w.node(ino)) { return tf_write(mut w, ino, b) }
+    if group_over(w, ino) { return -19 }
+    let g = group_of_file(w, ino)
+    let k = g.to_u64()
+    let name = GFILES[(w.node(ino).pipe & 0xffff).to_u64()].0.clone()
+    let v = std.text.trim(std.text.from_utf8_lossy(b))
+    let done = b.len().to_i64()
+    if !GFILES[(w.node(ino).pipe & 0xffff).to_u64()].2 { return -22 } // root may open what only tells, but not write to it
+    // the limits of the group a view begins at belong to those outside
+    if w.sp.border && by.cg != 0 && w.sp.cgs[by.cg.to_u64()].group == g && !name.starts_with("cgroup.procs") && name != "cgroup.threads" && name != "cgroup.subtree_control" && name != "memory.oom.group" { return -1 }
+    if name == "cgroup.procs" || name == "cgroup.threads" {
+        if !digits(v) { return -22 }
+        let s = w.procs[me(w)].own.pid
+        let n = plain_number(v).to_u32()
+        let i = if n == 0 { me(w) } else { proc_index(w, pid_real_in(w, s, n)) ?? { return -3 } }
+        if w.procs[i].state != 0 { return -3 }
+        let seen = w.sp.cgs[by.cg.to_u64()].group
+        if w.sp.border && (!group_within(w, g, seen) || !group_within(w, w.procs[i].own.group, seen)) { return -2 }
+        // moving takes the right to do so in the group both lie in
+        let both = w.procs[i].own.group
+        while !group_within(w, g, both) { both = w.sp.groups[both.to_u64()].up }
+        let gate = lookup(mut w, w.sp.groups[both.to_u64()].dir, std.bytes.of_str("cgroup.procs"))
+        if gate != 0 && !opener_may(w, by, w.node(gate), 2) { return -13 }
+        if g != 0 && w.sp.groups[k].subs != 0 { return -16 }
+        w.procs[i].own.group = g
+        w.sp.any = true
+        cpus_anew(mut w, g)
+        if w.sp.groups[k].frozen { group_freeze(mut w, g, true) }
+        return done
+    }
+    if name == "cgroup.subtree_control" {
+        let on = if g == 0 { ALL_CONTROLS } else { w.sp.groups[w.sp.groups[k].up.to_u64()].subs }
+        let set = w.sp.groups[k].subs
+        for x in v.split(" ") {
+            if x == "" { continue }
+            let bit_: u32 = 0
+            for c in CONTROLS { if x.len() > 1 && std.text.from_utf8_lossy(std.bytes.of_str(x)[1..]) == c.0 { bit_ = c.1 } }
+            if bit_ == 0 { return -22 }
+            if x.starts_with("+") { if on & bit_ == 0 { return -2 }; set = set | bit_ } else if x.starts_with("-") { for i in 1..w.sp.groups.len() { if w.sp.groups[i].live && w.sp.groups[i].up == g && w.sp.groups[i].subs & bit_ != 0 { return -16 } }; set = set & ~bit_ } else { return -22 }
+        }
+        if g != 0 && set != 0 { for p in w.procs { if p.state == 0 && p.own.group == g && p.pid != 1 { return -16 } } }
+        let gone = w.sp.groups[k].subs & ~set & 8 != 0
+        w.sp.groups[k].subs = set
+        if gone { for i in 1..w.sp.groups.len() { if w.sp.groups[i].live && w.sp.groups[i].up == g { w.sp.groups[i].cpus = 0; w.sp.groups[i].alone = 0; w.sp.groups[i].mems = false; w.sp.groups[i].part = 0 } }; cpus_anew(mut w, g) }
+        for i in 1..w.sp.groups.len() { if w.sp.groups[i].live && w.sp.groups[i].up == g { group_files(mut w, i) } }
+        return done
+    }
+    if name == "cgroup.kill" { if v != "1" { return if digits(v) { -34 } else { -22 } }; for i in 1..w.procs.len() { if w.procs[i].state == 0 && group_within(w, w.procs[i].own.group, g) { signal_proc(mut w, i, Info { sig: 9, code: 0, pid: 0, value: 0, addr: 0 }) } }; return done }
+    if name == "cgroup.freeze" { if v != "0" && v != "1" { return if digits(v) { -34 } else { -22 } }; w.sp.groups[k].frozen = v == "1"; group_freeze(mut w, g, v == "1"); return done }
+    if name == "memory.oom.group" { if v != "0" && v != "1" { return -22 }; w.sp.groups[k].together = v == "1"; return done }
+    if name.starts_with("cpuset.") {
+        if name == "cpuset.cpus.partition" { let n: u32 = if v == "member" { 0 } else if v == "root" { 1 } else if v == "isolated" { 2 } else { return -22 }; w.sp.groups[k].part = n; return done }
+        let bits: u64 = 0
+        let rc = list_bits(v, if name == "cpuset.mems" { 1 } else { cpus(w) }, mut bits)
+        if rc < 0 { return rc }
+        if name == "cpuset.mems" { w.sp.groups[k].mems = bits != 0; return done }
+        if name == "cpuset.cpus.exclusive" { w.sp.groups[k].alone = bits; return done }
+        w.sp.groups[k].cpus = bits
+        cpus_anew(mut w, g)
+        return done
+    }
+    if name == "cgroup.type" { return if v == "threaded" { -95 } else { -22 } }
+    if name == "cgroup.max.depth" || name == "cgroup.max.descendants" {
+        if v != "max" && !digits(v) { return if v.starts_with("-") && digits(std.text.from_utf8_lossy(std.bytes.of_str(v)[1..])) { -34 } else { -22 } }
+        let n = if v == "max" { NO_END } else { plain_number(v) }
+        if name == "cgroup.max.depth" { w.sp.groups[k].most_deep = n } else { w.sp.groups[k].most_below = n }
+        return done
+    }
+    if name == "cgroup.pressure" { if v != "0" && v != "1" { return if digits(v) { -34 } else { -22 } }; w.sp.groups[k].calm = v == "0"; return done }
+    if name == "cpu.idle" { if v != "0" && v != "1" { return -22 }; w.sp.groups[k].lazy = v == "1"; weights_look(mut w); return done }
+    if name == "cpu.weight.nice" { let n = signed(v); if !digits(if v.starts_with("-") { std.text.from_utf8_lossy(std.bytes.of_str(v)[1..]) } else { v.clone() }) { return -22 }; if n < -20 || n > 19 { return -34 }; w.sp.groups[k].weight = std.num.max((WORTH[(n + 20).to_u64()] * 100 + 512) / 1024, 1); weights_look(mut w); return done }
+    if name == "cpu.max.burst" { if !digits(v) { return -22 }; let n = plain_number(v) * 1000; if w.sp.groups[k].quota == NO_END && n != 0 || w.sp.groups[k].quota != NO_END && n > w.sp.groups[k].quota { return -22 }; w.sp.groups[k].burst = n; w.sp.groups[k].saved = std.num.min(w.sp.groups[k].saved, n); return done }
+    if name == "io.max" { let r = io_set(mut w, k, v); return if r < 0 { r } else { done } }
+    if name == "io.weight" {
+        let q = v.split(" ")
+        let x = q[q.len() - 1].clone()
+        if q.len() > 2 || !digits(x) && !(x == "default" && q.len() == 2 && q[0] != "default") { return -22 }
+        if q.len() == 2 && q[0] != "default" { let d = io_disk(w, q[0]); return if d < 0 { d } else { done } }
+        let n = plain_number(x); if n < 1 || n > 10000 { return -34 }
+        w.sp.groups[k].io_weight = n; return done
+    }
+    if name.starts_with("misc.") { return -22 }
+    if name == "memory.reclaim" {
+        // nothing of a group's memory can be had again: no swap, and files that are only in memory
+        let q = v.split(" ")
+        if size_of(q[0]).is_none() || q.len() > 2 || (q.len() == 2 && !(q[1].starts_with("swappiness=") && (q[1] == "swappiness=max" || digits(q[1].split("=")[1])))) { return -22 }
+        return if (size_of(q[0]) ?? 0) < PG { done } else { -11 }
+    }
+    if name == "memory.peak" || name == "memory.swap.peak" { if name == "memory.peak" { w.sp.groups[k].peaks.retain({ x => x.0 != f }); let u = w.sp.groups[k].used; w.sp.groups[k].peaks.push((f, u)) }; return done }
+    if name == "memory.zswap.writeback" { return if v == "0" || v == "1" { done } else { -22 } }
+    if name == "memory.swap.high" || name == "memory.zswap.max" { return if v == "max" || digits(v) { done } else { -22 } }
+    let n = if v == "max" { NO_END } else {
+        let c = if v.len() > 0 { std.bytes.of_str(v)[v.len() - 1] } else { 0 }
+        let x = if c == 'K' || c == 'k' { 1024u64 } else if c == 'M' || c == 'm' { 1048576 } else if c == 'G' || c == 'g' { 1 << 30 } else { 1 }
+        if name != "cpu.max" && !digits(if x == 1 { v.clone() } else { std.text.from_utf8_lossy(std.bytes.of_str(v)[..v.len() - 1]) }) { return -22 }
+        let y = plain_number(v)
+        if y > NO_END / x { NO_END } else { y * x }
+    }
+    let page = if n == NO_END { n } else { n / PG * PG }
+    if name == "memory.max" { w.sp.groups[k].mem[0] = page; shrink(mut w, g) }
+    if name == "memory.high" { w.sp.groups[k].mem[1] = page; w.sp.groups[k].stuck = 0; if w.sp.groups[k].used > page / PG { let _ = swap_soon(mut w, g) } }
+    if name == "memory.swap.max" { w.sp.groups[k].swap_max = page; w.sp.groups[k].stuck = 0 }
+    if name == "memory.low" { w.sp.groups[k].mem[2] = page }
+    if name == "memory.min" { w.sp.groups[k].mem[3] = page }
+    if name == "pids.max" { w.sp.groups[k].pids_max = n }
+    if name == "cpu.weight" { if n < 1 || n > 10000 { return -34 }; w.sp.groups[k].weight = n; weights_look(mut w) }
+    if name == "cpu.max" { let q = v.split(" "); if q.len() > 2 || !(q[0] == "max" || digits(q[0])) || (q.len() == 2 && !digits(q[1])) { return -22 }; if q[0] != "max" && plain_number(q[0]) < 1000 { return -22 }; if q.len() == 2 && (plain_number(q[1]) < 1000 || plain_number(q[1]) > 1000000) { return -22 }; let old = w.sp.groups[k].cpu.split(" ")[1].clone(); w.sp.groups[k].cpu = "${q[0]} ${if q.len() == 2 { q[1].clone() } else { old }}"
+        let per = plain_number(w.sp.groups[k].cpu.split(" ")[1])
+        w.sp.groups[k].quota = if q[0] == "max" { NO_END } else { plain_number(q[0]) * 1000 }
+        w.sp.groups[k].period = std.num.max(per, 1000) * 1000
+        w.sp.groups[k].left_at = 0; w.sp.groups[k].spent = 0; w.sp.groups[k].shut = 0
+        w.stir += 1
+        w.sp.groups[k].saved = 0
+        if w.sp.groups[k].quota != NO_END && w.sp.groups[k].burst > w.sp.groups[k].quota { w.sp.groups[k].burst = w.sp.groups[k].quota }
+        capped_look(mut w)
+    }
+    done
+}
+/// The processors a group really has: its own out of those of the group above, or all of those when it named none of them.
+fn group_cpus(w: World, g0: u32) -> u64 {
+    let way: Vec<u64> = []
+    let g = g0
+    while g != 0 { way.push(w.sp.groups[g.to_u64()].cpus); g = w.sp.groups[g.to_u64()].up }
+    let m = cpu_mask(w)
+    let i = way.len()
+    while i > 0 { i -= 1; if m & way[i] != 0 { m = m & way[i] } }
+    m
+}
+/// After a change to a group or to who is in it: every program in it goes where both it and the group allow; where they agree on none, the group decides.
+fn cpus_anew(mut w: World, g: u32) {
+    if !w.sp.groups.any({ x => x.live && x.cpus != 0 }) && !w.sp.cut { return }
+    w.sp.cut = true
+    for i in 0..w.tasks.len() {
+        let own_ = w.procs[w.tasks[i].proc].own.group
+        if w.tasks[i].state == 2 || !group_within(w, own_, g) { continue }
+        let m = group_cpus(w, own_)
+        if m & w.tasks[i].asked != 0 { m = m & w.tasks[i].asked }
+        w.tasks[i].cpus = m
+    }
+    if w.many { w.poke = true; w.pinned = true }
+    w.stir += 1
+    w.events += 1
+}
+/// "0-3,8" and the rarer "0-7:1/2" (one of every two).
+fn list_bits(text: str, n: u64, mut out: u64) -> i64 {
+    for x in std.text.replace(std.text.replace(std.text.replace(text, "\n", ","), " ", ","), "\t", ",").split(",") {
+        if x == "" { continue }
+        let y = x.split(":")
+        if y.len() > 2 { return -22 }
+        let ends = (if y[0] == "all" { "0-${n - 1}" } else { y[0].clone() }).split("-")
+        if ends.len() > 2 || !ends.all({ e => digits(e) }) { return -22 }
+        let a = plain_number(ends[0]); let b = plain_number(ends[ends.len() - 1])
+        let some: u64 = 1; let every: u64 = 1
+        if y.len() == 2 { let z = y[1].split("/"); if ends.len() != 2 || z.len() != 2 || !digits(z[0]) || !digits(z[1]) { return -22 }; some = plain_number(z[0]); every = plain_number(z[1]) }
+        if a > b || every == 0 || some > every { return -22 }
+        if b >= n { return -34 }
+        for k in a..b + 1 { if (k - a) % every < some { out = out | 1u64 << k.to_u8() } }
+    }
+    0
+}
+fn group_freeze(mut w: World, g: u32, on: bool) { w.poke = true; w.stir += 1; for i in 0..w.tasks.len() { if w.tasks[i].state != 2 && group_within(w, w.procs[w.tasks[i].proc].own.group, g) { w.tasks[i].frozen = on || w.procs[w.tasks[i].proc].halted != 0 } }; w.events += 1 }
+fn until_nul(b: [u8]) -> u64 { for i in 0..b.len() { if b[i] == 0 { return i } }; b.len() }
+/// Text that was written to a file that isn't really one. `none` when it is an ordinary one.
+fn special_write(mut w: World, f: u64, b: [u8], n: u64) -> Option<i64> needs { K, std.Unsafe } {
+    let ino = w.files[f].ino
+    if strain_file(mut w, f) is .Some(s) { let r = strain_bell(mut w, f, s.0, s.1, std.text.trim(std.text.from_utf8_lossy(b[..until_nul(b)]))); return .Some(if r < 0 { r } else { n.to_i64() }) }
+    let g = ino & PROC == 0
+    if !g && pr_what(ino) != P_MORE { return .None }
+    if n > PG { return .Some(-22) }
+    if n == 0 && g { return .Some(0) }
+    let by = w.files[f].by
+    if !g { let did = setting_of(mut w, ino, std.text.from_utf8_lossy(b)); if did != NOT_MINE { return .Some(if did < 0 { did } else { n.to_i64() }) } }
+    .Some(if g { group_write(mut w, ino, b.to_vec(), by, f) } else { more_write(mut w, ino, b.to_vec(), by) })
+}
+
+@inline fn info_pid(w: World, x: Info) -> u32 { if x.code == -2 { x.pid } else { pid_seen(w, x.pid) } }
+fn cap_prctl(mut w: World, a: u64, b: u64, c: u64) -> i64 {
+    let p = me(w)
+    match a {
+        7 => if w.procs[p].own.keep { 1 } else { 0 },
+        8 => { if b > 1 { return -22 }; if pr_get(w, p, 27, 0) & 32 != 0 { return -1 }; w.procs[p].own.keep = b == 1; 0 }
+        24 => { if b > 40 { return -22 }; if !has_right(w, 8) { return -1 }; w.procs[p].own.bound = w.procs[p].own.bound & ~(1u64 << b); 0 }
+        47 => {
+            if b == 4 { w.procs[p].own.ambient = 0; return 0 }
+            if b < 1 || b > 3 || c > 40 { return -22 }
+            if b == 1 { return if w.procs[p].own.ambient >> c & 1 != 0 { 1 } else { 0 } }
+            if b == 3 { w.procs[p].own.ambient = w.procs[p].own.ambient & ~(1u64 << c); return 0 }
+            let have = if holds(w.procs[p]) { w.procs[p].permitted.to_u64() | w.procs[p].own.hip.to_u64() << 32 } else { 0 }
+            if (have & w.procs[p].own.inh) >> c & 1 == 0 || pr_get(w, p, 27, 0) & 64 != 0 { return -1 }
+            w.procs[p].own.ambient = w.procs[p].own.ambient | 1u64 << c
+            0
+        }
+        _ => -22
+    }
+}
+/// Another user or group for files only. The answer is always the one before; user 0 gives and takes the rights over files.
+fn set_fs(mut w: World, id: u32, u: bool) -> u32 {
+    let p = me(w)
+    let q = w.procs[p].clone()
+    let old = if u { fs_user(q) } else { fs_group(q) }
+    let mine_ = if u { id == q.uid || id == q.euid || id == q.suid } else { id == q.gid || id == q.egid || id == q.sgid }
+    if id == 0xffffffff || id == old || !(mine_ || has_right(w, if u { 7 } else { 6 })) { return old }
+    if !u { w.procs[p].own.fsg = id; return old }
+    w.procs[p].own.fsu = id
+    if holds(q) && pr_get(w, p, 27, 0) & 4 == 0 {
+        let (was, is_) = (is_zero(w, q.own.user, old), is_zero(w, q.own.user, id))
+        if was && !is_ { w.procs[p].caps = q.caps & ~0x0800021fu32; w.procs[p].own.hi = q.own.hi & ~1u32 }
+        else if is_ && !was { w.procs[p].caps = q.caps | q.permitted & 0x0800021f; w.procs[p].own.hi = q.own.hi | q.own.hip & 1 }
+    }
+    old
+}
+/// The version of the rights a program speaks, as how many times 32 of them it takes; 0 when unknown, after telling it the one to use.
+fn cap_words(mut w: World, head: u64) -> i64 needs { K, std.Unsafe } {
+    let .Some(v) = get32(mut w, head) else { return -14 }
+    if v == 0x19980330 { return 1 }
+    if v == 0x20071026 || v == 0x20080522 { return 2 }
+    if put32(mut w, head, 0x20080522) { 0 } else { -14 }
+}
+fn cap_get(mut w: World, head: u64, out: u64) -> i64 needs { K, std.Unsafe } {
+    let words = cap_words(mut w, head)
+    if words < 0 { return words }
+    if out == 0 { return 0 }
+    if words == 0 { return -22 }
+    let .Some(id) = get32(mut w, head.wrapping_add(4)) else { return -14 }
+    if id.to_i32() < 0 { return -22 }
+    let i = me(w)
+    if id != 0 { let real = pid_real_in(w, w.procs[i].own.pid, id); let hit = false; for t in w.tasks { if t.tid == real && t.state != 2 { i = t.proc; hit = true } }; if !hit { return -3 } }
+    let one: Option<u64> = .None
+    if id != 0 { let real = pid_real_in(w, w.procs[me(w)].own.pid, id); for t in 0..w.tasks.len() { if w.tasks[t].tid == real && w.tasks[t].state != 2 { one = .Some(t) } } } else { one = .Some(w.cur) }
+    let q = mine_seen(w, i, one)
+    let on = q.full || (w.procs[i].own.user == 0 && q.euid == 0)
+    let (ef, pr, inh, hi, hip) = (if on { q.caps } else { 0 }, if on { q.permitted } else { 0 }, q.inh, if on { q.hi } else { 0 }, if on { q.hip } else { 0 })
+    if !put32(mut w, out, ef) || !put32(mut w, out + 4, pr) || !put32(mut w, out + 8, (inh & 0xffffffff).to_u32()) { return -14 }
+    if words == 2 && (!put32(mut w, out + 12, hi) || !put32(mut w, out + 16, hip) || !put32(mut w, out + 20, (inh >> 32).to_u32())) { return -14 }
+    0
+}
+fn cap_set(mut w: World, head: u64, va: u64) -> i64 needs { K, std.Unsafe } {
+    let p = me(w)
+    let words = cap_words(mut w, head)
+    if words <= 0 { return if words == 0 { -22 } else { words } }
+    let .Some(id) = get32(mut w, head.wrapping_add(4)) else { return -14 }
+    if id != 0 && id != pid_seen(w, w.tasks[w.cur].tid) { return -1 }
+    let x: [u32; 6] = [0, 0, 0, 0, 0, 0]
+    for k in 0..words.to_u64() * 3 { let .Some(v) = get32(mut w, va.wrapping_add(k * 4)) else { return -14 }; x[k] = if k > 2 { v & 0x1ff } else { v } }
+    let q = w.procs[p].clone()
+    let on = holds(q)
+    let high = q.own.user != 0 || w.all
+    let have = if on { q.permitted.to_u64() | q.own.hip.to_u64() << 32 } else { 0 }
+    let ef = x[0].to_u64() | (if high { x[3].to_u64() << 32 } else { 0 })
+    let pr = x[1].to_u64() | (if high { x[4].to_u64() << 32 } else { 0 })
+    let inh = x[2].to_u64() | x[5].to_u64() << 32
+    if !has_right(w, 8) && inh & ~(q.own.inh | have) != 0 { return -1 }
+    if inh & ~(q.own.inh | q.own.bound) != 0 || pr & ~have != 0 || ef & ~pr != 0 { return -1 }
+    if high { w.procs[p].own.hi = (ef >> 32).to_u32(); w.procs[p].own.hip = (pr >> 32).to_u32() }
+    w.procs[p].own.inh = inh
+    w.procs[p].own.ambient = q.own.ambient & inh & (x[1].to_u64() | x[4].to_u64() << 32)
+    w.procs[p].permitted = x[1]
+    w.procs[p].caps = x[0]
+    0
+}
+fn hex16(n: u64) -> str { let s = hex8(n); let o = ""; for _ in s.len()..16 { o.push("0") }; o.push(s); o }
+fn rights_text(w: World, i: u64, q: Mine) -> str {
+    let p = w.procs[i]
+    let on = q.full || (p.own.user == 0 && q.euid == 0)
+    let hi = q.hi.to_u64() << 32
+    let hip = q.hip.to_u64() << 32
+    "CapInh:\t${hex16(q.inh)}\nCapPrm:\t${hex16(if on { q.permitted.to_u64() | hip } else { 0 })}\nCapEff:\t${hex16(if on { q.caps.to_u64() | hi } else { 0 })}\nCapBnd:\t${hex16(q.bound & (if p.own.user == 0 && !w.all { 0xa82425fb } else { 0x1ffffffffff }))}\nCapAmb:\t${hex16(q.ambient)}\nNoNewPrivs:\t${if p.no_new_privs { 1u32 } else { 0 }}\n${cage_text(w, i)}"
+}
+fn is_zero(w: World, u: u32, id: u32) -> bool { map_out(w.sp.users[u.to_u64()].umap, id) == .Some(0) }

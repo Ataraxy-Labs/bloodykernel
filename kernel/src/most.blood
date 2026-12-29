@@ -1,0 +1,97 @@
+/// How many of each thing a user may have, counted in every space of users: /proc/sys/user. Whoever makes something is counted as that user in the space they are in, and the one who
+/// made that space is counted in the space above, and so on up. A limit counts for everything below it, so a sandbox can set one to 1 and nothing in it gets another.
+namespace kern
+
+const MAXES: [str; 12] = ["max_user_namespaces", "max_pid_namespaces", "max_uts_namespaces", "max_ipc_namespaces", "max_net_namespaces", "max_mnt_namespaces", "max_cgroup_namespaces", "max_time_namespaces",
+    "max_inotify_instances", "max_inotify_watches", "max_fanotify_groups", "max_fanotify_marks"]
+/// The kind of space each of the first eight is about, as in NS_NAMES.
+const MAX_KIND: [u64; 8] = [1, 2, 3, 4, 5, 0, 6, 7]
+const K_EARS: u64 = 8
+const K_WATCHES: u64 = 9
+const K_FANS: u64 = 10
+const K_MARKS: u64 = 11
+/// The first space's last four are the same numbers as these files.
+const MAX_FILES: [(str, u64); 4] = [("/proc/sys/fs/inotify/max_user_instances", 1048576), ("/proc/sys/fs/inotify/max_user_watches", 1048576), ("/proc/sys/fs/fanotify/max_user_groups", 128), ("/proc/sys/fs/fanotify/max_user_marks", 68928)]
+
+@inline fn most_is(ino: u32) -> bool { ino & PROC != 0 && pr_what(ino) == P_MORE && pr_fd(ino) > 40 && pr_fd(ino) < 60 }
+/// What space `u` allows of kind `k`; ALL: as many as there is room for.
+fn most_of(w: World, u: u32, k: u64) -> u64 {
+    if u == 0 && k >= 8 { return setting(w, MAX_FILES[k - 8].0, MAX_FILES[k - 8].1) }
+    for x in w.sp.users[u.to_u64()].maxes { if x.0.to_u64() == k { return x.1 } }
+    ALL
+}
+fn most_text(w: World, ino: u32) -> str {
+    let k = (pr_fd(ino) - 41).to_u64()
+    if k >= MAXES.len() { return "" }
+    let u = w.procs[me(w)].own.user
+    let v = most_of(w, u, k)
+    if v == ALL { if u == 0 { "8000\n" } else { "2147483647\n" } } else { "$v\n" }
+}
+fn most_write(mut w: World, ino: u32, b: Vec<u8>, by: Opener) -> i64 {
+    let k = (pr_fd(ino) - 41).to_u64()
+    if k >= MAXES.len() { return -1 }
+    let s = std.text.trim(std.text.from_utf8_lossy(b))
+    if s == "" { return b.len().to_i64() }
+    if !digits(s) { return -22 }
+    let v = plain_number(s)
+    if v > 0x7fffffff { return -22 }
+    let u = by.user
+    if u == 0 && k >= 8 {
+        for i in 0..TABLE.len() { if TABLE[i].0 == MAX_FILES[k - 8].0 { knob_put(mut w, pr(P_TABLE, 0, i.to_u32()), std.bytes.of_str("$v\n")) } }
+        for i in 0..SETTINGS.len() { if SETTINGS[i].0 == MAX_FILES[k - 8].0 { knob_put(mut w, pr(P_TABLE, 0, (TABLE.len() + i).to_u32()), std.bytes.of_str("$v\n")) } }
+        return b.len().to_i64()
+    }
+    w.sp.users[u.to_u64()].maxes.retain({ x => x.0.to_u64() != k })
+    w.sp.users[u.to_u64()].maxes.push((k.to_u32(), v))
+    w.sp.maxed = true
+    b.len().to_i64()
+}
+/// Whether something user `id` of space `u` made counts for user `who` of space `n`.
+fn most_hits(w: World, u0: u32, id0: u32, n: u32, who: u32) -> bool {
+    let u = u0; let id = id0
+    while u != n { if u == 0 || u.to_u64() >= w.sp.users.len() { return false }; id = w.sp.users[u.to_u64()].uid; u = w.sp.users[u.to_u64()].up }
+    id == who
+}
+/// Who made space `i` of this kind.
+fn most_made(mut w: World, kind: u64, i: u64, id: u32) {
+    while w.sp.makers.len() <= kind { w.sp.makers.push([]) }
+    while w.sp.makers[kind].len() <= i { w.sp.makers[kind].push(0) }
+    w.sp.makers[kind][i] = id
+}
+fn most_count(w: World, k: u64, n: u32, who: u32) -> u64 {
+    let c: u64 = 0
+    if k == K_EARS { for x in w.files { if x.refs > 0 && x.kind == F_EARS && most_hits(w, x.by.user, x.o_uid, n, who) { c += 1 } }; return c }
+    if k == K_WATCHES { for e in w.ears { let x = e.file.to_u64(); if most_hits(w, w.files[x].by.user, w.files[x].o_uid, n, who) { c += 1 } }; return c }
+    if k >= K_FANS { for g in w.fans { let x = g.file.to_u64(); if most_hits(w, w.files[x].by.user, w.files[x].o_uid, n, who) { c += if k == K_FANS { 1 } else { g.marks.len() } } }; return c }
+    let kind = MAX_KIND[k]
+    let all = match kind { 0 => w.sp.owners.len(), 1 => w.sp.users.len(), 2 => w.sp.pids.len(), 3 => w.sp.uts.len(), 4 => w.sp.ipcs.len(), 5 => w.sp.nets.len(), 6 => w.sp.cgs.len(), _ => w.sp.times.len() }
+    let free: Vec<bool> = Vec.filled(all, false)
+    if kind < w.sp.spare.len() { for x in w.sp.spare[kind] { if x.to_u64() < all { free[x.to_u64()] = true } } }
+    for i in 1..all {
+        if free[i] { continue }
+        let owner = match kind { 0 => w.sp.owners[i], 1 => w.sp.users[i].up, 2 => w.sp.pids[i].owner, 3 => w.sp.uts[i].owner, 4 => w.sp.ipcs[i], 5 => w.sp.nets[i].owner, 6 => w.sp.cgs[i].owner, _ => w.sp.times[i].owner }
+        let id = if kind == 1 { w.sp.users[i].uid } else if kind < w.sp.makers.len() && i < w.sp.makers[kind].len() { w.sp.makers[kind][i] } else { 0 }
+        if most_hits(w, owner, id, n, who) { c += 1 }
+    }
+    c
+}
+/// Whether one more of kind `k` made by user `id` of space `u` is one too many, here or anywhere above.
+fn most_full(w: World, k: u64, u0: u32, id0: u32) -> bool {
+    let u = u0; let id = id0
+    // no more than this can be there at all
+    let there = if k == K_EARS { w.files.len() } else if k == K_WATCHES { w.ears.len() } else { ALL }
+    while true {
+        let m = most_of(w, u, k)
+        if m != ALL && there >= m && most_count(w, k, u, id) >= m { return true }
+        if u == 0 { return false }
+        id = w.sp.users[u.to_u64()].uid; u = w.sp.users[u.to_u64()].up
+    }
+    false
+}
+/// The new spaces that `flags` ask for.
+fn most_split(mut w: World, u: u32, id: u32, flags: u64) -> bool needs { K, std.Unsafe } {
+    if !w.sp.maxed { return false }
+    tidy(mut w) // those that ended don't count
+    for k in 0..8u64 { if flags & NS_BITS[MAX_KIND[k]] != 0 && most_full(w, k, u, id) { return true } }
+    false
+}

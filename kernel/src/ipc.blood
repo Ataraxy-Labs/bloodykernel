@@ -1,0 +1,547 @@
+/// What programs share by number (System V): message queues, shared memory, semaphores. Numbers, bounds and answers are Linux's.
+/// They are reached only when no common call matched, so they cost the common ones nothing.
+namespace kern
+
+/// Who has a shared thing now, and who made it.
+@derive(Copy) pub struct Whose { uid: u32, gid: u32, cuid: u32, cgid: u32 }
+/// `num` is what programs know a thing by, in the space `ns`; `id` is ours, and never used twice.
+@derive(Copy) pub struct Shm { id: u32, num: u32, ns: u32, key: u32, ino: u32, size: u64, mode: u32, whose: Whose, pid: u32, gone: bool = false, came: u64 = 0, went: u64 = 0, made: u64 = 0, last: u32 = 0 }
+pub struct Letters { id: u32, num: u32, ns: u32, key: u32, mode: u32, whose: Whose, room: u64, bytes: u64, list: Vec<(i64, Vec<u8>)>, sent: u64 = 0, got: u64 = 0, made: u64 = 0, last_in: u32 = 0, last_out: u32 = 0 }
+pub struct Sems { id: u32, num: u32, ns: u32, key: u32, vals: Vec<i32>, last: Vec<u32>, mode: u32, whose: Whose, used: u64 = 0, made: u64 = 0 }
+/// What each process still has to give back (SEM_UNDO).
+@derive(Copy) pub struct Undo { pid: u32, id: u32, num: u64, by: i32 }
+/// Who waits for a semaphore: to be nothing (`zero`), or to be more.
+@derive(Copy) pub struct SemSleep { tid: u32, id: u32, num: u64, zero: bool }
+/// One space's bounds (as IPC_BOUNDS names them), and which numbers are taken: kinds 0 messages, 1 memory, 2 semaphores.
+pub struct IpcSpace { ns: u32, max: Vec<u64>, next: Vec<i64>, turn: Vec<u32>, last: Vec<i64>, count: Vec<u64>, taken: Vec<u64> }
+const IPC_BOUNDS: [(str, u64); 12] = [("msgmax", 8192), ("msgmnb", 16384), ("msgmni", 32000), ("shmmax", 18446744073692774399), ("shmall", 18446744073692774399), ("shmmni", 4096),
+    ("sem", 32000), ("sem", 1024000000), ("sem", 500), ("sem", 32000), ("auto_msgmni", 0), ("shm_rmid_forced", 0)]
+const IPC_NEXT: [str; 3] = ["msg_next_id", "shm_next_id", "sem_next_id"]
+
+const NO_SPACE: u32 = 0xffffffff
+
+@inline fn my_ipc(w: World) -> u32 { w.procs[me(w)].own.ipc }
+fn ipc_space(mut w: World) -> u64 {
+    let ns = my_ipc(w)
+    for i in 0..w.ipcs.len() { if w.ipcs[i].ns == ns { return i } }
+    let max: Vec<u64> = []
+    for x in IPC_BOUNDS { max.push(x.1) }
+    w.ipcs.push(IpcSpace { ns, max, next: [-1, -1, -1], turn: [0, 0, 0], last: [-1, -1, -1], count: [0, 0, 0], taken: Vec.filled(1536, 0) })
+    w.ipcs.len() - 1
+}
+/// The first number of a kind that is free from `from_` on and below `to`; NO_SPACE when there is none.
+fn ipc_free(w: World, s: u64, kind: u64, from_: u64, to: u64) -> u32 {
+    let i = from_
+    while i < to {
+        let v = ~w.ipcs[s].taken[kind * 512 + i / 64] >> (i % 64)
+        if v == 0 { i = (i / 64 + 1) * 64; continue }
+        while v & 1 == 0 { v = v >> 1; i += 1 }
+        return if i < to { i.to_u32() } else { NO_SPACE }
+    }
+    NO_SPACE
+}
+/// A number for a new thing: they go round, so that an old one does not soon mean something else; or the one that was asked for in next_id.
+fn ipc_number(mut w: World, kind: u64, most: u64) -> u32 {
+    let s = ipc_space(mut w)
+    let n = w.ipcs[s].count[kind]
+    if n >= most { return NO_SPACE }
+    let want = w.ipcs[s].next[kind]
+    let i = NO_SPACE
+    let turn = w.ipcs[s].turn[kind]
+    if want >= 0 {
+        w.ipcs[s].next[kind] = -1
+        turn = (want >> 15).to_u32()
+        i = ipc_free(w, s, kind, (want & 32767).to_u64(), 32768)
+    } else {
+        let to = std.num.min(std.num.max(n * 3 / 2, 64), most)
+        i = ipc_free(w, s, kind, (w.ipcs[s].last[kind] + 1).to_u64(), to)
+        if i == NO_SPACE { i = ipc_free(w, s, kind, 0, to) }
+        if i == NO_SPACE { return i }
+        if i.to_i64() <= w.ipcs[s].last[kind] { turn = turn + 1 & 0xffff; w.ipcs[s].turn[kind] = turn }
+        w.ipcs[s].last[kind] = i.to_i64()
+    }
+    if i == NO_SPACE { return i }
+    w.ipcs[s].count[kind] += 1
+    let k = kind * 512 + (i / 64).to_u64()
+    w.ipcs[s].taken[k] = w.ipcs[s].taken[k] | 1 << (i % 64).to_u64()
+    turn << 15 | i
+}
+fn ipc_back(mut w: World, ns: u32, kind: u64, num: u32) {
+    for s in 0..w.ipcs.len() { if w.ipcs[s].ns == ns {
+        let i = (num & 32767).to_u64()
+        w.ipcs[s].taken[kind * 512 + i / 64] = w.ipcs[s].taken[kind * 512 + i / 64] & ~(1u64 << (i % 64))
+        w.ipcs[s].count[kind] -= 1
+    } }
+}
+/// The highest place in the table that is taken, 0 when none is.
+fn ipc_top(w: World, s: u64, kind: u64) -> i64 {
+    let k: u64 = 512
+    while k > 0 { k -= 1; let v = w.ipcs[s].taken[kind * 512 + k]; if v != 0 { let i: u64 = 63; while v >> i & 1 == 0 { i -= 1 }; return (k * 64 + i).to_i64() } }
+    0
+}
+/// A space that nobody is in any more goes with all it had.
+fn ipc_forget(mut w: World, alive: Vec<bool>) needs { K, std.Unsafe } {
+    let gone = false
+    for s in w.ipcs { if s.ns != 0 && !has(alive, s.ns.to_u64()) { gone = true } }
+    if !gone { return }
+    for k in 0..w.shms.len() { if w.shms[k].ns != 0 && !has(alive, w.shms[k].ns.to_u64()) { w.shms[k].gone = true; w.shms[k].key = 0; w.shms[k].ns = NO_SPACE } }
+    let undos: Vec<Undo> = []
+    for u in w.undos { for x in w.sems { if x.id == u.id && (x.ns == 0 || has(alive, x.ns.to_u64())) { undos.push(u) } } }
+    w.undos = undos
+    w.sems.retain({ x => x.ns == 0 || has(alive, x.ns.to_u64()) })
+    w.letters.retain({ x => x.ns == 0 || has(alive, x.ns.to_u64()) })
+    w.ipcs.retain({ x => x.ns == 0 || has(alive, x.ns.to_u64()) })
+    shm_sweep(mut w)
+}
+/// /proc/sys/kernel's bounds and next numbers. None: this setting is not one of them.
+fn ipc_setting(mut w: World, name: str) -> Option<str> {
+    let s: u64 = 0; let o = ""
+    for i in 0..IPC_BOUNDS.len() { if IPC_BOUNDS[i].0 == name { s = ipc_space(mut w); if o.len() > 0 { o.push("\t") }; o.push("${w.ipcs[s].max[i]}") } }
+    for i in 0..3u64 { if IPC_NEXT[i] == name { s = ipc_space(mut w); o = "${w.ipcs[s].next[i]}" } }
+    if o.len() == 0 { .None } else { .Some("$o\n") }
+}
+fn ipc_setting_put(mut w: World, name: str, line: str) -> Option<i64> {
+    let words = line.replace("\t", " ").trim().split(" ")
+    let n: u64 = 0
+    let new: Vec<(u64, u64)> = []
+    let mine = false
+    for i in 0..IPC_BOUNDS.len() {
+        if IPC_BOUNDS[i].0 != name { continue }
+        mine = true
+        while n < words.len() && words[n].len() == 0 { n += 1 }
+        if n >= words.len() { break }
+        let v: u64 = 0
+        for c in std.bytes.of_str(words[n]) { if c < '0' || c > '9' || v > 1844674407370955160 { return .Some(-22) }; v = v * 10 + (c - '0').to_u64() }
+        if (i == 2 || i == 5 || i == 9) && v > 32768 || i > 9 && v > 1 || i != 3 && i != 4 && v > 0x7fffffff { return .Some(-22) }
+        new.push((i, v))
+        n += 1
+    }
+    if mine { let s = ipc_space(mut w); for x in new { w.ipcs[s].max[x.0] = x.1 }; return .Some(0) }
+    for i in 0..3u64 { if IPC_NEXT[i] == name {
+        let v = signed_of(line) ?? -1
+        if v < 0 || v > 0x7fffffff { return .Some(-22) }
+        if !right_in(w, w.sp.ipcs[my_ipc(w).to_u64()], 40) && !right_in(w, w.sp.ipcs[my_ipc(w).to_u64()], 21) { return .Some(-1) }
+        let s = ipc_space(mut w)
+        w.ipcs[s].next[i] = v
+        return .Some(0)
+    } }
+    .None
+}
+
+fn whose_now(w: World) -> Whose { let q = w.procs[me(w)]; Whose { uid: q.euid, gid: q.egid, cuid: q.euid, cgid: q.egid } }
+/// Whether the current program may do `want` with it (4 read, 2 write), or all that the mode bits in `want` ask for anybody.
+fn ipc_may(w: World, o: Whose, mode: u32, want: u32) -> bool {
+    let q = w.procs[me(w)]
+    let asked = (want >> 6 | want >> 3 | want) & 7
+    let bits = if q.euid == o.uid || q.euid == o.cuid { mode >> 6 } else if q.egid == o.gid || q.egid == o.cgid || q.groups.contains(o.gid) || q.groups.contains(o.cgid) { mode >> 3 } else { mode }
+    asked & ~bits & 7 == 0 || right_in(w, w.sp.ipcs[q.own.ipc.to_u64()], 15)
+}
+/// Whether it may remove it or give it to others.
+fn ipc_owns(w: World, o: Whose) -> bool { let e = w.procs[me(w)].euid; e == o.uid || e == o.cuid || right_in(w, w.sp.ipcs[w.procs[me(w)].own.ipc.to_u64()], 21) }
+/// IPC_SET: the new owner, group and mode out of what the program gives.
+fn ipc_set(mut w: World, va: u64, mut o: Whose, mut mode: u32) -> i64 needs { K, std.Unsafe } {
+    let .Some(u) = get32(mut w, va.wrapping_add(4)) else { return -14 }
+    let .Some(g) = get32(mut w, va.wrapping_add(8)) else { return -14 }
+    let .Some(m) = get32(mut w, va.wrapping_add(20)) else { return -14 }
+    if !ipc_owns(w, o) { return -1 }
+    let uid = uid_real(w, u); let gid = gid_real(w, g)
+    if uid == 0xffffffff || gid == 0xffffffff { return -22 }
+    o.uid = uid; o.gid = gid; mode = m & 0x1ff
+    0
+}
+fn ipc_put(w: World, s: u64, key: u32, o: Whose, mode: u32, num: u32) needs { std.Unsafe } { w32(s, key); w32(s + 4, uid_seen(w, o.uid)); w32(s + 8, gid_seen(w, o.gid)); w32(s + 12, uid_seen(w, o.cuid)); w32(s + 16, gid_seen(w, o.cgid)); w32(s + 20, mode); w32(s + 24, num >> 15) }
+fn seconds(w: World) -> u64 needs { K } { wall_clock(w) / 1000000000 }
+fn user_bytes(mut w: World, va: u64, n: u64) -> Option<Vec<u8>> needs { K, std.Unsafe } {
+    let v: Vec<u8> = []
+    while v.len() < n {
+        let k = std.num.min(n - v.len(), 65536)
+        if !from_user(mut w, w.bounce, va.wrapping_add(v.len()), k) { return .None }
+        v.push_bytes(raw_bytes(w.bounce, k))
+    }
+    .Some(v)
+}
+
+fn msg_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 needs { K, std.Unsafe } {
+    let ns = my_ipc(w)
+    let s = ipc_space(mut w)
+    if nr == 186 {
+        let key = a.to_u32()
+        if key != 0 { for q in w.letters { if q.key == key && q.ns == ns { return if b & 0x600 == 0x600 { -17 } else if !ipc_may(w, q.whose, q.mode, (b & 0x1ff).to_u32()) { -13 } else { q.num.to_i64() } } }; if b & 0x200 == 0 { return -2 } }
+        let num = ipc_number(mut w, 0, w.ipcs[s].max[2])
+        if num == NO_SPACE { return -28 }
+        w.next_shm += 1
+        let now = seconds(w)
+        w.letters.push(Letters { id: w.next_shm, num, ns, key, mode: (b & 0x1ff).to_u32(), whose: whose_now(w), room: w.ipcs[s].max[1], bytes: 0, list: [], made: now })
+        return num.to_i64()
+    }
+    let again = w.tasks[w.cur].state == 1
+    if a.to_i32() < 0 { return -22 }
+    let cmd = if nr == 187 { b & 0xffffffff & ~0x100u64 } else { 0 }
+    if nr == 187 && (cmd == 3 || cmd == 12) {
+        let x = w.small + 1024
+        let _ = K.fill(x, 0, 32)
+        let m = w.ipcs[s].max.clone()
+        let n: u64 = 0; let sum: u64 = 0
+        for q in w.letters { if q.ns == ns { n += q.list.len(); sum += q.bytes } }
+        w32(x, if cmd == 12 { w.ipcs[s].count[0].to_u32() } else { (m[2] * m[1] / 1024).to_u32() }); w32(x + 4, if cmd == 12 { n.to_u32() } else { m[1].to_u32() }); w32(x + 8, m[0].to_u32()); w32(x + 12, m[1].to_u32()); w32(x + 16, m[2].to_u32())
+        w32(x + 20, 16); w32(x + 24, if cmd == 12 { sum.to_u32() } else { m[1].to_u32() }); w32(x + 28, 0xffff)
+        return if to_user(mut w, c, x, 32) { ipc_top(w, s, 0) } else { -14 }
+    }
+    // the letter itself comes before the question where it goes
+    let text: Vec<u8> = []
+    let kind: i64 = 0
+    if nr == 189 {
+        let .Some(k) = get64(mut w, b) else { return -14 }
+        if c > w.ipcs[s].max[0] || c >> 63 != 0 || k.to_i64() < 1 { return -22 }
+        kind = k.to_i64()
+        text = user_bytes(mut w, b.wrapping_add(8), c) ?? { return -14 }
+    }
+    if nr == 188 { if c >> 63 != 0 { return -22 }; if e & 0x4000 != 0 && (e & 0x2000 != 0 || e & 0x800 == 0) { return -22 } }
+    let by_place = nr == 187 && (cmd == 11 || cmd == 13)
+    let at_: Option<u64> = .None
+    // where it was found last: a thousand queues are not searched for every letter
+    let low_ = a.to_u32().to_u64() & 32767
+    if low_ < w.letter_at.len() { let i = w.letter_at[low_].to_u64(); if i < w.letters.len() && w.letters[i].ns == ns && w.letters[i].num == a.to_u32() { at_ = .Some(i) } }
+    if at_.is_none() {
+        for i in 0..w.letters.len() { if w.letters[i].ns == ns && (w.letters[i].num == a.to_u32() || by_place && w.letters[i].num & 32767 == a.to_u32() & 32767) { at_ = .Some(i) } }
+        if at_ is .Some(i) { while w.letter_at.len() <= low_ { w.letter_at.push(0) }; w.letter_at[low_] = i.to_u32() }
+    }
+    let .Some(q) = at_ else { return if again { -43 } else { -22 } }
+    let pid = w.procs[me(w)].pid
+    if nr == 187 {
+        let o = w.letters[q].whose; let mode = w.letters[q].mode
+        if cmd == 0 { if !ipc_owns(w, o) { return -1 }; ipc_back(mut w, ns, 0, w.letters[q].num); let _ = w.letters.try_remove(q); w.events += 1; return 0 }
+        if cmd == 1 {
+            let .Some(r) = get64(mut w, c.wrapping_add(88)) else { return -14 }
+            let rc = ipc_set(mut w, c, mut o, mut mode)
+            if rc < 0 { return rc }
+            if r > w.ipcs[s].max[1] && !right_in(w, 0, 24) { return -1 }
+            w.letters[q].room = r; w.letters[q].whose = o; w.letters[q].mode = mode; w.letters[q].made = seconds(w); w.events += 1
+            return 0
+        }
+        if cmd != 2 && !by_place { return -22 }
+        if cmd != 13 && !ipc_may(w, o, mode, 4) { return -13 }
+        let m = w.small + 1024
+        let _ = K.fill(m, 0, 120)
+        let x = w.letters[q]
+        ipc_put(w, m, x.key, o, mode, x.num); w64(m + 48, x.sent); w64(m + 56, x.got); w64(m + 64, x.made); w64(m + 72, x.bytes); w64(m + 80, x.list.len()); w64(m + 88, x.room); w32(m + 96, pid_seen(w, x.last_in)); w32(m + 100, pid_seen(w, x.last_out))
+        let num = x.num.to_i64()
+        return if !to_user(mut w, c, m, 120) { -14 } else if by_place { num } else { 0 }
+    }
+    if nr == 189 {
+        if !ipc_may(w, w.letters[q].whose, w.letters[q].mode, 2) { return -13 }
+        if w.letters[q].bytes + c > w.letters[q].room || w.letters[q].list.len() >= w.letters[q].room { return if d & 0x800 != 0 { -11 } else { BLOCK } }
+        w.letters[q].list.push((kind, text))
+        w.letters[q].bytes += c
+        w.letters[q].sent = seconds(w)
+        w.letters[q].last_in = pid
+        w.events += 1
+        return 0
+    }
+    if !ipc_may(w, w.letters[q].whose, w.letters[q].mode, 4) { return -13 }
+    let want = d.to_i64()
+    let pick: Option<u64> = .None
+    let low: i64 = 0
+    if e & 0x4000 != 0 { if want >= 0 && d < w.letters[q].list.len() { pick = .Some(d) } } // MSG_COPY: the letter at this place, which stays
+    else { for i in 0..w.letters[q].list.len() {
+        let k = w.letters[q].list[i].0
+        if want >= 0 { if want == 0 || (k == want) != (e & 0x2000 != 0) { pick = .Some(i); break } }
+        else if k <= (if want == -9223372036854775807 - 1 { 9223372036854775807 } else { 0 - want }) && (pick.is_none() || k < low) { pick = .Some(i); low = k }
+    } }
+    let .Some(i) = pick else { return if e & 0x800 != 0 { -42 } else { BLOCK } }
+    let n = w.letters[q].list[i].1.len()
+    if n > c { if e & 0x1000 == 0 { return -7 }; if e & 0x4000 != 0 { return -22 } }
+    let part: Vec<u8> = w.letters[q].list[i].1[..std.num.min(n, c)].to_vec()
+    let kind_ = w.letters[q].list[i].0
+    if e & 0x4000 == 0 {
+        let _ = w.letters[q].list.try_remove(i)
+        w.letters[q].bytes -= n
+        w.letters[q].got = seconds(w)
+        w.letters[q].last_out = pid
+        w.events += 1
+    }
+    // taken is taken, also when it can't be put down
+    if !put64(mut w, b, kind_.to_u64()) || !put_bytes(mut w, b.wrapping_add(8), part) { return -14 }
+    part.len().to_i64()
+}
+
+fn shm_users(w: World, ino: u32) -> u64 { let n: u64 = 0; for i in 0..w.mms.len() { for v in w.mms[i].maps { if v.ino == ino { n += 1 } } }; n }
+/// Removes the segments that were given up and that nobody has any more.
+fn shm_sweep(mut w: World) needs { K, std.Unsafe } {
+    let i: u64 = 0
+    while i < w.shms.len() {
+        let x = w.shms[i]
+        if !x.gone || shm_users(w, x.ino) > 0 { i += 1; continue }
+        ipc_back(mut w, x.ns, 1, x.num)
+        let _ = w.shms.try_remove(i)
+        release_ino(mut w, x.ino)
+    }
+}
+fn shm_mode(x: Shm) -> u32 { x.mode | (if x.gone { 0x200 } else { 0 }) }
+fn shm_call(mut w: World, nr: u64, a: u64, b: u64, c: u64) -> i64 needs { K, std.Unsafe } {
+    let p = me(w)
+    let ns = my_ipc(w)
+    let s = ipc_space(mut w)
+    if nr == 194 {
+        shm_sweep(mut w)
+        let key = a.to_u32()
+        if key != 0 { for x in w.shms { if x.key == key && !x.gone && x.ns == ns { return if c & 0x600 == 0x600 { -17 } else if b > x.size { -22 } else if !ipc_may(w, x.whose, x.mode, (c & 0x1ff).to_u32()) { -13 } else { x.num.to_i64() } } }; if c & 0x200 == 0 { return -2 } }
+        if b == 0 || b > w.ipcs[s].max[3] { return -22 }
+        let all: u64 = 0
+        for x in w.shms { if x.ns == ns { all += pages_in(x.size) } }
+        if (b - 1) / PG + 1 + all > w.ipcs[s].max[4] { return -28 }
+        if c & 0x800 != 0 { return -22 } // there are no huge pages, as in a kernel without hugetlbfs
+        if b > MOST { return -12 }
+        let num = ipc_number(mut w, 1, w.ipcs[s].max[5])
+        if num == NO_SPACE { return -28 }
+        let q = w.procs[p]
+        let who = (q.euid, q.egid, q.pid)
+        let i = node_new(mut w, Node { kind: N_FILE, mode: 0x1ff, nlink: 0, uid: who.0, gid: who.1, mtime: wall_clock(w) })
+        hold_ino(mut w, i)
+        let _ = set_size(mut w, i, b)
+        w.next_shm += 1
+        let now = seconds(w)
+        w.shms.push(Shm { id: w.next_shm, num, ns, key, ino: i, size: b, mode: (c & 0x1ff).to_u32(), whose: whose_now(w), pid: who.2, made: now })
+        return num.to_i64()
+    }
+    if nr == 197 {
+        // all that is left of what was put there, wherever its first piece begins
+        let m = w.procs[p].mm
+        for v in w.mms[m].maps.clone() { if v.start >= a && v.start - a == v.off { for k in 0..w.shms.len() { if w.shms[k].ino == v.ino {
+            let end = a + pages_in(w.shms[k].size) * PG
+            for z in w.mms[m].maps.clone() { if z.ino == v.ino && z.start >= a && z.start < end && z.start - a == z.off { let r = sys_munmap(mut w, z.start, z.end - z.start); if r < 0 { return r } } }
+            w.shms[k].went = seconds(w); w.shms[k].last = w.procs[p].pid
+            shm_sweep(mut w)
+            return 0
+        } } } }
+        return -22
+    }
+    if a.to_i32() < 0 { return -22 }
+    let cmd = if nr == 195 { b & 0xffffffff & ~0x100u64 } else { 0 }
+    let m = w.small + 1024
+    if nr == 195 {
+        shm_sweep(mut w)
+        let b_ = w.ipcs[s].max.clone()
+        if cmd == 3 { let _ = K.fill(m, 0, 72); w64(m, b_[3]); w64(m + 8, 1); w64(m + 16, b_[5]); w64(m + 24, b_[5]); w64(m + 32, b_[4]); return if to_user(mut w, c, m, 72) { ipc_top(w, s, 1) } else { -14 } }
+        if cmd == 14 {
+            let all: u64 = 0; let here: u64 = 0
+            for x in w.shms { if x.ns == ns { all += pages_in(x.size); here += blocks_of(w, w.node(x.ino), x.ino) / 8 } }
+            let _ = K.fill(m, 0, 48); w32(m, w.ipcs[s].count[1].to_u32()); w64(m + 8, all); w64(m + 16, here)
+            return if to_user(mut w, c, m, 48) { ipc_top(w, s, 1) } else { -14 }
+        }
+    }
+    let by_place = nr == 195 && (cmd == 13 || cmd == 15)
+    let at_: Option<u64> = .None
+    for i in 0..w.shms.len() { if w.shms[i].ns == ns && (w.shms[i].num == a.to_u32() || by_place && w.shms[i].num & 32767 == a.to_u32() & 32767) { at_ = .Some(i) } }
+    if nr == 195 {
+        if cmd == 1 && get32(mut w, c.wrapping_add(20)).is_none() { return -14 }
+        if cmd > 2 && cmd != 11 && cmd != 12 && !by_place { return -22 }
+        let .Some(k) = at_ else { return -22 }
+        let x = w.shms[k]
+        if cmd == 0 { if !ipc_owns(w, x.whose) { return -1 }; w.shms[k].gone = true; w.shms[k].key = 0; shm_sweep(mut w); return 0 }
+        if cmd == 1 { let o = x.whose; let y = x.mode; let rc = ipc_set(mut w, c, mut o, mut y); if rc == 0 { w.shms[k].whose = o; w.shms[k].mode = y | x.mode & 0x400; w.shms[k].made = seconds(w) }; return rc }
+        if cmd == 11 || cmd == 12 {
+            if !right_in(w, w.sp.ipcs[ns.to_u64()], 14) { let e = w.procs[p].euid; if e != x.whose.uid && e != x.whose.cuid || cmd == 11 && limit_of(w, p, 8).0 == 0 { return -1 } }
+            w.shms[k].mode = if cmd == 11 { x.mode | 0x400 } else { x.mode & ~0x400u32 }
+            return 0
+        }
+        if cmd != 15 && !ipc_may(w, x.whose, x.mode, 4) { return -13 }
+        let _ = K.fill(m, 0, 112)
+        ipc_put(w, m, x.key, x.whose, shm_mode(x), x.num); w64(m + 48, x.size); w64(m + 56, x.came); w64(m + 64, x.went); w64(m + 72, x.made); w32(m + 80, pid_seen(w, x.pid)); w32(m + 84, pid_seen(w, x.last)); w64(m + 88, shm_users(w, x.ino))
+        return if !to_user(mut w, c, m, 112) { -14 } else if by_place { x.num.to_i64() } else { 0 }
+    }
+    // shmat
+    let to = if c & 0x2000 != 0 { b / PG * PG } else { b }
+    if to % PG != 0 || (to == 0 && c & 0x4000 != 0) { return -22 }
+    let .Some(k) = at_ else { return -22 }
+    let x = w.shms[k]
+    if !ipc_may(w, x.whose, x.mode, 4 | (if c & 0x1000 == 0 { 2 } else { 0 }) | (if c & 0x8000 != 0 { 1 } else { 0 })) { return -13 }
+    if to != 0 && to.saturating_add(x.size) < to { return -22 }
+    let f = file_new(mut w, F_REG, x.ino, if c & 0x1000 != 0 { 0 } else { 2 })
+    let fd = fd_new(mut w, f, true, 0)
+    if fd < 0 { return fd }
+    let r = map_new(mut w, to, x.size, (if c & 0x1000 != 0 { 1 } else { 3 }) | (if c & 0x8000 != 0 { 4 } else { 0 }), 1 | (if to == 0 { 0 } else if c & 0x4000 != 0 { 0x10 } else { 0x100000 }), fd.to_u64(), 0)
+    let _ = fd_close(mut w, p, fd.to_u64())
+    if r >= 0 { w.shms[k].came = seconds(w); w.shms[k].last = w.procs[p].pid }
+    if r < 0 { return if r == -17 { -22 } else { r } }
+    let m = w.procs[p].mm
+    fill_new(mut w, m, r.to_u64(), r.to_u64() + (x.size + PG - 1) / PG * PG, false, r)
+}
+
+fn sems_of(w: World, id: u32) -> Option<u64> { for i in 0..w.sems.len() { if w.sems[i].id == id { return .Some(i) } }; .None }
+/// The current program waits for this one from here on; or, with id 0, for none.
+fn sem_sleep(mut w: World, id: u32, num: u64, zero: bool) {
+    let tid = w.tasks[w.cur].tid
+    if w.sem_sleeps.len() > 0 { w.sem_sleeps.retain({ x => x.tid != tid }) }
+    if id != 0 { w.sem_sleeps.push(SemSleep { tid, id, num, zero }) }
+}
+fn sem_call(mut w: World, nr: u64, a: u64, b0: u64, c0: u64, d: u64) -> i64 needs { K, std.Unsafe } {
+    let b = if nr == 190 || nr == 191 { b0 & 0xffffffff } else { b0 }
+    let c = c0 & 0xffffffff
+    let ns = my_ipc(w)
+    let s = ipc_space(mut w)
+    if nr == 190 {
+        let key = a.to_u32()
+        if b.to_i32() < 0 || b > w.ipcs[s].max[6] { return -22 }
+        if key != 0 { for x in w.sems { if x.key == key && x.ns == ns { return if c & 0x600 == 0x600 { -17 } else if b > x.vals.len() { -22 } else if !ipc_may(w, x.whose, x.mode, (c & 0x1ff).to_u32()) { -13 } else { x.num.to_i64() } } }; if c & 0x200 == 0 { return -2 } }
+        if b == 0 { return -22 }
+        let all: u64 = 0
+        for x in w.sems { if x.ns == ns { all += x.vals.len() } }
+        if all + b > w.ipcs[s].max[7] { return -28 }
+        let num = ipc_number(mut w, 2, w.ipcs[s].max[9])
+        if num == NO_SPACE { return -28 }
+        w.next_shm += 1
+        let now = seconds(w)
+        w.sems.push(Sems { id: w.next_shm, num, ns, key, vals: Vec.filled(b, 0), last: Vec.filled(b, 0), mode: (c & 0x1ff).to_u32(), whose: whose_now(w), made: now })
+        return num.to_i64()
+    }
+    let again = w.tasks[w.cur].state == 1
+    if a.to_i32() < 0 { return -22 }
+    let pid = w.procs[me(w)].pid
+    if nr == 191 {
+        let cmd = c & 0xffffffff & ~0x100u64
+        let m = w.small + 1024
+        if cmd == 3 || cmd == 19 {
+            let x = w.ipcs[s].max.clone()
+            let all: u64 = 0
+            for y in w.sems { if y.ns == ns { all += y.vals.len() } }
+            w32(m, x[7].to_u32()); w32(m + 4, x[9].to_u32()); w32(m + 8, x[7].to_u32()); w32(m + 12, x[7].to_u32()); w32(m + 16, x[6].to_u32()); w32(m + 20, x[8].to_u32()); w32(m + 24, x[8].to_u32())
+            w32(m + 28, if cmd == 19 { w.ipcs[s].count[2].to_u32() } else { 20 }); w32(m + 32, 32767); w32(m + 36, if cmd == 19 { all.to_u32() } else { 32767 })
+            return if to_user(mut w, d, m, 40) { ipc_top(w, s, 2) } else { -14 }
+        }
+        if cmd == 16 && (d.to_i32() < 0 || d.to_i32() > 32767) { return -34 }
+        let by_place = cmd == 18 || cmd == 20
+        let at_: Option<u64> = .None
+        for i in 0..w.sems.len() { if w.sems[i].ns == ns && (w.sems[i].num == a.to_u32() || by_place && w.sems[i].num & 32767 == a.to_u32() & 32767) { at_ = .Some(i) } }
+        if cmd == 1 && get32(mut w, d.wrapping_add(20)).is_none() { return -14 }
+        let .Some(i) = at_ else { return -22 }
+        let n = w.sems[i].vals.len()
+        let o = w.sems[i].whose; let mode = w.sems[i].mode; let id = w.sems[i].id
+        if cmd == 0 {
+            if !ipc_owns(w, o) { return -1 }
+            ipc_back(mut w, ns, 2, w.sems[i].num)
+            let _ = w.sems.try_remove(i)
+            if w.undos.len() > 0 { w.undos.retain({ u => u.id != id }) }
+            w.events += 1
+            return 0
+        }
+        if cmd == 1 { let rc = ipc_set(mut w, d, mut o, mut mode); if rc == 0 { w.sems[i].whose = o; w.sems[i].mode = mode; w.sems[i].made = seconds(w) }; return rc }
+        if cmd == 2 || by_place {
+            if cmd != 20 && !ipc_may(w, o, mode, 4) { return -13 }
+            let _ = K.fill(m, 0, SEM_WHERE[3])
+            ipc_put(w, m, w.sems[i].key, o, mode, w.sems[i].num); w64(m + SEM_WHERE[0], w.sems[i].used); w64(m + SEM_WHERE[1], w.sems[i].made); w64(m + SEM_WHERE[2], n)
+            return if !to_user(mut w, d, m, SEM_WHERE[3]) { -14 } else if by_place { w.sems[i].num.to_i64() } else { 0 }
+        }
+        if cmd < 11 || cmd > 17 { return -22 }
+        if cmd == 16 && b >= n { return -22 }
+        if !ipc_may(w, o, mode, if cmd == 16 || cmd == 17 { 2 } else { 4 }) { return -13 }
+        if cmd == 13 {
+            let v: Vec<u8> = []
+            for k in 0..n { let x = w.sems[i].vals[k]; v.push((x & 255).to_u8()); v.push((x >> 8).to_u8()) }
+            return if put_bytes(mut w, d, v) { 0 } else { -14 }
+        }
+        if cmd == 17 {
+            let .Some(v) = user_bytes(mut w, d, n * 2) else { return -14 }
+            for k in 0..n { if v[k * 2 + 1] > 127 { return -34 } }
+            for k in 0..n { w.sems[i].vals[k] = v[k * 2].to_i32() | v[k * 2 + 1].to_i32() << 8; w.sems[i].last[k] = pid }
+            // what others would have given back counts no more
+            if w.undos.len() > 0 { w.undos.retain({ u => u.id != id }) }
+            w.sems[i].made = seconds(w)
+            w.events += 1
+            return 0
+        }
+        if b >= n { return -22 }
+        if cmd == 12 { return w.sems[i].vals[b].to_i64() }
+        if cmd == 11 { return pid_seen(w, w.sems[i].last[b]).to_i64() }
+        if cmd == 16 {
+            w.sems[i].vals[b] = d.to_i32(); w.sems[i].last[b] = pid; w.sems[i].made = seconds(w)
+            if w.undos.len() > 0 { w.undos.retain({ u => u.id != id || u.num != b }) }
+            w.events += 1
+            return 0
+        }
+        let count: i64 = 0
+        for x in w.sem_sleeps { if x.id == id && x.num == b && x.zero == (cmd == 15) { for t in w.tasks { if t.tid == x.tid && t.state == 1 { count += 1 } } } }
+        return count
+    }
+    // all of it happens, or none
+    let ns_: u64 = 0
+    let rc: i64 = 0
+    if nr == 192 && d != 0 { rc = get_time(mut w, d, mut ns_); if rc == -14 { return rc } }
+    if c == 0 { return -22 }
+    if c > w.ipcs[s].max[8] { return -7 }
+    let .Some(ops) = user_bytes(mut w, b, c * 6) else { return -14 }
+    if rc < 0 { return rc }
+    let at_: Option<u64> = .None
+    for i in 0..w.sems.len() { if w.sems[i].ns == ns && w.sems[i].num == a.to_u32() { at_ = .Some(i) } }
+    let .Some(i) = at_ else { sem_sleep(mut w, 0, 0, false); return if again { -43 } else { -22 } }
+    let id = w.sems[i].id
+    let writes = false
+    for k in 0..c { if ops[k * 6].to_u64() | ops[k * 6 + 1].to_u64() << 8 >= w.sems[i].vals.len() { return -27 }; if ops[k * 6 + 2] | ops[k * 6 + 3] != 0 { writes = true } }
+    if !ipc_may(w, w.sems[i].whose, w.sems[i].mode, if writes { 2 } else { 4 }) { return -13 }
+    let vals = w.sems[i].vals.clone()
+    let undo: Vec<Undo> = []
+    let mine = undo_key(w, me(w))
+    for k in 0..c {
+        let num = ops[k * 6].to_u64() | ops[k * 6 + 1].to_u64() << 8
+        let op = ops[k * 6 + 2].to_i32() | ops[k * 6 + 3].to_i32() << 8
+        let flg = ops[k * 6 + 4].to_u64() | ops[k * 6 + 5].to_u64() << 8
+        if op > 32767 { op -= 65536 }
+        if (op == 0 && vals[num] != 0) || vals[num] + op < 0 {
+            if flg & 0x800 != 0 { return -11 }
+            if nr == 192 && d != 0 && time_up(w) { sem_sleep(mut w, 0, 0, false); return -11 }
+            sem_sleep(mut w, id, num, op == 0)
+            return if nr == 192 && d != 0 { hold_on(mut w, .Some(ns_), 0) } else { BLOCK }
+        }
+        if vals[num] + op > 32767 { return -34 }
+        vals[num] = vals[num] + op
+        if flg & 0x1000 != 0 && op != 0 { undo.push(Undo { pid: mine, id, num, by: 0 - op }) }
+    }
+    // one entry for each semaphore and process, however often it is used
+    for u in undo {
+        let done = false
+        for k in 0..w.undos.len() { if w.undos[k].pid == mine && w.undos[k].id == id && w.undos[k].num == u.num { w.undos[k].by += u.by; done = true } }
+        if !done { w.undos.push(u) }
+    }
+    w.sems[i].vals = vals
+    for k in 0..c { w.sems[i].last[ops[k * 6].to_u64() | ops[k * 6 + 1].to_u64() << 8] = pid }
+    w.sems[i].used = seconds(w)
+    sem_sleep(mut w, 0, 0, false)
+    w.events += 1
+    0
+}
+fn undo_key(w: World, p: u64) -> u32 { if w.procs[p].undo_with != 0 { w.procs[p].undo_with } else { w.procs[p].pid } }
+fn sems_give_back(mut w: World, pid: u32) {
+    if w.undos.len() == 0 { return }
+    let .Some(me_) = proc_index(w, pid) else { return }
+    let key = undo_key(w, me_)
+    // the last of those who share the list gives back
+    for i in 0..w.procs.len() { if i != me_ && w.procs[i].state == 0 && w.procs[i].undo_with == key { return } }
+    for u in w.undos.clone() { if u.pid == key { if sems_of(w, u.id) is .Some(i) { w.sems[i].vals[u.num] = std.num.min(std.num.max(w.sems[i].vals[u.num] + u.by, 0), 32767); w.sems[i].last[u.num] = pid; w.events += 1 } } }
+    w.undos.retain({ u => u.pid != key })
+}
+
+fn ipc_four(w: World, o: Whose) -> str { "${left("${uid_seen(w, o.uid)}", 5)} ${left("${gid_seen(w, o.gid)}", 5)} ${left("${uid_seen(w, o.cuid)}", 5)} ${left("${gid_seen(w, o.cgid)}", 5)}" }
+/// /proc/sysvipc/msg, shm and sem, in the order of the numbers' places.
+fn ipc_table(mut w: World, name: str) -> str needs { K, std.Unsafe } {
+    let ns = my_ipc(w)
+    let rows: Vec<(u32, str)> = []
+    if name == "shm" {
+        for k in w.shms { if k.ns != ns { continue }
+            rows.push((k.num & 32767, "${left("${k.key.to_i32()}", 10)} ${left("${k.num}", 10)}  ${left(octal_text(shm_mode(k)), 4)} ${left("${k.size}", 21)} ${left("${pid_seen(w, k.pid)}", 5)} ${left("${pid_seen(w, k.last)}", 5)}  ${left("${shm_users(w, k.ino)}", 5)} ${ipc_four(w, k.whose)} ${left("${k.came}", 10)} ${left("${k.went}", 10)} ${left("${k.made}", 10)} ${left("${blocks_of(w, w.node(k.ino), k.ino) * 512}", 21)} ${left("0", 21)}\n"))
+        }
+    } else if name == "sem" {
+        for k in w.sems { if k.ns != ns { continue }
+            rows.push((k.num & 32767, "${left("${k.key.to_i32()}", 10)} ${left("${k.num}", 10)}  ${left(octal_text(k.mode), 4)} ${left("${k.vals.len()}", 10)} ${ipc_four(w, k.whose)} ${left("${k.used}", 10)} ${left("${k.made}", 10)}\n"))
+        }
+    } else {
+        for k in w.letters { if k.ns != ns { continue }
+            rows.push((k.num & 32767, "${left("${k.key.to_i32()}", 10)} ${left("${k.num}", 10)}  ${left(octal_text(k.mode), 4)}  ${left("${k.bytes}", 10)} ${left("${k.list.len()}", 10)} ${left("${pid_seen(w, k.last_in)}", 5)} ${left("${pid_seen(w, k.last_out)}", 5)} ${ipc_four(w, k.whose)} ${left("${k.sent}", 10)} ${left("${k.got}", 10)} ${left("${k.made}", 10)}\n"))
+        }
+    }
+    let line = in_order(rows.len(), { a, b => rows[a].0 > rows[b].0 })
+    let s = if name == "shm" { "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n" }
+        else if name == "sem" { "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n" }
+        else { "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n" }
+    for i in line { s.push(rows[i].1) }
+    s
+}

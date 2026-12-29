@@ -1,0 +1,78 @@
+/// Users, groups and rights belong to a thread, not to a process. Nearly always all threads have the same, and then the process keeps them. A thread that changed
+/// its own by the bare call has them in `mine`, and they stand in the process's place for the length of each of its calls, as with a table of its own (sweep.blood).
+/// The process's are always those of its first thread. libc makes every thread change itself, one after the other: when the last has, all are the same again.
+namespace kern
+
+pub struct Mine { uid: u32, euid: u32, suid: u32, gid: u32, egid: u32, sgid: u32, fsu: u32, fsg: u32, groups: Vec<u32>, permitted: u32, caps: u32, hi: u32, hip: u32, bound: u64, ambient: u64, inh: u64, bits: u64, full: bool, keep: bool }
+fn mine_of(w: World, p: u64) -> Mine {
+    let bits = pr_get(w, p, 27, 0)
+    let q = w.procs[p]; let o = q.own
+    Mine { uid: q.uid, euid: q.euid, suid: q.suid, gid: q.gid, egid: q.egid, sgid: q.sgid, fsu: o.fsu, fsg: o.fsg, groups: q.groups.clone(), permitted: q.permitted, caps: q.caps, hi: o.hi, hip: o.hip, bound: o.bound, ambient: o.ambient, inh: o.inh, bits, full: o.full, keep: o.keep }
+}
+fn mine_put(mut w: World, p: u64, x: Mine) {
+    w.procs[p].uid = x.uid; w.procs[p].euid = x.euid; w.procs[p].suid = x.suid; w.procs[p].gid = x.gid; w.procs[p].egid = x.egid; w.procs[p].sgid = x.sgid
+    w.procs[p].own.fsu = x.fsu; w.procs[p].own.fsg = x.fsg; w.procs[p].groups = x.groups.clone(); w.procs[p].permitted = x.permitted; w.procs[p].caps = x.caps
+    w.procs[p].own.hi = x.hi; w.procs[p].own.hip = x.hip; w.procs[p].own.bound = x.bound; w.procs[p].own.ambient = x.ambient; w.procs[p].own.inh = x.inh
+    w.procs[p].own.full = x.full; w.procs[p].own.keep = x.keep
+    if x.bits != pr_get(w, p, 27, 0) { pr_put(mut w, p, 27, x.bits) }
+}
+fn mine_same(a: Mine, b: Mine) -> bool {
+    a.uid == b.uid && a.euid == b.euid && a.suid == b.suid && a.gid == b.gid && a.egid == b.egid && a.sgid == b.sgid && a.fsu == b.fsu && a.fsg == b.fsg && a.groups == b.groups && a.permitted == b.permitted && a.caps == b.caps
+        && a.hi == b.hi && a.hip == b.hip && a.bound == b.bound && a.ambient == b.ambient && a.inh == b.inh && a.bits == b.bits && a.full == b.full && a.keep == b.keep
+}
+/// Calls after which a thread may be somebody else than the others.
+fn mine_moves(w: World, nr: u64) -> bool needs { std.Unsafe } {
+    if nr == 91 || nr >= 143 && nr <= 147 || nr == 149 || nr == 151 || nr == 152 || nr == 159 { return true }
+    if nr != 167 { return false }
+    let a = arg(w, 0) & 0xffffffff
+    a == 8 || a == 24 || a == 28 || a == 47
+}
+fn mine_swap(mut w: World, t: u64) needs { K, std.Unsafe } {
+    let p = w.tasks[t].proc
+    let a = mine_of(w, p); let b = w.tasks[t].mine[0].clone()
+    mine_put(mut w, p, b)
+    w.tasks[t].mine = [move a]
+    who_void(mut w)
+}
+/// Thread `t` made such a call, and `was` is what stood in the process's place before.
+fn mine_moved(mut w: World, t: u64, was: Mine) needs { K, std.Unsafe } {
+    let p = w.tasks[t].proc
+    let now = mine_of(w, p)
+    if mine_same(was, now) { return }
+    who_void(mut w)
+    w.stir += 1
+    if w.tasks[t].mine.len() > 0 { return } // goes back to its place with the rest
+    if w.tasks[t].tid == w.procs[p].pid {
+        for i in 0..w.tasks.len() { if i != t && w.tasks[i].proc == p && w.tasks[i].state != 2 && w.tasks[i].mine.len() == 0 { w.tasks[i].mine = [was.clone()]; w.mine_n += 1 } }
+    } else {
+        w.mine_n += 1
+        // while it works on tables of its own everything of it is in the process's place until the call ends
+        if w.tasks[t].own_in { w.tasks[t].mine = [was.clone()] } else { mine_put(mut w, p, was); w.tasks[t].mine = [move now] }
+    }
+    split_see(mut w, p)
+}
+/// Those that are the same as the process's again need none of their own.
+fn mine_join(mut w: World, p: u64) {
+    if w.mine_n == 0 { return }
+    let x = mine_of(w, p)
+    for i in 0..w.tasks.len() { if w.tasks[i].proc == p && w.tasks[i].state != 2 && w.tasks[i].mine.len() > 0 && !w.tasks[i].own_in && mine_same(w.tasks[i].mine[0], x) { w.tasks[i].mine = []; w.mine_n -= 1; w.stir += 1 } }
+    if w.procs[p].split_up { split_see(mut w, p) }
+}
+/// Whether process `p` is one whose calls have to go the long way. Only it: everybody else keeps the short roads. Looked at whenever a table or a thread's rights part or join.
+fn split_see(mut w: World, p: u64) {
+    let q = w.procs[p]
+    let a = q.files_with | q.fs_with | q.acts_with != 0
+    if !a { for x in w.tasks { if x.proc == p && x.state != 2 && (x.own_files || x.own_fs || x.own_ns || x.mine.len() > 0) { a = true; break } } }
+    if a != w.procs[p].split_up { w.procs[p].split_up = a; w.stir += 1 }
+}
+/// A new thread is who made it.
+fn mine_born(mut w: World, t: u64, i: u64) { if w.tasks[t].mine.len() > 0 && w.tasks[i].proc == w.tasks[t].proc { let x = mine_of(w, w.tasks[t].proc); w.tasks[i].mine = [move x]; w.mine_n += 1 } }
+fn mine_over(mut w: World, t: u64) { if w.tasks[t].mine.len() > 0 { w.tasks[t].mine = []; w.mine_n -= 1 } }
+/// What /proc says of process `i`, or of its thread `one`, whoever asks.
+fn mine_seen(w: World, i: u64, one: Option<u64>) -> Mine {
+    let c = w.cur
+    if w.mine_n == 0 || c >= w.tasks.len() { return mine_of(w, i) }
+    let in_ = w.tasks[c].proc == i && w.tasks[c].own_in && w.tasks[c].mine.len() > 0
+    if one is .Some(t) { if t == c { return mine_of(w, i) }; if w.tasks[t].mine.len() > 0 { return w.tasks[t].mine[0].clone() } }
+    if in_ { w.tasks[c].mine[0].clone() } else { mine_of(w, i) }
+}

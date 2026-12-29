@@ -1,0 +1,16 @@
+fifo ok 1 50
+by rank -DdBbCcAa
+by rank -DdBbCcAa
+by rank -DdBbCcAa
+before all others DdBb ['A', 'C', 'a', 'c']
+woken ['sWtu', 'stuW', 'stuW', 'sWtu', 'stuW']
+late True True True
+yield babababa aaabbb bababa
+fifo long bbbbbbbbaaaaaaaa
+rr long True True
+changed CcAaBb
+lowered 1Aa2
+futex cfebad
+children of
+rest True
+shares [True, True, True, True, True, True]

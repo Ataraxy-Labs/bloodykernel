@@ -1,0 +1,189 @@
+/// binfmt_misc: programs that another program runs, known by their first bytes or by the end of their name. That is how a machine starts programs of another
+/// processor (qemu), or .jar files, by themselves. Each space of users that mounts it has a list of its own, and goes by the nearest one above it until then (as Linux since 6.7).
+namespace kern
+
+const BMARK: u32 = 0x49000000
+pub struct Misc { name: str, on: bool = true, ext: bool = false, off: u64 = 0, magic: Vec<u8>, mask: Vec<u8>, interp: Vec<u8>, keep0: bool = false, opens: bool = false, creds: bool = false, fixed: bool = false, ino: u32 = 0, m: u32 = 0 }
+/// `list`: one without a name is a free place.
+/// `user`: whose list it is. `root` 0: a free place.
+pub struct Miscs { user: u32 = 0, root: u32 = 0, sb: u32 = 0, on: bool = true, list: Vec<Misc> = [] }
+
+fn ms_is(n: Node) -> bool { n.pipe & 0xff000000 == BMARK }
+/// The list a file of this file system is about: which one is in its mark, and so is the row.
+@inline fn ms_at(n: Node) -> u64 { (n.pipe >> 16 & 255).to_u64() }
+/// The list the running program goes by, ALL when there is none.
+fn ms_home(w: World) -> u64 {
+    let u = w.procs[me(w)].own.user
+    while true {
+        for i in 0..w.runs_by.len() { if w.runs_by[i].root != 0 && w.runs_by[i].user == u { return i } }
+        if u == 0 { return ALL }
+        u = w.sp.users[u.to_u64()].up
+    }
+    ALL
+}
+fn ms_file(mut w: World, g: u64, name: str, mode: u32, k: u64) needs { K, std.Unsafe } {
+    let now = quiet_clock(w)
+    let n = node_new(mut w, Node { kind: N_FILE, mode, uid: w.node(w.runs_by[g].root).uid, gid: w.node(w.runs_by[g].root).gid, pipe: BMARK | g.to_u32() << 16 | k.to_u32(), mtime: now, atime: now, ctime: now })
+    let r = w.runs_by[g].root
+    enter(mut w, r, std.bytes.of_str(name), n)
+}
+fn ms_mount(mut w: World, src: str, opts: str) -> i64 needs { K, std.Unsafe } {
+    let u = w.procs[me(w)].own.user
+    if !right_in(w, u, 21) { return -1 }
+    if opts != "" { return -22 }
+    let g: u64 = 0
+    while g < w.runs_by.len() && !(w.runs_by[g].root != 0 && w.runs_by[g].user == u) { g += 1 }
+    if g == w.runs_by.len() {
+        g = 0
+        while g < w.runs_by.len() && w.runs_by[g].root != 0 { g += 1 }
+        if g > 255 { return -12 }
+        if g == w.runs_by.len() { w.runs_by.push(Miscs {}) }
+        // its files belong to the root of that space, or to the real one where it has none
+        let a = uid_real(w, 0); let b = gid_real(w, 0)
+        let now = quiet_clock(w)
+        let r = node_new(mut w, Node { kind: N_DIR, mode: 0x1ed, uid: if a == 0xffffffff { 0 } else { a }, gid: if b == 0xffffffff { 0 } else { b }, pipe: BMARK | g.to_u32() << 16, mtime: now, atime: now, ctime: now })
+        hold_ino(mut w, r)
+        w.runs_by[g] = Miscs { user: u, root: r }
+        ms_file(mut w, g, "status", 0x1a4, 1); ms_file(mut w, g, "register", 0x80, 2)
+    }
+    let s = w.runs_by[g].sb.to_u64()
+    if s != 0 && s < w.sbs.len() && w.sbs[s].kind == "binfmt_misc" && w.sbs[s].root == w.runs_by[g].root { return s.to_i64() }
+    let r = w.runs_by[g].root
+    let q = sb_new(mut w, "binfmt_misc", src, "", r)
+    w.runs_by[g].sb = q
+    q.to_i64()
+}
+/// Lists of spaces that are gone go with them. `on`: which spaces of users are left.
+fn ms_tidy(mut w: World, on: Vec<bool>) needs { K, std.Unsafe } {
+    for g in 0..w.runs_by.len() {
+        let u = w.runs_by[g].user.to_u64()
+        if w.runs_by[g].root == 0 || u == 0 || has(on, u) { continue }
+        let i = w.runs_by[g].list.len()
+        while i > 0 { i -= 1; if i < w.runs_by[g].list.len() { ms_drop(mut w, g, i) } }
+        let r = w.runs_by[g].root
+        for s in ["status", "register"] { let n = lookup(mut w, r, std.bytes.of_str(s)); if n != 0 { leave(mut w, r, std.bytes.of_str(s)); unlink_ino(mut w, n) } }
+        w.runs_by[g] = Miscs {}
+        release_ino(mut w, r)
+    }
+}
+fn ms_hex(b: Vec<u8>) -> str { let o: Vec<u8> = []; for c in b { o.push(std.enc.hex_digit_lower((c >> 4).to_u64())); o.push(std.enc.hex_digit_lower((c & 15).to_u64())) }; std.text.from_utf8_lossy(o) }
+fn ms_text(w: World, ino: u32) -> str needs { std.Unsafe } {
+    let g = ms_at(w.nodes.get(ino.to_u64())); let k = (w.nodes.get(ino.to_u64()).pipe & 0xffff).to_u64()
+    if g >= w.runs_by.len() { return "" }
+    if k == 1 { return if w.runs_by[g].on { "enabled\n" } else { "disabled\n" } }
+    if k < 3 || k - 3 >= w.runs_by[g].list.len() { return "" }
+    let x = w.runs_by[g].list[k - 3]
+    let s = "${if x.on { "enabled" } else { "disabled" }}\ninterpreter ${std.text.from_utf8_lossy(x.interp)}\nflags: ${if x.keep0 { "P" } else { "" }}${if x.opens { "O" } else { "" }}${if x.creds { "C" } else { "" }}${if x.fixed { "F" } else { "" }}\n"
+    if x.ext { return "${s}extension .${std.text.from_utf8_lossy(x.magic)}\n" }
+    let o = "${s}offset ${x.off}\nmagic ${ms_hex(x.magic)}\n"
+    if x.mask.len() > 0 { "${o}mask ${ms_hex(x.mask)}\n" } else { o }
+}
+fn ms_drop(mut w: World, g: u64, k: u64) needs { K, std.Unsafe } {
+    let name = w.runs_by[g].list[k].name.clone(); let ino = w.runs_by[g].list[k].ino; let r = w.runs_by[g].root
+    if name == "" { return }
+    let n = lookup(mut w, r, std.bytes.of_str(name))
+    if n != 0 { leave(mut w, r, std.bytes.of_str(name)); unlink_ino(mut w, n) }
+    if ino != 0 { release_ino(mut w, ino) }
+    w.runs_by[g].list[k] = Misc { name: "", magic: [], mask: [], interp: [] }
+    while w.runs_by[g].list.len() > 0 && w.runs_by[g].list[w.runs_by[g].list.len() - 1].name == "" { let _ = w.runs_by[g].list.try_pop() }
+}
+/// The bytes up to the next `b[0]`, and past it.
+fn ms_field(b: Vec<u8>, mut at: u64) -> Option<Vec<u8>> {
+    let i = at
+    while i < b.len() && b[i] != b[0] { i += 1 }
+    if i >= b.len() { return .None }
+    let x = b[at..i].to_vec()
+    at = i + 1
+    .Some(x)
+}
+/// Bytes may be written as \x7f.
+fn ms_plain(b: Vec<u8>) -> Option<Vec<u8>> {
+    let o: Vec<u8> = []; let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 92 && i + 1 < b.len() && b[i + 1] == 'x' {
+            if i + 3 >= b.len() { return .None }
+            for k in 2..4u64 { let c = b[i + k]; if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') { return .None } }
+            o.push(di_hex(std.text.from_utf8_lossy(b[i + 2..i + 4])).to_u8()); i += 4
+        } else { o.push(b[i]); i += 1 }
+    }
+    .Some(o)
+}
+fn ms_new(mut w: World, g: u64, b: Vec<u8>) -> i64 needs { K, std.Unsafe } {
+    if b.len() < 11 || b.len() > 1920 { return -22 }
+    let at_: u64 = 1
+    let .Some(name) = ms_field(b, mut at_) else { return -22 }
+    if name.len() == 0 || name == b".".to_vec() || name == b"..".to_vec() || name.contains('/') { return -22 }
+    let x = Misc { name: std.text.from_utf8_lossy(name), magic: [], mask: [], interp: [] }
+    let .Some(typ) = ms_field(b, mut at_) else { return -22 }
+    if typ.len() != 1 || typ[0] != 'E' && typ[0] != 'M' { return -22 }
+    x.ext = typ[0] == 'E'
+    let .Some(off) = ms_field(b, mut at_) else { return -22 }
+    let .Some(magic) = ms_field(b, mut at_) else { return -22 }
+    let .Some(mask) = ms_field(b, mut at_) else { return -22 }
+    if x.ext { if magic.len() == 0 || magic.contains('/') { return -22 }; x.magic = magic } else {
+        if off.len() > 0 { let s = std.text.from_utf8_lossy(off); if !digits(s) { return -22 }; x.off = plain_number(s) }
+        let .Some(a) = ms_plain(magic) else { return -22 }; let .Some(c) = ms_plain(mask) else { return -22 }
+        if a.len() == 0 || c.len() > 0 && c.len() != a.len() || a.len() > 256 || 256 - a.len() < x.off { return -22 }
+        x.magic = a; x.mask = c
+    }
+    let .Some(interp) = ms_field(b, mut at_) else { return -22 }
+    if interp.len() == 0 { return -22 }
+    x.interp = interp
+    while at_ < b.len() {
+        if b[at_] == 'P' { x.keep0 = true } else if b[at_] == 'O' { x.opens = true } else if b[at_] == 'C' { x.creds = true; x.opens = true } else if b[at_] == 'F' { x.fixed = true } else { break }
+        at_ += 1
+    }
+    if at_ < b.len() && b[at_] == 10 { at_ += 1 }
+    if at_ != b.len() { return -22 }
+    if x.fixed {
+        let t = nowhere(); let start = w.procs[me(w)].cwd
+        let rc = walk(mut w, start, x.interp, true, mut t)
+        if rc < 0 { return rc }
+        if t.ino == 0 { return -2 }
+        if t.ino & PROC != 0 || w.node(t.ino).kind != N_FILE || !may(w, w.node(t.ino), 1) { return -13 }
+        x.ino = t.ino; x.m = t.m
+    }
+    let r = w.runs_by[g].root
+    if lookup(mut w, r, std.bytes.of_str(x.name)) != 0 { return -17 }
+    let i = x.ino
+    if i != 0 { hold_ino(mut w, i) }
+    // the last one that came is asked first, so none goes into a hole
+    let k = w.runs_by[g].list.len()
+    if k > 60000 { return -12 }
+    let s = x.name.clone()
+    w.runs_by[g].list.push(move x)
+    ms_file(mut w, g, s, 0x1a4, k + 3)
+    0
+}
+fn ms_write(mut w: World, ino: u32, b: Vec<u8>) -> i64 needs { K, std.Unsafe } {
+    let g = ms_at(w.node(ino)); let k = (w.node(ino).pipe & 0xffff).to_u64()
+    if g >= w.runs_by.len() { return -2 }
+    if k == 2 { let r = ms_new(mut w, g, b); return if r < 0 { r } else { b.len().to_i64() } }
+    if b.len() == 0 { return 0 }
+    if b.len() > 3 { return -22 }
+    let v = std.text.from_utf8_lossy(if b[b.len() - 1] == 10 { b[..b.len() - 1].to_vec() } else { b.clone() })
+    if v != "0" && v != "1" && v != "-1" { return -22 }
+    if k == 1 {
+        if v == "-1" { let i = w.runs_by[g].list.len(); while i > 0 { i -= 1; if i < w.runs_by[g].list.len() { ms_drop(mut w, g, i) } } } else { w.runs_by[g].on = v == "1" }
+    } else if k >= 3 && k - 3 < w.runs_by[g].list.len() { if v == "-1" { ms_drop(mut w, g, k - 3) } else { w.runs_by[g].list[k - 3].on = v == "1" } }
+    b.len().to_i64()
+}
+/// Which of list `g` knows a file that begins with `h` and was asked for as `name`.
+fn ms_for(w: World, g: u64, h: Vec<u8>, name: Vec<u8>) -> Option<u64> {
+    let dot = ALL
+    for i in 0..name.len() { if name[i] == '.' { dot = i } }
+    let k = w.runs_by[g].list.len()
+    while k > 0 {
+        k -= 1
+        let x = w.runs_by[g].list[k]
+        if x.name == "" || !x.on { continue }
+        if x.ext { if dot != ALL && name[dot + 1..].to_vec() == x.magic { return .Some(k) }; continue }
+        let ok = true
+        for i in 0..x.magic.len() {
+            let c = if x.off + i < h.len() { h[x.off + i] } else { 0 }
+            if (c ^ x.magic[i]) & (if x.mask.len() > 0 { x.mask[i] } else { 255 }) != 0 { ok = false; break }
+        }
+        if ok { return .Some(k) }
+    }
+    .None
+}

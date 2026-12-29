@@ -1,0 +1,37 @@
+fifo both ways (b'round', 1, 1, b'\x01\x00\x00\x00', b'x', 'EAGAIN', 'ESPIPE', '0o2', True)
+large writev (3145728, b'a', b'b', b'c', 0)
+device files (1, b'', b'\x00\x00\x00', True, True, [(8192, 259), (8192, 61447), (24576, 66403)])
+whiteout (0, True, 0, 'w', 0, True, 'EINVAL', 'EINVAL')
+rights of nameless things ([(None, '0o10640', None, 5, 6, None, True), (None, '0o140640', None, 5, 6, None, True), ('ENOTSUP', '0o600', 'ENOTSUP', 0, 0, 'ENOTSUP', False), ('ENOTSUP', '0o600', 'ENOTSUP', 0, 0, 'ENOTSUP', False), (None, '0o100640', None, 5, 6, None, True)], '0o10640', 5)
+old and far times ([(-5.0, -100.0), (0.0, -1.0), (8589934592.0, 8589934592.0), (-2147483648.0, 15000000000.0), (-2.5, 3.25)], -1, -1000000001)
+signals when data comes [0, 0, True, 0, 0, '0o20000', [29], [29, 10], 10, 2, [29], 0, 0, True, 'ESRCH', 'EINVAL', 'EINVAL', 0, 0, True]
+leases [2, 'EAGAIN', 'EAGAIN', 0, 0, 3, [1], 2, True]
+folder signals raised OSError(22, 'Invalid argument')
+hints [0, b'\x00\x00\x00\x00\x00\x00\x00\x00', 0, 0, 3, 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 1, 0, 1, 0]
+ioctl nobody knows (['ENOTTY', 'ENOTTY', 'EINVAL', 0, 'ENOTSUP', 'ENOTTY', 'ENOTTY', 'ENOTTY', 'ENOTTY', 0, 'ENOTSUP', 'ENOTTY'], [0, 0])
+shared files and folder [b'root:', 'sh', '0o77', 0, True, 4, 'EBADF', True]
+chosen process number [12345, 9, 'EEXIST', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL']
+no such control group ('EBADF', 'EBADF')
+many processes (2000, True)
+a thread told of a letter (0, [77], 3)
+mremap [True, b'one', b'two', 'ENOMEM', True, b'keep', b'\x00\x00\x00\x00', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', True, b'bOth', b'sh', True, b'grow', b'\x00\x00']
+kinds of mapping (['ok', 'ok', 'EINVAL', 'EINVAL', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok'], 'ok', 'ok', 'ENOTSUP', 'ok', 'ok', 'ok', 'ok', 'ok')
+fallocate [(0, (24576, b'AABBCCDDEEFF')), (0, (24576, b'AA\x00\x00\x00CDDEEFF')), ('ENOTSUP', (24576, b'AA\x00\x00\x00CDDEEFF')), ('ENOTSUP', 'ENOTSUP', 'ENOTSUP', 'EINVAL', 'EINVAL'), ('EBADF', 'ESPIPE', 'EBADF')]
+access of a descriptor (0, 'EACCES', 0, 'ENOENT', 'EBADF', 0, 0)
+close_range apart (0, 'EBADF', True, 0, 1, 'EINVAL')
+one write at the end (3, b'12345xyz', 5, 3, 11, b'12345xyzxyz', 3, b'1xyz5xyzxyz', 'EINVAL', 3)
+processor time (True, True, True, True, 0, True, True, 'EINVAL', 'EINVAL', True)
+timers on processor time [(0, True, True, (0.0, 0.0)), (0, True, True, (0.0, 0.0))]
+timers on every clock [0, 0, 'ENOTSUP', 'ENOTSUP', 'ENOTSUP', 0, 0, 0, 0, 'EINVAL', 'EINVAL', 0, 0, 0, True, 1, 0, 0, True, 1, 0, 0, True, 1, 0, 0, True, 1]
+sleep on processor time ['ENOTSUP', 0, 'ENOTSUP', 0, 0, 'EINVAL', 0, True]
+[True, True, True, True, True, True, True, True, True] 0
+None not allowed to raise maximum limit
+('ENOMEM', True)
+told [1]
+limits [True, (50, 60), True, 'ESRCH', 0, 0, -9, 5]
+a stack that disarms itself [0, (0, -2147483648), 0, [2], (0, -2147483648), 0, 'EINVAL']
+prctl ([0, 0, 'EINVAL', 'EINVAL', 'EINVAL', 0, 0, 'EINVAL', 'EINVAL', 'EFAULT', 0, 0, 0, 0, False, 50000, 0, 0, 0, 0, 'EINVAL', 1, 'EINVAL', 'EINVAL', 0, 'EINVAL', 0, 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EPERM', 'EPERM', 'EINVAL', 'EINVAL', 'EINVAL', 2, 'ENXIO', 'EINVAL', 'EINVAL', 0, 0, 'EINVAL', 'ENODEV', 'EINVAL', 'EINVAL', 0, 0, 0, 0, 0, 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL'], 0, 50000)
+locks that know their owner [0, True, 'EDEADLOCK', 0, 0, 'EPERM', 0, 'EDEADLOCK', True, 1, 0, 0, 0, 'ETIMEDOUT', True, 'ESRCH', 1, [], 0, [(0, True)], 0, 'ESRCH', 'EINVAL']
+long first lines [(b'ok ./s1\n', 0), (b'', 41), (b'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ./s3 x\n', 0), (b'b b b b b b b b b b b b b b b b b b b b ./s4 x\n', 0), (b'', 41), (b'', 0)]
+watching /proc (True, True, 'ENOENT')
+more of /proc ['250\n', '838\n', 0, 4, [['FLOCK', 'ADVISORY', 'WRITE']], '00000000\n', 'self/net', 'Filename', '4096\n', '8192\n', '1048576\n', 'eventfd-count:                5', 'flags:\t02100002', 1, 0, ['0A'], '[rollup]', 'Rss:']

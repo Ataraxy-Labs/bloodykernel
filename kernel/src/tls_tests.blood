@@ -1,0 +1,181 @@
+/// The ciphers of tls.blood written out plainly, to hold the processor's own against. Nothing in the kernel uses them.
+namespace kern
+
+struct Plain { kind: u32, key: Vec<u8>, round: Vec<u32>, hh: Vec<u64>, hl: Vec<u64> }
+const BOX: [u8; 256] = [99, 124, 119, 123, 242, 107, 111, 197, 48, 1, 103, 43, 254, 215, 171, 118, 202, 130, 201, 125, 250, 89, 71, 240, 173, 212, 162, 175, 156, 164, 114, 192, 183, 253, 147, 38, 54, 63, 247, 204, 52, 165, 229, 241, 113, 216, 49, 21, 4, 199, 35, 195, 24, 150, 5, 154, 7, 18, 128, 226, 235, 39, 178, 117, 9, 131, 44, 26, 27, 110, 90, 160, 82, 59, 214, 179, 41, 227, 47, 132, 83, 209, 0, 237, 32, 252, 177, 91, 106, 203, 190, 57, 74, 76, 88, 207, 208, 239, 170, 251, 67, 77, 51, 133, 69, 249, 2, 127, 80, 60, 159, 168, 81, 163, 64, 143, 146, 157, 56, 245, 188, 182, 218, 33, 16, 255, 243, 210, 205, 12, 19, 236, 95, 151, 68, 23, 196, 167, 126, 61, 100, 93, 25, 115, 96, 129, 79, 220, 34, 42, 144, 136, 70, 238, 184, 20, 222, 94, 11, 219, 224, 50, 58, 10, 73, 6, 36, 92, 194, 211, 172, 98, 145, 149, 228, 121, 231, 200, 55, 109, 141, 213, 78, 169, 108, 86, 244, 234, 101, 122, 174, 8, 186, 120, 37, 46, 28, 166, 180, 198, 232, 221, 116, 31, 75, 189, 139, 138, 112, 62, 181, 102, 72, 3, 246, 14, 97, 53, 87, 185, 134, 193, 29, 158, 225, 248, 152, 17, 105, 217, 142, 148, 155, 30, 135, 233, 206, 85, 40, 223, 140, 161, 137, 13, 191, 230, 66, 104, 65, 153, 45, 15, 176, 84, 187, 22]
+
+fn aes_word(b: [u8], i: u64) -> u32 { b[i].to_u32() << 24 | b[i + 1].to_u32() << 16 | b[i + 2].to_u32() << 8 | b[i + 3].to_u32() }
+fn aes_sub(x: u32) -> u32 { BOX[(x >> 24).to_u64()].to_u32() << 24 | BOX[(x >> 16 & 255).to_u64()].to_u32() << 16 | BOX[(x >> 8 & 255).to_u64()].to_u32() << 8 | BOX[(x & 255).to_u64()].to_u32() }
+fn aes_rounds(key: [u8]) -> Vec<u32> {
+    let n = key.len() / 4
+    let o: Vec<u32> = []
+    for i in 0..n { o.push(aes_word(key, i * 4)) }
+    let r: u32 = 1
+    for i in n..4 * (n + 7) {
+        let x = o[i - 1]
+        if i % n == 0 { x = aes_sub(x << 8 | x >> 24) ^ r << 24; r = if r & 128 != 0 { (r << 1 ^ 0x1b) & 255 } else { r << 1 } } else if n > 6 && i % n == 4 { x = aes_sub(x) }
+        o.push(o[i - n] ^ x)
+    }
+    o
+}
+@inline fn aes_mix(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let x = BOX[(a >> 24).to_u64()].to_u32(); let y = BOX[(b >> 16 & 255).to_u64()].to_u32(); let z = BOX[(c >> 8 & 255).to_u64()].to_u32(); let t = BOX[(d & 255).to_u64()].to_u32()
+    let v = x << 24 | y << 16 | z << 8 | t
+    // every byte times two, then the column's mix by turning the word
+    let two = (v & 0x7f7f7f7f) << 1 ^ (v >> 7 & 0x01010101) * 0x1b
+    two ^ ((v ^ two) << 8 | (v ^ two) >> 24) ^ (v << 16 | v >> 16) ^ (v << 24 | v >> 8)
+}
+fn aes_block(k: [u32], a: u32, b: u32, c: u32, d: u32) -> (u32, u32, u32, u32) {
+    let p = a ^ k[0]; let q = b ^ k[1]; let r = c ^ k[2]; let s = d ^ k[3]
+    let n = k.len() / 4 - 1
+    for i in 1..n {
+        let e = aes_mix(p, q, r, s) ^ k[i * 4]; let f = aes_mix(q, r, s, p) ^ k[i * 4 + 1]; let g = aes_mix(r, s, p, q) ^ k[i * 4 + 2]; let h = aes_mix(s, p, q, r) ^ k[i * 4 + 3]
+        p = e; q = f; r = g; s = h
+    }
+    (aes_last(p, q, r, s) ^ k[n * 4], aes_last(q, r, s, p) ^ k[n * 4 + 1], aes_last(r, s, p, q) ^ k[n * 4 + 2], aes_last(s, p, q, r) ^ k[n * 4 + 3])
+}
+fn aes_last(a: u32, b: u32, c: u32, d: u32) -> u32 { BOX[(a >> 24).to_u64()].to_u32() << 24 | BOX[(b >> 16 & 255).to_u64()].to_u32() << 16 | BOX[(c >> 8 & 255).to_u64()].to_u32() << 8 | BOX[(d & 255).to_u64()].to_u32() }
+fn word_out(mut o: Vec<u8>, x: u32) { o.push((x >> 24).to_u8()); o.push((x >> 16 & 255).to_u8()); o.push((x >> 8 & 255).to_u8()); o.push((x & 255).to_u8()) }
+/// `d` with the stream of blocks that begins at counter `from_`. The nonce is 12 bytes; `first` is the block's first byte where the counter has only three (CCM).
+fn aes_stream(k: [u32], nonce: [u8], from_: u32, ccm: bool, d: [u8]) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let a = aes_word(nonce, 0); let b = aes_word(nonce, 4); let c = aes_word(nonce, 8)
+    let n = from_; let i: u64 = 0
+    while i < d.len() {
+        let x = if ccm { aes_block(k, 2 << 24 | a >> 8, a << 24 | b >> 8, b << 24 | c >> 8, c << 24 | n & 0xffffff) } else { aes_block(k, a, b, c, n) }
+        if i + 16 <= d.len() { word_out(mut o, x.0 ^ aes_word(d, i)); word_out(mut o, x.1 ^ aes_word(d, i + 4)); word_out(mut o, x.2 ^ aes_word(d, i + 8)); word_out(mut o, x.3 ^ aes_word(d, i + 12)) } else {
+            let s: Vec<u8> = []; word_out(mut s, x.0); word_out(mut s, x.1); word_out(mut s, x.2); word_out(mut s, x.3)
+            for j in 0..d.len() - i { o.push(d[i + j] ^ s[j]) }
+        }
+        n = n.wrapping_add(1); i += 16
+    }
+    o
+}
+const GREST: [u64; 16] = [0x0000, 0x1c20, 0x3840, 0x2460, 0x7080, 0x6ca0, 0x48c0, 0x54e0, 0xe100, 0xfd20, 0xd940, 0xc560, 0x9180, 0x8da0, 0xa9c0, 0xb5e0]
+fn gcm_table(mut k: Plain) {
+    let z = aes_block(k.round, 0, 0, 0, 0)
+    let vh = z.0.to_u64() << 32 | z.1.to_u64(); let vl = z.2.to_u64() << 32 | z.3.to_u64()
+    k.hh = Vec.filled(16, 0u64); k.hl = Vec.filled(16, 0u64)
+    k.hh[8] = vh; k.hl[8] = vl
+    let i: u64 = 4
+    while i > 0 { let t = if vl & 1 != 0 { 0xe100000000000000u64 } else { 0u64 }; vl = vh << 63 | vl >> 1; vh = vh >> 1 ^ t; k.hh[i] = vh; k.hl[i] = vl; i = i / 2 }
+    i = 2
+    while i <= 8 { for j in 1..i { k.hh[i + j] = k.hh[i] ^ k.hh[j]; k.hl[i + j] = k.hl[i] ^ k.hl[j] }; i *= 2 }
+}
+fn gcm_step(k: Plain, xh: u64, xl: u64) -> (u64, u64) {
+    let zh = k.hh[xl & 15]; let zl = k.hl[xl & 15]
+    for i in 1..32u64 {
+        let x = if i < 16 { xl >> (i * 4).to_u32() } else { xh >> ((i - 16) * 4).to_u32() }
+        let rest = zl & 15
+        zl = zh << 60 | zl >> 4; zh = zh >> 4 ^ GREST[rest] << 48
+        zh = zh ^ k.hh[x & 15]; zl = zl ^ k.hl[x & 15]
+    }
+    (zh, zl)
+}
+fn gcm_over(k: Plain, z0: (u64, u64), d: [u8]) -> (u64, u64) {
+    let z = z0; let i: u64 = 0
+    while i < d.len() {
+        let h: u64 = 0; let l: u64 = 0
+        if i + 16 <= d.len() { h = aes_word(d, i).to_u64() << 32 | aes_word(d, i + 4).to_u64(); l = aes_word(d, i + 8).to_u64() << 32 | aes_word(d, i + 12).to_u64() } else {
+            for j in 0..16u64 { let b = if i + j < d.len() { d[i + j].to_u64() } else { 0u64 }; if j < 8 { h = h << 8 | b } else { l = l << 8 | b } }
+        }
+        z = gcm_step(k, z.0 ^ h, z.1 ^ l); i += 16
+    }
+    z
+}
+fn gcm_tag(k: Plain, nonce: [u8], aad: [u8], c: [u8]) -> Vec<u8> {
+    let z = gcm_over(k, gcm_over(k, (0u64, 0u64), aad), c)
+    z = gcm_step(k, z.0 ^ aad.len() * 8, z.1 ^ c.len() * 8)
+    let b = aes_block(k.round, aes_word(nonce, 0), aes_word(nonce, 4), aes_word(nonce, 8), 1)
+    let o: Vec<u8> = []
+    word_out(mut o, (z.0 >> 32).to_u32() ^ b.0); word_out(mut o, (z.0 & 0xffffffff).to_u32() ^ b.1); word_out(mut o, (z.1 >> 32).to_u32() ^ b.2); word_out(mut o, (z.1 & 0xffffffff).to_u32() ^ b.3)
+    o
+}
+fn ccm_tag(k: Plain, nonce: [u8], aad: [u8], d: [u8]) -> Vec<u8> {
+    let m: Vec<u8> = [0x7a]; m.push_bytes(nonce); put_be(mut m, d.len(), 3)
+    put_be(mut m, aad.len(), 2); m.push_bytes(aad); while m.len() % 16 != 0 { m.push(0) }
+    m.push_bytes(d); while m.len() % 16 != 0 { m.push(0) }
+    let x = (0u32, 0u32, 0u32, 0u32); let i: u64 = 0
+    while i < m.len() { x = aes_block(k.round, x.0 ^ aes_word(m, i), x.1 ^ aes_word(m, i + 4), x.2 ^ aes_word(m, i + 8), x.3 ^ aes_word(m, i + 12)); i += 16 }
+    let t: Vec<u8> = []; word_out(mut t, x.0); word_out(mut t, x.1); word_out(mut t, x.2); word_out(mut t, x.3)
+    aes_stream(k.round, nonce, 0, true, t)
+}
+fn turn32(x: u32, n: u32) -> u32 { x << n | x >> (32 - n) }
+fn cha_quarter(mut s: Vec<u32>, a: u64, b: u64, c: u64, d: u64) {
+    s[a] = s[a].wrapping_add(s[b]); s[d] = turn32(s[d] ^ s[a], 16); s[c] = s[c].wrapping_add(s[d]); s[b] = turn32(s[b] ^ s[c], 12)
+    s[a] = s[a].wrapping_add(s[b]); s[d] = turn32(s[d] ^ s[a], 8); s[c] = s[c].wrapping_add(s[d]); s[b] = turn32(s[b] ^ s[c], 7)
+}
+fn cha_block(key: Vec<u8>, n: u32, nonce: Vec<u8>) -> Vec<u8> {
+    let a: Vec<u32> = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
+    for i in 0..8u64 { a.push(r_le(key, i * 4, 4).to_u32()) }
+    a.push(n); for i in 0..3u64 { a.push(r_le(nonce, i * 4, 4).to_u32()) }
+    let s = a.clone()
+    for _ in 0..10u64 {
+        cha_quarter(mut s, 0, 4, 8, 12); cha_quarter(mut s, 1, 5, 9, 13); cha_quarter(mut s, 2, 6, 10, 14); cha_quarter(mut s, 3, 7, 11, 15)
+        cha_quarter(mut s, 0, 5, 10, 15); cha_quarter(mut s, 1, 6, 11, 12); cha_quarter(mut s, 2, 7, 8, 13); cha_quarter(mut s, 3, 4, 9, 14)
+    }
+    let o: Vec<u8> = []
+    for i in 0..16u64 { put_le(mut o, s[i].wrapping_add(a[i]).to_u64(), 4) }
+    o
+}
+fn cha_stream(key: Vec<u8>, nonce: Vec<u8>, d: [u8]) -> Vec<u8> {
+    let o: Vec<u8> = []; let n: u32 = 1; let i: u64 = 0
+    while i < d.len() { let s = cha_block(key, n, nonce); for j in 0..std.num.min(64, d.len() - i) { o.push(d[i + j] ^ s[j]) }; n = n.wrapping_add(1); i += 64 }
+    o
+}
+/// Poly1305 over the added data and the text, each filled up to 16, and their lengths. Numbers of 26 bits.
+fn poly_tag(key: Vec<u8>, nonce: Vec<u8>, aad: [u8], c: [u8]) -> Vec<u8> {
+    let k = cha_block(key, 0, nonce)
+    let m: Vec<u8> = aad.to_vec(); while m.len() % 16 != 0 { m.push(0) }
+    m.push_bytes(c); while m.len() % 16 != 0 { m.push(0) }
+    put_le(mut m, aad.len(), 8); put_le(mut m, c.len(), 8)
+    let r0 = r_le(k, 0, 4) & 0x3ffffff; let r1 = r_le(k, 3, 4) >> 2 & 0x3ffff03; let r2 = r_le(k, 6, 4) >> 4 & 0x3ffc0ff; let r3 = r_le(k, 9, 4) >> 6 & 0x3f03fff; let r4 = r_le(k, 12, 4) >> 8 & 0x00fffff
+    let s1 = r1 * 5; let s2 = r2 * 5; let s3 = r3 * 5; let s4 = r4 * 5
+    let h0: u64 = 0; let h1: u64 = 0; let h2: u64 = 0; let h3: u64 = 0; let h4: u64 = 0; let i: u64 = 0
+    while i < m.len() {
+        h0 += r_le(m, i, 4) & 0x3ffffff; h1 += r_le(m, i + 3, 4) >> 2 & 0x3ffffff; h2 += r_le(m, i + 6, 4) >> 4 & 0x3ffffff; h3 += r_le(m, i + 9, 4) >> 6; h4 += r_le(m, i + 12, 4) >> 8 | 1 << 24
+        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1; let d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2; let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+        let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4; let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+        d1 += d0 >> 26; h0 = d0 & 0x3ffffff; d2 += d1 >> 26; h1 = d1 & 0x3ffffff; d3 += d2 >> 26; h2 = d2 & 0x3ffffff; d4 += d3 >> 26; h3 = d3 & 0x3ffffff
+        h0 += (d4 >> 26) * 5; h4 = d4 & 0x3ffffff; h1 += h0 >> 26; h0 = h0 & 0x3ffffff
+        i += 16
+    }
+    h2 += h1 >> 26; h1 = h1 & 0x3ffffff; h3 += h2 >> 26; h2 = h2 & 0x3ffffff; h4 += h3 >> 26; h3 = h3 & 0x3ffffff; h0 += (h4 >> 26) * 5; h4 = h4 & 0x3ffffff; h1 += h0 >> 26; h0 = h0 & 0x3ffffff
+    // less the prime when it is that much or more
+    let g0 = h0 + 5; let g1 = h1 + (g0 >> 26); let g2 = h2 + (g1 >> 26); let g3 = h3 + (g2 >> 26); let g4 = h4 + (g3 >> 26)
+    if g4 >> 26 != 0 { h0 = g0 & 0x3ffffff; h1 = g1 & 0x3ffffff; h2 = g2 & 0x3ffffff; h3 = g3 & 0x3ffffff; h4 = g4 & 0x3ffffff }
+    let f0 = ((h0 | h1 << 26) & 0xffffffff) + r_le(k, 16, 4); let f1 = ((h1 >> 6 | h2 << 20) & 0xffffffff) + r_le(k, 20, 4) + (f0 >> 32); let f2 = ((h2 >> 12 | h3 << 14) & 0xffffffff) + r_le(k, 24, 4) + (f1 >> 32); let f3 = ((h3 >> 18 | h4 << 8) & 0xffffffff) + r_le(k, 28, 4) + (f2 >> 32)
+    let o: Vec<u8> = []; put_le(mut o, f0 & 0xffffffff, 4); put_le(mut o, f1 & 0xffffffff, 4); put_le(mut o, f2 & 0xffffffff, 4); put_le(mut o, f3 & 0xffffffff, 4)
+    o
+}
+/// What `d` is on the other side of the cipher, and the tag over the hidden side.
+fn tls_turn(k: Plain, nonce: Vec<u8>, aad: [u8], d: [u8], hide: bool) -> (Vec<u8>, Vec<u8>) {
+    let o = match k.kind { 54 => cha_stream(k.key, nonce, d), 53 => aes_stream(k.round, nonce, 1, true, d), _ => aes_stream(k.round, nonce, 2, false, d) }
+    let t = match k.kind { 54 => if hide { poly_tag(k.key, nonce, aad, o) } else { poly_tag(k.key, nonce, aad, d) }, 53 => if hide { ccm_tag(k, nonce, aad, d) } else { ccm_tag(k, nonce, aad, o) }, _ => if hide { gcm_tag(k, nonce, aad, o) } else { gcm_tag(k, nonce, aad, d) } }
+    (o, t)
+}
+
+
+test "the processor's ciphers and the plain ones say the same" {
+    let x: u64 = 0x2545f4914f6cdd1d
+    for round in 0..400u64 {
+        let some: Vec<u8> = []
+        for i in 0..3000u64 { x = x ^ x << 13; x = x ^ x >> 7; x = x ^ x << 17; some.push((x >> 32 & 255).to_u8()) }
+        let kind: u32 = [51u32, 52, 54][round % 3]; let l: u64 = if kind == 51 { 16 } else { 32 }
+        let len = if round < 200 { round } else { (x & 0xffff) % 2800 }
+        let key = some[0..l].to_vec(); let nonce = some[32..44].to_vec(); let aad = some[44..44 + (if round % 2 == 0 { 5u64 } else { 13u64 })].to_vec(); let d = some[100..100 + len].to_vec()
+        let p = Plain { kind, key: key.clone(), round: [], hh: [], hl: [] }
+        if kind != 54 { p.round = aes_rounds(key); gcm_table(mut p) }
+        let (o, tag) = tls_turn(p, nonce, aad, d, true); o.push_bytes(tag)
+        let k = keys_none(); k.kind = kind; k.key = key
+        let r: Vec<u8> = Vec.filled(len + 16, 0u8)
+        assert tls_hide(k, nonce, aad, d, mut r[0..])
+        assert r == o
+        let .Some(back) = tls_show(k, nonce, aad, r) else { assert false; return }
+        assert back == d
+        let at = (x >> 8 & 0xffff) % r.len()
+        r[at] = r[at] ^ 1
+        assert tls_show(k, nonce, aad, r).is_none()
+    }
+    assert aes_chip()
+}

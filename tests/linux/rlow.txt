@@ -1,0 +1,19 @@
+limits ['no', 'no', 'no', 'no'] (0, ['no', 'no', 'no', 'no'])
+flusher 'EPERM' (0, 'EPERM') 0
+0 steers 0 {'aff': 0, 'sets': 0, 'batch': 0, 'setp': 0, 'seta': 0, 'prio': 0, 'user': 0, 'prl': 0, 'none': 'ESRCH'}
+1000 steers 0 {'aff': 'EPERM', 'sets': 'EPERM', 'batch': 'EPERM', 'setp': 'EPERM', 'seta': 'EPERM', 'prio': 'EPERM', 'user': 'EPERM', 'prl': 'EPERM', 'none': 'ESRCH'}
+2000 steers 0 {'aff': 'EPERM', 'sets': 'EPERM', 'batch': 'EPERM', 'setp': 'EPERM', 'seta': 'EPERM', 'prio': 'EPERM', 'user': 'EPERM', 'prl': 'EPERM', 'none': 'ESRCH'}
+0 steers 1000 {'aff': 0, 'sets': 0, 'batch': 0, 'setp': 0, 'seta': 0, 'prio': 0, 'user': 0, 'prl': 0, 'none': 'ESRCH'}
+1000 steers 1000 {'aff': 0, 'sets': 0, 'batch': 0, 'setp': 0, 'seta': 0, 'prio': 0, 'user': 0, 'prl': 0, 'none': 'ESRCH'}
+2000 steers 1000 {'aff': 'EPERM', 'sets': 'EPERM', 'batch': 'EPERM', 'setp': 'EPERM', 'seta': 'EPERM', 'prio': 'EPERM', 'user': 'EPERM', 'prl': 'EPERM', 'none': 'ESRCH'}
+0 steers 2000 {'aff': 0, 'sets': 0, 'batch': 0, 'setp': 0, 'seta': 0, 'prio': 0, 'user': 0, 'prl': 0, 'none': 'ESRCH'}
+1000 steers 2000 {'aff': 'EPERM', 'sets': 'EPERM', 'batch': 'EPERM', 'setp': 'EPERM', 'seta': 'EPERM', 'prio': 'EPERM', 'user': 'EPERM', 'prl': 'EPERM', 'none': 'ESRCH'}
+2000 steers 2000 {'aff': 0, 'sets': 0, 'batch': 0, 'setp': 0, 'seta': 0, 'prio': 0, 'user': 0, 'prl': 0, 'none': 'ESRCH'}
+a root of 2000 steers 1000 (0, {'aff': 'EPERM', 'sets': 'EPERM', 'batch': 'EPERM', 'setp': 'EPERM', 'seta': 'EPERM', 'prio': 'EPERM', 'user': 'EPERM', 'prl': 'EPERM', 'none': 'ESRCH'})
+sooner [0, 'EACCES', 0] (0, [0, 'EACCES'])
+file rights ['EPERM', 'EPERM', 'EPERM'] (0, [('ok', '0100000201000000000000000000000000000000'), ('EPERM', 'ENODATA'), ('EPERM', 'ENODATA')])
+as seen outside 0100000301000000000000000000000000000000e8030000 ENODATA
+taken away (0, ['ok', 'EPERM'])
+by root ok 0100000201000000000000000000000000000000 (0, 'EPERM')
+own number 'EINVAL' 'EINVAL' 'EINVAL'
+whiteout (0, 0)

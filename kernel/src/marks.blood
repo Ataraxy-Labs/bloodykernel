@@ -1,0 +1,63 @@
+/// What chattr sets on a file and lsattr shows, and file_getattr and file_setattr, which ask the same in another shape.
+namespace kern
+
+/// The flags as fsxattr writes them.
+fn marks_x(m: u32) -> u32 { (if m & 0x10 != 0 { 8 } else { 0 }) | (if m & 0x20 != 0 { 16 } else { 0 }) | (if m & 8 != 0 { 0x20 } else { 0 }) | (if m & 0x80 != 0 { 0x40 } else { 0 }) | (if m & 0x40 != 0 { 0x80 } else { 0 }) }
+/// And back. What has no such flag stays as a bit nobody takes.
+fn x_marks(x: u32) -> u32 { (if x & 8 != 0 { 0x10 } else { 0 }) | (if x & 16 != 0 { 0x20 } else { 0 }) | (if x & 0x20 != 0 { 8 } else { 0 }) | (if x & 0x40 != 0 { 0x80 } else { 0 }) | (if x & 0x80 != 0 { 0x40 } else { 0 }) | (if x & ~0xf8u32 != 0 { 1 } else { 0 }) }
+fn marks_have(w: World, ino: u32, n: Node) -> bool { ino != 0 && ino & PROC == 0 && (n.kind == N_FILE || n.kind == N_DIR) }
+fn marks_set(mut w: World, ino0: u32, new: u32) -> i64 needs { K, std.Unsafe } {
+    let ino = ino0
+    if read_only(w, w.at_m) { return -30 }
+    let n = w.node(ino)
+    if fs_user(w.procs[me(w)]) != n.uid && !power_of(w, n, 3) { return -1 }
+    if (new ^ n.marks) & 0x30 != 0 && !right_in(w, 0, 9) { return -1 }
+    if new & ~(0xf0u32 | disk_marks(w, ino)) != 0 { return -95 }
+    if w.overs.len() > 0 { let rc = ov_change(mut w, w.at_m, mut ino, false); if rc < 0 { return rc }; n = w.node(ino) }
+    n.marks = new
+    n.ctime = wall_clock(w)
+    w.set_node(ino, n)
+    if w.listen { tell(mut w, ino, 4) }
+    0
+}
+fn marks_ask(mut w: World, f: u64, c: u64, v: u64) -> i64 needs { K, std.Unsafe } {
+    let ino = w.files[f].ino
+    if ino == 0 || (w.files[f].kind != F_REG && w.files[f].kind != F_DIR) { return -25 }
+    let n = w.node(ino)
+    if !marks_have(w, ino, n) { return -25 }
+    w.at_m = w.files[f].m
+    match c {
+        0x80086601 => if put32(mut w, v, n.marks) { 0 } else { -14 },
+        0x40086602 => { let .Some(x) = get32(mut w, v) else { return -14 }; marks_set(mut w, ino, x) }
+        0x801c581f => { let p = w.small + 1024; let _ = K.fill(p, 0, 28); w32(p, marks_x(n.marks)); if to_user(mut w, v, p, 28) { 0 } else { -14 } }
+        _ => { let p = w.small + 1024; if !from_user(mut w, p, v, 28) { return -14 }; marks_set(mut w, ino, if r32(p + 4) | r32(p + 12) | r32(p + 16) != 0 { 1 } else { x_marks(r32(p)) }) }
+    }
+}
+/// file_getattr (468) and file_setattr (469).
+fn marks_call(mut w: World, nr: u64, dir: u64, path: u64, va: u64, size: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    if flags & ~0x1100u64 != 0 { return -22 }
+    if size > PG { return -7 }
+    if size < 24 { return -22 }
+    let p = w.small + 1024
+    let x: u32 = 0
+    if nr == 469 {
+        if !from_user(mut w, p, va, 24) { return -14 }
+        let more = zeros_after(mut w, va, 24, size)
+        if more < 0 { return more }
+        if r64(p) & ~0x8003ffffu64 != 0 { return -22 }
+        x = if r32(p + 8) | r32(p + 16) | r32(p + 20) != 0 { 1 } else { x_marks(r32(p)) }
+    }
+    let ino: u32 = 0
+    let rc = named_or_fd(mut w, dir, path, flags, mut ino)
+    if rc < 0 { return rc }
+    let n = w.node(ino)
+    if !marks_have(w, ino, n) { return -95 }
+    if nr == 469 { return marks_set(mut w, ino, x) }
+    let _ = K.fill(p, 0, 24)
+    w64(p, marks_x(n.marks).to_u64())
+    if !to_user(mut w, va, p, 24) { return -14 }
+    for i in 3..size / 8 { if !put64(mut w, va.wrapping_add(i * 8), 0) { return -14 } }
+    0
+}
+/// Whether something is mounted right here.
+fn mount_root(w: World, ino: u32) -> bool { ino != 0 && (if w.mounted && w.at_m != 0 { w.mnts[w.at_m.to_u64()].root == ino } else { ino == w.root || (ino & PROC != 0 && (pr_what(ino) == P_ROOT || (pr_what(ino) == P_SYS && pr_fd(ino) == 0))) }) }

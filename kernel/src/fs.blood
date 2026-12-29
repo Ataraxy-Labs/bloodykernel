@@ -1,0 +1,928 @@
+/// Files: a folder of the host, read-only and looked at as late as possible, under changes that live only in memory.
+/// Host paths are only ever put together from names the host itself listed, never from what a program passed.
+namespace kern
+
+const N_NONE: u8 = 200 // something without a file
+const N_FILE: u8 = 1
+const N_DIR: u8 = 2
+const N_LINK: u8 = 3
+const N_CHAR: u8 = 4
+const N_FIFO: u8 = 5
+const N_SOCK: u8 = 6
+
+@derive(Copy) pub struct Node {
+    kind: u8
+    /// the host has been asked for size, times and rights
+    known: bool = true
+    /// the host has been asked for the names in this folder
+    loaded: bool = true
+    mode: u32 = 0
+    uid: u32 = 0
+    gid: u32 = 0
+    nlink: u32 = 1
+    size: u64 = 0
+    mtime: u64 = 0
+    atime: u64 = 0
+    ctime: u64 = 0
+    /// frame numbers, one u32 per page, 0 for "not here yet"
+    pages: u64 = 0
+    room: u64 = 0
+    by: u32 = 0
+    host: u64 = 0
+    /// how much of the start of the file still comes from the host
+    host_len: u64 = 0
+    host_time: u64 = 0
+    host_ctime: u64 = 0
+    hfd: i32 = -1
+    first: u32 = 0
+    last: u32 = 0
+    seq: u32 = 0
+    parent: u32 = 0
+    dent: u32 = 0
+    opens: u32 = 0
+    link: u64 = 0
+    rdev: u32 = 0
+    pipe: u32 = 0
+    /// file seals, for memory files, and MEMFD
+    seals: u32 = 0
+    /// how many files had this number before; GONE in `seq` says that nobody has it now
+    gen: u32 = 0
+    /// for a file of a disk of our own (x86/ext4.blood): what is remembered about it
+    disk: u32 = 0
+    /// for a file of a file system in memory that has a size: which one (room.blood counts)
+    sb: u32 = 0
+    /// for a folder put together from others (overlay.blood): which one, counted from 1
+    ov: u32 = 0
+    /// a copy goes on under the number of its original
+    same: u32 = 0
+    /// what chattr set: 0x10 never changes, 0x20 only grows, 0x40 not in backups, 0x80 reads leave no time (marks.blood)
+    marks: u32 = 0
+    /// access lists (acl.blood), counted from 1: its own, and for a folder the one for what is made in it
+    acl: u32 = 0
+    dacl: u32 = 0
+    btime: u64 = 0
+}
+@derive(Copy) pub struct Dent { parent: u32, ino: u32, next: u32, sib: u32, name: u64, len: u32, seq: u32 }
+
+/// Names with this bit are made up on the spot by proc.blood.
+const PROC: u32 = 0x80000000
+
+fn World.node(mut w: World, ino: u32) -> Node needs { K, std.Unsafe } {
+    if ino & PROC != 0 { return proc_node(w, ino) }
+    let n = w.nodes.get(ino.to_u64())
+    if n.known { return n }
+    ask_host(mut w, ino, n)
+}
+/// Only what kind of file it is: a path asks this of every folder on its way, and the rest of a node is long.
+@inline fn World.kind_of(mut w: World, ino: u32) -> u8 needs { K, std.Unsafe } {
+    if ino & PROC == 0 && w.nodes.get(ino.to_u64()).known { return w.nodes.get(ino.to_u64()).kind }
+    w.node(ino).kind
+}
+fn World.set_node(mut w: World, ino: u32, n: Node) needs { K, std.Unsafe } {
+    if w.rec_on && w.base_ino != 0 && ino & PROC == 0 && ino < w.base_ino {
+        let o = w.nodes.get(ino.to_u64())
+        if o.known && (o.mode != n.mode || o.uid != n.uid || o.gid != n.gid || o.nlink != n.nlink || o.size != n.size || o.mtime != n.mtime || o.atime != n.atime || o.ctime != n.ctime) { before_change(mut w, ino) }
+    }
+    if n.disk != 0 && ino & PROC == 0 { disk_note(mut w, ino, n) }
+    if ino & PROC == 0 { loan_look(mut w, ino, n); gen_up(w, gen_node(ino)); if w.cards != 0 { bytes_shut(w, ino) }; w.nodes.put(mut w.heap, ino.to_u64(), n) }
+    if n.ov != 0 { ov_mirror(mut w, n) } }
+/// The same when nothing but `opens` is new: no answer about the file or its bytes stands on that.
+fn World.set_opens(mut w: World, ino: u32, n: Node) needs { K, std.Unsafe } { if ino & PROC != 0 || n.ov != 0 || w.rec_on || w.cards == 0 { w.set_node(ino, n) } else { if n.disk != 0 { disk_note(mut w, ino, n) }; w.nodes.put(mut w.heap, ino.to_u64(), n) } }
+/// The number of a file that is gone can be used again: see tidy_files.
+const GONE: u32 = 0xffffffff
+fn node_new(mut w: World, n: Node) -> u32 needs { K, std.Unsafe } {
+    w.made += 1
+    let m = n
+    if m.btime == 0 { m.btime = if n.ctime != 0 { n.ctime } else { n.mtime } }
+    if w.spare_nodes.try_pop() is .Some(i) { m.gen = w.nodes.get(i.to_u64()).gen.wrapping_add(1); gen_up(w, gen_node(i)); bytes_shut(w, i); w.nodes.put(mut w.heap, i.to_u64(), m); return i }
+    let i = std.num.max(w.nodes.len, 1)
+    w.nodes.put(mut w.heap, i, m)
+    i.to_u32()
+}
+
+fn ask_host(mut w: World, ino: u32, n: Node) -> Node needs { K, std.Unsafe } {
+    let s = w.small + 1024
+    let m = n
+    m.known = true
+    if n.kind == N_LINK { m.link = w.heap.alloc(1); m.size = 0 }
+    let kept = if w.saves.len() > 0 { save_stat(mut w, ino, s) } else { 1 }
+    if kept < 0 || (kept == 1 && host_stat(n.host, s) != 0) { let _ = stop(mut w, "a file of the tree on the host vanished while we ran: ${c_text(n.host)}"); return m }
+    let mode = r16(s + 4).to_u32()
+    let kind = mode & 0xf000
+    let want: u32 = if n.kind == N_DIR { 0x4000 } else if n.kind == N_LINK { 0xa000 } else { 0x8000 }
+    if kind != want { let _ = stop(mut w, "a file of the tree on the host changed its kind while we ran: ${c_text(n.host)}"); return m }
+    m.mode = mode & 0xfff
+    m.size = r64(s + 96)
+    m.host_len = m.size
+    m.mtime = stamp(r64(s + 48).to_i64(), r64(s + 56))
+    m.host_time = m.mtime
+    m.atime = m.mtime // the host's own changes whenever anybody reads the file, us included
+    m.host_ctime = stamp(r64(s + 64).to_i64(), r64(s + 72))
+    m.ctime = m.mtime
+    if n.kind == N_FILE { m.nlink = 1 } 
+    if n.kind == N_DIR { m.size = 4096 }
+    if n.kind == N_LINK {
+        m.mode = 0x1ff
+        let k: i64 = -1
+        if kept == 0 { if save_name(mut w, ino) is .Some(x) { let d = save_dir(w, x.0); k = K.readlinkat(d, save_name_at(w, 0, x.1), s, 4096); let _ = K.close(d) } } else { k = host_link(n.host, s, 4096) }
+        if k <= 0 { let _ = stop(mut w, "a link of the tree could not be read: ${c_text(n.host)}"); return m }
+        let a = w.heap.alloc(k.to_u64() + 1)
+        let _ = K.copy(a, s, k.to_u64())
+        m.link = a
+        m.size = k.to_u64()
+    }
+    w.set_node(ino, m)
+    m
+}
+fn c_bytes(p: u64) -> Vec<u8> needs { std.Unsafe } { let v: Vec<u8> = []; let i = p; while r8(i) != 0 { v.push(r8(i)); i += 1 }; v }
+fn c_text(p: u64) -> str needs { std.Unsafe } { std.text.from_utf8_lossy(c_bytes(p)) }
+fn raw_bytes(p: u64, n: u64) -> Vec<u8> needs { K } { let v: Vec<u8> = Vec.filled(n, 0); let _ = K.copy_out(mut v, p, n); v }
+
+@overflow(wrap) fn name_hash(chains: u64, dir: u32, name: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325 ^ dir.to_u64() * 0x9e3779b97f4a7c15
+    for c in name { h = (h ^ c.to_u64()) * 0x100000001b3 }
+    (h ^ h >> 29) & (chains - 1)
+}
+fn head(w: World, h: u64) -> u32 needs { std.Unsafe } { if h / PER >= w.heads.pages.len() || w.heads.pages[h / PER] == 0 { 0 } else { w.heads.get(h) } }
+
+fn same_name(d: Dent, name: [u8]) -> bool needs { std.Unsafe } {
+    if d.len.to_u64() != name.len() { return false }
+    for i in 0..name.len() { if r8(d.name + i) != name[i] { return false } }
+    true
+}
+/// The entry for `name` in folder `dir`, or 0.
+fn dent_of(mut w: World, dir: u32, name: [u8]) -> u32 needs { K, std.Unsafe } {
+    if !w.nodes.get(dir.to_u64()).loaded { if w.hold && dir_waits(mut w, dir) { return 0 }; load_dir(mut w, dir) }
+    let d = head(w, name_hash(w.heads_n, dir, name))
+    while d != 0 {
+        let e = w.dents.get(d.to_u64())
+        if e.parent == dir && same_name(e, name) { return d }
+        d = e.next
+    }
+    vf_alike(mut w, dir, name)
+}
+fn lookup(mut w: World, dir: u32, name: [u8]) -> u32 needs { K, std.Unsafe } {
+    if dir & PROC != 0 { return proc_lookup(mut w, dir, name) }
+    let d = dent_of(mut w, dir, name)
+    if user_lookup(mut w, dir, name, d) is .Some(i) { return i }
+    let ino = if d == 0 { 0 } else { w.dents.get(d.to_u64()).ino }
+    if w.rec_on { note_name(mut w, dir, name, ino) }
+    ino
+}
+
+/// Puts `ino` into folder `dir` under `name`, which must not exist there.
+fn enter(mut w: World, dir: u32, name: [u8], ino: u32) needs { K, std.Unsafe } {
+    if w.overs.len() > 0 && !w.ov_fill && dir & PROC == 0 && w.nodes.get(dir.to_u64()).ov != 0 { return ov_enter(mut w, dir, name, ino) }
+    if w.rec_on && !w.loading { before_change(mut w, dir) }
+    let h = name_hash(w.heads_n, dir, name)
+    let i = std.num.max(w.dents.len, 1)
+    if w.spare_dents.try_pop() is .Some(x) { i = x.to_u64() }
+    w.made += 1
+    let n = w.node(dir)
+    n.seq += 1
+    let a = w.heap.bytes(name)
+    sieve_in(w, dir, a, name.len()) // before the folder's counter moves
+    w.dents.put(mut w.heap, i, Dent { parent: dir, ino, next: head(w, h), sib: 0, name: a, len: name.len().to_u32(), seq: n.seq })
+    w.heads.put(mut w.heap, h, i.to_u32())
+    if n.last != 0 { let l = w.dents.get(n.last.to_u64()); l.sib = i.to_u32(); w.dents.put(mut w.heap, n.last.to_u64(), l) } else { n.first = i.to_u32() }
+    n.last = i.to_u32()
+    w.set_node(dir, n)
+    if n.disk != 0 { disk_kid(mut w, n.disk, ino, true) }
+    if ino & PROC == 0 {
+        let k = w.nodes.get(ino.to_u64())
+        if !w.ov_fill || k.dent == 0 || k.kind == N_DIR { k.dent = i.to_u32() }
+        if k.kind == N_DIR { k.parent = dir }
+        if n.disk != 0 && k.disk == 0 { k.disk = disk_new(mut w, n.disk, ino) }
+        if n.sb != 0 && k.sb == 0 { k.sb = n.sb; tm_adopt(mut w, k) }
+        w.set_node(ino, k)
+    }
+}
+fn leave(mut w: World, dir: u32, name: [u8]) needs { K, std.Unsafe } {
+    if w.overs.len() > 0 && !w.ov_fill && dir & PROC == 0 && w.nodes.get(dir.to_u64()).ov != 0 { return ov_leave(mut w, dir, name) }
+    let d = dent_of(mut w, dir, name)
+    if d == 0 { return }
+    if w.rec_on { before_change(mut w, dir) }
+    let e = w.dents.get(d.to_u64())
+    let h = name_hash(w.heads_n, dir, raw_bytes(e.name, e.len.to_u64())) // vfat finds a name in other letters
+    if head(w, h) == d { w.heads.put(mut w.heap, h, e.next) } else {
+        let p = head(w, h)
+        while true { let q = w.dents.get(p.to_u64()); if q.next == d { q.next = e.next; w.dents.put(mut w.heap, p.to_u64(), q); break }; p = q.next }
+    }
+    let n = w.node(dir)
+    if n.first == d { n.first = e.sib; if n.last == d { n.last = 0 } } else {
+        let p = n.first
+        while true { let q = w.dents.get(p.to_u64()); if q.sib == d { q.sib = e.sib; w.dents.put(mut w.heap, p.to_u64(), q); break }; p = q.sib }
+        if n.last == d { n.last = p }
+    }
+    w.set_node(dir, n)
+    if n.disk != 0 { disk_kid(mut w, n.disk, e.ino, false) }
+}
+
+/// Lists a folder of the host once. The names are sorted, so the order is the same on every run.
+fn load_dir(mut w: World, dir: u32) needs { K, std.Unsafe } {
+    let n = w.node(dir)
+    if n.ov != 0 { return ov_load(mut w, dir) }
+    n.loaded = true
+    w.set_node(dir, n)
+    if n.disk != 0 { disk_list(mut w, dir); return }
+    let d = if w.saves.len() > 0 && save_of(w, dir) >= 0 { let fd = save_dir(w, dir); if fd < 0 { 0 } else { K.fdopendir(fd) } } else { host_dir(n.host) }
+    if d == 0 { let _ = stop(mut w, "a folder of the tree on the host could not be read: ${c_text(n.host)}"); return }
+    let names: Vec<(Vec<u8>, u8)> = []
+    while true {
+        let e = K.readdir(d)
+        if e == 0 { break }
+        let len = r16(e + 18).to_u64()
+        if r8(e + 21) == '.' && (len == 1 || (len == 2 && r8(e + 22) == '.')) { continue }
+        names.push((raw_bytes(e + 21, len), r8(e + 20)))
+    }
+    let _ = K.closedir(d)
+    let line = in_order(names.len(), { a, b => std.bytes.cmp(names[a].0, names[b].0) == .Greater })
+    w.loading = true
+    let base = c_bytes(n.host)
+    for at_ in line {
+        let x = names[at_]
+        let kind: u8 = if x.1 == 4 { N_DIR } else if x.1 == 8 { N_FILE } else if x.1 == 10 { N_LINK } else { 0 }
+        if kind == 0 { let _ = stop(mut w, "the tree on the host holds a special file, which is not supported: ${c_text(n.host)}/${std.text.from_utf8_lossy(x.0)}"); return }
+        let path: Vec<u8> = base.clone()
+        path.push('/')
+        for c in x.0 { path.push(c) }
+        let host = w.heap.bytes(path)
+        let i = node_new(mut w, Node { kind, known: false, loaded: kind != N_DIR, host })
+        enter(mut w, dir, x.0, i)
+    }
+    w.loading = false
+    w.dirs_loaded += 1
+}
+
+@inline fn pages_held(n: Node) -> u64 needs { std.Unsafe } { if n.pages == 0 { 0 } else { r64(n.pages - 8) } }
+/// Room for `need` page numbers in an array this world may write.
+fn own_pages(mut w: World, ino: u32, need: u64) -> Node needs { K, std.Unsafe } {
+    let n = w.node(ino)
+    if n.by == w.id && n.room >= need && n.pages != 0 { return n }
+    let room = if n.room >= need { n.room } else if need > TWO { FAR } else { std.num.max(need, if n.room > 1 { std.num.min(n.room * 2, TWO) } else { 1 }) }
+    if room == FAR { return own_far(mut w, ino, n) }
+    let mine = n.by == w.id && !w.forked
+    let a: u64 = 0
+    if room <= FLAT {
+        a = w.heap.alloc(room * 4 + 8) + 8
+        if n.pages != 0 { let _ = K.copy(a - 8, n.pages - 8, n.room * 4 + 8); if mine { w.heap.later(n.pages - 8, n.room * 4 + 8) } }
+    } else {
+        // in two steps: which 1024 pages, then which of them. Only those that have a page are there
+        room = (room + 1023) / 1024 * 1024
+        a = w.heap.alloc(room / 128 + 8) + 8
+        if n.pages != 0 { w64(a - 8, r64(n.pages - 8)) }
+        if n.pages != 0 && n.room > FLAT {
+            let _ = K.copy(a, n.pages, n.room / 128)
+            if n.by != w.id { for k in 0..n.room / 1024 { let c = r64(a + k * 8); if c != 0 { let e = w.heap.alloc(4096); let _ = K.copy(e, c, 4096); w64(a + k * 8, e) } } }
+            if mine { w.heap.later(n.pages - 8, n.room / 128 + 8) }
+        } else if n.pages != 0 {
+            for k in 0..(n.room + 1023) / 1024 { let e = w.heap.alloc(4096); let _ = K.copy(e, n.pages + k * 4096, std.num.min(n.room * 4 - k * 4096, 4096)); w64(a + k * 8, e) }
+            if mine { w.heap.later(n.pages - 8, n.room * 4 + 8) }
+        }
+    }
+    n.pages = a; n.room = room; n.by = w.id
+    w.set_node(ino, n)
+    n
+}
+@inline fn pages_in(size: u64) -> u64 { (size + PG - 1) / PG }
+
+/// Where pages lie on their way from a disk or to one. A place of its own, behind `small` and `bounce`: a page can be fetched in the middle of a copy from or
+/// to a program, when the first part of what is copied already lies in one of those.
+@inline fn through(w: World) -> u64 { w.small + 131072 }
+/// Files of up to that many pages (256 MB) have one table, larger ones one in two steps.
+const FLAT: u64 = 65536
+/// Up to that many (1 TB) the first step is one table. A file with something further out has `room` FAR and five steps of 512 before the last table, each only where something is.
+const TWO: u64 = 1 << 28
+const FAR: u64 = 1 << 51
+/// The last table for page `i`, 0 if there is none.
+fn far_table(n: Node, i: u64) -> u64 needs { std.Unsafe } {
+    let t = n.pages; let s: u64 = 46
+    while true { t = r64(t + (i >> s & 511) * 8); if t == 0 || s == 10 { return t }; s -= 9 }
+    0
+}
+fn far_make(mut w: World, n: Node, i: u64) -> u64 needs { K, std.Unsafe } {
+    let t = n.pages; let s: u64 = 46
+    while true {
+        let p = t + (i >> s & 511) * 8
+        t = r64(p)
+        if t == 0 { t = w.heap.alloc(4096); w64(p, t) }
+        if s == 10 { return t }
+        s -= 9
+    }
+    0
+}
+fn far_next(n: Node, i: u64, end: u64) -> u64 needs { std.Unsafe } {
+    let k = i
+    while k < end {
+        let t = n.pages; let s: u64 = 46
+        while true { t = r64(t + (k >> s & 511) * 8); if t == 0 || s == 10 { break }; s -= 9 }
+        if t == 0 { k = ((k >> s) + 1) << s; continue }
+        let stop_ = ((k >> 10) + 1) << 10
+        while k < stop_ && k < end { if r32(t + k % 1024 * 4) != 0 { return k }; k += 1 }
+    }
+    std.num.max(k, end)
+}
+/// A copy of the tables below `t`, whose entries stand for 1 << s pages each.
+fn far_same(mut w: World, t: u64, s: u64) -> u64 needs { K, std.Unsafe } {
+    let e = w.heap.alloc(4096)
+    let _ = K.copy(e, t, 4096)
+    if s >= 10 { for k in 0..512u64 { let c = r64(e + k * 8); if c != 0 { let d = far_same(mut w, c, s.wrapping_sub(9)); w64(e + k * 8, d) } } }
+    e
+}
+fn far_free(mut w: World, t: u64, s: u64) needs { K, std.Unsafe } {
+    if s >= 10 { for k in 0..512u64 { let c = r64(t + k * 8); if c != 0 { far_free(mut w, c, s.wrapping_sub(9)); w.heap.later(c, 4096) } } }
+}
+/// own_pages for such a file: from a smaller table, or from one of another world.
+fn own_far(mut w: World, ino: u32, old: Node) -> Node needs { K, std.Unsafe } {
+    let n = old
+    n.pages = w.heap.alloc(4096 + 8) + 8; n.room = FAR
+    if old.room == FAR {
+        let _ = K.copy(n.pages - 8, old.pages - 8, 4096 + 8)
+        for k in 0..512u64 { let c = r64(n.pages + k * 8); if c != 0 { let d = far_same(mut w, c, 37); w64(n.pages + k * 8, d) } }
+    } else if old.pages != 0 {
+        let i: u64 = 0
+        while true { i = pg_next(old, i, old.room); if i >= old.room { break }; let f = pg(old, i); pg_put(mut w, n, i, f); i += 1 }
+        if old.by == w.id && !w.forked { pg_free(mut w, old) }
+    }
+    n.by = w.id
+    w.set_node(ino, n)
+    n
+}
+/// The frame of page `i`, which has to be below n.room; 0 for none.
+@inline fn pg(n: Node, i: u64) -> u32 needs { std.Unsafe } { if n.room <= FLAT { return r32(i * 4 + n.pages) }; let c = if n.room == FAR { far_table(n, i) } else { r64(n.pages + i / 1024 * 8) }; if c == 0 { 0 } else { r32(c + i % 1024 * 4) } }
+/// Writes it, and keeps the word before the table right, which says how many pages there are.
+@inline fn pg_put(mut w: World, n: Node, i: u64, f: u32) needs { K, std.Unsafe } {
+    let p: u64 = 0
+    if n.room <= FLAT { p = i * 4 + n.pages } else {
+        let c = if n.room == FAR { if f == 0 { far_table(n, i) } else { far_make(mut w, n, i) } } else { r64(n.pages + i / 1024 * 8) }
+        if c == 0 { if f == 0 { return }; c = w.heap.alloc(4096); w64(n.pages + i / 1024 * 8, c) }
+        p = c + i % 1024 * 4
+    }
+    let had = r32(p)
+    // without the one lock a page is read as soon as it is here, and until nobody can find it
+    // of a file that lies only here, how much room it takes is told by its pages
+    if w.cards != 0 { if had != 0 || n.disk == 0 { pages_shut(w, n.pages) }; std.sync.fence(.Release) }
+    if had == 0 && f != 0 { w64(n.pages - 8, r64(n.pages - 8) + 1) } else if had != 0 && f == 0 { w64(n.pages - 8, r64(n.pages - 8) - 1) }
+    w32(p, f)
+}
+/// The first page from `i` on that is there, or `end`.
+@inline fn pg_next(n: Node, i: u64, end: u64) -> u64 needs { std.Unsafe } {
+    let k = i
+    if n.room <= FLAT { while k < end && r32(k * 4 + n.pages) == 0 { k += 1 }; return k }
+    if n.room == FAR { return far_next(n, i, end) }
+    while k < end {
+        let c = r64(n.pages + k / 1024 * 8)
+        if c == 0 { k = (k / 1024 + 1) * 1024; continue }
+        if r32(c + k % 1024 * 4) != 0 { return k }
+        k += 1
+    }
+    std.num.max(k, end)
+}
+fn pg_free(mut w: World, n: Node) needs { K, std.Unsafe } {
+    pages_shut(w, n.pages)
+    if n.room <= FLAT { w.heap.later(n.pages - 8, n.room * 4 + 8); return }
+    if n.room == FAR { let t = n.pages; far_free(mut w, t, 46); w.heap.later(t - 8, 4096 + 8); return }
+    for k in 0..n.room / 1024 { let c = r64(n.pages + k * 8); if c != 0 { w.heap.later(c, 4096) } }
+    w.heap.later(n.pages - 8, n.room / 128 + 8)
+}
+/// The frame of a page if it is already in memory, else 0.
+fn page_ready(w: World, ino: u32, i: u64) -> u64 needs { std.Unsafe } {
+    let n = w.nodes.get(ino.to_u64())
+    if i >= n.room || i * PG >= n.size || n.pages == 0 { 0 } else { pg(n, i).to_u64() }
+}
+/// The frame holding page `i` of a file, read from the host if need be. 0 past the end.
+fn page_of(mut w: World, ino: u32, i: u64) -> u64 needs { K, std.Unsafe } {
+    let n = w.node(ino)
+    if i * PG >= n.size { return 0 }
+    if i < n.room && n.pages != 0 { let f = pg(n, i); if f != 0 { return f.to_u64() } }
+    // the table is as long as what is used of the file, not as what the file says it is
+    let need = if n.size <= 1 << 28 { pages_in(n.size) } else { std.num.max(i + 1, pages_in(n.host_len)) }
+    if need > n.room && !roomy(if need <= FLAT { need * 4 } else { std.num.min(need, TWO) / 128 }) { return 0 } // a hole so wide that the first step of its table would not fit
+    n = own_pages(mut w, ino, if n.size <= 1 << 28 { pages_in(n.size) } else { std.num.max(i + 1, pages_in(n.host_len)) })
+    if i * PG >= n.host_len {
+        if w.lost.len() > 0 && w.lost.contains(ino) { return 0 }
+        let f = if w.whole { 0 } else { washed(mut w, 1) }
+        if f == 0 { f = file_frame(mut w) }
+        if n.sb != 0 { w.sbs[n.sb.to_u64()].used += 1 }
+        let dirty = w.was_dirty
+        if w.holed.len() > 0 { holes_away(mut w, ino, i, i + 1) }
+        if w.counting && n.host == 0 { pay_file(mut w, f, ino) }
+        // whoever reads without the lock sees a page as soon as it is entered: by then the new bytes are in it, or it would show what somebody else had there
+        if w.whole && f != 0 { w.whole = false; w.c_ns[1] += 1; let _ = K.copy(at(w, f), w.whole_a, w.whole_n); if w.whole_n < PG { let _ = K.copy(at(w, f) + w.whole_n, w.whole_b, PG - w.whole_n) } } else if dirty { let _ = K.fill(at(w, f), 0, PG) }
+        pg_put(mut w, n, i, f.to_u32())
+        return f
+    }
+    if n.disk != 0 { return disk_in(mut w, ino, i) }
+    let fd = n.hfd
+    if fd < 0 {
+        fd = if w.saves.len() > 0 { save_open(mut w, ino, M_READ) } else { -2 }
+        if fd == -2 { fd = K.open(n.host, 0x21000000, 0) } // read only, no links anywhere in the path, not for children
+        if fd < 0 { let _ = stop(mut w, "a file of the tree could not be opened: ${c_text(n.host)}"); return 0 }
+        let s = through(w)
+        if K.fstat(fd, s) != 0 || stamp(r64(s + 48).to_i64(), r64(s + 56)) != n.host_time || r64(s + 96) < n.host_len {
+            let _ = stop(mut w, "a file of the tree was changed on the host while we ran: ${c_text(n.host)}"); return 0
+        }
+    }
+    let whole = n.host_len <= 262144
+    let p = if whole { 0 } else { i / 16 * 16 }
+    let last = std.num.min(if whole { 64u64 } else { p + 16 }, pages_in(n.host_len))
+    while p < last {
+        let got = K.pread(fd, through(w), 65536, (p * PG).to_i64())
+        if got < 0 { let _ = stop(mut w, "a file of the tree could not be read: ${c_text(n.host)}"); return 0 }
+        let k: u64 = 0
+        while k < 16 && p + k < last {
+            if pg(n, (p + k)) == 0 {
+                let f = file_frame(mut w)
+                let have = std.num.min(std.num.min(got.to_u64(), n.host_len - p * PG) - std.num.min(got.to_u64(), k * PG), PG)
+                let _ = K.copy(at(w, f), through(w) + k * PG, have)
+                if have < PG && w.was_dirty { let _ = K.fill(at(w, f) + have, 0, PG - have) }
+                pg_put(mut w, n, p + k, f.to_u32())
+            }
+            k += 1
+        }
+        w.host_reads += 1
+        p += 16
+    }
+    if n.hfd < 0 {
+        if whole || w.host_fds > 100 { let _ = K.close(fd) } else { w.host_fds += 1; n.hfd = fd; w.set_node(ino, n) }
+    }
+    pg(n, i).to_u64()
+}
+/// The same, in a frame that may be written: every program that has the page mapped sees the change.
+fn page_to_write(mut w: World, ino: u32, i: u64) -> u64 needs { K, std.Unsafe } {
+    // whatever does not come by loop_write (a shared map, splice) would never reach the file behind a loop device: refused, not lost
+    if w.nodes.get(ino.to_u64()).kind == N_BLOCK && w.nodes.get(ino.to_u64()).rdev >> 8 == 7 { return 0 }
+    if w.saves.len() > 0 { save_mark(mut w, ino, i, i + 1) }
+    if w.swaps.len() > 0 && swap_at(w, ino) >= 0 { return 0 } // the pages of programs lie there
+    let d = w.node(ino).disk
+    if d != 0 { disk_page(mut w, d, i) }
+    if w.nodes.get(ino.to_u64()).sb != 0 { if !tm_page(mut w, ino, i) { return 0 } }
+    if w.asides.len() > 0 { aside_used(mut w, ino, i) }
+    let f = page_of(mut w, ino, i)
+    if f == 0 || own(w, f) { return f }
+    let new = file_frame(mut w)
+    let _ = K.copy(at(w, new), at(w, f), PG)
+    let n = own_pages(mut w, ino, i + 1)
+    pg_put(mut w, n, i, new.to_u32())
+    unshow(mut w, ino, i, f)
+    new
+}
+
+const MOST: u64 = 1 << 40
+/// Where a file has to end: in memory as far as a place can be told, on a disk where MOST is.
+@inline fn far_end(n: Node) -> u64 { if n.sb != 0 || !FAR_DISK { 0x7fffffffffffffff } else { MOST } }
+/// Whether this kernel has disks of its own, whose tables end sooner. True in x86/.
+const FAR_DISK: bool = true
+/// A program went past its limit for files. An entry of a ring only gets the answer, not the signal.
+fn past_limit(mut w: World) -> i64 { if !w.by_ring { let t = w.cur; signal_task(mut w, t, 25, 0) }; -27 }
+/// Nor does it keep the rights it gave, whoever it was.
+fn cap_gone(mut w: World, ino: u32, n: Node) needs { K, std.Unsafe } { if (w.attrs.len() != 0 || n.disk != 0) && n.kind != N_DIR { let home = attr_home(w, ino, n); let _ = attr_drop(mut w, home, b"security.capability") } }
+/// A file somebody changed no longer runs as its owner, nor as its group unless that group may have it so.
+fn drop_ids(mut w: World, ino: u32) needs { K, std.Unsafe } {
+    let m = w.node(ino)
+    cap_gone(mut w, ino, m)
+    if m.mode & 0xc00 == 0 || m.kind != N_FILE || right_in(w, 0, 4) { return }
+    let gone: u32 = if m.mode & 8 != 0 || !in_group(w, m.gid) { 0xc00 } else { 0x800 }
+    if m.mode & gone != 0 { m.mode = m.mode & ~gone; w.set_node(ino, m) }
+}
+/// False: the page the file ends in from now on can't be read, and nothing has changed.
+fn set_size(mut w: World, ino: u32, size: u64) -> bool needs { K, std.Unsafe } {
+    if w.swaps.len() > 0 && swap_at(w, ino) >= 0 { return true }
+    let n = w.node(ino)
+    if size < n.size {
+        if size % PG != 0 && !is_hole(w, ino, size / PG) {
+            disk_part(mut w, ino, size / PG, size % PG, size % PG)
+            let f = page_to_write(mut w, ino, size / PG)
+            if f == 0 { return false }
+            let _ = K.fill(at(w, f) + size % PG, 0, PG - size % PG)
+        }
+        if w.holed.len() > 0 { holes_away(mut w, ino, pages_in(size), 1 << 51) }
+        if w.asides.len() > 0 { aside_cut(mut w, ino, pages_in(size), 1 << 51) }
+        if n.pages != 0 {
+            n = own_pages(mut w, ino, n.room)
+            let next_ = pages_in(size); let last_ = if n.sb != 0 { n.room } else { std.num.min(pages_in(n.size), n.room) }; while true { let i = pg_next(n, next_, last_); if i >= last_ { break }; next_ = i + 1;
+                let f = pg(n, i).to_u64()
+                if f != 0 { unshow(mut w, ino, i, f); drop_frame(mut w, f); pg_put(mut w, n, i, 0); if n.sb != 0 { tm_less(mut w, n.sb) } }
+            }
+        }
+        n = w.node(ino)
+        n.host_len = std.num.min(n.host_len, size)
+    }
+    // the half page a file on a disk ended in is written out when it grows, hole or not: Docker's Linux does so (btrfs)
+    if size > n.size && n.size % PG != 0 && hole_in(w, ino, n.size / PG) { let _ = page_to_write(mut w, ino, n.size / PG); n = w.node(ino) }
+    n.size = size
+    w.set_node(ino, n)
+    true
+}
+/// Notes that a file's contents changed now.
+fn touch(mut w: World, ino: u32) needs { K, std.Unsafe } { if w.saves.len() > 0 { save_mark(mut w, ino, 0, 0) }; let n = w.node(ino); n.mtime = wall_clock(w); n.ctime = n.mtime; w.set_node(ino, n) }
+
+fn file_read(mut w: World, ino: u32, pos: u64, va: u64, want: u64) -> i64 needs { K, std.Unsafe } {
+    let size = w.node(ino).size
+    if pos >= size { if w.rec_on { note_read(mut w, ino, pos, 0, want) }; return 0 }
+    let n = std.num.min(want, size - pos)
+    let done: u64 = 0
+    let holes = w.node(ino).host == 0 && !w.rec_on && !w.forked
+    let far_ = w.node(ino).disk != 0
+    while done < n {
+        let k = std.num.min(n - done, PG - (pos + done) % PG)
+        if far_ && !room_on(mut w, (pos + done) / PG, done) { break }
+        // a hole is only read, so nothing has to be there
+        if holes && is_hole(w, ino, (pos + done) / PG) { let _ = K.fill(w.bounce, 0, k); if !to_user(mut w, va + done, w.bounce, k) { if done == 0 { return -14 }; break }; done += k; continue }
+        let f = page_of(mut w, ino, (pos + done) / PG)
+        if f == 0 { if done == 0 { return -5 }; break } // what was read before it counts, and the next call says what is wrong
+        if !to_user(mut w, va + done, at(w, f) + (pos + done) % PG, k) { if done == 0 { return -14 }; break }
+        done += k
+    }
+    if w.rec_on { note_read(mut w, ino, pos, done, want) }
+    if w.listen { tell(mut w, ino, 1) }
+    done.to_i64()
+}
+fn file_write(mut w: World, ino: u32, pos: u64, va: u64, n0: u64) -> i64 needs { K, std.Unsafe } {
+    if n0 == 0 { return 0 }
+    if pos.saturating_add(n0) >> 63 != 0 { return -22 }
+    let most = std.num.min(w.procs[me(w)].fsize, far_end(w.node(ino)))
+    if pos >= far_end(w.node(ino)) { return -27 }
+    if pos >= most { return past_limit(mut w) }
+    let n = std.num.min(n0, most - pos)
+    if w.node(ino).seals & 24 != 0 || (w.node(ino).seals & 4 != 0 && pos + n > w.node(ino).size) { return -1 }
+    // all of it must be readable before the file grows
+    let had = w.node(ino).size
+    let done: u64 = 0
+    while done < n {
+        let k = std.num.min(n - done, PG - (pos + done) % PG)
+        if !room_on(mut w, (pos + done) / PG, done) { break }
+        let from_ = user(mut w, va + done, false)
+        if from_ == 0 { break }
+        let first = std.num.min(k, PG - (va + done) % PG)
+        // All of the page is written: then what stood in its memory before need not be cleared, for all of it is overwritten before the lock is open. Only with both ends of it in hand, so that nothing can stop half way
+        let whole = w.whole_on && k == PG && w.swaps.len() == 0 && w.saves.len() == 0 && !w.rec_on
+        let second: u64 = 0
+        if whole && first < PG { second = user(mut w, va + done + first, false); whole = second != 0 && user(mut w, va + done, false) == from_ }
+        let put = if whole { PG } else { first }
+        let before = w.node(ino).size
+        if pos + done + put > before { let m = w.node(ino); m.size = pos + done + put; w.set_node(ino, m) }
+        disk_part(mut w, ino, (pos + done) / PG, (pos + done) % PG, (pos + done) % PG + put)
+        w.whole = whole; w.whole_a = from_; w.whole_b = second; w.whole_n = first
+        let f = page_to_write(mut w, ino, (pos + done) / PG)
+        let filled = whole && !w.whole
+        w.whole = false
+        if f == 0 {
+            // a page that can't be read, or the file system in memory is full: what went in before counts
+            let m = w.node(ino); m.size = before; w.set_node(ino, m)
+            if done == 0 { return if m.sb == 0 { -5 } else { -28 } }
+            break
+        }
+        if !filled { let _ = K.copy(at(w, f) + (pos + done) % PG, from_, first) }
+        if put > first && !filled { let _ = K.copy(at(w, f) + first, second, PG - first) }
+        done += put
+    }
+    if done == 0 { let m = w.node(ino); m.size = had; w.set_node(ino, m); return -14 }
+    drop_ids(mut w, ino)
+    if w.listen { tell(mut w, ino, 2) }
+    touch(mut w, ino)
+    done.to_i64()
+}
+fn write_bytes(mut w: World, ino: u32, pos: u64, b: [u8]) needs { K, std.Unsafe } {
+    let done: u64 = 0
+    if pos + b.len() > w.node(ino).size { let m = w.node(ino); m.size = pos + b.len(); w.set_node(ino, m) }
+    while done < b.len() {
+        let k = std.num.min(b.len() - done, PG - (pos + done) % PG)
+        disk_part(mut w, ino, (pos + done) / PG, (pos + done) % PG, (pos + done) % PG + k)
+        let f = page_to_write(mut w, ino, (pos + done) / PG)
+        if f == 0 { return }
+        let _ = K.copy_in(at(w, f) + (pos + done) % PG, b[done..done + k], k)
+        done += k
+    }
+}
+/// Bytes we hold ourselves (from a pipe or another file) into a file for a program, with all that holds for its own write: seals, the size limit, a full file system, and the bits that
+/// let a file run as its owner. How many went in, or why none did.
+fn file_put(mut w: World, ino: u32, pos: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
+    if b.len() == 0 { return 0 }
+    if w.nodes.get(ino.to_u64()).kind == N_BLOCK && w.nodes.get(ino.to_u64()).rdev >> 8 == 7 { return loop_into(mut w, ino, pos, b) }
+    if pos.saturating_add(b.len()) >> 63 != 0 { return -22 }
+    if pos >= far_end(w.node(ino)) { return -27 }
+    let most = std.num.min(w.procs[me(w)].fsize, far_end(w.node(ino)))
+    if pos >= most { return past_limit(mut w) }
+    let n = std.num.min(b.len(), most - pos)
+    if w.node(ino).seals & 24 != 0 || (w.node(ino).seals & 4 != 0 && pos + n > w.node(ino).size) { return -1 }
+    let done: u64 = 0
+    while done < n {
+        let k = std.num.min(n - done, PG - (pos + done) % PG)
+        let before = w.node(ino).size
+        if pos + done + k > before { let m = w.node(ino); m.size = pos + done + k; w.set_node(ino, m) }
+        disk_part(mut w, ino, (pos + done) / PG, (pos + done) % PG, (pos + done) % PG + k)
+        let f = page_to_write(mut w, ino, (pos + done) / PG)
+        if f == 0 {
+            let m = w.node(ino); m.size = before; w.set_node(ino, m)
+            if done == 0 { return if m.sb == 0 { -5 } else { -28 } }
+            break
+        }
+        let _ = K.copy_in(at(w, f) + (pos + done) % PG, b[done..done + k], k)
+        done += k
+    }
+    drop_ids(mut w, ino)
+    if w.listen { tell(mut w, ino, 2) }
+    touch(mut w, ino)
+    done.to_i64()
+}
+/// Reads part of a file for ourselves.
+fn read_bytes(mut w: World, ino: u32, pos: u64, n: u64) -> Vec<u8> needs { K, std.Unsafe } {
+    let out: Vec<u8> = []
+    let size = w.node(ino).size
+    let end = std.num.min(size, if pos >= size || n > size - pos { size } else { pos + n })
+    let p = pos
+    let holes = w.node(ino).host == 0 && !w.rec_on && !w.forked
+    while p < end {
+        // a hole is only read, so nothing has to be there
+        if holes && is_hole(w, ino, p / PG) { let k = std.num.min(end - p, PG - p % PG); for _ in 0..k { out.push(0) }; p += k; continue }
+        let f = page_of(mut w, ino, p / PG)
+        if f == 0 { return out }
+        let k = std.num.min(end - p, PG - p % PG)
+        let part = raw_bytes(at(w, f) + p % PG, k)
+        out.push_bytes(part)
+        p += k
+    }
+    if w.rec_on { note_read(mut w, ino, pos, out.len(), n) }
+    out
+}
+
+fn drop_node(mut w: World, ino: u32) needs { K, std.Unsafe } {
+    let n = w.node(ino)
+    if n.pipe != 0 && is_queue(w, n) { let q = (n.pipe & 0xffffff).to_u64(); w.posts[q].gone = true; w.posts[q].list = []; w.posts[q].tell = 0; n.pipe = 0 }
+    if w.attrs.len() > 0 && w.attrs.contains(ino) { let _ = w.attrs.insert(ino, []) }
+    if w.holed.len() > 0 { w.holed.retain({ x => x != ino }) }
+    if w.asides.len() > 0 { aside_gone(mut w, ino) }
+    if w.lost.len() > 0 { w.lost.retain({ x => x != ino }) }
+    if n.pages != 0 { let next_ = 0; let last_ = std.num.min(pages_in(n.size), n.room); while true { let i = pg_next(n, next_, last_); if i >= last_ { break }; next_ = i + 1; let f = pg(n, i); if f != 0 { drop_frame(mut w, f.to_u64()); if n.sb != 0 { tm_less(mut w, n.sb) } } } }
+    if n.sb != 0 { tm_gone(mut w, n.sb); n.sb = 0 }
+    if n.pages != 0 && n.by == w.id && !w.forked { pg_free(mut w, n) }
+    n.pages = 0; n.room = 0; n.size = 0; n.host_len = 0; n.acl = 0; n.dacl = 0
+    if w.saves.len() > 0 && n.hfd >= 0 { let _ = K.close(n.hfd); n.hfd = -1; w.host_fds -= 1 }
+    w.set_node(ino, n)
+}
+fn release_ino(mut w: World, ino: u32) needs { K, std.Unsafe } {
+    if ino == 0 || ino & PROC != 0 { return }
+    let n = w.node(ino)
+    if n.nlink == 0 && n.opens == 1 { opens_all(mut w); n = w.node(ino) }
+    if n.opens > 0 { n.opens -= 1 }
+    w.set_opens(ino, n)
+    if n.opens == 0 && n.nlink == 0 { drop_node(mut w, ino) }
+}
+fn unlink_ino(mut w: World, ino: u32) needs { K, std.Unsafe } {
+    let n = w.node(ino)
+    // the last name goes: before anything (a disk, too) takes the file for one that nobody has, the roads are asked. The counter first, then the cards
+    if n.nlink <= 1 && n.opens == 0 && n.kind == N_FILE && ino & PROC == 0 { gen_up(w, gen_node(ino)); opens_all(mut w); n = w.node(ino) }
+    if n.sb != 0 && n.nlink > 1 && n.kind != N_DIR { tm_gone(mut w, n.sb) }
+    if n.nlink > 0 { n.nlink -= 1 }
+    n.ctime = wall_clock(w)
+    w.set_node(ino, n)
+    if n.opens == 0 && n.nlink == 0 && n.kind != N_DIR { drop_node(mut w, ino) }
+}
+fn make_node(mut w: World, dir: u32, name: [u8], kind: u8, mode0: u32) -> u32 needs { K, std.Unsafe } {
+    let t = wall_clock(w)
+    let who = w.tasks.len() > 0
+    let uid = if who { kept_uid(w, w.at_m, fs_user(w.procs[me(w)])) } else { 0 }
+    let gid = if who { kept_gid(w, w.at_m, fs_group(w.procs[me(w)])) } else { 0 }
+    let up = w.node(dir)
+    if up.mode & 0x400 != 0 { gid = up.gid }
+    let mode = mode0
+    let acl: u32 = if up.dacl != 0 && kind != N_LINK { acl_born(mut w, up.dacl, mut mode) } else { 0 }
+    let i = node_new(mut w, Node { kind, acl, dacl: if kind == N_DIR { up.dacl } else { 0 }, mode: mode | (if up.mode & 0x400 != 0 && kind == N_DIR { 0x400 } else { 0 }), uid, gid, mtime: t, atime: t, ctime: t, size: if kind == N_DIR { dir_room(w, up) } else { 0 }, marks: if kind == N_FILE || kind == N_DIR { up.marks & 0xc8 } else { 0 } })
+    enter(mut w, dir, name, i)
+    touch(mut w, dir)
+    if w.listen { tell_in(mut w, dir, name, if kind == N_DIR { 0x40000100 } else { 0x100 }, 0) }
+    i
+}
+
+/// Whether the current program may do `want` (4 read, 2 write, 1 run or pass through) with a node.
+fn may(w: World, n: Node, want: u32) -> bool {
+    if w.tasks.len() == 0 { return true }
+    let p = w.procs[me(w)]
+    if want & 2 != 0 && (n.uid == 0xffffffff || n.gid == 0xffffffff) { return false }
+    if power_of(w, n, 1) && (want & 1 == 0 || n.kind == N_DIR || n.mode & 0x49 != 0) { return true }
+    if want & 2 == 0 && (want == 4 || n.kind == N_DIR) && power_of(w, n, 2) { return true }
+    if n.acl != 0 && fs_user(p) != n.uid && n.mode & 0x38 != 0 { return acl_allows(w, n, me(w), want & 7) }
+    let bits = if fs_user(p) == n.uid { n.mode >> 6 } else if fs_group(p) == n.gid || p.groups.contains(n.gid) { n.mode >> 3 } else { n.mode }
+    bits & 7 & want == want
+}
+
+/// Where a path led: the folder and name of its last part, and what is there (0 when nothing is).
+pub struct Walked { m: u32 = 0, dm: u32 = 0, dir: u32 = 0, name: Vec<u8>, ino: u32 = 0, slash: bool = false, keep: bool = false, bare: bool = false, pm: u32 = 0, link: bool = false }
+fn nowhere() -> Walked { Walked { name: [] } }
+
+/// With `out.keep` the last name is meant itself, even with a slash behind it: for calls that make, move or remove names.
+/// Follows a path the way Linux does. Everything happens inside the tree: `..` at the top stays there, and links are read by us.
+fn walk(mut w: World, start: u32, path: [u8], follow: bool, mut out: Walked) -> i64 needs { K, std.Unsafe } { walk_own(mut w, start, path.to_vec(), follow, mut out) }
+/// The same with a path that nobody else needs any more. With `out.bare` the caller does not want the last name.
+fn walk_own(mut w: World, start: u32, move path: Vec<u8>, follow: bool, mut out: Walked) -> i64 needs { K, std.Unsafe } {
+    let rest = path
+    if rest.len() == 0 { return -2 }
+    let first = if rest[0] == '/' { top(w) } else { start }
+    let cur = first
+    let up = top(w)
+    let m: u32 = 0
+    let up_m: u32 = 0
+    if w.mounted { up_m = top_mnt(w); m = if rest[0] == '/' { up_m } else if w.start_m != 0 { w.start_m } else if w.tasks.len() > 0 && start == w.procs[me(w)].cwd { w.procs[me(w)].own.cwd_m } else { guess(w, start) }; w.start_m = 0 }
+    if w.rules & 8 != 0 && rest[0] == '/' { return -18 }
+    let p: u64 = 0
+    let links: u64 = 0
+    out.slash = false
+    w.by_task = false
+    // root goes through every folder, whatever it says; the same answer as may's, without a look at each
+    // of the path as it was given so much is left at most: what a link put in front of it is not part of it
+    let tail = rest.len()
+    let easy = w.tasks.len() == 0 || (w.procs[me(w)].own.user == 0 && w.procs[me(w)].euid == 0 && w.procs[me(w)].caps & 6 != 0)
+    while true {
+        note_dep(mut w, cur)
+        while p < rest.len() && rest[p] == '/' { p += 1 }
+        if p >= rest.len() { out.dir = cur; out.name = []; out.ino = cur; out.m = m; out.dm = m; out.pm = m; w.at_m = m; return 0 }
+        let q = p
+        while q < rest.len() && rest[q] != '/' { q += 1 }
+        if q - p > 255 { return -36 }
+        let name = rest[p..q]
+        let r = q
+        while r < rest.len() && rest[r] == '/' { r += 1 }
+        let last = r >= rest.len()
+        let slash = last && r > q
+        p = r
+        if !easy || cur & PROC != 0 || w.nodes.get(cur.to_u64()).kind != N_DIR {
+        let n = w.node(cur)
+        if n.kind != N_DIR { return -20 }
+        if !may(w, seen(w, m, cur, n), 1) && !user_lets(w, cur) { return -13 }
+        }
+        if name.len() == 1 && name[0] == '.' { if last { out.dir = cur; out.name = []; out.ino = cur; out.m = m; out.dm = m; out.pm = m; w.at_m = m; return 0 }; continue }
+        if name.len() == 2 && name[0] == '.' && name[1] == '.' {
+            if w.rec_on { note_path(mut w, cur) }
+            if cur == up && w.rules & 8 != 0 { return -18 }
+            let was = m
+            if w.mounted {
+                if !(cur == up && m == up_m) { under(w, mut m, mut cur); if !(cur == up && m == up_m) && cur != w.mnts[m.to_u64()].root { cur = parent_of(w, cur) } }
+                over(w, mut m, mut cur)
+                if w.rules & 1 != 0 && m != was { return -18 }
+            } else if cur != up { cur = parent_of(w, cur) }
+            note_dep(mut w, cur)
+            if last { out.dir = cur; out.name = []; out.ino = cur; out.m = m; out.dm = m; out.pm = was; w.at_m = m; return 0 }
+            continue
+        }
+        if w.mounted { look_through(mut w, m) }
+        w.hold = w.may_hold
+        let ino = lookup(mut w, cur, name)
+        w.hold = false
+        if w.disk_held { return -11 } // nothing has happened yet: whoever asked leaves with this, and `step` makes a wait of it
+        note_dep(mut w, ino)
+        if ino == 0 { let bad = look_rc(mut w); if bad != 0 { return bad } }
+        if w.mounted && m == 0 { m = first_mnt(w, cur); up_m = top_mnt(w) }
+        if w.stopped.len() > 0 { return -5 }
+        if ino == 0 {
+            if w.noting && rest.len() - (q - name.len()) <= tail { w.miss_dir = cur; w.miss_left = rest.len() - (q - name.len()) }
+            if !last { return -2 }
+            out.dir = cur; out.name = name.to_vec(); out.ino = 0; out.slash = slash; out.m = 0; out.dm = m; out.pm = m; w.at_m = m
+            return 0
+        }
+        let nm = m
+        if w.mounted { over(w, mut nm, mut ino); note_dep(mut w, ino); if nm != m { if w.rules & 1 != 0 { return -18 }; look_through(mut w, nm) } }
+        if w.rules & 1 != 0 && !w.mounted && ino & PROC != 0 && cur & PROC == 0 { return -18 }
+        let kind = w.kind_of(ino)
+        if kind == N_LINK && (!last || (if slash { !out.keep } else { follow })) {
+            links += 1
+            if links > 40 { return -40 }
+            if ino & PROC != 0 && !link_open(w, ino) { return -13 }
+            let to = if ino & PROC != 0 { proc_jump(mut w, ino) } else { 0 }
+            if to != 0 && w.rules & 6 != 0 { return -40 }
+            if to != 0 && (w.rules & 0x18 != 0 || (w.rules & 1 != 0 && (w.jump_m != m || (to & PROC == 0 && !w.mounted)))) { return -18 }
+            if to != 0 {
+                // a link that leads straight to an open file, whatever its name is now
+                if last && slash && w.node(to).kind != N_DIR { return -20 }
+                if last { out.dir = cur; out.name = name.to_vec(); out.ino = to; out.link = to != ino && w.node(to).kind == N_LINK; out.dm = m; out.pm = m; out.m = w.jump_m; w.at_m = w.jump_m; return 0 }
+                cur = to
+                m = w.jump_m
+                continue
+            }
+            if w.rules & 4 != 0 { return -40 }
+            let target = { let k = w.node(ino); link_text(mut w, ino, k) }
+            if target.len() == 0 { return -2 }
+            if w.rules & 8 != 0 && target[0] == '/' { return -18 }
+            if w.mounted && nm != 0 && w.mnts[nm.to_u64()].flags & M_NOLINKS != 0 { return -40 }
+            if target[0] == '/' { cur = up; m = up_m }
+            tail = std.num.min(tail, rest.len() - p)
+            let new: Vec<u8> = target
+            if !last || slash { new.push('/') }
+            for c in rest[p..] { new.push(c) }
+            if new.len() > 65536 { return -36 }
+            rest = new
+            p = 0
+            continue
+        }
+        if last {
+            if slash && kind != N_DIR && !out.keep { return -20 }
+            if !out.bare { out.name = name.to_vec() }
+            out.dir = cur; out.ino = ino; out.slash = slash; out.link = kind == N_LINK; out.m = nm; out.dm = m; out.pm = m; w.at_m = nm
+            if w.overs.len() > 0 { w.at_dent = if cur & PROC == 0 && kind != N_DIR && ino & PROC == 0 { let q = dent_of(mut w, cur, name); q } else { 0 } }
+            return 0
+        }
+        cur = ino
+        m = nm
+    }
+    0
+}
+fn link_text(mut w: World, ino: u32, n: Node) -> Vec<u8> needs { K, std.Unsafe } {
+    if ino & PROC != 0 { return proc_link(mut w, ino) }
+    if w.rec_on { note_stat(mut w, ino) }
+    raw_bytes(n.link, n.size)
+}
+fn parent_of(w: World, ino: u32) -> u32 needs { std.Unsafe } { if ino & PROC != 0 { proc_parent(w, ino) } else { let p = w.nodes.get(ino.to_u64()).parent; if p == 0 { w.root } else { p } } }
+
+/// The path of a node as programs see it.
+fn path_of(w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
+    if w.mounted {
+        // on the program's own top mount it is what the program sees, also when that is a layer and the node one of the folder below it
+        let whole = true
+        let s = place_path(w, top_mnt(w), ino, top_mnt(w), top(w), mut whole)
+        return if whole { s } else { place_path(w, guess(w, ino), ino, top_mnt(w), top(w), mut whole) }
+    }
+    if ino & PROC != 0 { return proc_path(w, ino) }
+    let parts: Vec<Vec<u8>> = []
+    let i = ino
+    let gone = false
+    let up = top(w)
+    while i != up && i != 0 {
+        if i & PROC != 0 { break }
+        let n = w.nodes.get(i.to_u64())
+        if n.nlink == 0 { gone = true }
+        if n.dent == 0 { break }
+        let d = w.dents.get(n.dent.to_u64())
+        parts.push(raw_bytes(d.name, d.len.to_u64()))
+        i = d.parent
+    }
+    let out: Vec<u8> = []
+    let k = parts.len()
+    while k > 0 { k -= 1; out.push('/'); out.push_bytes(parts[k]) }
+    if out.len() == 0 { out.push('/') }
+    if gone { out.push_bytes(b" (deleted)") }
+    out
+}
+
+/// A folder of the host shown at a place in the tree. The path must have no links in it (main.blood makes sure).
+fn mount(mut w: World, host: view str, place: [u8]) -> i64 needs { K, std.Unsafe } {
+    let a = w.heap.bytes(std.bytes.of_str(host))
+    if place.len() <= 1 {
+        w.root = node_new(mut w, Node { kind: N_DIR, known: false, loaded: false, host: a })
+        return 0
+    }
+    let to = nowhere()
+    let rc = walk(mut w, w.root, place, true, mut to)
+    if rc < 0 { return rc }
+    let i = node_new(mut w, Node { kind: N_DIR, known: false, loaded: false, host: a })
+    if to.ino != 0 { leave(mut w, to.dir, to.name) }
+    enter(mut w, to.dir, to.name, i)
+    0
+}
+/// Whether the tree has a folder of that name with something in it.
+fn has_in(mut w: World, name: [u8]) -> bool needs { K, std.Unsafe } {
+    let i = lookup(mut w, w.root, name)
+    if i == 0 || w.node(i).kind != N_DIR { return false }
+    load_dir(mut w, i)
+    w.node(i).first != 0
+}
+/// The folders and devices every program expects.
+fn furnish(mut w: World) needs { K, std.Unsafe } {
+    for name in ["dev", "proc", "tmp", "sys", "run"] {
+        let old = dent_of(mut w, w.root, std.bytes.of_str(name))
+        // what the tree has in /tmp and /run stays: images put folders there for their servers
+        if old != 0 && !((name == "tmp" || name == "run") && has_in(mut w, std.bytes.of_str(name))) { leave(mut w, w.root, std.bytes.of_str(name)) }
+    }
+    let dev = make_node(mut w, w.root, b"dev", N_DIR, 0x1ed)
+    for x in [("tmp", 0x3ffu32), ("run", 0x1edu32)] { let at_ = std.bytes.of_str(x.0); if !has_in(mut w, at_) { let _ = make_node(mut w, w.root, at_, N_DIR, x.1) } }
+    enter(mut w, w.root, b"proc", PROC)
+    enter(mut w, w.root, b"sys", PROC | P_SYS)
+    for x in [("null", 0x103u32), ("zero", 0x105u32), ("full", 0x107u32), ("random", 0x108u32), ("urandom", 0x109u32), ("tty", 0x500u32), ("ptmx", 0x502u32), ("fork", 0xaffu32), ("userfaultfd", UF_DEV)] {
+        let i = make_node(mut w, dev, std.bytes.of_str(x.0), N_CHAR, if x.1 == UF_DEV { 0x180 } else { 0x1b6 })
+        let n = w.node(i); n.rdev = x.1; w.set_node(i, n)
+    }
+    for x in [("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2")] {
+        let i = make_node(mut w, dev, std.bytes.of_str(x.0), N_LINK, 0x1ff)
+        let n = w.node(i); let t = std.bytes.of_str(x.1); n.link = w.heap.bytes(t); n.size = t.len(); w.set_node(i, n)
+    }
+    loops_start(mut w, dev)
+    let net_ = make_node(mut w, dev, b"net", N_DIR, 0x1ed)
+    let tun_ = make_node(mut w, net_, b"tun", N_CHAR, 0x1b6)
+    let node_ = w.node(tun_); node_.rdev = 0xac8; w.set_node(tun_, node_)
+    let _ = make_node(mut w, dev, b"shm", N_DIR, 0x3ff)
+    let _ = make_node(mut w, dev, b"pts", N_DIR, 0x1ed)
+    let queues = make_node(mut w, dev, b"mqueue", N_DIR, 0x3ff)
+    w.homes.push(QHome { ipc: 0, dir: queues })
+    // names every Linux knows, where the tree says nothing
+    let etc = lookup(mut w, w.root, b"etc")
+    if etc != 0 && w.node(etc).kind == N_DIR {
+        let i = lookup(mut w, etc, b"hosts")
+        if i == 0 || (w.node(i).kind == N_FILE && w.node(i).size == 0) {
+            if i != 0 { leave(mut w, etc, b"hosts") }
+            let h = make_node(mut w, etc, b"hosts", N_FILE, 0x1a4)
+            write_bytes(mut w, h, 0, b"127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n")
+        }
+    }
+}
+
+/// Among a node's seals: it is a memory file, sealed or not.
+const MEMFD: u32 = 256

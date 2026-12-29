@@ -1,0 +1,61 @@
+/// Forgetting after the gate is open. What a turn changed in page tables is written down in the seat's frame (F_DO); the seat has everybody forget it on its way into the program or to sleep,
+/// without the one lock (k_tell in machine.c). F_DONE holds a number, never the same twice, from the end of the turn until that is over. Pages that are gone wait meanwhile:
+/// those of the last turns in `limbo`, one batch in `resting`, with the numbers it waits for. Whoever really has to know now, because it copies or writes out a page, calls `settle`.
+namespace kern
+
+/// Whether seat `k`'s forgetting is still under way and concerns the space with number `asid` (0: any).
+fn owes(w: World, k: u64, asid: u64) -> bool needs { std.Unsafe } {
+    let p = w.seats[k].c.frame
+    if k == w.who || p == 0 || r64(p + F_DONE) == 0 { return false }
+    let what = r64(p + F_DO)
+    asid == 0 || what & DO_ALL != 0 || (what & 14 != 0 && r64(p + F_FORGET) >> 48 == asid)
+}
+/// Waits, with the lock in hand, until every processor has forgotten what other seats changed before. One whose thread the host holds up is not waited for: then we have everybody forget all.
+fn settle(mut w: World, asid: u64) needs { K, std.Unsafe } {
+    if !w.late { return }
+    for k in 0..w.seats.len() {
+        if !owes(w, k, asid) { continue }
+        let p = w.seats[k].c.frame + F_DONE
+        let v = r64(p)
+        let n: u64 = 0
+        while K.add(0, p) == v.to_i64() && n < 10000 { K.answer(); n += 1 }
+        if K.add(0, p) == v.to_i64() { forget_all(w); w.late_taken += 1 }
+    }
+}
+/// The end of a turn: what this seat will have forgotten gets its number, and the pages that are gone begin to rest. `run`: the program goes on, but not before it is so in its own space.
+fn turn_told(mut w: World, run: bool) needs { K, std.Unsafe } {
+    let f = w.c.frame
+    if r64(f + F_DO) & 14 != 0 { w.tells += 1; w64(f + F_DONE, w.tells) }
+    if run { let asid = r64(f + F_TTBR) >> 48; for k in 0..w.seats.len() { if owes(w, k, asid) { w64(f + F_DO, r64(f + F_DO) | DO_OTHERS); break } } }
+    if w.resting.len() == 0 && w.limbo.len() > 0 {
+        let list: Vec<u32> = std.mem.take(mut w.limbo)
+        w.limbo = std.mem.take(mut w.resting)
+        w.resting = move list
+        w.rest_for.clear()
+        for k in 0..w.seats.len() { let p = w.seats[k].c.frame; w.rest_for.push(if p == 0 { 0 } else { r64(p + F_DONE) }) }
+    }
+}
+/// Gives the resting pages back for use once all it waits for is over. Never waits.
+fn rested(mut w: World) needs { K, std.Unsafe } {
+    if w.resting.len() == 0 { return }
+    if !w.late_break { for k in 0..w.rest_for.len() { if w.rest_for[k] != 0 && r64(w.seats[k].c.frame + F_DONE) == w.rest_for[k] { return } } }
+    free_these(mut w, false)
+}
+/// Memory is short, or somebody's program is gone: everything now.
+fn rested_all(mut w: World) needs { K, std.Unsafe } {
+    settle(mut w, 0)
+    forget_now(mut w)
+    free_these(mut w, false)
+    free_these(mut w, true)
+}
+fn free_these(mut w: World, new: bool) needs { std.Unsafe } {
+    let list: Vec<u32> = if new { std.mem.take(mut w.limbo) } else { std.mem.take(mut w.resting) }
+    let was = w.drop_late
+    w.drop_late = false
+    let shares: Vec<u32> = []
+    for f in list { if f & SHARE_GONE != 0 && f >> 31 == 0 { shares.push(f & ~SHARE_GONE) } else if WIDE && f >> 31 == 1 { w.pool.wide.push(f & 0x7fffffff); w.limbo_wide -= 1 } else if lasting(w, f.to_u64()) { w.free2.push(f) } else { w.free.push(f) } }
+    list.clear()
+    if new { w.limbo = move list } else { w.resting = move list }
+    for f in shares { drop_frame(mut w, f.to_u64()) }
+    w.drop_late = was
+}

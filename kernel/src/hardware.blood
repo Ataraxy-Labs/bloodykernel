@@ -1,0 +1,118 @@
+/// What /proc/meminfo, /proc/vmstat and /sys tell about the machine: memory as it is counted, processors as there are.
+namespace kern
+
+@derive(Copy) pub struct Counted { free: u64, anon: u64, file: u64, slab: u64, locked: u64, asked: u64, mapped: u64 }
+
+/// Pages in use: of programs (their page tables too), of files of the disks and of the kernel itself. In KB. Everything lies in the same pages here.
+fn counted(w: World) -> Counted needs { K, std.Unsafe } {
+    let all = mem_total(w) / 1024
+    let free = (pages_left(w) + K.kern_spares()) * 4
+    let files = std.num.min(less(w.disks.queue.len(), w.disks.head) * 4, less(all, free))
+    // what lies in file systems in memory counts as files to whoever asks, though nothing of it can go
+    let ram: u64 = 0
+    for x in w.sbs { ram += x.used * 4 }
+    files = std.num.min(files + ram, less(all, free))
+    let slab = std.num.min(K.blk_used() / 1024, less(all, free + files))
+    let stay: u64 = 0
+    let asked: u64 = 0
+    let mapped: u64 = 0
+    for m in 0..w.mms.len() { if w.mms[m].users > 0 { stay += locked(w, m); for v in w.mms[m].maps {
+        if v.ino != 0 { mapped += v.end - v.start } else if v.prot & W != 0 { asked += span(v) }
+    } } }
+    Counted { free, anon: less(all, free + files + slab), file: files, slab, locked: stay / 1024, asked: asked / 1024, mapped: std.num.min(mapped / 1024, files) }
+}
+fn free_kb(c: Counted) -> u64 { c.free }
+fn vmstat_text(w: World) -> str needs { K, std.Unsafe } {
+    let c = counted(w)
+    let s = ""
+    for x in [("nr_free_pages", free_kb(c) / 4), ("nr_mlock", c.locked / 4), ("nr_inactive_anon", c.file / 4), ("nr_active_anon", c.anon / 4), ("nr_inactive_file", 0), ("nr_active_file", 0), ("nr_unevictable", c.locked / 4),
+        ("nr_slab_reclaimable", 0), ("nr_slab_unreclaimable", c.slab / 4), ("nr_anon_pages", c.anon / 4), ("nr_mapped", c.mapped / 4), ("nr_file_pages", c.file / 4), ("nr_dirty", 0), ("nr_writeback", 0), ("nr_shmem", c.file / 4),
+        ("nr_shmem_hugepages", 0), ("nr_file_hugepages", 0), ("nr_anon_transparent_hugepages", if WIDE { wide_all(w) / 2048 } else { 0 }), ("nr_swapcached", 0), ("pgpgin", 0), ("pgpgout", 0), ("pswpin", w.swap_ins), ("pswpout", w.swap_outs), ("pgfault", w.faults), ("pgmajfault", 0),
+        ("oom_kill", 0), ("nr_unstable", 0)] { s.push("${x.0} ${x.1}\n") }
+    s
+}
+const CPU_FILES: str = "isolated kernel_max offline online possible present"
+const TOPOLOGY: str = "cluster_cpus cluster_cpus_list core_cpus core_cpus_list core_id core_siblings core_siblings_list package_cpus package_cpus_list physical_package_id thread_siblings thread_siblings_list"
+const SYS_KERNEL: str = "address_bits cpu_byteorder fscaps oops_count uevent_seqnum warn_count tracing mm"
+/// /sys/kernel/mm/transparent_hugepage as Linux 6.1 has it. 2 MB of memory in one piece are made one page for everybody here, so it says always.
+const HUGE_FILES: [(str, str); 5] = [("defrag", "always defer defer+madvise [madvise] never\n"), ("enabled", "[always] madvise never\n"), ("hpage_pmd_size", "2097152\n"),
+    ("shmem_enabled", "always within_size advise [never] deny force\n"), ("use_zero_page", "1\n")]
+const HUGE_WALK: [(str, str); 9] = [("alloc_sleep_millisecs", "60000\n"), ("defrag", "1\n"), ("full_scans", "0\n"), ("max_ptes_none", "511\n"), ("max_ptes_shared", "256\n"),
+    ("max_ptes_swap", "64\n"), ("pages_collapsed", "0\n"), ("pages_to_scan", "4096\n"), ("scan_sleep_millisecs", "10000\n")]
+/// What lies at p[3..], which starts with mm.
+fn huge_place(p: [str]) -> (u8, str) {
+    let some = p.len()
+    if some == 4 { return ('d', "") }
+    if p[4] != "transparent_hugepage" { return (0, "") }
+    if some == 5 || some == 6 && p[5] == "khugepaged" { return ('d', "") }
+    if some == 6 { for x in HUGE_FILES { if x.0 == p[5] { return ('f', x.1.clone()) } } }
+    if some == 7 && p[5] == "khugepaged" { for x in HUGE_WALK { if x.0 == p[6] { return ('f', x.1.clone()) } } }
+    (0, "")
+}
+fn huge_names(p: [str]) -> Vec<str> {
+    let names: Vec<str> = []
+    if p.len() == 4 { names.push("transparent_hugepage") }
+    if p.len() == 5 { names.push("khugepaged"); for x in HUGE_FILES { names.push(x.0.clone()) } }
+    if p.len() == 6 { for x in HUGE_WALK { names.push(x.0.clone()) } }
+    names
+}
+/// /sys/devices and /sys/kernel. Every processor is a core of its own in one package.
+fn hard_place(w: World, p: [str]) -> (u8, str) {
+    let none: (u8, str) = (0, "")
+    let n = cpus(w)
+    let some = p.len()
+    if p[2] == "kernel" {
+        if some == 3 || (some == 4 && p[3] == "tracing") { return ('d', "") }
+        if p[3] == "mm" { return huge_place(p) }
+        if some > 4 || !one_of(p[3], SYS_KERNEL) { return none }
+        return ('f', if p[3] == "address_bits" { "64\n" } else if p[3] == "cpu_byteorder" { "little\n" } else if p[3] == "fscaps" { "1\n" } else { "0\n" })
+    }
+    if some == 3 { return ('d', "") }
+    if p[3] != "system" { return none }
+    if some == 4 { return ('d', "") }
+    if p[4] == "node" && w.numa { return node_place(w, p) }
+    if p[4] != "cpu" { return none }
+    if some == 5 { return ('d', "") }
+    let all = if n == 1 { "0" } else { "0-${n - 1}" }
+    if some == 6 && one_of(p[5], CPU_FILES) { return ('f', if p[5] == "isolated" || p[5] == "offline" { "\n" } else if p[5] == "kernel_max" { "31\n" } else { "$all\n" }) }
+    if !p[5].starts_with("cpu") { return none }
+    let .Some(k) = number(std.bytes.of_str(p[5])[3..]) else { return none }
+    if k >= n || p[5] != "cpu$k" { return none }
+    if some == 6 || some == 7 && p[6] == "topology" { return ('d', "") }
+    if some != 8 || p[6] != "topology" || !one_of(p[7], TOPOLOGY) { return none }
+    let f = p[7].clone()
+    if f == "core_id" { return ('f', "$k\n") }
+    if f == "physical_package_id" { return ('f', "0\n") }
+    let wide_ = f.starts_with("package") || f.starts_with("core_siblings")
+    let bits = if wide_ { (1 << n) - 1 } else { 1u64 << k }
+    ('f', if f.ends_with("_list") { if wide_ { "$all\n" } else { "$k\n" } } else { "${hx(bits, (n + 3) / 4, false)}\n" })
+}
+const NODE_SETS: str = "has_cpu has_generic_initiator has_memory has_normal_memory online possible"
+const NODE_FILES: str = "cpulist cpumap distance meminfo numastat vmstat"
+/// The one memory there is, with all processors at it.
+fn node_place(w: World, p: [str]) -> (u8, str) {
+    let some = p.len(); let n = cpus(w)
+    if some == 5 || some == 6 && p[5] == "node0" { return ('d', "") }
+    if some == 6 { return if one_of(p[5], NODE_SETS) { ('f', if p[5] == "has_generic_initiator" { "\n" } else { "0\n" }) } else { (0, "") } }
+    if some != 7 || p[5] != "node0" || !one_of(p[6], NODE_FILES) { return (0, "") }
+    let f = p[6].clone()
+    if f == "cpulist" { return ('f', if n == 1 { "0\n" } else { "0-${n - 1}\n" }) }
+    if f == "cpumap" { return ('f', "${hx(if n >= 64 { 0xffffffffffffffff } else { (1u64 << n) - 1 }, (n + 3) / 4, false)}\n") }
+    if f == "distance" { return ('f', "10\n") }
+    if f == "numastat" { return ('f', "numa_hit 0\nnuma_miss 0\nnuma_foreign 0\ninterleave_hit 0\nlocal_node 0\nother_node 0\n") }
+    if f == "vmstat" { return ('f', node_said(w)) }
+    let s = ""
+    for l in node_told(w).split("\n") { if ["MemTotal:", "MemFree:", "Active:", "Inactive:", "Dirty:", "Writeback:", "Mapped:", "AnonPages:", "Shmem:", "KernelStack:", "PageTables:", "Slab:"].any({ k => l.starts_with(k) }) { s.push("Node 0 $l\n") } }
+    ('f', s)
+}
+fn hard_names(w: World, p: [str]) -> Vec<str> {
+    let names: Vec<str> = []
+    if p.len() > 3 && p[2] == "kernel" && p[3] == "mm" { return huge_names(p) }
+    if p.len() == 3 && p[2] == "devices" { names.push("system"); return names }
+    if p.len() == 4 { if p[2] != "kernel" { names.push("cpu"); if w.numa { names.push("node") } }; return names }
+    if p.len() > 4 && p[4] == "node" { for x in (if p.len() == 5 { NODE_SETS } else { NODE_FILES }).split(" ") { names.push(x.clone()) }; if p.len() == 5 { names.push("node0") }; return names }
+    if p.len() == 5 { for k in 0..cpus(w) { names.push("cpu$k") } }
+    if p.len() == 6 { names.push("topology"); return names }
+    for x in (if p[2] == "kernel" { SYS_KERNEL } else if p.len() == 5 { CPU_FILES } else { TOPOLOGY }).split(" ") { names.push(x.clone()) }
+    names
+}

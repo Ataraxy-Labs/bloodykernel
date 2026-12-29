@@ -1,0 +1,4 @@
+list ['ptmx']
+its own ptmx (0, b'hi\n', ['0', 'ptmx'])
+/dev/ptmx (0, b'hi\n', ['0', 'ptmx'])
+again (0, b'hi\n', ['0', 'ptmx'])

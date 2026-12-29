@@ -1,0 +1,1083 @@
+/// What a program's tree looks like to it: its own top (chroot), and what is laid over folders (mount).
+/// A place is a mount and a node in it. Until something is mounted there is only one mount, number 0, and nobody asks.
+namespace kern
+
+/// `at` in mount `up` is the folder that is covered, `root` what is seen there instead.
+pub struct Mnt { space: u64, up: u32 = 0, at: u32 = 0, root: u32, flags: u32 = 0, sb: u32, live: bool = true, locked: bool = false, stuck: u32 = 0,
+    /// changes are passed on inside a group, and from a master to those that follow it
+    peer: u32 = 0, master: u32 = 0, single: bool = false, loose: bool = false, marked: bool = false,
+    /// seen through this mount the owners are others: which row of `w.idmaps`, counted from 1
+    ids: u32 = 0 }
+/// Which owners stand for which: (number on the disk, number seen, how many).
+pub struct Ids { u: Vec<(u32, u32, u32)>, g: Vec<(u32, u32, u32)> }
+/// A file system: one thing, however often it is mounted.
+pub struct Sb { kind: str, src: str, opts: str, ro: bool = false, minor: u32, root: u32, view: u32 = 0, user: u32 = 0, over: u32 = 0
+    /// for a file system in memory: how many pages and files it may hold (0: as many as there is room for), and holds
+    room: u64 = 0, heads: u64 = 0, used: u64 = 0, files: u64 = 0 }
+/// A mount being put together by fsopen and its friends.
+pub struct Draft { kind: str, src: str, opts: str, ro: bool = false, prompt: u8 = 0, sb: u32 = 0, made: bool = false, old: bool = false, log: Vec<str> }
+
+const M_RO: u32 = 1
+const M_NOSUID: u32 = 2
+const M_NODEV: u32 = 4
+const M_NOEXEC: u32 = 8
+const M_NOATIME: u32 = 0x400
+const M_NODIR: u32 = 0x800
+const M_STRICT: u32 = 0x1000000
+const M_NOLINKS: u32 = 0x100
+const M_ALL: u32 = 0x1000d0f
+
+@inline fn top(w: World) -> u32 { if w.tasks.len() == 0 { return w.root }; let r = w.procs[w.tasks[w.cur].proc].top; if r == 0 { w.root } else { r } }
+@inline fn top_mnt(w: World) -> u32 { if w.tasks.len() == 0 { return 0 }; let m = w.procs[me(w)].own.top_m; if m == 0 && w.mounted { root_mnt(w, w.procs[me(w)].space) } else { m } }
+/// The first mount of a view of the tree.
+fn root_mnt(w: World, s: u64) -> u32 { for i in 1..w.mnts.len() { if w.mnts[i].live && w.mnts[i].space == s && w.mnts[i].up == 0 && !w.mnts[i].loose { return i.to_u32() } }; 0 }
+@inline fn shade(ino: u32) -> u64 { (ino ^ ino >> 11).to_u64() & 1023 }
+/// What is seen at a place: the last thing laid over it, and over that.
+fn over(w: World, mut m: u32, mut ino: u32) {
+    let again = true
+    while again {
+        again = false
+        if w.covers[shade(ino) / 64] >> (shade(ino) % 64) & 1 == 0 { return }
+        let k = w.mnts.len()
+        while k > 1 { k -= 1; if w.mnts[k].up == m && w.mnts[k].at == ino && w.mnts[k].live { ino = w.mnts[k].root; m = k.to_u32(); again = true; break } }
+    }
+}
+/// From the top of a mount down to what it covers. Stops at the program's own top.
+fn under(w: World, mut m: u32, mut ino: u32) {
+    let t = top(w); let tm = top_mnt(w)
+    while m != 0 && ino == w.mnts[m.to_u64()].root && w.mnts[m.to_u64()].up != 0 && !(m == tm && ino == t) { ino = w.mnts[m.to_u64()].at; m = w.mnts[m.to_u64()].up }
+}
+/// A mount this node can be seen through, for the few places that only know the node.
+fn guess(w: World, ino: u32) -> u32 needs { std.Unsafe } {
+    if !w.mounted { return 0 }
+    let s = if w.tasks.len() == 0 { 0 } else { w.procs[me(w)].space }
+    let i = ino
+    let n: u64 = 0
+    // only a folder knows what it lies in; a file is asked by its name
+    if ino & PROC == 0 && ino != 0 { let q = w.nodes.get(ino.to_u64()); if q.kind != N_DIR && q.dent != 0 { i = w.dents.get(q.dent.to_u64()).parent } }
+    while n < 4096 {
+        let k = w.mnts.len()
+        while k > 1 { k -= 1; if w.mnts[k].live && w.mnts[k].space == s && w.mnts[k].root == i { return k.to_u32() } }
+        if i == w.root || i == PROC || i == PROC | P_SYS { break }
+        i = parent_of(w, i)
+        n += 1
+    }
+    top_mnt(w)
+}
+fn read_only(w: World, m: u32) -> bool { if !w.mounted || m == 0 { return false }; let x = w.mnts[m.to_u64()]; x.flags & M_RO != 0 || w.sbs[x.sb.to_u64()].ro }
+@inline fn mnt_has(w: World, m: u32, flag: u32) -> bool { w.mounted && m != 0 && w.mnts[m.to_u64()].flags & flag != 0 }
+/// The process numbers a /proc shows are those of whoever mounted it.
+fn look_through(mut w: World, m: u32) { w.sp.view = if m == 0 { 0 } else { w.sbs[w.mnts[m.to_u64()].sb.to_u64()].view } }
+
+/// The first real mount: the folders that were built into the tree become mounts of their own.
+fn lay_out(mut w: World) needs { K, std.Unsafe } {
+    if w.mounted { return }
+    w.covers = Vec.filled(16, 0)
+    w.mnts.push(Mnt { space: 0, root: 0, sb: 0, live: false })
+    let root = w.root
+    w.dev = made_dev(mut w)
+    let dev = w.dev
+    w.sbs.push(Sb { kind: "", src: "", opts: "", minor: 0, root: 0 })
+    let now = quiet_boot(w)
+    let disk = root_disk(w)
+    let half = mem_total(w) / 2 // what /dev may hold on a machine of its own; a container gets 64 MB
+    let kb = half / 1024
+    let heads = half / PG
+    for x in [(if disk == "" { "overlay" } else { "ext4" }, "", root, 0u32), ("proc", "proc", PROC, 14u32), ("tmpfs", "dev", dev, 2u32), ("sysfs", "sys", PROC | P_SYS, 15u32)] {
+        let id = sb_new(mut w, x.0, if x.0 == "ext4" { disk } else { x.0 }, if x.0 != "tmpfs" { "" } else if disk == "" { "size=65536k,mode=755" } else { "size=${kb}k,nr_inodes=$heads,mode=755" }, x.2); w.sbs[id.to_u64()].user = 0; w.sbs[id.to_u64()].view = 0 // whoever asks first does not own them
+        if x.0 == "tmpfs" { tm_sized(mut w, id, if disk == "" { "size=65536k" } else { "" }) }
+        let at_: u32 = 0
+        if x.1 != "" {
+            let name = std.bytes.of_str(x.1)
+            if disk != "" { at_ = lookup(mut w, root, name) } else { leave(mut w, root, name) }
+            if at_ == 0 { at_ = node_new(mut w, Node { kind: N_DIR, mode: 0x1ed, uid: 0, gid: 0, mtime: now, atime: now, ctime: now, size: 4096 }); if disk == "" { enter(mut w, root, name, at_) } }
+            cover(mut w, at_)
+        }
+        w.mnts.push(Mnt { space: 0, up: if x.1 == "" { 0 } else { 1 }, at: at_, root: x.2, sb: id, flags: if disk != "" && x.0 == "tmpfs" { 0 } else { x.3 } })
+        hold_ino(mut w, x.2)
+        if x.0 == "ext4" { sb_disk(mut w, id) }
+        if disk != "" && x.0 == "tmpfs" { w.sbs[id.to_u64()].kind = "devtmpfs"; w.sbs[id.to_u64()].src = "devtmpfs" } // a machine of its own, not a container
+    }
+    w.mounted = true
+    for i in 0..w.procs.len() { let c = w.procs[i].cwd; w.procs[i].own.cwd_m = first_mnt(w, c); w.procs[i].own.exe_m = first_mnt(w, w.procs[i].exe); let t = w.procs[i].top; w.procs[i].own.top_m = if t == 0 { 1 } else { first_mnt(w, t) } }
+    for i in 0..w.files.len() { let c = w.files[i].ino; if c != 0 { w.files[i].m = first_mnt(w, c) } }
+}
+fn first_mnt(w: World, ino: u32) -> u32 needs { std.Unsafe } {
+    if ino & PROC != 0 { return if pr_what(ino) == P_SYS { 4 } else { 2 } }
+    let i = ino
+    let n: u64 = 0
+    while i != w.root && i != 0 && n < 4096 { if i == w.dev { return 3 }; let q = w.nodes.get(i.to_u64()); if q.kind != N_DIR { if q.dent == 0 { return 1 }; i = w.dents.get(q.dent.to_u64()).parent } else { i = parent_of(w, i) }; n += 1 }
+    1
+}
+fn cover(mut w: World, ino: u32) { let s = shade(ino); w.covers[s / 64] = w.covers[s / 64] | 1u64 << (s % 64) }
+fn sb_new(mut w: World, kind: str, src: str, opts: str, root: u32) -> u32 {
+    let n: u32 = 5
+    while n.to_u64() < w.sbs.len() && w.sbs[n.to_u64()].kind != "" { n += 1 }
+    if w.sbs.len() < 5 { n = w.sbs.len().to_u32() }
+    let user = if w.tasks.len() == 0 { 0 } else { w.procs[me(w)].own.user }
+    let view = if w.tasks.len() == 0 { 0 } else { w.procs[me(w)].own.pid }
+    let x = Sb { kind: kind.clone(), src: src.clone(), opts: opts.clone(), minor: 36 + n, root, view, user }
+    if n.to_u64() < w.sbs.len() { w.sbs[n.to_u64()] = move x } else { w.sbs.push(move x) }
+    n
+}
+fn dev_folder(mut w: World) -> u32 needs { K, std.Unsafe } { if w.dev != 0 { w.dev } else { let r = w.root; lookup(mut w, r, b"dev") } }
+
+/// Whether `ino` lies in the folder `dir`, or is it.
+fn lies_in(w: World, ino: u32, dir: u32) -> bool needs { K, std.Unsafe } {
+    let i = ino
+    let n: u64 = 0
+    while n < 4096 {
+        if i == dir { return true }
+        if i == w.root || i == 0 || i == PROC || i == PROC | P_SYS { return false }
+        if i & PROC == 0 { let q = w.nodes.get(i.to_u64()); if q.kind != N_DIR { let d = if w.overs.len() > 0 && dir & PROC == 0 && w.nodes.get(dir.to_u64()).ov != 0 { let z = w.overs[w.folds[w.nodes.get(dir.to_u64()).ov.to_u64() - 1].over.to_u64()].inns.lookup(i) ?? 0; if z == 0 { q.dent } else { z } } else { q.dent }; if d == 0 { return false }; i = w.dents.get(d.to_u64()).parent; n += 1; continue }; if q.parent == 0 { return false } }
+        i = parent_of(w, i)
+        n += 1
+    }
+    false
+}
+fn kids(w: World, m: u32) -> Vec<u32> { let out: Vec<u32> = []; for i in 1..w.mnts.len() { if w.mnts[i].live && w.mnts[i].up == m { out.push(i.to_u32()) } }; out }
+/// Puts a mount (with all that is on it) at a place, and at the same place in every tree that follows this one.
+fn graft(mut w: World, id: u32, m: u32, at_: u32) needs { K, std.Unsafe } {
+    let k = m.to_u64()
+    if w.mnts[k].peer != 0 {
+        for x in tree_of(w, id) { if w.mnts[x.to_u64()].peer == 0 { w.next_peer += 1; w.mnts[x.to_u64()].peer = w.next_peer } }
+        for t in followers(w, m) {
+            if !lies_in(w, at_, w.mnts[t.0.to_u64()].root) { continue }
+            let s = w.mnts[t.0.to_u64()].space
+            let c = copy_tree(mut w, id, w.mnts[id.to_u64()].root, true, s, false)
+            if t.1 { for x in tree_of(w, c) { let y = x.to_u64(); w.mnts[y].master = w.mnts[y].peer; w.mnts[y].peer = 0; if w.mnts[t.0.to_u64()].peer != 0 { w.next_peer += 1; w.mnts[y].peer = w.next_peer } } }
+            put_on(mut w, c, t.0, at_)
+        }
+    }
+    put_on(mut w, id, m, at_)
+}
+fn put_on(mut w: World, id: u32, m: u32, at_: u32) needs { K, std.Unsafe } {
+    let i = id.to_u64()
+    let s = w.mnts[m.to_u64()].space
+    for x in tree_of(w, id) { w.mnts[x.to_u64()].space = s; w.mnts[x.to_u64()].loose = false }
+    hold_ino(mut w, at_)
+    w.mnts[i].up = m; w.mnts[i].at = at_
+    cover(mut w, at_)
+    w.events += 1
+}
+/// Everybody who hears of changes in mount `m`: (mount, whether it only follows).
+fn followers(w: World, m: u32) -> Vec<(u32, bool)> {
+    let out: Vec<(u32, bool)> = []
+    let groups: Vec<(u32, bool)> = [(w.mnts[m.to_u64()].peer, false)]
+    let g: u64 = 0
+    while g < groups.len() {
+        let x = groups[g]
+        for i in 1..w.mnts.len() {
+            if !w.mnts[i].live || w.mnts[i].loose || i.to_u32() == m { continue }
+            if w.mnts[i].peer == x.0 && x.0 != 0 && !out.contains((i.to_u32(), true)) && !out.contains((i.to_u32(), false)) { out.push((i.to_u32(), x.1)) }
+            if w.mnts[i].master == x.0 && x.0 != 0 && w.mnts[i].peer != x.0 && !out.contains((i.to_u32(), true)) { out.push((i.to_u32(), true)); if w.mnts[i].peer != 0 { groups.push((w.mnts[i].peer, true)) } }
+        }
+        g += 1
+    }
+    out
+}
+/// A mount and everything on it, the lowest first.
+fn tree_of(w: World, m: u32) -> Vec<u32> { let out: Vec<u32> = [m]; let i: u64 = 0; while i < out.len() { for k in kids(w, out[i]) { out.push(k) }; i += 1 }; out }
+/// A copy of what is seen at `root` in mount `m`, without a place yet.
+fn copy_tree(mut w: World, m: u32, root: u32, deep: bool, space: u64, skip_single: bool) -> u32 needs { K, std.Unsafe } {
+    let all: Vec<(u32, u32)> = []
+    let old: Vec<u32> = [m]
+    if deep { old = tree_of(w, m) }
+    for x in old {
+        let i = x.to_u64()
+        let up: u32 = 0
+        if x != m {
+            for q in all { if q.0 == w.mnts[i].up { up = q.1 } }
+            if up == 0 || (w.mnts[i].up == m && !lies_in(w, w.mnts[i].at, root)) || (skip_single && w.mnts[i].single) { continue }
+        }
+        let n = Mnt { space, up, at: if x == m { 0 } else { w.mnts[i].at }, root: if x == m { root } else { w.mnts[i].root }, flags: w.mnts[i].flags, sb: w.mnts[i].sb, stuck: w.mnts[i].stuck, peer: w.mnts[i].peer, master: w.mnts[i].master, locked: w.mnts[i].locked && x != m, loose: x == m, ids: w.mnts[i].ids }
+        let r = n.root; let a = n.at
+        hold_ino(mut w, r)
+        if a != 0 { hold_ino(mut w, a) }
+        let k = mnt_room(mut w, 0xffffffff, 1)
+        w.mnts[k] = move n
+        all.push((x, k.to_u32()))
+    }
+    all[0].1
+}
+fn mnt_new(mut w: World, sb: u32, root: u32, flags: u32) -> u32 needs { K, std.Unsafe } {
+    hold_ino(mut w, root)
+    let k = mnt_room(mut w, 0xffffffff, 1)
+    // the place may have been another mount's that somebody listened to
+    if w.fans.len() > 0 { for i in 0..w.fans.len() { w.fans[i].marks.retain({ x => x.kind != 0x10 || x.at.to_u64() != k }) } }
+    w.mnts[k] = Mnt { space: 0xffffffff, root, sb, flags, loose: true }
+    k.to_u32()
+}
+fn my_mnt(w: World, m: u32) -> bool { m != 0 && w.mnts[m.to_u64()].live && !w.mnts[m.to_u64()].loose && w.mnts[m.to_u64()].space == w.procs[me(w)].space }
+/// Takes a tree of mounts out of sight. Programs that stand in it stay there.
+fn cut_off(mut w: World, m: u32) needs { K, std.Unsafe } {
+    for x in tree_of(w, m) { w.mnts[x.to_u64()].live = false; w.mnts[x.to_u64()].peer = 0; w.mnts[x.to_u64()].master = 0 }
+    let a = w.mnts[m.to_u64()].at
+    w.mnts[m.to_u64()].up = 0; w.mnts[m.to_u64()].at = 0
+    release_ino(mut w, a)
+    w.events += 1
+    tidy(mut w)
+}
+fn is_mount(w: World, m: u32, ino: u32) -> bool {
+    if !w.mounted { return false }
+    if m != 0 && w.mnts[m.to_u64()].root == ino { return true }
+    let s = w.procs[me(w)].space
+    for i in 1..w.mnts.len() { if w.mnts[i].live && w.mnts[i].space == s && w.mnts[i].at == ino && w.mnts[i].up != 0 { return true } }
+    false
+}
+fn stand_in(w: World, m: u32) -> bool {
+    for p in w.procs { if p.state == 0 && (p.own.cwd_m == m || p.own.exe_m == m || p.own.top_m == m) { return true } }
+    for f in w.files { if f.refs > 0 && f.m == m && f.ino != 0 { return true } }
+    false
+}
+fn space_owner(w: World) -> u32 { w.sp.owners[w.procs[me(w)].space] }
+fn may_mount(w: World) -> bool { right_in(w, space_owner(w), 21) }
+
+fn text_at(mut w: World, va: u64) -> str needs { K, std.Unsafe } { let s: Vec<u8> = []; if va != 0 && get_text(mut w, va, 4096, mut s) >= 0 { std.text.from_utf8_lossy(s) } else { "" } }
+/// A text of a mount call. Too long is a wrong call, as in Linux, not an empty text.
+fn mount_word(mut w: World, va: u64, cut_: bool, mut out: str) -> i64 needs { K, std.Unsafe } {
+    let s: Vec<u8> = []
+    if va == 0 { return 0 }
+    let rc = get_text(mut w, va, 4096, mut s)
+    // what is behind the first page of the options is not read
+    if rc == -36 && cut_ { s.truncate(4095) } else if rc < 0 { return if rc == -36 { -22 } else { rc } }
+    out = std.text.from_utf8_lossy(s)
+    0
+}
+/// A whole number of 32 bits as the kernel's options take it: 12, 0x1f, 017; `oct` always counts in eights.
+fn whole32(s: str, oct: bool) -> Option<u32> {
+    let b = std.bytes.of_str(s)
+    if b.len() > 0 && b[b.len() - 1] == 10 { let _ = b.try_pop() }
+    let i: u64 = if b.len() > 0 && b[0] == '+' { 1 } else { 0 }
+    let base: u64 = if oct { 8 } else if b.len() >= i + 3 && b[i] == '0' && (b[i + 1] == 'x' || b[i + 1] == 'X') { i += 2; 16 } else if b.len() > i && b[i] == '0' { 8 } else { 10 }
+    if i >= b.len() { return .None }
+    let n: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let v: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { 16 }
+        if v >= base { return .None }
+        n = n * base + v
+        if n > 0xffffffff { return .None }
+        i += 1
+    }
+    .Some(n.to_u32())
+}
+/// An amount: a number and k, m, g, t, p or e behind it. What is too large loses its upper bits, as in Linux. `rest` is what stands behind it.
+fn amount(s: str, mut rest: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    let base: u64 = if b.len() >= 3 && b[0] == '0' && (b[1] == 'x' || b[1] == 'X') { i = 2; 16 } else if b.len() > 0 && b[0] == '0' { 8 } else { 10 }
+    let n: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let v: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if base == 16 && c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if base == 16 && c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { 16 }
+        if v >= base { break }
+        n = n.wrapping_mul(base).wrapping_add(v)
+        i += 1
+    }
+    if i < b.len() {
+        let c = b[i] | 32
+        let k: u64 = if c == 'k' { 10 } else if c == 'm' { 20 } else if c == 'g' { 30 } else if c == 't' { 40 } else if c == 'p' { 50 } else if c == 'e' { 60 } else { 0 }
+        if k > 0 { n = n << k; i += 1 }
+    }
+    rest = std.text.from_utf8_lossy(b[i..])
+    n
+}
+fn proc_opts(opts: str) -> bool { for o in opts.split(",") { let kv = o.split("="); if kv.len() < 2 { continue }; if (kv[0] == "hidepid" && !one_of(kv[1], "0 1 2 4 off noaccess invisible ptraceable")) || (kv[0] == "subset" && kv[1] != "pid") || (kv[0] == "gid" && whole32(kv[1], false).is_none()) { return false } }; true }
+const ANY_FS: str = "ro rw sync async dirsync lazytime nolazytime mand nomand silent"
+/// Whether these are all options this kind of file system has. `alone` stand without a value.
+fn opts_known(opts: str, names: str, alone: str) -> bool {
+    for o in opts.split(",") {
+        if o == "" { continue }
+        let kv = o.split("=")
+        if kv[0] == "" || one_of(kv[0], ANY_FS) { continue }
+        if kv.len() == 1 { if !one_of(o, alone) { return false } } else if !one_of(kv[0], names) || kv[1] == "" { return false }
+    }
+    true
+}
+fn octal(s: str) -> u32 { let n: u32 = 0; for c in std.bytes.of_str(s) { if c >= '0' && c <= '7' { n = n << 3 | (c - '0').to_u32() } }; n }
+fn plain_number(s: str) -> u64 { let n: u64 = 0; for c in std.bytes.of_str(s) { if c >= '0' && c <= '9' && n < 1000000000000000 { n = n * 10 + (c - '0').to_u64() } }; n }
+fn three(n: u32) -> str { let s = octal_text(n); while s.len() < 3 { s = "0$s" }; s }
+/// Makes a file system of this kind. The answer is its number, or an error.
+fn sb_make(mut w: World, kind: str, src: str, opts: str) -> i64 needs { K, std.Unsafe } {
+    let p = me(w)
+    let own = w.procs[p].own
+    let now = quiet_clock(w)
+    if kind == "tmpfs" || kind == "ramfs" {
+        let mode: u32 = if kind == "ramfs" { 0x1ed } else { 0x3ff }
+        let uid = fs_user(w.procs[p]); let gid = fs_group(w.procs[p])
+        let show = ""
+        let z = Tm {}
+        if kind == "tmpfs" { let rc = tm_read(opts, mem_total(w) / PG, mut z); if rc < 0 { return rc } }
+        for o in opts.split(",") {
+            let kv = o.split("=")
+            if kv.len() < 2 { continue }
+            let v = kv[1].clone()
+            if kv[0] == "mode" { let .Some(x) = whole32(v, true) else { return -22 }; mode = x & 0xfff; show.push(",mode=${three(mode)}") }
+            if kind == "ramfs" { if kv.len() > 2 && kv[0] == "mode" { return -22 }; continue }
+            if kv[0] == "uid" { let .Some(x) = whole32(v, false) else { return -22 }; uid = uid_real(w, x); if uid == 0xffffffff { return -22 }; show.push(",uid=$x") }
+            if kv[0] == "gid" { let .Some(x) = whole32(v, false) else { return -22 }; gid = gid_real(w, x); if gid == 0xffffffff { return -22 }; show.push(",gid=$x") }
+        }
+        if z.heads is .Some(x) { show = ",nr_inodes=$x$show" }
+        if z.room is .Some(x) { show = ",size=${x * 4}k$show" }
+        let i = node_new(mut w, Node { kind: N_DIR, mode, uid, gid, mtime: now, atime: now, ctime: now, size: 4096 })
+        let s = sb_new(mut w, kind, src, if show.len() > 0 { std.text.from_utf8_lossy(std.bytes.of_str(show)[1..]) } else { "" }, i)
+        if kind == "tmpfs" { tm_sized(mut w, s, opts) }
+        return s.to_i64()
+    }
+    if ((kind == "mqueue" || kind == "sysfs") && !opts_known(opts, "", "")) || (kind == "proc" && !(opts_known(opts, "gid hidepid subset pidns", "") && proc_opts(opts))) || (kind == "cgroup2" && !opts_known(opts, "", "nsdelegate favordynmods memory_localevents memory_recursiveprot memory_hugetlb_accounting pids_localevents")) { return -22 }
+    if kind == "tracefs" { return tf_mount(mut w, src, opts) }
+    if kind == "binfmt_misc" { return ms_mount(mut w, src, opts) }
+    if kind == "mqueue" {
+        // one for each space, however often it is mounted
+        if !right_in(w, w.sp.ipcs[own.ipc.to_u64()], 21) { return -1 }
+        let h = q_home(mut w, own.ipc)
+        let was = w.homes[h]
+        if was.sb != 0 && w.sbs[was.sb.to_u64()].kind == "mqueue" && w.sbs[was.sb.to_u64()].root == was.dir { return was.sb.to_i64() }
+        let s = sb_new(mut w, kind, src, "", was.dir)
+        w.homes[h].sb = s
+        return s.to_i64()
+    }
+    if kind == "proc" { if !right_in(w, w.sp.pids[own.pid.to_u64()].owner, 21) { return -1 }; return sb_new(mut w, kind, src, "", PROC).to_i64() }
+    if kind == "sysfs" { if !right_in(w, w.sp.nets[own.net.to_u64()].owner, 21) { return -1 }; return sb_new(mut w, kind, src, "", PROC | P_SYS).to_i64() }
+    if kind == "devpts" {
+        // every mount is a set of terminals of its own, counted from 0
+        let x = Pts { dir: 0, mx: 0, mode: 0x180, gid: 0xffffffff }
+        let door: u32 = 0
+        for o in opts.split(",") {
+            let kv = o.split("=")
+            if o == "" || o == "newinstance" { continue }
+            if kv.len() != 2 || !one_of(kv[0], "mode ptmxmode uid gid max") { return -22 }
+            let .Some(v) = whole32(kv[1], kv[0].ends_with("mode")) else { return -22 }
+            if (kv[0] == "uid" && uid_real(w, v) == 0xffffffff) || (kv[0] == "gid" && gid_real(w, v) == 0xffffffff) || (kv[0] == "max" && v > 1 << 20) { return -22 }
+            if kv[0] == "mode" { x.mode = v & 0xfff } else if kv[0] == "ptmxmode" { door = v & 0xfff } else if kv[0] == "uid" { x.uid = uid_real(w, v) } else if kv[0] == "gid" { x.gid = gid_real(w, v) }
+        }
+        let show = "${if x.uid != 0xffffffff { ",uid=${x.uid}" } else { "" }}${if x.gid != 0xffffffff { ",gid=${x.gid}" } else { "" }},mode=${three(x.mode)},ptmxmode=${three(door)}"
+        x.dir = node_new(mut w, Node { kind: N_DIR, mode: 0x1ed, mtime: now, atime: now, ctime: now })
+        x.mx = node_new(mut w, Node { kind: N_CHAR, mode: door, rdev: 0x502, mtime: now, atime: now, ctime: now })
+        enter(mut w, x.dir, b"ptmx", x.mx)
+        w.pts.push(x)
+        return sb_new(mut w, kind, src, std.text.from_utf8_lossy(std.bytes.of_str(show)[1..]), x.dir).to_i64()
+    }
+    if kind == "cgroup2" { if !right_in(w, w.sp.cgs[own.cg.to_u64()].owner, 21) { return -1 }; let g = w.sp.cgs[own.cg.to_u64()].group; let r = group_folder(mut w, g); if own.cg == 0 && opts.contains("nsdelegate") { w.sp.border = true }; return sb_new(mut w, kind, src, "", r).to_i64() }
+    if kind == "devtmpfs" { if !right_in(w, 0, 21) { return -1 }; return if w.sbs.len() > 3 { 3 } else { -19 } }
+    if kind == "overlay" { return ov_make(mut w, src, opts) }
+    disk_sb(mut w, kind, src, opts)
+}
+fn sys_mount(mut w: World, from_: u64, to: u64, kind_at: u64, flags: u64, data: u64) -> i64 needs { K, std.Unsafe } {
+    let t = nowhere()
+    let rc = find(mut w, 0xffffff9c, to, true, mut t)
+    if rc < 0 { return rc }
+    if t.ino == 0 { return -2 }
+    if !may_mount(w) || walled_fs(w) { return -1 }
+    if t.ino & PROC != 0 && pr_what(t.ino) == P_FD { return -2 } // nothing goes onto a descriptor of /proc
+    unfold_at(mut w, mut t)
+    let own_flags = (flags & 0x1000f0f).to_u32() & M_ALL
+    if flags & 0x20 != 0 { return remount(mut w, t, own_flags, flags & 0x1000 != 0, data) }
+    if flags & 0x1000 != 0 {
+        let s = nowhere()
+        rc = find(mut w, 0xffffff9c, from_, true, mut s)
+        if rc < 0 { return rc }
+        if s.ino == 0 { return -2 }
+        let c = clone_of(mut w, s, flags & 0x4000 != 0)
+        if c < 0 { return c }
+        return attach(mut w, c.to_u32(), t)
+    }
+    if flags & 0x1e0000 != 0 { return spread(mut w, t, flags) }
+    if flags & 0x2000 != 0 {
+        let s = nowhere()
+        rc = find(mut w, 0xffffff9c, from_, true, mut s)
+        if rc < 0 { return rc }
+        if s.ino == 0 { return -2 }
+        return shift(mut w, s, t, false)
+    }
+    let kind = ""; let src = ""; let opts = ""
+    if kind_at == 0 { return -22 }
+    for x in [(kind_at, 0u64), (from_, 1u64), (data, 2u64)] { let s = ""; let e = mount_word(mut w, x.0, x.1 == 2, mut s); if e < 0 { return e }; if x.1 == 0 { kind = s } else if x.1 == 1 { src = s } else { opts = s } }
+    let sb = sb_make(mut w, kind, src, opts)
+    if sb == -22 { mount_says(mut w, kind, opts) }
+    if sb < 0 { return sb }
+    if t.m.to_u64() < w.mnts.len() && w.mnts[t.m.to_u64()].sb.to_i64() == sb && w.mnts[t.m.to_u64()].root == t.ino { return -16 } // the same one is there already
+    if flags & 1 != 0 { w.sbs[sb.to_u64()].ro = true }
+    for o in opts.split(",") { if o == "ro" { w.sbs[sb.to_u64()].ro = true } else if o == "rw" { w.sbs[sb.to_u64()].ro = false } }
+    let r = w.sbs[sb.to_u64()].root
+    let id = mnt_new(mut w, sb.to_u32(), r, own_flags)
+    attach(mut w, id, t)
+}
+/// A path found before there were mounts gets its mount.
+fn unfold_at(mut w: World, mut t: Walked) needs { K, std.Unsafe } { if w.mounted { return }; lay_out(mut w); t.m = if t.ino == 0 { 0 } else { first_mnt(w, t.ino) }; t.dm = first_mnt(w, t.dir) }
+fn attach(mut w: World, id: u32, t: Walked) -> i64 needs { K, std.Unsafe } {
+    let m = t.m; let at_ = t.ino
+    let r = w.mnts[id.to_u64()].root
+    if !my_mnt(w, m) { cut_off(mut w, id); return -22 }
+    if (w.node(r).kind == N_DIR) != (w.node(at_).kind == N_DIR) { cut_off(mut w, id); return -20 }
+    if w.node(at_).nlink == 0 { cut_off(mut w, id); return -2 }
+    over(w, mut m, mut at_)
+    graft(mut w, id, m, at_)
+    0
+}
+fn clone_of(mut w: World, s: Walked, deep: bool) -> i64 needs { K, std.Unsafe } {
+    if s.ino & PROC != 0 && pr_what(s.ino) == P_NSFILE { let sb = sb_new(mut w, "nsfs", "nsfs", "", s.ino); let i = s.ino; return mnt_new(mut w, sb, i, 0).to_i64() }
+    let m = s.m.to_u64()
+    if s.m == 0 { return -22 }
+    if w.mnts[m].single { return -22 }
+    if !my_mnt(w, s.m) && !w.mnts[m].loose && pr_what(s.ino) != P_NSFILE { return -22 }
+    if !deep { for k in kids(w, s.m) { if w.mnts[k.to_u64()].locked && lies_in(w, w.mnts[k.to_u64()].at, s.ino) { return -22 } } }
+    copy_tree(mut w, s.m, s.ino, deep, 0xffffffff, true).to_i64()
+}
+fn remount(mut w: World, t: Walked, flags: u32, only: bool, data: u64) -> i64 needs { K, std.Unsafe } {
+    let i = t.m.to_u64()
+    if t.ino != w.mnts[i].root || !my_mnt(w, t.m) { return -22 }
+    if w.mnts[i].stuck & ~flags != 0 { return -1 }
+    if !only {
+        let s = w.mnts[i].sb.to_u64()
+        if !right_in(w, w.sbs[s].user, 21) { return -1 }
+        if flags & M_RO != 0 && !w.sbs[s].ro { for f in w.files { if f.refs > 0 && f.m != 0 && w.mnts[f.m.to_u64()].sb.to_u64() == s && f.kind == F_REG && f.flags & 3 != 0 { return -16 } } }
+        if (w.sbs[s].kind == "tmpfs" || w.sbs[s].kind == "devtmpfs") && data != 0 { let o = ""; let e = mount_word(mut w, data, true, mut o); if e < 0 { return e }; let rc = tm_again(mut w, s, o); if rc < 0 { return rc } }
+        w.sbs[s].ro = flags & M_RO != 0
+        w.mnts[i].flags = flags & ~M_RO
+        return 0
+    }
+    if flags & M_RO != 0 && w.mnts[i].flags & M_RO == 0 { for f in w.files { if f.refs > 0 && f.m == t.m && f.kind == F_REG && f.flags & 3 != 0 { return -16 } } }
+    w.mnts[i].flags = flags
+    0
+}
+/// Whether changes are passed on to other views.
+fn spread(mut w: World, t: Walked, flags: u64) -> i64 {
+    let how = flags & 0x1e0000
+    if flags & ~0x1ec000u64 != 0 || (how != 0x20000 && how != 0x40000 && how != 0x80000 && how != 0x100000) { return -22 }
+    let i = t.m.to_u64()
+    if t.ino != w.mnts[i].root || !my_mnt(w, t.m) { return -22 }
+    let all: Vec<u32> = [t.m]
+    if flags & 0x4000 != 0 { all = tree_of(w, t.m) }
+    for x in all { spread_one(mut w, x.to_u64(), how) }
+    0
+}
+fn spread_one(mut w: World, k: u64, how: u64) {
+    w.mnts[k].single = how == 0x20000
+    if how == 0x100000 { if w.mnts[k].peer == 0 { w.next_peer += 1; w.mnts[k].peer = w.next_peer }; return }
+    let g = w.mnts[k].peer
+    let follow = w.mnts[k].master
+    w.mnts[k].peer = 0
+    let left = false
+    for q in w.mnts { if g != 0 && q.live && q.peer == g { left = true } }
+    if how == 0x80000 { if g != 0 { w.mnts[k].master = if left { g } else { follow } } } else { w.mnts[k].master = 0 }
+    // the last of a group left: those that followed it follow its own master
+    if g != 0 && !left { for j in 1..w.mnts.len() { if w.mnts[j].master == g { w.mnts[j].master = if how == 0x80000 { follow } else { follow } } } }
+}
+fn shift(mut w: World, s: Walked, t: Walked, beneath: bool) -> i64 needs { K, std.Unsafe } {
+    let i = s.m.to_u64()
+    if s.m == 0 || s.ino != w.mnts[i].root || (!my_mnt(w, s.m) && !w.mnts[i].loose) || w.mnts[i].locked { return -22 }
+    if !w.mnts[i].loose {
+        if w.mnts[i].up == 0 { return -22 }
+        if w.mnts[w.mnts[i].up.to_u64()].peer != 0 { return -22 }
+    }
+    if (w.node(s.ino).kind == N_DIR) != (w.node(t.ino).kind == N_DIR) { return -22 }
+    if !my_mnt(w, t.m) { return -22 }
+    if beneath && s.m == t.m { return -22 }
+    for x in tree_of(w, s.m) { if x == t.m { return -40 } }
+    if w.mnts[t.m.to_u64()].peer != 0 { for x in tree_of(w, s.m) { if w.mnts[x.to_u64()].single { return -22 } } }
+    let j = t.m.to_u64()
+    if beneath {
+        // it goes under the mount that is there, which then lies on it
+        if t.ino != w.mnts[j].root || w.mnts[j].up == 0 || w.mnts[j].loose { return -22 }
+        if w.mnts[w.mnts[j].up.to_u64()].peer != 0 || followers(w, w.mnts[j].up).len() > 0 { let _ = stop(mut w, "a mount below another in a shared place is not made"); return -22 }
+    }
+    let a = w.mnts[i].at
+    w.mnts[i].up = 0; w.mnts[i].at = 0
+    if a != 0 { release_ino(mut w, a) }
+    let m = t.m; let at_ = t.ino
+    if beneath {
+        m = w.mnts[j].up; at_ = w.mnts[j].at
+        let under = w.mnts[i].root
+        w.mnts[j].up = s.m; w.mnts[j].at = under
+        hold_ino(mut w, under); cover(mut w, under)
+        put_on(mut w, s.m, m, at_)
+        release_ino(mut w, at_)
+        return 0
+    }
+    over(w, mut m, mut at_)
+    graft(mut w, s.m, m, at_)
+    0
+}
+fn sys_umount(mut w: World, va: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    if flags & ~15u64 != 0 { return -22 }
+    if walled_fs(w) { return -1 }
+    let t = nowhere()
+    let rc = find(mut w, 0xffffff9c, va, flags & 8 == 0, mut t)
+    if rc < 0 { return rc }
+    if t.ino == 0 { return -2 }
+    if !w.mounted && t.ino != PROC && t.ino != PROC | P_SYS && t.ino != dev_folder(mut w) { return if !may_mount(w) { -1 } else { -22 } }
+    unfold_at(mut w, mut t)
+    let m = t.m; let ino = t.ino
+    over(w, mut m, mut ino)
+    if ino != w.mnts[m.to_u64()].root { return -22 }
+    if !my_mnt(w, m) { return -22 }
+    if !may_mount(w) { return -1 }
+    if w.mnts[m.to_u64()].locked { return -22 }
+    if flags & 4 != 0 { if flags & 3 != 0 { return -22 }; if stand_in(w, m) || kids(w, m).len() > 0 { return -16 }; if !w.mnts[m.to_u64()].marked { w.mnts[m.to_u64()].marked = true; return -11 } }
+    if w.mnts[m.to_u64()].up == 0 { return if flags & 2 != 0 { cut_off(mut w, m); 0 } else { -22 } }
+    if flags & 2 == 0 && (kids(w, m).len() > 0 || stand_in(w, m)) { return -16 }
+    let up = w.mnts[m.to_u64()].up; let a = w.mnts[m.to_u64()].at
+    if w.mnts[up.to_u64()].peer != 0 {
+        for f in followers(w, up) {
+            let k = w.mnts.len()
+            while k > 1 { k -= 1; if w.mnts[k].live && w.mnts[k].up == f.0 && w.mnts[k].at == a { if (kids(w, k.to_u32()).len() == 0 || flags & 2 != 0) && !w.mnts[k].locked { cut_off(mut w, k.to_u32()) }; break } }
+        }
+    }
+    cut_off(mut w, m)
+    0
+}
+fn sys_chroot(mut w: World, va: u64) -> i64 needs { K, std.Unsafe } {
+    let t = nowhere()
+    let rc = find(mut w, 0xffffff9c, va, true, mut t)
+    if rc < 0 { return rc }
+    if t.ino == 0 { return -2 }
+    if w.node(t.ino).kind != N_DIR { return -20 }
+    if !may(w, seen(w, t.m, t.ino, w.node(t.ino)), 1) { return -13 }
+    let p = me(w)
+    if !has_right(w, 18) { return -1 }
+    // the top folder is not counted as open: nobody lets go of it when a program ends, and files_held looks at every top
+    w.procs[p].top = if t.ino == w.root && t.m <= 1 { 0 } else { t.ino }
+    w.procs[p].own.top_m = t.m
+    0
+}
+/// The new top takes the old one's place, which is then found at `old`.
+fn sys_pivot(mut w: World, new: u64, old: u64) -> i64 needs { K, std.Unsafe } {
+    if !may_mount(w) || walled_fs(w) { return -1 }
+    let a = nowhere(); let b = nowhere()
+    let rc = find(mut w, 0xffffff9c, new, true, mut a)
+    if rc < 0 { return rc }
+    if a.ino == 0 { return -2 }
+    rc = find(mut w, 0xffffff9c, old, true, mut b)
+    if rc < 0 { return rc }
+    if b.ino == 0 { return -2 }
+    if w.node(a.ino).kind != N_DIR || w.node(b.ino).kind != N_DIR { return -20 }
+    unfold_at(mut w, mut a)
+    if b.m == 0 { b.m = first_mnt(w, b.ino) }
+    let r = top_mnt(w); let was = top(w)
+    let am = a.m.to_u64()
+    if !my_mnt(w, a.m) || !my_mnt(w, r) || w.mnts[am].locked { return -22 }
+    if w.mnts[am].peer != 0 && b.m == a.m { return -22 }
+    if is_shared(w, w.mnts[am].up) || is_shared(w, w.mnts[r.to_u64()].up) || is_shared(w, b.m) { return -22 }
+    if a.m == r || b.m == r { return -16 }
+    if was != w.mnts[r.to_u64()].root || a.ino != w.mnts[am].root || w.mnts[am].up == 0 { return -22 }
+    // the old top has to end up below the new one
+    let m = b.m; let i = b.ino
+    while m != a.m { if m == 0 || w.mnts[m.to_u64()].up == 0 { return -22 }; i = w.mnts[m.to_u64()].at; m = w.mnts[m.to_u64()].up }
+    let rm = r.to_u64()
+    let gone = w.mnts[am].at
+    w.mnts[am].up = w.mnts[rm].up; w.mnts[am].at = w.mnts[rm].at
+    let bi = b.ino
+    hold_ino(mut w, bi)
+    w.mnts[rm].up = b.m; w.mnts[rm].at = bi
+    cover(mut w, bi)
+    release_ino(mut w, gone)
+    let s = w.procs[me(w)].space
+    for i in 1..w.procs.len() {
+        if w.procs[i].state != 0 || w.procs[i].space != s { continue }
+        let mine = if w.procs[i].top == 0 { w.root } else { w.procs[i].top }
+        if mine == was && (w.procs[i].own.top_m == r || w.procs[i].own.top_m == 0) { w.procs[i].top = a.ino; w.procs[i].own.top_m = a.m }
+        if w.procs[i].cwd == was && w.procs[i].own.cwd_m == r { hold_ino(mut w, a.ino); w.procs[i].cwd = a.ino; w.procs[i].own.cwd_m = a.m; release_ino(mut w, was) }
+    }
+    0
+}
+/// A new view of the tree for `p`, that begins as a copy of the one it had. Another owner's view can't take apart what it was given.
+fn new_view(mut w: World, p: u64, owner: u32) needs { K, std.Unsafe } {
+    lay_out(mut w)
+    let s = w.procs[p].space
+    let weak = w.sp.owners[s] != owner
+    let n = spare(mut w, 0)
+    whos_void(mut w) // its number may have been another view's
+    if n != 0 { w.sp.owners[n] = owner } else { w.sp.owners.push(owner); n = w.sp.owners.len() - 1 }
+    let maker = w.procs[p].euid
+    most_made(mut w, 0, n, maker)
+    let map: Vec<(u32, u32)> = []
+    let end = w.mnts.len()
+    let many: u64 = 0
+    for q in w.mnts { if q.live && !q.loose && q.space == s { many += 1 } }
+    let slot_ = mnt_room(mut w, n, many)
+    for i in 1..end {
+        if !w.mnts[i].live || w.mnts[i].loose || w.mnts[i].space != s { continue }
+        let x = Mnt { space: n, up: w.mnts[i].up, at: w.mnts[i].at, root: w.mnts[i].root, flags: w.mnts[i].flags, sb: w.mnts[i].sb, stuck: w.mnts[i].stuck, locked: w.mnts[i].locked, peer: w.mnts[i].peer, master: w.mnts[i].master, single: w.mnts[i].single, ids: w.mnts[i].ids }
+        if weak { x.stuck = x.flags & 15 | x.stuck; x.locked = x.up != 0; if x.peer != 0 { x.master = x.peer; x.peer = 0 } }
+        let r = x.root; let a = x.at
+        hold_ino(mut w, r); if a != 0 { hold_ino(mut w, a) }
+        w.mnts[slot_] = move x
+        map.push((i.to_u32(), slot_.to_u32()))
+        slot_ += 1
+    }
+    let cm = w.procs[p].own.cwd_m; let tm = w.procs[p].own.top_m
+    for q in map { let u = w.mnts[q.1.to_u64()].up; for z in map { if z.0 == u { w.mnts[q.1.to_u64()].up = z.1 } }; if cm == q.0 { w.procs[p].own.cwd_m = q.1 }; if tm == q.0 { w.procs[p].own.top_m = q.1 } }
+    w.procs[p].space = n
+}
+/// A view nobody looks at any more is forgotten.
+fn drop_view(mut w: World, s: u64) needs { K, std.Unsafe } {
+    if s == 0 || !w.mounted { return }
+    for p in w.procs { if p.state == 0 && p.space == s { return } }
+    for t in w.tasks { if t.state != 2 && t.own_ns && t.ns.space == s { return } }
+    for f in w.files { if f.refs > 0 && f.ino & PROC != 0 && f.ino != 0 && pr_what(f.ino) == P_NSFILE && pr_fd(f.ino) == 0 && pr_pid(f.ino).to_u64() == s { return } }
+    for q in w.mnts { if q.live && q.space != s && q.root == pr(P_NSFILE, s.to_u32(), 0) { return } }
+    for i in 1..w.mnts.len() { if w.mnts[i].live && w.mnts[i].space == s && !w.mnts[i].loose { w.mnts[i].live = false; w.mnts[i].peer = 0; w.mnts[i].master = 0 } }
+    tidy(mut w)
+}
+
+// ---- how it is told
+
+/// The path of a place, from the program's top. `whole` is false when the way up doesn't lead there.
+fn place_path(w: World, m0: u32, ino: u32, end_m: u32, end: u32, mut whole: bool) -> Vec<u8> needs { K, std.Unsafe } {
+    let parts: Vec<Vec<u8>> = []
+    let m = m0; let i = ino
+    let gone = false
+    let n: u64 = 0
+    whole = true
+    while n < 4096 {
+        n += 1
+        if i == end && m == end_m { break }
+        if m != 0 && i == w.mnts[m.to_u64()].root { if w.mnts[m.to_u64()].up == 0 || (!w.mnts[m.to_u64()].live && !w.mnts[m.to_u64()].loose) { whole = false; break }; i = w.mnts[m.to_u64()].at; m = w.mnts[m.to_u64()].up; continue }
+        if i & PROC != 0 {
+            if i == PROC || i == PROC | P_SYS { whole = false; break }
+            let all = std.text.from_utf8_lossy(proc_path(w, i)).split("/")
+            parts.push(std.bytes.of_str(all[all.len() - 1]))
+            i = if pr_what(i) == P_NSFILE { whole = false; break; 0 } else { proc_parent(w, i) }
+            continue
+        }
+        let q = w.nodes.get(i.to_u64())
+        if q.nlink == 0 { gone = true }
+        let d_ = dent_in(w, m, i, q)
+        if d_ == 0 { whole = false; break }
+        let d = w.dents.get(d_.to_u64())
+        parts.push(raw_bytes(d.name, d.len.to_u64()))
+        i = d.parent
+    }
+    let out: Vec<u8> = []
+    let k = parts.len()
+    while k > 0 { k -= 1; out.push('/'); out.push_bytes(parts[k]) }
+    if out.len() == 0 { out.push('/') }
+    if gone { out.push_bytes(b" (deleted)") }
+    out
+}
+fn mnt_words(flags: u32) -> str {
+    let s = if flags & M_RO != 0 { "ro" } else { "rw" }
+    if flags & M_NOSUID != 0 { s.push(",nosuid") }
+    if flags & M_NODEV != 0 { s.push(",nodev") }
+    if flags & M_NOEXEC != 0 { s.push(",noexec") }
+    if flags & M_NOATIME != 0 { s.push(",noatime") }
+    if flags & M_NODIR != 0 { s.push(",nodiratime") }
+    if flags & (M_NOATIME | M_STRICT) == 0 { s.push(",relatime") }
+    if flags & M_NOLINKS != 0 { s.push(",nosymfollow") }
+    s
+}
+fn escaped(b: Vec<u8>) -> str { let o: Vec<u8> = []; for c in b { if c == ' ' || c == 9 || c == 10 || c == 92 { o.push(92); o.push('0' + (c >> 6)); o.push('0' + (c >> 3 & 7)); o.push('0' + (c & 7)) } else { o.push(c) } }; std.text.from_utf8_lossy(o) }
+fn mount_text(w: World, i: u64, info: bool) -> str needs { K, std.Unsafe } {
+    if !w.mounted {
+        return if info { "20 1 0:37 / / rw,relatime - overlay overlay rw\n21 20 0:38 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n22 20 0:39 / /dev rw,nosuid,relatime - tmpfs tmpfs rw,size=65536k,mode=755\n23 20 0:40 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs ro\n" }
+            else { "overlay / overlay rw,relatime 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\ntmpfs /dev tmpfs rw,nosuid,relatime,size=65536k,mode=755 0 0\nsysfs /sys sysfs ro,nosuid,nodev,noexec,relatime 0 0\n" }
+    }
+    let s = ""
+    let sp = w.procs[i].space
+    let top_ = if w.procs[i].top == 0 { w.root } else { w.procs[i].top }
+    let top_m = w.procs[i].own.top_m
+    for id in 1..w.mnts.len() {
+        if !w.mnts[id].live || w.mnts[id].loose || w.mnts[id].space != sp { continue }
+        let whole = true
+        let at_ = escaped(place_path(w, id.to_u32(), w.mnts[id].root, top_m, top_, mut whole))
+        if !whole { continue }
+        let b = w.sbs[w.mnts[id].sb.to_u64()]
+        let opts = if b.opts == "" { "" } else { ",${b.opts}" }
+        let src = if b.src == "" { "none" } else { escaped(std.bytes.of_str(b.src)) }
+        let now_ = if disk_prompted(w, b.root) { ",sync" } else { "" }
+        if info {
+            let in_sb = true
+            let r = if w.mnts[id].root == b.root { "/" } else { escaped(place_path(w, 0, w.mnts[id].root, 0, b.root, mut in_sb)) }
+            if b.kind == "nsfs" { r = ns_name(w.mnts[id].root) }
+            let tags = "${if w.mnts[id].peer != 0 { " shared:${w.mnts[id].peer}" } else { "" }}${if w.mnts[id].master != 0 { " master:${w.mnts[id].master}" } else { "" }}${if w.mnts[id].single { " unbindable" } else { "" }}"
+            s.push("${id + 19} ${if w.mnts[id].up == 0 { 1 } else { w.mnts[id].up + 19 }} ${b.minor >> 20}:${b.minor & 0xfffff} $r $at_ ${mnt_words(w.mnts[id].flags)}${if w.mnts[id].ids != 0 { ",idmapped" } else { "" }}$tags - ${b.kind} $src ${if b.ro { "ro" } else { "rw" }}$now_$opts\n")
+        } else { let z = mnt_words(w.mnts[id].flags | (if b.ro { M_RO } else { 0 })); let y = std.text.from_utf8_lossy(std.bytes.of_str(z)[2..]); s.push("$src $at_ ${b.kind} ${if (w.mnts[id].flags & M_RO != 0) || b.ro { "ro" } else { "rw" }}$now_$y$opts 0 0\n") }
+    }
+    s
+}
+
+// ---- the newer calls
+
+fn attr_flags(a: u64) -> u32 { let f = (a & 15).to_u32(); if a & 0x70 == 0x10 { f = f | M_NOATIME }; if a & 0x70 == 0x20 { f = f | M_STRICT }; if a & 0x80 != 0 { f = f | M_NODIR }; if a & 0x200000 != 0 { f = f | M_NOLINKS }; f }
+fn flags_attr(f: u32) -> u64 { let a = (f & 15).to_u64(); if f & M_NOATIME != 0 { a = a | 0x10 }; if f & M_STRICT != 0 { a = a | 0x20 }; if f & M_NODIR != 0 { a = a | 0x80 }; if f & M_NOLINKS != 0 { a = a | 0x200000 }; a }
+/// A path or, when it is empty and that is allowed, the descriptor itself.
+fn find_or_fd(mut w: World, dir: u64, va: u64, empty: bool, follow: bool, mut t: Walked) -> i64 needs { K, std.Unsafe } {
+    let s: Vec<u8> = []
+    let rc = get_text(mut w, va, 4096, mut s)
+    if rc < 0 { return rc }
+    if s.len() > 0 || !empty { rc = find(mut w, dir, va, follow, mut t); if rc < 0 { return rc }; return if t.ino == 0 { -2 } else { 0 } }
+    if dir & 0xffffffff == 0xffffff9c { t.ino = w.procs[me(w)].cwd; t.dir = t.ino; t.m = w.procs[me(w)].own.cwd_m; t.dm = t.m; return 0 }
+    let f = open_of(w, dir)
+    if f == 0 { return -9 }
+    if w.files[f].ino == 0 { return -22 }
+    t.ino = w.files[f].ino; t.dir = t.ino; t.m = w.files[f].m; t.dm = t.m
+    0
+}
+fn mnt_fd(mut w: World, m: u32, cloexec: bool) -> i64 needs { K, std.Unsafe } {
+    let r = w.mnts[m.to_u64()].root
+    let f = file_new(mut w, F_PATH, r, O_PATH)
+    w.files[f].m = m
+    fd_new(mut w, f, cloexec, 0)
+}
+/// A place for a file system that is being put together; the one of a descriptor that is closed is had again.
+fn draft_new(mut w: World, move d: Draft) -> u64 {
+    let used = drafts_used(w)
+    for i in 0..w.drafts.len() { if !used[i] { w.drafts[i] = move d; return i } }
+    w.drafts.push(move d)
+    w.drafts.len() - 1
+}
+fn drafts_used(w: World) -> Vec<bool> { let on: Vec<bool> = Vec.filled(w.drafts.len(), false); for f in w.files { if f.refs > 0 && f.kind == F_DRAFT { on[f.a] = true } }; on }
+/// Whether a mount lies below the running program's root, or the program may know about the others too.
+fn seen_from(w: World, m: u32) -> bool needs { K, std.Unsafe } {
+    if right_in(w, w.procs[me(w)].own.user, 21) { return true }
+    let whole = true
+    let _ = place_path(w, m, w.mnts[m.to_u64()].root, top_mnt(w), top(w), mut whole)
+    whole
+}
+/// The nearest group a mount hears from that has a member this program can see.
+fn comes_from(w: World, m: u32) -> u32 needs { K, std.Unsafe } {
+    let g = w.mnts[m.to_u64()].master
+    for _ in 0..64u64 {
+        if g == 0 { return 0 }
+        let up: u32 = 0
+        for i in 1..w.mnts.len() {
+            if !w.mnts[i].live || w.mnts[i].peer != g { continue }
+            up = w.mnts[i].master
+            let whole = true
+            if my_mnt(w, i.to_u32()) { let _ = place_path(w, i.to_u32(), w.mnts[i].root, top_mnt(w), top(w), mut whole); if whole { return g } }
+        }
+        g = up
+    }
+    0
+}
+/// Reads what mount_setattr is to change. 0: nothing.
+fn attr_in(mut w: World, d: u64, e: u64, mut x: [u64; 4]) -> i64 needs { K, std.Unsafe } {
+    if e > PG { return -7 }
+    if e < 32 { return -22 }
+    if !may_mount(w) { return -1 }
+    for i in 0..4u64 { let .Some(v) = get64(mut w, d.wrapping_add(i * 8)) else { return -14 }; x[i] = v }
+    if x[0] == 0 && x[1] == 0 && x[2] == 0 { return 0 }
+    if x[2] & ~0x1e0000u64 != 0 || (x[2] != 0 && x[2] & (x[2] - 1) != 0) { return -22 }
+    if x[0] & ~0x3000ffu64 != 0 || x[1] & ~0x3000ffu64 != 0 { return -22 }
+    if x[0] & 0x70 != 0 && x[1] & 0x70 != 0x70 { return -22 }
+    if x[1] & 0x70 != 0 && x[1] & 0x70 != 0x70 { return -22 }
+    if x[0] & 0x70 > 0x20 { return -22 }
+    if x[1] & 0x100000 != 0 { return -22 }
+    if x[0] & 0x100000 != 0 {
+        let r = ids_from(mut w, x[3]); if r < 0 { return r }
+    }
+    1
+}
+/// Changes one mount, or all below it too.
+fn attr_on(mut w: World, t: Walked, deep: bool, x: [u64; 4]) -> i64 needs { K, std.Unsafe } {
+    if t.ino != w.mnts[t.m.to_u64()].root || (!my_mnt(w, t.m) && !w.mnts[t.m.to_u64()].loose) { return -22 }
+    let all: Vec<u32> = [t.m]
+    if deep { all = tree_of(w, t.m) }
+    let ids: u32 = 0
+    let from_space: u32 = 0
+    if x[0] & 0x100000 != 0 { let r = ids_from(mut w, x[3]); if r < 0 { return r }; ids = r.to_u32(); if ns_file(w, open_of(w, x[3])) is .Some(n) { from_space = n.1 } }
+    let set = attr_flags(x[0]); let clear = attr_flags(x[1]) | (if x[1] & 0x70 != 0 { M_NOATIME | M_STRICT } else { 0 })
+    for q in all { let k = q.to_u64(); if w.mnts[k].stuck & ~(w.mnts[k].flags & ~clear | set) & 15 != 0 { return -1 } }
+    if ids != 0 { for q in all { let k = q.to_u64(); let sb = w.mnts[k].sb.to_u64(); if from_space == w.sbs[sb].user { return -22 }; if !one_of(w.sbs[sb].kind, "ext4 squashfs tmpfs") { return -22 }; if w.mnts[k].ids != 0 { return -1 }; if !right_in(w, w.sbs[sb].user, 21) { return -1 }; if !w.mnts[k].loose && w.mnts[k].space != 0xffffffff { return -22 } } }
+    for q in all { let k = q.to_u64(); if ids != 0 { w.mnts[k].ids = ids }; w.mnts[k].flags = w.mnts[k].flags & ~clear | set; if x[2] != 0 { spread_one(mut w, k, x[2]) } }
+    0
+}
+fn draft_of(w: World, fd: u64) -> i64 { let f = open_of(w, fd); if f == 0 { return -9 }; if w.files[f].kind != F_DRAFT { return -22 }; w.files[f].a.to_i64() }
+fn mount_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 needs { K, std.Unsafe } {
+    match nr {
+        428 => {
+            if c & ~0x89901u64 != 0 || c & 0x8001 == 0x8000 { return -22 }
+            let t = nowhere()
+            if c & 1 != 0 && !may_mount(w) { return -1 }
+            let rc = find_or_fd(mut w, a, b, c & 0x1000 != 0, c & 0x100 == 0, mut t)
+            if rc < 0 { return rc }
+            unfold_at(mut w, mut t)
+            if c & 1 == 0 { let f = file_new(mut w, F_PATH, t.ino, O_PATH); w.files[f].m = t.m; return fd_new(mut w, f, c & 0x80000 != 0, 0) }
+            let k = clone_of(mut w, t, c & 0x8000 != 0)
+            if k < 0 { return k }
+            mnt_fd(mut w, k.to_u32(), c & 0x80000 != 0)
+        }
+        429 => {
+            if !may_mount(w) || walled_fs(w) { return -1 }
+            if e & ~0x377u64 != 0 { return -22 }
+            let s = nowhere(); let t = nowhere()
+            let rc = find_or_fd(mut w, a, b, e & 4 != 0, e & 1 != 0, mut s)
+            if rc < 0 { return rc }
+            rc = find_or_fd(mut w, c, d, e & 0x40 != 0, e & 0x10 != 0, mut t)
+            if rc < 0 { return rc }
+            unfold_at(mut w, mut s)
+            if t.m == 0 { t.m = first_mnt(w, t.ino) }
+            if e & 0x100 != 0 {
+                let x = s.m.to_u64(); let y = t.m.to_u64()
+                if s.ino != w.mnts[x].root || t.ino != w.mnts[y].root || w.mnts[x].sb != w.mnts[y].sb || w.mnts[y].peer != 0 || w.mnts[y].master != 0 { return -22 }
+                w.mnts[y].peer = w.mnts[x].peer; w.mnts[y].master = w.mnts[x].master
+                return 0
+            }
+            shift(mut w, s, t, e & 0x200 != 0)
+        }
+        430 => {
+            if !may_mount(w) { return -1 }
+            if b & ~1u64 != 0 { return -22 }
+            let k: Vec<u8> = []
+            let rc = get_text(mut w, a, 256, mut k)
+            if rc < 0 { return rc }
+            let kind = std.text.from_utf8_lossy(k)
+            let known = false
+            for x in ["tmpfs", "ramfs", "proc", "sysfs", "devpts", "mqueue", "cgroup2", "devtmpfs", "overlay", "tracefs", "binfmt_misc"] { if x == kind { known = true } }
+            if disk_kinds().contains("\t$kind\n") { known = true }
+            if !known { return -19 }
+            lay_out(mut w)
+            let k = draft_new(mut w, Draft { kind, src: "none", opts: "", log: [] })
+            let f = file_new(mut w, F_DRAFT, 0, 2)
+            w.files[f].a = k
+            fd_new(mut w, f, b & 1 != 0, 0)
+        }
+        431 => {
+            if a.to_i32() < 0 { return -22 }
+            let k = draft_of(w, a)
+            if k < 0 { return k }
+            let i = k.to_u64()
+            let n_ = e.to_i32()
+            let bad = match b {
+                0 => c == 0 || d != 0 || e != 0,
+                1 => c == 0 || d == 0 || e != 0,
+                2 => c == 0 || d == 0 || n_ <= 0 || n_ > 1048576,
+                3 | 4 => c == 0 || d == 0 || (n_ != -100 && n_ < 0),
+                5 => c == 0 || d != 0 || n_ < 0,
+                6 | 7 | 8 => c != 0 || d != 0 || e != 0,
+                _ => { return -95 }
+            }
+            if bad { return -22 }
+            if b >= 6 {
+                if b == 7 { if !w.drafts[i].made { return -16 }; let s = w.drafts[i].sb.to_u64(); if !right_in(w, w.sbs[s].user, 21) { return -1 }; if w.sbs[s].kind.ends_with("tmpfs") && w.drafts[i].opts != "" { let o = w.drafts[i].opts.clone(); let rc = tm_again(mut w, s, o); if rc < 0 { return rc } }; w.sbs[s].ro = w.drafts[i].ro; let z = w.sbs[s].root; let h = w.drafts[i].prompt; disk_prompt(mut w, z, h); return 0 }
+                if w.drafts[i].made { return -16 }
+                let calm = w.drafts[i].ro
+                disk_calm(mut w, calm)
+                let s = sb_make(mut w, w.drafts[i].kind, w.drafts[i].src, w.drafts[i].opts)
+                disk_calm(mut w, false)
+                if s < 0 { return s }
+                w.sbs[s.to_u64()].ro = w.drafts[i].ro
+                if w.drafts[i].prompt == 1 { let z = w.sbs[s.to_u64()].root; disk_prompt(mut w, z, 1) }
+                w.drafts[i].sb = s.to_u32(); w.drafts[i].made = true
+                return 0
+            }
+            if w.drafts[i].made && !w.drafts[i].old { return -16 }
+            let key = text_at(mut w, c)
+            if b == 5 && open_of(w, e) == 0 { return -9 }
+            // these say all by their name, whatever comes with them
+            if key == "ro" { w.drafts[i].ro = true; return 0 }
+            if key == "rw" { w.drafts[i].ro = false; return 0 }
+            if key == "sync" { w.drafts[i].prompt = 1 } else if key == "async" { w.drafts[i].prompt = 2 }
+            for x in ["sync", "async", "dirsync", "lazytime", "nolazytime", "mand", "nomand"] { if x == key { return 0 } }
+            if b == 0 {
+                if key == "nsdelegate" && w.drafts[i].kind == "cgroup2" && w.procs[me(w)].own.cg == 0 { w.sp.border = true }
+                for x in ["silent", "newinstance", "nsdelegate", "memory_recursiveprot"] { if x == key { return 0 } }
+                if disk_kinds().contains("\t${w.drafts[i].kind}\n") { let o = w.drafts[i].opts.clone(); w.drafts[i].opts = if o == "" { "$key" } else { "$o,$key" }; return 0 }
+                return -22
+            }
+            if b == 1 {
+                let v = ""
+                let e = mount_word(mut w, d, false, mut v)
+                if e < 0 { return e }
+                if key == "source" { if w.drafts[i].src != "none" { return -22 }; w.drafts[i].src = v; return 0 }
+                let known = if w.drafts[i].kind == "tmpfs" { one_of(key, "size mode uid gid nr_inodes nr_blocks huge mpol") } else if w.drafts[i].kind == "ramfs" { key == "mode" } else if w.drafts[i].kind == "devpts" { one_of(key, "mode ptmxmode gid uid max") } else if w.drafts[i].kind == "proc" { one_of(key, "hidepid gid subset") } else if w.drafts[i].kind == "overlay" { true } else { false }
+                if disk_kinds().contains("\t${w.drafts[i].kind}\n") { known = true }
+                if !known { return -22 }
+                let o = w.drafts[i].opts.clone()
+                if o.len() + v.len() > 1 << 20 { return -12 }
+                w.drafts[i].opts = if o == "" { "$key=$v" } else { "$o,$key=$v" }
+                return 0
+            }
+            -22
+        }
+        432 => {
+            if !may_mount(w) { return -1 }
+            if b & ~1u64 != 0 || c & ~0x2000ffu64 != 0 || c & 0x70 > 0x20 { return -22 }
+            let k = draft_of(w, a)
+            if k < 0 { return k }
+            let i = k.to_u64()
+            if !w.drafts[i].made || w.drafts[i].old { return -22 }
+            let s = w.drafts[i].sb
+            w.drafts[i].made = false; w.drafts[i].old = true
+            let r = w.sbs[s.to_u64()].root
+            let m = mnt_new(mut w, s, r, attr_flags(c))
+            mnt_fd(mut w, m, b & 1 != 0)
+        }
+        433 => {
+            if !may_mount(w) { return -1 }
+            if c & ~15u64 != 0 { return -22 }
+            let t = nowhere()
+            let rc = find_or_fd(mut w, a, b, c & 8 != 0, c & 2 == 0, mut t)
+            if rc < 0 { return rc }
+            unfold_at(mut w, mut t)
+            if t.ino != w.mnts[t.m.to_u64()].root { return -22 }
+            let s = w.mnts[t.m.to_u64()].sb
+            let ro = w.sbs[s.to_u64()].ro
+            let k = draft_new(mut w, Draft { kind: w.sbs[s.to_u64()].kind.clone(), src: "none", opts: "", sb: s, made: true, old: true, ro, log: [] })
+            let f = file_new(mut w, F_DRAFT, 0, 2)
+            w.files[f].a = k
+            fd_new(mut w, f, c & 1 != 0, 0)
+        }
+        442 => {
+            if c & ~0x9900u64 != 0 { return -22 }
+            let x: [u64; 4] = [0, 0, 0, 0]
+            let some = attr_in(mut w, d, e, mut x)
+            if some <= 0 { return some }
+            let t = nowhere()
+            let rc = find_or_fd(mut w, a, b, c & 0x1000 != 0, c & 0x100 == 0, mut t)
+            if rc < 0 { return rc }
+            if !may_mount(w) { return -1 }
+            unfold_at(mut w, mut t)
+            attr_on(mut w, t, c & 0x8000 != 0, x)
+        }
+        // both at once: a place is only given out with what was asked for on it
+        467 => {
+            if d == 0 && e != 0 { return -22 }
+            let fd = mount_call(mut w, 428, a, b, c, 0, 0)
+            if fd < 0 || d == 0 { return fd }
+            let x: [u64; 4] = [0, 0, 0, 0]
+            let rc = attr_in(mut w, d, e, mut x)
+            if rc > 0 { let f = open_of(w, fd.to_u64()); let t = nowhere(); t.ino = w.files[f].ino; t.dir = t.ino; t.m = w.files[f].m; t.dm = t.m; rc = attr_on(mut w, t, c & 0x8000 != 0, x) }
+            if rc < 0 { let _ = fd_close(mut w, me(w), fd.to_u64()); return rc }
+            fd
+        }
+        457 => {
+            let .Some(size) = get32(mut w, a) else { return -14 }
+            let .Some(id) = get64(mut w, a.wrapping_add(8)) else { return -14 }
+            let .Some(mask) = get64(mut w, a.wrapping_add(16)) else { return -14 }
+            if d != 0 || size < 24 { return -22 }
+            lay_out(mut w)
+            if get32(mut w, a.wrapping_add(4)) != .Some(0) || id <= MNT_ID { return -22 }
+            let i = id.wrapping_sub(MNT_ID)
+            if i == 0 || i >= w.mnts.len() || !my_mnt(w, i.to_u32()) { return -2 }
+            if !seen_from(w, i.to_u32()) { return -1 }
+            let s = w.small + 1024
+            let _ = K.fill(s, 0, 512)
+            let text: Vec<u8> = []
+            let got = mask & 0x3f
+            let b_ = w.sbs[w.mnts[i].sb.to_u64()]
+            let whole = true
+            if mask & 1 != 0 { w32(s + 16, b_.minor >> 20); w32(s + 20, b_.minor & 0xfffff); w64(s + 24, magic_of(b_.kind)); w32(s + 32, if b_.ro { 1 } else { 0 }) }
+            if mask & 2 != 0 {
+                w64(s + 40, id); w64(s + 48, if w.mnts[i].up == 0 { id } else { MNT_ID + w.mnts[i].up.to_u64() }); w32(s + 56, i.to_u32() + 19); w32(s + 60, if w.mnts[i].up == 0 { 1 } else { w.mnts[i].up + 19 })
+                w64(s + 64, flags_attr(w.mnts[i].flags)); w64(s + 72, if w.mnts[i].peer != 0 { 0x100000 } else if w.mnts[i].master != 0 { 0x80000 } else if w.mnts[i].single { 0x20000 } else { 0x40000 }); w64(s + 80, w.mnts[i].peer.to_u64()); w64(s + 88, w.mnts[i].master.to_u64())
+            }
+            if mask & 4 != 0 { w64(s + 96, comes_from(w, i.to_u32()).to_u64()) }
+            if mask & 8 != 0 { w32(s + 104, text.len().to_u32()); text.push_bytes(place_path(w, 0, w.mnts[i].root, 0, b_.root, mut whole)); text.push(0) }
+            if mask & 16 != 0 { w32(s + 108, text.len().to_u32()); text.push_bytes(place_path(w, i.to_u32(), w.mnts[i].root, top_mnt(w), top(w), mut whole)); text.push(0) }
+            if mask & 32 != 0 { w32(s + 36, text.len().to_u32()); text.push_bytes(std.bytes.of_str(b_.kind)); text.push(0) }
+            if mask & 0x40 != 0 { got = got | 0x40; w64(s + 112, ns_number(0, w.procs[me(w)].space.to_u32())) }
+            w64(s + 8, got); w32(s, (512 + text.len()).to_u32())
+            if c < 512 + text.len() { return if text.len() > 0 { -75 } else if to_user(mut w, b, s, c) { 0 } else { -14 } }
+            if to_user(mut w, b, s, 512) && put_bytes(mut w, b.wrapping_add(512), text) { 0 } else { -14 }
+        }
+        458 => {
+            let .Some(size) = get32(mut w, a) else { return -14 }
+            let .Some(id) = get64(mut w, a.wrapping_add(8)) else { return -14 }
+            let .Some(last) = get64(mut w, a.wrapping_add(16)) else { return -14 }
+            if d & ~1u64 != 0 || size < 24 || get32(mut w, a.wrapping_add(4)) != .Some(0) || id <= MNT_ID { return -22 }
+            if last != 0 && last <= MNT_ID { return -22 }
+            if c > 1000000 { return -75 }
+            lay_out(mut w)
+            let from_ = if id == 0xffffffffffffffff { top_mnt(w) } else { let i = id.wrapping_sub(MNT_ID); if i == 0 || i >= w.mnts.len() || !my_mnt(w, i.to_u32()) { return -2 }; i.to_u32() }
+            if id != 0xffffffffffffffff && !seen_from(w, from_) { return -1 }
+            let n: u64 = 0
+            let found = tree_of(w, from_)
+            let all: Vec<u32> = []
+            for i in in_order(found.len(), { a, b => found[a] > found[b] }) { all.push(found[i]) }
+            if d & 1 != 0 { all.reverse() }
+            for x in all { if x == from_ || n >= c || !seen_from(w, x) || (last != 0 && (if d & 1 == 0 { MNT_ID + x.to_u64() <= last } else { MNT_ID + x.to_u64() >= last })) { continue }; if !put64(mut w, b.wrapping_add(n * 8), MNT_ID + x.to_u64()) { return -14 }; n += 1 }
+            n.to_i64()
+        }
+        // quotas: nothing here counts them
+        60 | 443 if !right_in(w, 0, 21) => -1,
+        60 => { let cmd = a & 0xffffffff; if cmd & 255 > 2 { return -22 }; if b == 0 { return if cmd >> 8 == 0x800001 { 0 } else { -19 } }; let t = nowhere(); let rc = find(mut w, 0xffffff9c, b, true, mut t); if rc < 0 { return rc }; if t.ino == 0 { return -2 }; -15 }
+        443 => { if open_of(w, a) == 0 { return -9 }; if b & 255 > 2 { return -22 }; -38 }
+        264 => {
+            if e & ~0x1603u64 != 0 || e & 0x202 == 0x202 { return -22 }
+            let t = nowhere()
+            let rc = find_or_fd(mut w, a, b, e & 0x1000 != 0, e & 0x400 != 0, mut t)
+            if rc < 0 { return rc }
+            if e & 2 != 0 || t.ino & PROC != 0 && e & 0x200 == 0 { return -95 } // a handle that finds the folder too, or one in /proc to open: neither is there
+            let .Some(room) = get32(mut w, c) else { return -14 }
+            if room > 128 { return -22 }
+            if t.ino & PROC == 0 && group_at(w, t.ino).is_some() {
+                if !put32(mut w, d, if t.m == 0 { 20 } else { t.m + 19 }) || !put32(mut w, c, 8) { return -14 }
+                if room < 8 { return -75 }
+                return if put32(mut w, c.wrapping_add(4), 0xfe) && put64(mut w, c.wrapping_add(8), t.ino.to_u64()) { 0 } else { -14 }
+            }
+            if !put32(mut w, d, if t.m == 0 { 20 } else { t.m + 19 }) || !put32(mut w, c, 12) { return -14 }
+            if room < 12 { return -75 }
+            if !put32(mut w, c.wrapping_add(4), if t.ino & PROC != 0 { 0x81 } else { 1 }) || !put32(mut w, c.wrapping_add(8), t.ino) || !put64(mut w, c.wrapping_add(12), if t.ino & PROC != 0 { 0 } else { HANDLE ^ w.node(t.ino).gen.to_u64() << 40 }) { return -14 }
+            0
+        }
+        265 => {
+            if !right_in(w, 0, 2) { return -1 }
+            let m: u32 = 0
+            let loose = false
+            if a & 0xffffffff == 0xffffff9c { m = w.procs[me(w)].own.cwd_m } else { let f = open_of(w, a); if f == 0 { return -9 }; m = w.files[f].m; let i = w.files[f].ino; loose = i == 0 || i & PROC != 0 || w.node(i).kind == N_CHAR }
+            let .Some(room) = get32(mut w, b) else { return -14 }
+            if room == 0 || room > 128 { return -22 }
+            let .Some(kind) = get32(mut w, b.wrapping_add(4)) else { return -14 }
+            let .Some(ino) = get32(mut w, b.wrapping_add(8)) else { return -14 }
+            if kind == 0xfe && room == 8 {
+                if get32(mut w, b.wrapping_add(12)) != .Some(0u32) || ino == 0 || ino & PROC != 0 || ino.to_u64() >= w.nodes.len || w.node(ino).nlink == 0 || group_at(w, ino).is_none() { return -116 }
+                w.at_m = m
+                w.door = 0
+                let rc = open_node(mut w, ino, open_flags(c.to_u32()))
+                if rc >= 0 { let f = open_of(w, rc.to_u64()); w.files[f].m = m }
+                return rc
+            }
+            let .Some(mark) = get64(mut w, b.wrapping_add(12)) else { return -14 }
+            if kind != 1 || room != 12 || ino == 0 || ino.to_u64() >= w.nodes.len || mark != HANDLE ^ w.node(ino).gen.to_u64() << 40 || w.node(ino).nlink == 0 || loose || (w.mounted && m != 0 && w.node(w.mnts[m.to_u64()].root).sb != w.node(ino).sb) { return -116 }
+            w.at_m = m
+            w.door = 0
+            let rc = open_node(mut w, ino, open_flags(c.to_u32()))
+            if rc >= 0 { let f = open_of(w, rc.to_u64()); w.files[f].m = m }
+            rc
+        }
+        _ => -38
+    }
+}
+const MNT_ID: u64 = 0x80000000
+fn magic_of(kind: str) -> u64 { if kind == "proc" { 0x9fa0 } else if kind == "sysfs" { 0x62656572 } else if kind.starts_with("fuse") { 0x65735546 } else if kind == "tmpfs" || kind == "devtmpfs" { 0x01021994 } else if kind == "ramfs" { 0x858458f6 } else if kind == "devpts" { 0x1cd1 } else if kind == "mqueue" { 0x19800202 } else if kind == "cgroup2" { 0x63677270 } else if kind == "nsfs" { 0x6e736673 } else if kind == "tracefs" { 0x74726163 } else if kind == "binfmt_misc" { 0x42494e4d } else if kind == "ext4" { 0xef53 } else { 0x794c7630 } }
+fn no_zeros(s: str) -> str { let b = std.bytes.of_str(s); let i: u64 = 0; while i + 1 < b.len() && b[i] == 48 { i += 1 }; std.text.from_utf8_lossy(b[i..]) }
+fn is_shared(w: World, x: u32) -> bool { x != 0 && w.mnts[x.to_u64()].peer != 0 }
+fn one_of(k: str, all: str) -> bool { for x in all.split(" ") { if x == k { return true } }; false }
+
+// ---- mounts through which files have other owners
+
+/// The rows made from the user space behind an open file, for mount_setattr.
+fn ids_from(mut w: World, fd: u64) -> i64 needs { K, std.Unsafe } {
+    if fd > 0x7fffffff { return -22 }
+    let f = open_of(w, fd)
+    if f == 0 || w.files[f].kind == F_PATH { return -9 }
+    let .Some(x) = ns_file(w, f) else { return -22 }
+    if x.0 != 1 { return -22 }
+    if x.1 == 0 { return -1 }
+    if !right_in(w, x.1, 21) { return -1 }
+    let u = w.sp.users[x.1.to_u64()].umap.clone(); let g = w.sp.users[x.1.to_u64()].gmap.clone()
+    for i in 0..w.idmaps.len() { if w.idmaps[i].u == u && w.idmaps[i].g == g { return i.to_i64() + 1 } }
+    w.idmaps.push(Ids { u, g })
+    w.idmaps.len().to_i64()
+}
+fn ids_of(w: World, m: u32, ino: u32) -> u32 {
+    if m == 0 || !w.mounted { return 0 }
+    let x = w.mnts[m.to_u64()].ids
+    if x != 0 { return x }
+    let v = w.sbs[w.mnts[m.to_u64()].sb.to_u64()].over
+    if v == 0 { 0 } else { w.overs[v.to_u64() - 1].ids.lookup(ino) ?? 0 }
+}
+/// A file as it is seen through mount `m`: an owner without a number there is all ones.
+@inline fn seen(w: World, m: u32, ino: u32, n: Node) -> Node { if w.idmaps.len() == 0 { n } else { seen_by(w, ids_of(w, m, ino), n) } }
+fn seen_by(w: World, k: u32, n: Node) -> Node {
+    if k == 0 { return n }
+    Node { uid: map_in(w.idmaps[k.to_u64() - 1].u, n.uid) ?? 0xffffffff, gid: map_in(w.idmaps[k.to_u64() - 1].g, n.gid) ?? 0xffffffff, ..n }
+}
+/// The other way: the number that is kept for an owner named through mount `m`; all ones when there is none.
+@inline fn kept_uid(w: World, m: u32, id: u32) -> u32 { if w.idmaps.len() == 0 || m == 0 || w.mnts[m.to_u64()].ids == 0 { id } else { map_out(w.idmaps[w.mnts[m.to_u64()].ids.to_u64() - 1].u, id) ?? 0xffffffff } }
+@inline fn kept_gid(w: World, m: u32, id: u32) -> u32 { if w.idmaps.len() == 0 || m == 0 || w.mnts[m.to_u64()].ids == 0 { id } else { map_out(w.idmaps[w.mnts[m.to_u64()].ids.to_u64() - 1].g, id) ?? 0xffffffff } }
+/// Whether what the program makes through mount `m` can have an owner.
+fn no_owner(w: World, m: u32) -> bool { w.idmaps.len() > 0 && (kept_uid(w, m, fs_user(w.procs[me(w)])) == 0xffffffff || kept_gid(w, m, fs_group(w.procs[me(w)])) == 0xffffffff) }

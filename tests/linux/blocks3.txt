@@ -1,0 +1,66 @@
+net 0
+version 2 EINVAL [None]
+header 0 0 32
+header 1 0 32
+header 2 0 48
+header 3 -1 EINVAL
+stats (0, 0, 0) 12 8
+ring (4096, 2, 2048, 4, 0, 0, 0, 16) EINVAL None None None None None
+ring (4096, 2, 2048, 4, 0, 0, 0, 27) EINVAL None None None None None
+ring (4096, 2, 64, 128) EINVAL None None None None None
+ring (4096, 2, 80, 102) None EBUSY EBUSY EBUSY None None
+ring (4096, 2, 2048, 3) EINVAL None None None None None
+ring (4096, 0, 2048, 1) EINVAL None None None None None
+ring (4096, 0, 0, 0) None None None None None None
+ring (1000, 2, 500, 4) EINVAL None None None None None
+ring (4096, 2, 2048, 4, 0, 4294967295) EINVAL None None None None None
+ring (4096, 2, 2048, 4, 0, 2147483647) EINVAL None None None None None
+ring (4096, 2, 2048, 4, 0, 3980) EINVAL None None None None None
+ring (4096, 2, 2048, 4, 0, 3981) EINVAL None None None None None
+ring (4096, 2, 2048, 4, 0, 3973) None EBUSY EBUSY EBUSY None None
+ring (4096, 2, 2048, 4, 0, 3976) None EBUSY EBUSY EBUSY None None
+ring (4096, 2, 2048, 4, 0, 3977) EINVAL None None None None None
+ring (0, 2, 2048, 4) EINVAL None None None None None
+ring (2147483648, 2, 2048, 4) EINVAL None None None None None
+ring (8192, 2, 8192, 2, 5, 16, 1) None EBUSY EBUSY EBUSY None None
+reserve EINVAL None
+open None
+[{'ver': 2, 'priv': 48, 'status': 0, 'num': 0, 'first': 72, 'len': 72, 'seq': 1}, {'ver': 0, 'priv': 0, 'status': 0, 'num': 0, 'first': 0, 'len': 0, 'seq': 0}, {'ver': 0, 'priv': 0, 'status': 0, 'num': 0, 'first': 0, 'len': 0, 'seq': 0}] []
+not yet 0 3
+by time [1] True {'ver': 2, 'priv': 48, 'status': 33, 'num': 3, 'first': 72, 'len': 488, 'seq': 1}
+[(144, 60, 60, 1, 82, 96, 0, 0, True, '110001000006020000000001', b'\xb5aa', 97), (160, 77, 77, 1, 82, 96, 0, 0, True, '110001000006020000000001', b'\xb5bb', 98), (0, 23, 23, 1, 82, 96, 0, 0, True, '110001000006020000000001', b'\xb5cc', 99), ('last', True, True)]
+next {'ver': 2, 'priv': 48, 'status': 0, 'num': 0, 'first': 72, 'len': 72, 'seq': 2} [1]
+given back []
+empty stays 0 2
+full [{'ver': 2, 'priv': 48, 'status': 1, 'num': 3, 'first': 72, 'len': 3336, 'seq': 4}, {'ver': 2, 'priv': 48, 'status': 1, 'num': 3, 'first': 72, 'len': 3336, 'seq': 2}, {'ver': 2, 'priv': 48, 'status': 1, 'num': 3, 'first': 72, 'len': 3336, 'seq': 3}]
+[[(1088, 1000, 65), (1088, 1000, 66), (0, 1000, 67), ('last', True, True)], [(1088, 1000, 68), (1088, 1000, 69), (0, 1000, 70), ('last', True, True)], [(1088, 1000, 71), (1088, 1000, 72), (0, 1000, 73), ('last', True, True)]]
+stats (19, 7, 1) (0, 0, 0)
+open again {'ver': 2, 'priv': 48, 'status': 0, 'num': 0, 'first': 72, 'len': 72, 'seq': 5}
+[1]
+{'ver': 2, 'priv': 48, 'status': 33, 'num': 1, 'first': 72, 'len': 656, 'seq': 5}
+long [(0, 0, 7), (33, 1, 5), (33, 1, 6)] [(0, 1500, 1500, 1, 82, 96, 0, 0, True, '110001000006020000000001', b'\xb5ll', 108), ('last', True, True)]
+busy EBUSY EBUSY
+recv -
+gone None None
+open None
+[{'ver': 2, 'priv': 48, 'status': 0, 'num': 0, 'first': 72, 'len': 72, 'seq': 1}, {'ver': 0, 'priv': 0, 'status': 0, 'num': 0, 'first': 0, 'len': 0, 'seq': 0}, {'ver': 0, 'priv': 0, 'status': 0, 'num': 0, 'first': 0, 'len': 0, 'seq': 0}] []
+not yet 0 3
+by time [1] True {'ver': 2, 'priv': 48, 'status': 33, 'num': 3, 'first': 72, 'len': 488, 'seq': 1}
+[(144, 46, 46, 1, 96, 96, 0, 0, True, '110001000006020000000001', b'aaa', 97), (160, 63, 63, 1, 96, 96, 0, 0, True, '110001000006020000000001', b'bbb', 98), (0, 9, 9, 1, 96, 96, 0, 0, True, '110001000006020000000001', b'\x00\x00\x00', 99), ('last', True, True)]
+next {'ver': 2, 'priv': 48, 'status': 0, 'num': 0, 'first': 72, 'len': 72, 'seq': 2} [1]
+given back []
+empty stays 0 2
+full [{'ver': 2, 'priv': 48, 'status': 1, 'num': 3, 'first': 72, 'len': 3336, 'seq': 4}, {'ver': 2, 'priv': 48, 'status': 1, 'num': 3, 'first': 72, 'len': 3336, 'seq': 2}, {'ver': 2, 'priv': 48, 'status': 1, 'num': 3, 'first': 72, 'len': 3336, 'seq': 3}]
+[[(1088, 986, 65), (1088, 986, 66), (0, 986, 67), ('last', True, True)], [(1088, 986, 68), (1088, 986, 69), (0, 986, 70), ('last', True, True)], [(1088, 986, 71), (1088, 986, 72), (0, 986, 73), ('last', True, True)]]
+stats (19, 7, 1) (0, 0, 0)
+open again {'ver': 2, 'priv': 48, 'status': 0, 'num': 0, 'first': 72, 'len': 72, 'seq': 5}
+[1]
+{'ver': 2, 'priv': 48, 'status': 33, 'num': 1, 'first': 72, 'len': 656, 'seq': 5}
+long [(0, 0, 7), (33, 1, 5), (33, 1, 6)] [(0, 1486, 1486, 1, 96, 96, 0, 0, True, '110001000006020000000001', b'lll', 108), ('last', True, True)]
+busy EBUSY EBUSY
+recv -
+gone None None
+None
+cut {'ver': 2, 'priv': 48, 'status': 1, 'num': 0, 'first': 2848, 'len': 2848, 'seq': 1} []
+None
+many [{'ver': 2, 'priv': 48, 'status': 1, 'num': 397, 'first': 48, 'len': 65496, 'seq': 1}, {'ver': 2, 'priv': 48, 'status': 33, 'num': 303, 'first': 48, 'len': 49896, 'seq': 2}] 55450 (700, 0, 1)

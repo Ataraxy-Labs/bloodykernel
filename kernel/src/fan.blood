@@ -1,0 +1,334 @@
+/// fanotify: hears about files with an open descriptor for each, and may be asked before something is opened or read.
+namespace kern
+
+pub struct Fan { file: u32, flags: u64, give: u32, marks: Vec<FanMark>, queue: Vec<FanNote>, over: bool = false }
+/// kind: 0 one file or folder, 0x10 the mount, 0x100 the whole file system
+@derive(Copy) pub struct FanMark { kind: u32, ino: u32, at: u32 = 0, mask: u64 = 0, skip: u64 = 0, skip_dirs: bool = true, stays: bool = false }
+pub struct FanNote { mask: u64, ino: u32, more: Vec<u8>, pid: u32, ask: u32, m: u32 = 0 }
+/// Somebody waits for an answer. state: 0 waiting, 1 yes, 2 no
+@derive(Copy) pub struct FanAsk { id: u32, fan: u32, task: u64, ino: u32, what: u64, fd: i64 = -1, state: u8 = 0 }
+const QUIET: u64 = 0xfa
+const F_ENTRY: u64 = 0x100003c0 // events about a folder's names
+const F_PERM: u64 = 0x70000
+
+fn fan_of(w: World, f: u64) -> u64 { for i in 0..w.fans.len() { if w.fans[i].file.to_u64() == f { return i } }; 0 }
+fn fan_ids(x: Fan) -> bool { x.flags & 0xe00 != 0 }
+/// Which of the event's bits this group wants to hear.
+fn fan_wants(x: Fan, ino: u32, dir: u32, mask: u64, entry_: bool, folder: bool, m_: u32, sb: (u32, u32)) -> u64 {
+    let hit: u64 = 0; let skip: u64 = 0
+    for m in x.marks {
+        let own_ = if m.kind == 0 { m.ino == ino } else if m.kind == 0x10 { m.at == 0 || m.at == m_ } else if m.kind == 0x100 { m.at == 0 || m.at == sb.0 || m.at == sb.1 } else { false }
+        let child = !entry_ && m.kind == 0 && dir != 0 && m.ino == dir && mask & 0xc00 == 0
+        if !own_ && !child { continue }
+        if !(folder && m.skip_dirs) && (own_ || !m.skip_dirs || m.mask & 0x8000000 != 0) { skip = skip | m.skip }
+        if folder && m.mask & 0x40000000 == 0 { continue }
+        if !own_ && m.mask & 0x8000000 == 0 { continue }
+        hit = hit | m.mask
+    }
+    mask & hit & ~skip & 0x1007ffff
+}
+const NOWHERE: u32 = 0xffffffff
+/// The file systems something belongs to: the one of its mount, and the one that keeps it.
+fn fan_sb(w: World, m: u32, ino: u32) -> (u32, u32) needs { std.Unsafe } { (if !w.mounted || m == 0 || m == NOWHERE { 0 } else { w.mnts[m.to_u64()].sb }, if ino & PROC != 0 { 0 } else { w.nodes.get(ino.to_u64()).sb }) }
+fn fan_push(mut w: World, i: u64, n: FanNote) {
+    let folder = n.mask & 0x40000000
+    if n.ask == 0 {
+        for k in 0..w.fans[i].queue.len() { let q = w.fans[i].queue[k]; if q.ask == 0 && q.ino == n.ino && q.pid == n.pid && q.more == n.more && (n.ino != 0 || q.mask & 0x40000000 == folder) { w.fans[i].queue[k].mask = q.mask | n.mask; return } }
+        if w.fans[i].queue.len() >= 16384 && w.fans[i].flags & 0x10 == 0 {
+            if !w.fans[i].over { w.fans[i].over = true; w.fans[i].queue.push(FanNote { mask: 0x4000, ino: 0, more: [], pid: 0, ask: 0 }) }
+            return
+        }
+    }
+    w.fans[i].queue.push(n.clone())
+    w.events += 1
+}
+/// The file a name in a folder stands for, or stood for a moment ago.
+fn fan_child(mut w: World, dir: u32, name: [u8]) -> u32 needs { K, std.Unsafe } { let c = if w.fan_kid != 0 { w.fan_kid } else { lookup(mut w, dir, name) }; if c & PROC != 0 { 0 } else { c } }
+/// One event for a file that got another name: where it was and where it is, as far as the group watches them.
+fn fan_renamed(mut w: World, from_: u32, was: [u8], to: u32, now: [u8], ino: u32) needs { K, std.Unsafe } {
+    let folder = w.nodes.get(ino.to_u64()).kind == N_DIR
+    for i in 0..w.fans.len() {
+        let all = false; let old = false; let new = false; let not = false
+        for m in w.fans[i].marks { if (m.kind != 0 || m.ino == from_ || m.ino == to) && !(folder && m.skip_dirs) && m.skip & 0x10000000 != 0 { not = true }; if m.mask & 0x10000000 == 0 || folder && m.mask & 0x40000000 == 0 { continue }; if m.kind != 0 { all = true }; if m.ino == from_ { old = true }; if m.ino == to { new = true } }
+        if not || (!all && !old && !new) { continue }
+        let more: Vec<u8> = []
+        if all || old { fan_info(mut w, 10, from_, was, true, mut more) }
+        if all || new { fan_info(mut w, 12, to, now, true, mut more) }
+        if w.fans[i].flags & 0x1000 != 0 { fan_info(mut w, 1, ino, [], false, mut more) }
+        let pid = if w.fans[i].flags & 0x100 != 0 { w.tasks[w.cur].tid } else { w.procs[me(w)].pid }
+        fan_push(mut w, i, FanNote { mask: 0x10000000 | (if folder { 0x40000000 } else { 0 }), ino: 0, more, pid, ask: 0 })
+    }
+}
+/// Tells who asked to hear about mounts what came to a view of the tree and what left it since the last call.
+fn fan_mounts(mut w: World) {
+    let now: Vec<(u32, u64)> = []
+    for i in 1..w.mnts.len() { if w.mnts[i].live && !w.mnts[i].loose { now.push((i.to_u32(), w.mnts[i].space)) } }
+    let was = w.fan_views.clone()
+    if was != now {
+        for x in was { if !now.contains(x) { fan_mount(mut w, x.1, x.0, 0x2000000) } }
+        for x in now { if !was.contains(x) { fan_mount(mut w, x.1, x.0, 0x1000000) } }
+        w.fan_views = now
+    }
+}
+fn fan_mount(mut w: World, s: u64, m: u32, bit: u64) {
+    for i in 0..w.fans.len() { for k in w.fans[i].marks.clone() {
+        if k.kind != 0x110 || pr_pid(k.ino).to_u64() != s || k.mask & bit == 0 { continue }
+        let more: Vec<u8> = []
+        put_le(mut more, 7, 2); put_le(mut more, 16, 2); put_le(mut more, 0, 4); put_le(mut more, MNT_ID + m.to_u64(), 8)
+        let who = if w.fans[i].flags & 0x100 != 0 { w.tasks[w.cur].tid } else { w.procs[me(w)].pid }
+        fan_push(mut w, i, FanNote { mask: bit, ino: 0, more, pid: who, ask: 0 })
+    } }
+}
+/// Something happened to `ino`, which `dir` calls `name`; or, with `entry_`, to that name in folder `ino`.
+fn fan_tell(mut w: World, ino: u32, dir: u32, name: [u8], mask: u64, entry_: bool) needs { K, std.Unsafe } {
+    let m = w.at_m
+    fan_tell_at(mut w, ino, dir, name, mask, entry_, m)
+    // a folder of an overlay: the one it is laid over is opened and read too
+    let n = w.nodes.get(ino.to_u64())
+    if !entry_ && n.kind == N_DIR && n.ov != 0 && mask & 0xc00 == 0 {
+        let k = n.ov.to_u64() - 1
+        let real = if w.folds[k].up != 0 { w.folds[k].up } else if w.folds[k].lows.len() > 0 { w.folds[k].lows[0] } else { 0 }
+        if real != 0 && real & PROC == 0 { let r = w.nodes.get(real.to_u64()); let up = if r.dent != 0 { w.dents.get(r.dent.to_u64()).parent } else { 0 }; fan_tell_at(mut w, real, up, name, mask, false, NOWHERE) }
+    }
+}
+fn fan_tell_at(mut w: World, ino: u32, dir: u32, name: [u8], mask: u64, entry_: bool, m_: u32) needs { K, std.Unsafe } {
+    let sb = fan_sb(w, m_, ino)
+    let folder = if entry_ { mask & 0x40000000 != 0 } else { w.nodes.get(ino.to_u64()).kind == N_DIR }
+    let pid = w.procs[me(w)].pid
+    let tid = w.tasks[w.cur].tid
+    for i in 0..w.fans.len() {
+        // what the event says is skipped once a write clears it
+        if mask & 2 != 0 { for k in 0..w.fans[i].marks.len() { if (w.fans[i].marks[k].ino == ino || (w.fans[i].marks[k].kind == 0x10 && w.fans[i].marks[k].at == m_) || (w.fans[i].marks[k].kind == 0x100 && (w.fans[i].marks[k].at == sb.0 || w.fans[i].marks[k].at == sb.1))) && !w.fans[i].marks[k].stays { w.fans[i].marks[k].skip = 0 } } }
+        let bits = fan_wants(w.fans[i], ino, dir, mask, entry_, folder, m_, sb)
+        if bits == 0 { continue }
+        let ids = fan_ids(w.fans[i])
+        if folder && ids { bits = bits | 0x40000000 }
+        let who = if w.fans[i].flags & 0x100 != 0 { tid } else { pid }
+        if !ids { fan_push(mut w, i, FanNote { mask: bits, ino, more: [], pid: who, ask: 0, m: if m_ == NOWHERE { 0 } else { m_ } }); continue }
+        // which folder and name, then which file
+        let how = w.fans[i].flags
+        let more: Vec<u8> = []
+        let up = if entry_ || folder { ino } else { dir }
+        let self_ = bits & 0xc00 != 0 && !folder
+        if self_ && how & 0x200 == 0 { continue }
+        if how & 0x400 != 0 && up != 0 && !self_ {
+            let as_: Vec<u8> = if folder && !entry_ { b".".to_vec() } else { name.to_vec() }
+            if how & 0x800 != 0 { fan_info(mut w, 2, up, as_, true, mut more) } else { fan_info(mut w, 3, up, [], false, mut more) }
+        }
+        if how & 0x1000 != 0 && entry_ { let c = fan_child(mut w, ino, name); if c != 0 { fan_info(mut w, 1, c, [], false, mut more) } }
+        if how & 0x200 != 0 && (how & 0x400 == 0 || (!entry_ && !folder) || self_) { fan_info(mut w, 1, ino, [], false, mut more) }
+        fan_push(mut w, i, FanNote { mask: bits, ino: 0, more, pid: who, ask: 0 })
+    }
+}
+/// Asks the groups that want to be asked. 0: go on; BLOCK: no answer yet; -1: no.
+fn fan_ask(mut w: World, ino: u32, what: u64) -> i64 needs { K, std.Unsafe } {
+    if ino & PROC != 0 || w.hush { return 0 }
+    let n = w.nodes.get(ino.to_u64())
+    let dir: u32 = if n.dent != 0 { w.dents.get(n.dent.to_u64()).parent } else { 0 }
+    let t = w.cur
+    let m_ = w.at_m
+    let sb = fan_sb(w, m_, ino)
+    let wait = false
+    for i in 0..w.fans.len() {
+        let bits = fan_wants(w.fans[i], ino, dir, what, false, n.kind == N_DIR, m_, sb)
+        if bits == 0 { continue }
+        let fan = w.fans[i].file
+        let known = false
+        for a in w.fan_asks { if a.task == t && a.ino == ino && a.what == what && a.fan == fan { known = true; if a.state == 2 { return -1 }; if a.state == 0 { wait = true } } }
+        if known { continue }
+        w.next_ask += 1
+        let id = w.next_ask
+        w.fan_asks.push(FanAsk { id, fan, task: t, ino, what })
+        let pid = if w.fans[i].flags & 0x100 != 0 { w.tasks[t].tid } else { w.procs[me(w)].pid }
+        fan_push(mut w, i, FanNote { mask: bits, ino, more: [], pid, ask: id })
+        wait = true
+    }
+    if wait { BLOCK } else { 0 }
+}
+/// The call is over: its answers are used up, and a question nobody read is taken back.
+fn fan_done(mut w: World, t: u64) {
+    let left: Vec<u32> = []
+    for a in w.fan_asks { if a.task == t && a.state == 0 { left.push(a.id) } }
+    w.fan_asks.retain({ a => a.task != t })
+    if left.len() > 0 { for i in 0..w.fans.len() { w.fans[i].queue.retain({ q => q.ask == 0 || !left.contains(q.ask) }) } }
+}
+fn fan_closed(mut w: World, f: u64) needs { K, std.Unsafe } {
+    let i = fan_of(w, f)
+    if i >= w.fans.len() || w.fans[i].file.to_u64() != f { return }
+    let marks = w.fans[i].marks.clone()
+    let _ = w.fans.try_remove(i)
+    ears_weigh(mut w)
+    for m in marks { if m.ino != 0 { release_ino(mut w, m.ino) } }
+    for k in 0..w.fan_asks.len() { if w.fan_asks[k].fan.to_u64() == f && w.fan_asks[k].state == 0 { w.fan_asks[k].state = 1 } }
+    w.events += 1
+}
+fn sys_fan_init(mut w: World, flags0: u64, give0: u64) -> i64 needs { K, std.Unsafe } {
+    let flags = flags0 & 0xffffffff
+    if !right_in(w, 0, 21) && flags & 0x20 == 0 && flags & 0xe00 == 0 { return -1 }
+    if flags & ~0x7fffu64 != 0 { return -22 }
+    if flags & 0x180 == 0x180 { return -22 }
+    let give = open_flags((give0 & 0xffffffff).to_u32())
+    if give & 3 == 3 || give & ~0x1c9c03u32 & ~0x20000u32 != 0 { return -22 }
+    let ids = flags & 0xe00
+    if ids != 0 && flags & 12 != 0 { return -22 }
+    if flags & 12 == 12 || (flags & 0x800 != 0 && flags & 0x400 == 0) { return -22 }
+    if flags & 0x1000 != 0 && flags & 0xe00 != 0xe00 { return -22 }
+    // hearing about mounts goes with nothing else
+    if flags & 0x4000 != 0 && (flags & 0xe0c != 0) { return -22 }
+    let who = w.procs[me(w)].euid
+    if most_full(w, K_FANS, w.procs[me(w)].own.user, who) { return -24 }
+    let f = file_new(mut w, F_FAN, 0, (if flags & 2 != 0 { O_NONBLOCK } else { 0 }) | 2)
+    w.files[f].o_uid = who; w.files[f].by = opener_now(w)
+    if flags & 0x4000 != 0 { lay_out(mut w); fan_mounts(mut w) }
+    w.fans.push(Fan { file: f.to_u32(), flags, give, marks: [], queue: [] })
+    ears_weigh(mut w)
+    fd_new(mut w, f, flags & 1 != 0, 0)
+}
+fn sys_fan_mark(mut w: World, fd: u64, flags0: u64, mask: u64, dir: u64, path: u64) -> i64 needs { K, std.Unsafe } {
+    let flags = flags0 & 0xffffffff
+    if mask >> 32 != 0 || flags & ~0x7ffu64 != 0 { return -22 }
+    let kind = flags & 0x110
+    if (kind == 0x110) != (mask & 0x3000000 != 0 && flags & 0x83 != 0x80) && (kind == 0x110 || mask & 0x3000000 != 0) && flags & 0x83 != 0x80 { return -22 }
+    let cmd = flags & 0x83
+    if cmd == 0x80 { if flags & ~0x190u64 != 0 { return -22 } } else if cmd != 1 && cmd != 2 { return -22 } else if mask == 0 { return -22 }
+    if mask & ~0x5b17ffffu64 != 0 || mask & 0x2000 != 0 { return -22 }
+    if flags & 0x420 == 0x420 { return -22 }
+    let f = open_of(w, fd)
+    if f == 0 { return -9 }
+    if w.files[f].kind != F_FAN { return -22 }
+    let i = fan_of(w, f)
+    let ids = fan_ids(w.fans[i])
+    if (w.fans[i].flags & 0x4000 != 0) != (kind == 0x110) { return -22 }
+    if mask & 0x170000 != 0 && w.fans[i].flags & 12 == 0 { return -22 }
+    if mask & 0x100000 != 0 { if w.fans[i].flags & 12 != 8 { return -22 }; if mask & 0x40000000 != 0 { return -22 }; return -95 }
+    if mask & 0x8000 != 0 && kind != 0x100 { return -22 }
+    if flags & 0x200 != 0 && kind != 0 { return -22 }
+    if mask & ~0x4807903bu64 & 0xffff8fff != 0 && mask & 0x10000fc4 != 0 && (!ids || kind == 0x10) { return -22 }
+    if mask & 0x10000000 != 0 { if w.fans[i].flags & 0x800 == 0 { return -22 } }
+    if cmd == 0x80 {
+        let gone: Vec<u32> = []
+        for m in w.fans[i].marks { if m.kind.to_u64() == kind && m.ino != 0 { gone.push(m.ino) } }
+        w.fans[i].marks.retain({ m => m.kind.to_u64() != kind })
+        for x in gone { release_ino(mut w, x) }
+        return 0
+    }
+    let ino: u32 = 0
+    if path == 0 {
+        if dir & 0xffffffff == 0xffffff9c { ino = w.procs[me(w)].cwd; w.at_m = w.procs[me(w)].own.cwd_m } else { let g = open_of(w, dir); if g == 0 { return -9 }; ino = w.files[g].ino; w.at_m = w.files[g].m; if flags & 8 != 0 && ino != 0 && w.node(ino).kind != N_DIR { return -20 } }
+        if ino == 0 { return -22 }
+    } else {
+        let rc = find_node(mut w, dir, path, flags & 4 == 0, mut ino)
+        if rc < 0 { return rc }
+        if flags & 8 != 0 && w.node(ino).kind != N_DIR { return -20 }
+    }
+    let n = w.node(ino)
+    if kind == 0x110 {
+        // the events of a view of the tree, by the file that stands for it
+        if ino & PROC == 0 || pr_what(ino) != P_NSFILE || pr_fd(ino) != 0 { return -22 }
+        if !right_in(w, w.sp.owners[pr_pid(ino).to_u64()], 21) { return -1 }
+    } else if ino & PROC != 0 {
+        // nobody can be asked about what is made up on the spot
+        if mask & 0x170000 != 0 { return -22 }
+    }
+    if !may(w, n, 4) { return -13 }
+    if flags & 0x400 != 0 && flags & 0x40 == 0 && cmd == 1 { if kind != 0 { return -22 }; if n.kind == N_DIR { return -21 } }
+    // what only folders have can't be asked of a file: always so with the newer ways of asking
+    if (flags & 0x400 != 0 || mask & 0x10000000 != 0 || w.fans[i].flags & 0x1000 != 0) && n.kind != N_DIR && kind == 0 && mask & 0x580003c0 != 0 { return -20 }
+    let key: u32 = if kind == 0 || kind == 0x110 { ino } else { 0 }
+    let at_: u32 = if !w.mounted || ino & PROC != 0 { 0 } else if kind == 0x10 { w.at_m } else if kind == 0x100 { if w.at_m != 0 { w.mnts[w.at_m.to_u64()].sb } else { 0 } } else { 0 }
+    let k: u64 = 0
+    while k < w.fans[i].marks.len() && !(w.fans[i].marks[k].kind.to_u64() == kind && w.fans[i].marks[k].ino == key && w.fans[i].marks[k].at == at_) { k += 1 }
+    if cmd == 2 {
+        if k == w.fans[i].marks.len() { return -2 }
+        if flags & 0x420 != 0 { w.fans[i].marks[k].skip = w.fans[i].marks[k].skip & ~mask } else { w.fans[i].marks[k].mask = w.fans[i].marks[k].mask & ~mask }
+        if (w.fans[i].marks[k].mask | w.fans[i].marks[k].skip) & 0xbfffffff & ~0x8000000u64 == 0 { let _ = w.fans[i].marks.try_remove(k); if key != 0 { release_ino(mut w, key) } }
+        return 0
+    }
+    if k == w.fans[i].marks.len() && w.fans[i].flags & 0x20 == 0 { let x = w.fans[i].file.to_u64(); if most_full(w, K_MARKS, w.files[x].by.user, w.files[x].o_uid) { return -28 } }
+    if k == w.fans[i].marks.len() { if key != 0 { hold_ino(mut w, key) }; w.fans[i].marks.push(FanMark { kind: kind.to_u32(), ino: key, at: at_ }) }
+    if flags & 0x420 != 0 {
+        if w.fans[i].marks[k].stays && flags & 0x40 == 0 && flags & 0x400 != 0 { return -17 }
+        w.fans[i].marks[k].skip = w.fans[i].marks[k].skip | mask & 0x1007ffff
+        if flags & 0x400 == 0 || mask & 0x40000000 != 0 { w.fans[i].marks[k].skip_dirs = false }
+        if flags & 0x40 != 0 { w.fans[i].marks[k].stays = true }
+    } else { w.fans[i].marks[k].mask = w.fans[i].marks[k].mask | mask }
+    0
+}
+fn put_le(mut b: Vec<u8>, v: u64, n: u64) { for k in 0..n { b.push((v >> (k * 8) & 255).to_u8()) } }
+/// The number a file goes by: what name_to_handle_at gives too.
+fn fan_handle(mut w: World, ino: u32, mut b: Vec<u8>) needs { K, std.Unsafe } { put_le(mut b, 12, 4); put_le(mut b, 1, 4); put_le(mut b, ino.to_u64(), 4); put_le(mut b, HANDLE ^ w.node(ino).gen.to_u64() << 40, 8) }
+/// Marks a handle as one of ours; open_by_handle_at looks for it.
+const HANDLE: u64 = 0x626c6f6f64
+const FSID: u64 = 0x646f6f6c62
+fn fan_info(mut w: World, kind: u64, ino: u32, name: [u8], named: bool, mut out: Vec<u8>) needs { K, std.Unsafe } {
+    let b: Vec<u8> = []
+    fan_handle(mut w, ino, mut b)
+    if named { b.push_bytes(name); b.push(0) }
+    let len = (12 + b.len() + 3) / 4 * 4
+    put_le(mut out, kind, 2); put_le(mut out, len, 2); put_le(mut out, FSID, 8)
+    out.push_bytes(b)
+    for k in 12 + b.len()..len { out.push(0) }
+}
+fn fan_read(mut w: World, f: u64, va: u64, room: u64) -> i64 needs { K, std.Unsafe } {
+    let i = fan_of(w, f)
+    let done: u64 = 0
+    while w.fans[i].queue.len() > 0 {
+        let q = w.fans[i].queue[0].clone()
+        let how = w.fans[i].flags
+        let more = q.more.clone()
+        // a folder alone, in an event about a file of it, goes by the first kind
+        if how & 0xe00 == 0x400 && more.len() > 0 && q.mask & 0x400003c0 == 0 { more[0] = 1 }
+        let people = how & 0x80 != 0
+        let len = 24 + more.len() + (if people { 8 } else { 0 })
+        if room - done < len { return if done > 0 { done.to_i64() } else { -22 } }
+        let fd: i64 = -1
+        if how & 0xe00 == 0 && q.ino != 0 {
+            let give = w.fans[i].give
+            let kind = w.node(q.ino).kind
+            // for writing, on a mount that is there for reading only: the event is lost, or says so itself
+            let shut = give & 3 != 0 && kind == N_FILE && w.mounted && q.m != 0 && read_only(w, q.m)
+            if shut && how & 0x2000 == 0 { w.fans[i].queue.drop_front(1); return if done > 0 { done.to_i64() } else { -30 } }
+            if shut { fd = -30 } else {
+            let g = file_new(mut w, if kind == N_DIR { F_DIR } else { F_REG }, q.ino, give & ~0x80000u32 | (if kind == N_DIR { O_DIRECTORY } else { 0 }))
+            w.files[g].b = QUIET
+            fd = fd_new(mut w, g, give & 0x80000 != 0, 0)
+            if fd < 0 && how & 0x2000 == 0 { return if done > 0 { done.to_i64() } else { fd } }
+            }
+        } else if how & 0x2000 != 0 && how & 0xe00 != 0 { fd = -9 }
+        // whoever did it, as the reader's own space of processes numbers it: 0 when it isn't in there
+        let seen_ = pid_in(w, w.procs[me(w)].own.pid, q.pid)
+        if people {
+            // the process, as it is now: it can have ended
+            let there = false
+            for x in w.procs { if x.pid == q.pid && x.state != 2 { there = true } }
+            let g = if there && q.pid != 0 && seen_ != 0 { pidfd_new(mut w, q.pid, 0) } else if how & 0x2000 != 0 { -3 } else { -1 }
+            if g < -1 && how & 0x2000 == 0 { g = -2 }
+            put_le(mut more, 4, 2); put_le(mut more, 8, 2); put_le(mut more, g.to_u64() & 0xffffffff, 4)
+        }
+        let b: Vec<u8> = []
+        put_le(mut b, len, 4); put_le(mut b, 3, 2); put_le(mut b, 24, 2); put_le(mut b, q.mask, 8); put_le(mut b, fd.to_u64() & 0xffffffff, 4); put_le(mut b, seen_.to_u64(), 4)
+        b.push_bytes(more)
+        if !put_bytes(mut w, va.wrapping_add(done), b) { return if done > 0 { done.to_i64() } else { -14 } }
+        for k in 0..w.fan_asks.len() { if q.ask != 0 && w.fan_asks[k].id == q.ask { w.fan_asks[k].fd = fd } }
+        if q.mask & 0x4000 != 0 { w.fans[i].over = false }
+        w.fans[i].queue.drop_front(1)
+        done += len
+    }
+    if done > 0 { done.to_i64() } else if w.files[f].flags & O_NONBLOCK != 0 { -11 } else { BLOCK }
+}
+fn fan_answer(mut w: World, f: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    let i = fan_of(w, f)
+    if w.fans[i].flags & 12 == 0 { return -22 }
+    if n < 8 { return -22 }
+    let .Some(fd) = get32(mut w, va) else { return -14 }
+    let .Some(say) = get32(mut w, va.wrapping_add(4)) else { return -14 }
+    if say & ~0x10u32 != 1 && say & ~0x10u32 != 2 { return -22 }
+    if say & 0x10 != 0 && w.fans[i].flags & 0x40 == 0 { return -22 }
+    if fd.to_i32() < 0 { return -22 }
+    for k in 0..w.fan_asks.len() { if w.fan_asks[k].fan.to_u64() == f && w.fan_asks[k].fd == fd.to_i64() && w.fan_asks[k].state == 0 {
+        w.fan_asks[k].state = (say & 3).to_u8()
+        w.events += 1
+        return 8
+    } }
+    -2
+}

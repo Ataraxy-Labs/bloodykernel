@@ -1,0 +1,94 @@
+/// Small questions a program can ask through a file: PROCMAP_QUERY on /proc/PID/maps, and the calls of /dev/random.
+namespace kern
+
+/// A struct from a newer program is fine as long as what we don't know in it is zero.
+fn rest_zero(mut w: World, va: u64, from_: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    let i = from_
+    while i < n { let h = user(mut w, va.wrapping_add(i), false); if h == 0 { return -14 }; if r8(h) != 0 { return -7 }; i += 1 }
+    0
+}
+fn random_ioctl(mut w: World, c: u64, v: u64) -> i64 needs { K, std.Unsafe } {
+    if c == 0x80045200 { return if put32(mut w, v, 256) { 0 } else { -14 } }
+    if c != 0x40045201 && c != 0x40085203 && c != 0x5204 && c != 0x5206 && c != 0x5207 { return -22 }
+    if !right_in(w, 0, 21) { return -1 }
+    // more entropy is welcome and changes nothing: the host's own source is used
+    if c == 0x40045201 || c == 0x40085203 {
+        let .Some(n) = get32(mut w, v) else { return -14 }
+        if n >> 31 != 0 { return -22 }
+        if c == 0x40085203 { let .Some(size) = get32(mut w, v.wrapping_add(4)) else { return -14 }; if size >> 31 != 0 { return -22 }; if size > 0 && user(mut w, v.wrapping_add(8), false) == 0 { return -14 } }
+    }
+    0
+}
+/// The path of a file a program has in its memory. One that lives on a mount we do not stand on is looked for on that program's own.
+fn map_path(w: World, m: u64, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
+    if w.mounted {
+        for p in w.procs {
+            if p.state != 0 || !p.has_mm || p.mm != m { continue }
+            for k in [top_mnt(w), p.own.top_m, p.own.exe_m] { if k != 0 { let whole = true; let s = place_path(w, k, ino, top_mnt(w), top(w), mut whole); if whole { return s } } }
+            break
+        }
+    }
+    path_of(w, ino)
+}
+/// What stands at the end of a line of /proc/PID/maps.
+fn map_name(mut w: World, m: u64, v: Range) -> str needs { K, std.Unsafe } {
+    if is_code(w, v.ino) { if v.off == 0 { "[vdso]" } else { "[vvar]" } } else if v.ino != 0 { std.text.from_utf8_lossy(map_path(w, m, v.ino)) } else if v.flags & STACK != 0 { "[stack]" } else if v.start >= w.mms[m].brk0 && v.end <= w.mms[m].brk + PG && w.mms[m].brk0 != 0 { "[heap]" } else { "" }
+}
+/// The build id in a program's notes; empty when it has none.
+fn build_id(mut w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
+    let h = read_bytes(mut w, ino, 0, 64)
+    if h.len() < 64 || r_le(h, 0, 4) != 0x464c457f || h[4] != 2 || r_le(h, 54, 2) != 56 { return [] }
+    let at_ = r_le(h, 32, 8)
+    if at_ > MOST { return [] }
+    let t = read_bytes(mut w, ino, at_, r_le(h, 56, 2) * 56)
+    for k in 0..t.len() / 56 {
+        if r_le(t, k * 56, 4) != 4 || r_le(t, k * 56 + 8, 8) > MOST { continue }
+        let b = read_bytes(mut w, ino, r_le(t, k * 56 + 8, 8), std.num.min(r_le(t, k * 56 + 32, 8), PG))
+        let i: u64 = 0
+        while i + 12 <= b.len() {
+            let name = r_le(b, i, 4); let size = r_le(b, i + 4, 4); let kind = r_le(b, i + 8, 4)
+            let text = i + 12 + (name + 3) / 4 * 4
+            if text + size > b.len() { break }
+            if kind == 3 && name == 4 && size > 0 && size <= 20 && r_le(b, i + 12, 4) == 0x554e47 { return b[text..text + size].to_vec() }
+            i = text + (size + 3) / 4 * 4
+        }
+    }
+    []
+}
+fn map_query(mut w: World, pid: u32, va: u64) -> i64 needs { K, std.Unsafe } {
+    let .Some(n) = get64(mut w, va) else { return -14 }
+    if n > PG { return -7 }
+    if n < 24 { return -22 }
+    let q: Vec<u8> = []
+    let rc = raw_in(mut w, va, std.num.min(n, 104), mut q)
+    if rc < 0 { return rc }
+    let more_ = rest_zero(mut w, va, 104, n)
+    if more_ < 0 { return more_ }
+    while q.len() < 104 { q.push(0) }
+    let flags = r_le(q, 8, 8)
+    let want = r_le(q, 16, 8)
+    let name_room = r_le(q, 80, 4); let id_room = r_le(q, 84, 4); let name_at = r_le(q, 88, 8); let id_at = r_le(q, 96, 8)
+    if flags & ~0x3fu64 != 0 || (name_room == 0) != (name_at == 0) || (id_room == 0) != (id_at == 0) { return -22 }
+    let .Some(p) = pid_owner(w, pid) else { return -3 }
+    if w.procs[p].state != 0 { return -3 }
+    let m = w.procs[p].mm
+    let i = range_from(w, m, want)
+    let next = flags & 16 != 0
+    while true {
+        if i == w.mms[m].maps.len() { return -2 }
+        let v = w.mms[m].maps[i]
+        if !next && v.start > want { return -2 }
+        let file = if is_code(w, v.ino) { 0 } else { v.ino }
+        let has: u64 = (if v.prot & R != 0 { 1 } else { 0 }) | (if v.prot & W != 0 { 2 } else { 0 }) | (if v.prot & X != 0 { 4 } else { 0 }) | (if v.flags & SHARED != 0 { 8 } else { 0 })
+        if flags & 15 & ~has != 0 || (flags & 32 != 0 && file == 0) { if !next { return -2 }; i += 1; continue }
+        let name = std.bytes.of_str(map_name(mut w, m, v))
+        let id: Vec<u8> = if id_room > 0 && file != 0 { build_id(mut w, file) } else { [] }
+        if id.len() > id_room { return -36 }
+        if name_room > 0 && name.len() > 0 { name.push(0); if name.len() > name_room { return -36 } } else { name.clear() }
+        let o: Vec<u8> = q[..24].to_vec()
+        for x in [v.start, v.end, has, PG, if file != 0 { v.off } else { 0 }, file.to_u64(), 0, name.len() | id.len() << 32, name_at, id_at] { put_le(mut o, x, 8) }
+        if name.len() > 0 && !put_bytes(mut w, name_at, name) || id.len() > 0 && !put_bytes(mut w, id_at, id) { return -14 }
+        return if put_bytes(mut w, va, o[..std.num.min(n, 104)]) { 0 } else { -14 }
+    }
+    -2
+}

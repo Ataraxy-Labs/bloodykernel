@@ -1,0 +1,21 @@
+append f 0x8402
+nonblock f 0x8802
+nofollow f 0x28002
+sync f 0x109002
+dsync f 0x9002
+noatime f 0x48002
+noctty f 0x8002
+creat f 0x8002
+trunc f 0x8002
+cloexec f 0x8002
+asyn f 0xa002
+nofollow d 0x38000
+nonblock d 0x18800
+noatime d 0x58000
+cloexec d 0x18000
+nofollow /dev/null 0x28000
+nofollow /proc/self/stat 0x28000
+nofollow /dev/zero 0x28000
+path f 0x220000
+path d 0x210000
+set 0x68402

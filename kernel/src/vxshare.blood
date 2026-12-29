@@ -1,0 +1,273 @@
+/// VXLAN (RFC 7348): Ethernet frames of one network inside UDP messages of another. `ip link add NAME type vxlan`, who is behind which machine
+/// (`bridge fdb`, messages 28 to 30 of rtnetlink with AF_BRIDGE), and neighbours of any device (`ip neigh`).
+///
+/// A device lives in one network (where it was put) and speaks through another (where it was made). What programs of this machine say to each
+/// other over TCP and UDP is handed over, as everywhere here: `wire` asks vx_ends who is on the other side. Frames (ARP, packet sockets, what a
+/// TAP brings) really go out as UDP, through the outer network's devices, and come in the same way.
+///
+/// Not made: outer addresses of IPv6, one device for all numbers (`external`), and a tunnel whose far side is outside this machine.
+namespace kern
+
+const VXLAN: u8 = 6
+/// How often a frame may go in and out of tunnels before its answer's answer is lost: a tunnel that leads into itself ends here.
+const DEEP: u32 = 16
+/// `under`: the network the outer packets go through.
+@derive(Copy) pub struct Vx { live: bool = true, net: u32 = 0, ix: u32 = 0, under: u32 = 0, vni: u32 = 0, port: u32 = 0, local: u32 = 0, remote: u32 = 0, dev: u32 = 0, ttl: u8 = 0, tos: u8 = 0,
+    learn: bool = true, proxy: bool = false, l2: bool = false, l3: bool = false, sum: bool = true, age: u32 = 300, most: u32 = 0, low: u32 = 0, high: u32 = 0 }
+/// Behind which machine an Ethernet address is; address 0 is for all that nothing better is known of. `st` as in rtnetlink: 2 learned, 0x80 for good.
+@derive(Copy) pub struct Fdb { t: u32, mac: u64, to: u32, port: u32 = 0, vni: u32 = 0, dev: u32 = 0, st: u32 = 2, since: u64 = 0 }
+
+fn sx_yes(a: Vec<(u32, Vec<u8>)>, k: u32, other: bool) -> bool { if attr_of(a, k) is .Some(b) { b.len() > 0 && b[0] != 0 } else { other } }
+fn sx_four(a: Vec<(u32, Vec<u8>)>, k: u32, mut out: u32) -> bool { if attr_of(a, k) is .Some(b) { if b.len() != 4 { return false }; out = be(b, 0, 4).to_u32() }; true }
+fn sx_byte(a: Vec<(u32, Vec<u8>)>, k: u32) -> u8 { if attr_of(a, k) is .Some(b) { if b.len() > 0 { b[0] } else { 0 } } else { 0 } }
+/// What a new device was told; `from_` is the network it was made in.
+fn sx_new(mut w: World, n: u64, ix: u32, a: Vec<(u32, Vec<u8>)>, from_: u64, mtu_said: bool) -> i32 {
+    if attr_of(a, 1).is_none() { return -22 }
+    let x = Vx { net: n.to_u32(), ix, under: from_.to_u32(), vni: word_in(a, 1), port: 8472 }
+    if x.vni >= 1 << 24 { return -34 }
+    if attr_of(a, 16).is_some() || attr_of(a, 17).is_some() || sx_yes(a, 25, false) || sx_yes(a, 12, false) { return -95 }
+    if attr_of(a, 15) is .Some(p) { if p.len() < 2 { return -22 }; x.port = be(p, 0, 2).to_u32() }
+    if !sx_four(a, 4, mut x.local) || !sx_four(a, 2, mut x.remote) || x.local >> 28 == 14 { return -22 }
+    x.dev = word_in(a, 3)
+    let mtu: u32 = 1500
+    if x.dev == 1 { mtu = 65535 } else if x.dev != 0 { let .Some(j) = link_at(w, from_, x.dev) else { return -19 }; mtu = w.sp.nets[from_].links[j].mtu.saturating_sub(50) }
+    if x.remote >> 28 == 14 && x.dev == 0 { return -22 }
+    x.ttl = sx_byte(a, 5); x.tos = sx_byte(a, 6)
+    x.learn = sx_yes(a, 7, true); x.proxy = sx_yes(a, 11, false); x.l2 = sx_yes(a, 13, false); x.l3 = sx_yes(a, 14, false); x.sum = sx_yes(a, 18, true)
+    if attr_of(a, 8).is_some() { x.age = word_in(a, 8) }
+    if attr_of(a, 9).is_some() { x.most = word_in(a, 9) }
+    if attr_of(a, 10) is .Some(b) { if b.len() >= 4 { x.low = be(b, 0, 2).to_u32(); x.high = be(b, 2, 2).to_u32() } }
+    for y in w.vxs { if y.live && y.under == x.under && y.vni == x.vni && y.port == x.port { return -17 } }
+    let t: u64 = 0
+    while t < w.vxs.len() && w.vxs[t].live { t += 1 }
+    if t == w.vxs.len() { w.vxs.push(x) } else { w.vxs[t] = x }
+    if x.remote != 0 { w.fdbs.push(Fdb { t: t.to_u32(), mac: 0, to: x.remote, st: 0x82 }) }
+    if link_at(w, n, ix) is .Some(i) { w.sp.nets[n].links[i].peer = t.to_u32(); if !mtu_said { w.sp.nets[n].links[i].mtu = mtu } }
+    0
+}
+fn sx_drop(mut w: World, t: u32) { w.vxs[t.to_u64()].live = false; w.fdbs.retain({ q => q.t != t }) }
+fn sx_moved(mut w: World, t: u32, n: u64, ix: u32) { w.vxs[t.to_u64()].net = n.to_u32(); w.vxs[t.to_u64()].ix = ix }
+/// A network ended: devices elsewhere that spoke through it can't any more.
+fn sx_ended(mut w: World, n: u64) { for t in 0..w.vxs.len() { let x = w.vxs[t]; if x.live && x.under.to_u64() == n && x.net.to_u64() != n { link_drop(mut w, x.net.to_u64(), x.ix) } } }
+fn sx_one(on: bool) -> Vec<u8> { [if on { 1 } else { 0 }] }
+fn sx_ip(v: u32) -> Vec<u8> { let b: Vec<u8> = []; put_be(mut b, v.to_u64(), 4); b }
+/// What `ip -d link` shows of it.
+fn sx_msg(w: World, x: Link, mut info: Vec<u8>) {
+    let v = w.vxs[x.peer.to_u64()]
+    let b: Vec<u8> = []
+    nl_attr(mut b, 1, le32(v.vni))
+    if v.remote != 0 { nl_attr(mut b, 2, sx_ip(v.remote)) }
+    if v.dev != 0 { nl_attr(mut b, 3, le32(v.dev)) }
+    if v.local != 0 { nl_attr(mut b, 4, sx_ip(v.local)) }
+    nl_attr(mut b, 5, [v.ttl]); nl_attr(mut b, 28, [0]); nl_attr(mut b, 6, [v.tos]); nl_attr(mut b, 26, le32(0))
+    nl_attr(mut b, 7, sx_one(v.learn)); nl_attr(mut b, 11, sx_one(v.proxy)); nl_attr(mut b, 12, [0]); nl_attr(mut b, 13, sx_one(v.l2)); nl_attr(mut b, 14, sx_one(v.l3)); nl_attr(mut b, 25, [0])
+    nl_attr(mut b, 8, le32(v.age)); nl_attr(mut b, 9, le32(v.most)); let p: Vec<u8> = []; put_be(mut p, v.port.to_u64(), 2); nl_attr(mut b, 15, p)
+    nl_attr(mut b, 18, sx_one(v.sum)); nl_attr(mut b, 19, [0]); nl_attr(mut b, 20, [0]); nl_attr(mut b, 21, [0]); nl_attr(mut b, 22, [0])
+    let r: Vec<u8> = []; put_be(mut r, v.low.to_u64(), 2); put_be(mut r, v.high.to_u64(), 2); nl_attr(mut b, 10, r)
+    nl_attr(mut info, 2, b)
+}
+
+// ---- who is on the other side
+
+fn sx_old(w: World, y: Fdb) -> bool needs { K } { let age = w.vxs[y.t.to_u64()].age; y.st == 2 && age != 0 && quiet_clock(w) > y.since + age.to_u64() * 1000000000 }
+/// The outer network an address is in, and the address messages to it come from. Tunnels in tunnels are not looked through.
+fn sx_under(w: World, x: Vx, to: u32, mut src: Ad) -> i64 {
+    let a = Ad { lo: V4 | to.to_u64() }
+    let k = net_reach_in(w, x.under, a, mut src, false)
+    if x.local != 0 { src = Ad { lo: V4 | x.local.to_u64() } }
+    k
+}
+/// The devices a device of this kind can talk to: the same number and port, where it sends to, and up.
+fn sx_ends(w: World, n: u64, ix: u32) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    let .Some(i) = link_at(w, n, ix) else { return out }
+    let t = w.sp.nets[n].links[i].peer
+    let x = w.vxs[t.to_u64()]
+    let been: Vec<(u32, u32)> = []
+    for y in w.fdbs {
+        if y.t != t { continue }
+        let port = if y.port != 0 { y.port } else { x.port }
+        let vni = if y.vni != 0 { y.vni } else { x.vni }
+        if been.any({ q => q.0 == y.to && q.1 == port ^ vni << 8 }) { continue }
+        been.push((y.to, port ^ vni << 8))
+        let group = y.to >> 28 == 14
+        let src = Ad {}
+        let k: i64 = if group { -1 } else { sx_under(w, x, y.to, mut src) }
+        for z in w.vxs {
+            if !z.live || z.port != port || z.vni != vni || (z.net.to_u64() == n && z.ix == ix) { continue }
+            if group { if z.remote != y.to || x.dev == 0 || !wire_in(w, x.under.to_u64(), x.dev, false).any({ q => q.0 == z.under.to_u64() }) { continue } } else if k != z.under.to_i64() { continue }
+            if link_at(w, z.net.to_u64(), z.ix) is .Some(j) { if w.sp.nets[z.net.to_u64()].links[j].up { out.push((z.net.to_u64(), z.ix)) } }
+        }
+    }
+    out
+}
+
+// ---- frames
+
+/// A frame leaves through the device: once for the machine its address is behind, or for each that hears what is for everybody.
+fn sx_leave(mut w: World, n: u64, ix: u32, frame: Vec<u8>) needs { K, std.Unsafe } {
+    let .Some(i) = link_at(w, n, ix) else { return }
+    if !w.sp.nets[n].links[i].up || w.vx_deep >= DEEP { return }
+    let t = w.sp.nets[n].links[i].peer
+    let x = w.vxs[t.to_u64()]
+    let mac = be(frame, 0, 6)
+    let to: Vec<Fdb> = []
+    if frame[0] & 1 == 0 { for y in w.fdbs { if y.t == t && y.mac == mac && !sx_old(w, y) { to.push(y) } } }
+    if to.len() == 0 { for y in w.fdbs { if y.t == t && y.mac == 0 { to.push(y) } } }
+    w.vx_deep += 1
+    for y in to {
+        let src = Ad {}
+        let group = y.to >> 28 == 14
+        let there: i64 = if group { x.under.to_i64() } else { sx_under(w, x, y.to, mut src) }
+        if there < 0 || there == OUTSIDE { continue }
+        let link: u32 = x.dev
+        let local = !group && is_here(w, x.under, Ad { lo: V4 | y.to.to_u64() })
+        if !local && !group { if way_to(w, x.under.to_u64(), sx_ip(y.to)) is .Some(v) { link = v.link } }
+        if !local && (link <= 1 || (link == ix && x.under.to_u64() == n)) { continue }
+        if group { if x.local != 0 { src = Ad { lo: V4 | x.local.to_u64() } } else if first_ip(w, x.under.to_u64(), link, Ad { lo: V4 }) is .Some(a) { src = a } }
+        // the port it comes from tells one conversation from another, so that machines on the way can spread them
+        let mix = 2166136261u64; for k in 0..14u64 { mix = (mix ^ frame[k].to_u64()) * 16777619 & 0xffffffff }
+        let (low, high) = if x.high > x.low { (x.low.to_u64(), x.high.to_u64()) } else { (32768u64, 61000u64) }
+        let u: Vec<u8> = []
+        put_be(mut u, low + mix % (high - low), 2); put_be(mut u, (if y.port != 0 { y.port } else { x.port }).to_u64(), 2); put_be(mut u, frame.len() + 16, 2); put_be(mut u, 0, 2)
+        put_be(mut u, 0x08000000, 4); put_be(mut u, (if y.vni != 0 { y.vni } else { x.vni }).to_u64() << 8, 4)
+        u.push_bytes(frame)
+        let dst = Ad { lo: V4 | y.to.to_u64() }
+        if x.sum { let h = bytes_of(src); h.push_bytes(bytes_of(dst)); put_be(mut h, u.len(), 4); put_be(mut h, 17, 4); sum_in(mut u, 6, net_sum(h, 0)); if u[6] == 0 && u[7] == 0 { u[6] = 255; u[7] = 255 } }
+        let ttl: u64 = if x.ttl != 0 { x.ttl.to_u64() } else if group { 1 } else { 64 }
+        let head = ip_head(src, dst, 17, ttl, (x.tos & 0xfe).to_u64(), random_word(mut w) & 0xffff, false, u.len())
+        if local { ip_here(mut w, x.under, src, dst, 17, head, u) } else { head.push_bytes(u); dev_out(mut w, into(x.under.to_u64(), link), dst, head) }
+    }
+    w.vx_deep -= 1
+}
+/// A UDP message came to `to` in network `n`: whether it was for a tunnel. RFC 7348: the flag I must be set; what else is there is not looked at.
+fn sx_take(mut w: World, n: u32, from_: Ad, to: Ad, d: [u8]) -> bool needs { K, std.Unsafe } {
+    if w.vxs.len() == 0 { return false }
+    let mine = false
+    let hit: Option<u64> = .None
+    for t in 0..w.vxs.len() {
+        let x = w.vxs[t]
+        if !x.live || x.under != n || x.port != to.port { continue }
+        let .Some(i) = link_at(w, x.net.to_u64(), x.ix) else { continue }
+        if !w.sp.nets[x.net.to_u64()].links[i].up { continue }
+        mine = true
+        if d.len() >= 8 && d[0] & 8 != 0 && be(d, 4, 3) == x.vni.to_u64() { hit = .Some(t) }
+    }
+    let .Some(t) = hit else { return mine }
+    if d.len() < 8 + 14 { return true }
+    let x = w.vxs[t]
+    let frame: Vec<u8> = d[8..].to_vec()
+    let mac = be(frame, 6, 6); let far = (from_.lo & 0xffffffff).to_u32()
+    // our own voice, come back
+    if link_at(w, x.net.to_u64(), x.ix) is .Some(i) { if be(link_mac(w, x.net.to_u64(), i), 0, 6) == mac { return true } }
+    if x.learn && mac != 0 && frame[6] & 1 == 0 && is_v4(from_) {
+        let known = false
+        let now = quiet_clock(w)
+        for k in 0..w.fdbs.len() { if w.fdbs[k].t.to_u64() == t && w.fdbs[k].mac == mac { known = true; if w.fdbs[k].st == 2 { w.fdbs[k].to = far; w.fdbs[k].since = now } } }
+        if !known { if w.fdbs.len() >= 65536 || x.most != 0 && w.fdbs.count({ q => q.t.to_u64() == t && q.st == 2 }) >= x.most.to_u64() { let keep: Vec<Fdb> = []; for q in w.fdbs { if !sx_old(w, q) { keep.push(q) } }; w.fdbs = keep } else { w.fdbs.push(Fdb { t: t.to_u32(), mac, to: far, since: now }) } }
+    }
+    if w.vx_deep >= DEEP { return true }
+    w.vx_deep += 1
+    pk_come(mut w, x.net.to_u64(), x.ix, frame, 0)
+    w.vx_deep -= 1
+    true
+}
+
+// ---- `bridge fdb` and `ip neigh`
+
+fn near_msg(x: Near) -> Vec<u8> {
+    let b: Vec<u8> = [if is_v4(x.ip) { 2 } else { 10 }, 0, 0, 0]
+    let st: u32 = if x.st != 0 { x.st } else if x.mac.len() == 6 { 2 } else { 1 }
+    b.push_bytes(le32(x.ix)); put_le(mut b, st.to_u64(), 2); b.push(x.fl); b.push(1)
+    nl_attr(mut b, 1, bytes_of(x.ip)); if x.mac.len() == 6 { nl_attr(mut b, 2, x.mac.clone()) }
+    b
+}
+fn fdb_msg(w: World, y: Fdb) -> Vec<u8> {
+    let b: Vec<u8> = [7, 0, 0, 0]
+    b.push_bytes(le32(w.vxs[y.t.to_u64()].ix)); put_le(mut b, y.st.to_u64(), 2); b.push(2); b.push(0)
+    let m: Vec<u8> = []; put_be(mut m, y.mac, 6)
+    nl_attr(mut b, 2, m); nl_attr(mut b, 1, sx_ip(y.to))
+    if y.port != 0 { let p: Vec<u8> = []; put_be(mut p, y.port.to_u64(), 2); nl_attr(mut b, 6, p) }
+    if y.vni != 0 { nl_attr(mut b, 7, le32(y.vni)) }
+    if y.dev != 0 { nl_attr(mut b, 8, le32(y.dev)) }
+    b
+}
+/// Asked to add (28), take away (29) or show (30). A list is written out here; NOT_MINE when it is about nothing we keep.
+fn sx_who(mut w: World, f: u64, n: u64, m: Vec<u8>, kind: u32, flags: u32, seq: u32) -> i64 needs { K, std.Unsafe } {
+    let ix = nl_get(m, 20)
+    let a = nl_attrs(m, 28)
+    let fdb = m[16] == 7
+    if kind == 30 && flags & 0x300 == 0x300 {
+        if ix == 0 { ix = word_in(a, 8) }
+        let all: Vec<Vec<u8>> = []
+        if fdb { for y in w.fdbs { let x = w.vxs[y.t.to_u64()]; if x.net.to_u64() == n && (ix == 0 || x.ix == ix) && !sx_old(w, y) { all.push(fdb_msg(w, y)) } } }
+        else { for x in w.nears { if x.net.to_u64() == n && (ix == 0 || x.ix == ix) && (m[16] == 0 || (m[16] == 2) == is_v4(x.ip)) { all.push(near_msg(x)) } } }
+        for b in all { nl_put(mut w, f, 28, 2, seq, b) }
+        return 0
+    }
+    if m.len() < 28 { return -22 }
+    let .Some(i) = link_at(w, n, ix) else { return if ix == 0 { -22 } else if ix == 1 { NOT_MINE } else { -19 } }
+    let mac = attr_of(a, 2) ?? []
+    let to = attr_of(a, 1) ?? []
+    let st = nl_get(m, 24) & 0xffff
+    if !fdb {
+        if to.len() != 4 && to.len() != 16 { return -22 }
+        if (to.len() == 4) != (m[16] == 2) { return -22 }
+        let ip = ad_of(to)
+        let at_: Option<u64> = .None
+        for k in 0..w.nears.len() { let x = w.nears[k]; if x.net.to_u64() == n && x.ix == ix && x.ip.lo == ip.lo && x.ip.hi == ip.hi { at_ = .Some(k) } }
+        if kind == 30 { let .Some(k) = at_ else { return -2 }; let b = near_msg(w.nears[k]); nl_put(mut w, f, 28, 0, seq, b); return if flags & 4 != 0 { 0 } else { SAID } }
+        if kind == 29 { let .Some(k) = at_ else { return -2 }; let _ = w.nears.try_remove(k); return 0 }
+        if mac.len() != 0 && mac.len() != 6 { return -22 }
+        if mac.len() == 0 && st & 0xc0 != 0 { return -22 }
+        if at_ is .Some(_) { if flags & 0x200 != 0 { return -17 } } else if flags & 0x400 == 0 { return -2 }
+        let out: Vec<Vec<u8>> = []
+        let k = at_ ?? w.nears.len()
+        if at_ is .Some(_) { if flags & 0x100 == 0 && w.nears[k].mac.len() == 6 { return 0 } } else {
+            if w.nears.len() >= 8192 { return -105 }
+            w.nears.push(Near { net: n.to_u32(), ix, ip: Ad { hi: ip.hi, lo: ip.lo }, mac: [], since: quiet_clock(w), wait: [] })
+        }
+        if mac.len() == 6 { w.nears[k].mac = mac.clone(); out = w.nears[k].wait.clone(); w.nears[k].wait = [] }
+        w.nears[k].st = st; w.nears[k].fl = m[26]
+        w.pk_left = 4096
+        for p in out { frame_out(mut w, n, ix, mac.clone(), 0x800, p) }
+        return 0
+    }
+    if w.sp.nets[n].links[i].kind != VXLAN { return -95 }
+    let t = w.sp.nets[n].links[i].peer
+    if mac.len() != 6 { return -22 }
+    let hard = be(mac, 0, 6)
+    if to.len() == 16 { return -97 }
+    let ip: u32 = if to.len() == 4 { be(to, 0, 4).to_u32() } else { 0 }
+    let port: u32 = if attr_of(a, 6) is .Some(b) { if b.len() != 2 { return -22 }; be(b, 0, 2).to_u32() } else { 0 }
+    let vni = word_in(a, 7)
+    let any = false; let same: Option<u64> = .None; let first: Option<u64> = .None
+    for k in 0..w.fdbs.len() {
+        let y = w.fdbs[k]
+        if y.t != t || y.mac != hard { continue }
+        any = true
+        if first.is_none() { first = .Some(k) }
+        if y.to == ip && (y.port == port || port == w.vxs[t.to_u64()].port && y.port == 0) && (vni == 0 || y.vni == vni) { same = .Some(k) }
+    }
+    if kind == 30 { let .Some(k) = first else { return -2 }; let b = fdb_msg(w, w.fdbs[k]); nl_put(mut w, f, 28, 0, seq, b); return if flags & 4 != 0 { 0 } else { SAID } }
+    if kind == 29 {
+        if !any || to.len() == 4 && same.is_none() { return -2 }
+        if to.len() == 4 { let _ = w.fdbs.try_remove(same ?? 0) } else { w.fdbs.retain({ q => q.t != t || q.mac != hard }) }
+        return 0
+    }
+    if st & 0x82 == 0 { return -22 }
+    // where to: an address, or the one the device was made with
+    if ip == 0 { ip = w.vxs[t.to_u64()].remote; if to.len() == 0 && ip == 0 && flags & 0x400 == 0 { return -22 } }
+    let new = Fdb { t, mac: hard, to: ip, port: if port == w.vxs[t.to_u64()].port { 0 } else { port }, vni, dev: word_in(a, 8), st, since: quiet_clock(w) }
+    let many = hard == 0 || mac[0] & 1 != 0
+    if any && flags & 0x200 != 0 { return -17 }
+    if !any && flags & 0x400 == 0 { return -2 }
+    if any && flags & 0x100 != 0 { if many { return -95 }; w.fdbs[first ?? 0] = new; return 0 }
+    if any && flags & 0x800 != 0 { if !many { return -95 }; if same.is_none() { w.fdbs.push(new) }; return 0 }
+    if any { w.fdbs[first ?? 0].st = st; return 0 }
+    if w.vxs[t.to_u64()].most != 0 && w.fdbs.count({ q => q.t == t }) >= w.vxs[t.to_u64()].most.to_u64() { return -28 }
+    w.fdbs.push(new)
+    0
+}
+/// The answer was written already, and no "it went well" is wanted after it.
+const SAID: i64 = 1

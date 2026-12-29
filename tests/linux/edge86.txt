@@ -1,0 +1,11 @@
+master of a space of its own (("(0, 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM')", 0), ("(0, 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM')", 0))
+the end of a space of its own [('1', 0), ('2', 0), ('2', 0)]
+thread pointers that are not a program's ("[('EPERM', 'EPERM', 'EPERM'), ('EPERM', 'EPERM', 'EPERM'), ('EPERM', 'EPERM', 'EPERM'), ('EPERM', 'EPERM', 'EPERM')]", 0)
+back from a handler, no stack [(11, 0), (11, 0), (11, 0), (11, 0), (11, 0), (11, 0), (11, 0), (11, 0), (11, 0), (11, 0), (11, 0), (11, 0)]
+a handler, no stack [(11, 0), (11, 0), (11, 0), (11, 0), (11, 0), (11, 0), (11, 0), (11, 0), (11, 0), (11, 0), (11, 0), (11, 0)]
+a handler, stacks beyond the end [(11, 0), (11, 0), (11, 0), (0, 4), (11, 0), (11, 0), (11, 0)]
+times set, no stack [(0, 0)]
+filters come first ("(0, ['EPROTO', 'EMULTIHOP', 'EDOTDOT', 'EPROTO', 'EMULTIHOP', 'EDOTDOT', 'EPROTO', 'EMULTIHOP', 'EDOTDOT', 'EPROTO', 'EMULTIHOP', 'EDOTDOT', 'EPROTO', 'EMULTIHOP', 'EPROTO', 'EMULTIHOP', 'EDOTDOT'])", 0)
+only four calls left ('[9, 9, 9, 9, 9]', 0)
+questions and answers of absurd lengths ENOENT
+other owners for a tree ("([True, 'EPERM', 'EPERM', 'EBADF', 'EINVAL', True, 'EINVAL', 'EPERM'], 65534)", 0)

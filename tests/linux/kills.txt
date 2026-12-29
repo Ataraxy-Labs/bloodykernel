@@ -1,0 +1,45 @@
+(1000, 1000, 1000) to root {0: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM'], 10: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM']}
+ still there (0, 0)
+(2000, 2000, 2000) to root {0: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM'], 10: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM']}
+ still there (0, 0)
+(2000, 1000, 2000) to root {0: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM'], 10: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM']}
+ still there (0, 0)
+(1000, 2000, 2000) to root {0: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM'], 10: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM']}
+ still there (0, 0)
+(1000, 1000, 1000) to 1000 {0: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM'], 10: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM']}
+ still there (0, 0)
+(2000, 2000, 2000) to 1000 {0: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM'], 10: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM']}
+ still there (0, 0)
+(2000, 1000, 2000) to 1000 {0: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM'], 10: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM']}
+ still there (0, 0)
+(1000, 2000, 2000) to 1000 {0: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM'], 10: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM']}
+ still there (0, 0)
+(1000, 1000, 1000) to 1000 saved 2000 {0: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM'], 10: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM']}
+ still there (0, 0)
+(2000, 2000, 2000) to 1000 saved 2000 {0: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM'], 10: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM']}
+ still there (0, 0)
+(2000, 1000, 2000) to 1000 saved 2000 {0: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM'], 10: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM']}
+ still there (0, 0)
+(1000, 2000, 2000) to 1000 saved 2000 {0: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM'], 10: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM']}
+ still there (0, 0)
+(1000, 1000, 1000) to 1000 as 3000 {0: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM'], 10: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM']}
+ still there (0, 0)
+(2000, 2000, 2000) to 1000 as 3000 {0: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM'], 10: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM']}
+ still there (0, 0)
+(2000, 1000, 2000) to 1000 as 3000 {0: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM'], 10: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM']}
+ still there (0, 0)
+(1000, 2000, 2000) to 1000 as 3000 {0: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM'], 10: [0, 0, 0, 0, 'EPERM', 'EPERM', 0, 'EPERM', 'EPERM', 0, 0, 'EPERM']}
+ still there (0, 0)
+(1000, 1000, 1000) to 3000 as 1000 {0: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM'], 10: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM']}
+ still there (0, 0)
+(2000, 2000, 2000) to 3000 as 1000 {0: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM'], 10: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM']}
+ still there (0, 0)
+(2000, 1000, 2000) to 3000 as 1000 {0: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM'], 10: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM']}
+ still there (0, 0)
+(1000, 2000, 2000) to 3000 as 1000 {0: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM'], 10: ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM']}
+ still there (0, 0)
+bad numbers ['EINVAL', 'ESRCH', 'ESRCH', 'EPERM', 'EFAULT', 'ESRCH', 'ESRCH']
+go on ('(0, 0, 0)', "('EPERM', 'EPERM', 'EPERM')")
+stacks ["'EINVAL'", "'EINVAL'", "'EINVAL'", "('child', 11)", "'EINVAL'"]
+other stacks [0, 0, 0, 0]
+a handler there [11, 11, 11, 11, 11, 11]

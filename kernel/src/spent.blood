@@ -1,0 +1,323 @@
+/// Small answers that belong to no one place: processor time by kind, barriers between threads, the kernel's own log, full signal queues.
+namespace kern
+
+/// The clock says how long a program ran; how much of it went into calls is only measured once somebody has asked, since it takes two looks at the
+/// clock for every call.
+fn split_time(mut w: World) { if !w.split { w.stir += 1 }; w.split = true }
+/// The program just stopped: what it used until now was its own.
+@inline fn user_done(mut w: World) needs { K, std.Unsafe } { if w.split { user_split(mut w) } }
+/// The way into the program and out of it is the kernel's work too, and no clock of ours sees where it ends: the Mac knows how long the program
+/// itself ran. A longer gap is no way in or out, but time in which the Mac ran somebody else. A Linux on a shared machine doesn't see that and has the program
+/// pay; so here too, for its own and the kernel's time in the proportion both had so far.
+/// Of the time that is on task `t`'s account already, so much was the kernel's.
+fn was_ours(mut w: World, t: u64, n: u64) {
+    if n == 0 || t >= w.tasks.len() { return }
+    let p = w.tasks[t].proc
+    let d = std.num.min(n, w.tasks[t].cpu.saturating_sub(w.tasks[t].sys))
+    w.tasks[t].sys += d; w.procs[p].sys += std.num.min(d, w.procs[p].cpu.saturating_sub(w.procs[p].sys)); w.spent_sys += d
+}
+fn user_split(mut w: World) needs { K, std.Unsafe } {
+    let me_ = w.who
+    let road = road_ns(mut w, me_)
+    let .Some(ran) = program_ran(w.c.id) else { charge_as(mut w, false); let t = w.cur; if w.loaded { was_ours(mut w, t, road) }; return }
+    let k = w.who
+    while w.ran.len() <= k { w.ran.push(0) }
+    let own_ = ran - std.num.min(w.ran[k], ran)
+    let first = w.ran[k] == 0
+    w.ran[k] = ran
+    let from_ = w.turn_at
+    if !first && from_ != 0 && w.cur < w.tasks.len() {
+        let all = cpu_now(w) - std.num.min(from_, cpu_now(w))
+        // the rest comes first, up to a moment that lies as far back as the program ran
+        if all > own_ {
+            let gap = all - own_
+            let t = w.tasks[w.cur]
+            charge_until(mut w, from_ + (if gap < 20000 || t.cpu == 0 { gap } else { gap / 1000 * (t.sys * 1000 / t.cpu) }), true)
+            w.turn_at = std.num.max(w.turn_at, from_)
+            // timers and limits on processor time are looked at before the program can see the jump
+            if gap >= 20000 && (w.cpu_on || w.capped) { w.yielded = true }
+        }
+    }
+    charge_as(mut w, false)
+}
+/// It goes on: what was used since then was the kernel's.
+@inline fn call_done(mut w: World) needs { K } { if w.split { charge(mut w) } }
+fn ticks_row(mut w: World, one: Option<u64>, i: u64) -> str needs { K } {
+    split_time(mut w); charge_all(mut w)
+    let (all, sys) = if one is .Some(t) { (w.tasks[t].cpu, w.tasks[t].sys) } else { (w.procs[i].cpu, w.procs[i].sys) }
+    "${(all - sys) / 10000000} ${sys / 10000000} ${(w.procs[i].cpu_kids - w.procs[i].sys_kids) / 10000000} ${w.procs[i].sys_kids / 10000000}"
+}
+/// The first rows of /proc/stat: ours, the kernel's and what was left over. Which processor did it isn't written down, so each gets its share.
+fn stat_rows(mut w: World, up: u64) -> str needs { K } {
+    split_time(mut w); charge_all(mut w)
+    let n = cpus(w)
+    let u = (w.spent - w.spent_sys) / 10000000; let s = w.spent_sys / 10000000
+    let idle = (up * n).saturating_sub(u + s)
+    let o = "cpu  $u 0 $s $idle 0 0 0 0 0 0\n"
+    for k in 0..n { o.push("cpu$k ${u / n} 0 ${s / n} ${idle / n} 0 0 0 0 0 0\n") }
+    o
+}
+fn first_of(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }
+fn hundredths(t: u64) -> str { let c = t % 100; "${t / 100}.${if c < 10 { "0" } else { "" }}$c" }
+/// Thread `t` had `n` more page faults. A fault that brings in neighbours counts each page, as if the program had come for every one: Linux brings them one by one.
+@inline fn had_faults(mut w: World, t: u64, n: u64) { w.tasks[t].faults += n; let p = w.tasks[t].proc; w.procs[p].had[0] += n }
+fn reaped_time(mut w: World, i: u64) {
+    let p = me(w)
+    for k in 0..3u64 { w.procs[p].had_kids[k] += w.procs[i].had[k] + w.procs[i].had_kids[k] }
+    w.procs[p].cpu_kids += w.procs[i].cpu + w.procs[i].cpu_kids
+    w.procs[p].sys_kids += w.procs[i].sys + w.procs[i].sys_kids
+}
+
+/// membarrier. A program says first which barriers it will want: that is kept with its memory, so a child has it too and a new program doesn't.
+fn barrier(mut w: World, what: u64, flags: u64) -> i64 needs { K } {
+    if flags != 0 && !(what == 128 && flags == 1) { return -22 }
+    let m = w.procs[me(w)].mm
+    let had = w.mms[m].barriers
+    match what {
+        0 => 1023,
+        1 | 2 => { if w.many { everyone_agrees(mut w, false) }; 0 }
+        4 | 16 | 64 | 256 => { w.mms[m].barriers = had | what.to_u32(); 0 }
+        8 | 32 | 128 => { if had & (what * 2).to_u32() == 0 { return -1 }; if w.many { everyone_agrees(mut w, true) }; 0 }
+        512 => had.to_i64(),
+        _ => -22
+    }
+}
+
+/// The program a number belongs to, be it the program's own or that of one of its threads.
+fn proc_with(w: World, id: u32) -> Option<u64> {
+    if proc_index(w, id) is .Some(i) { return .Some(i) }
+    for t in w.tasks { if t.tid == id && t.state != 2 { return .Some(t.proc) } }
+    .None
+}
+/// Whether the user of program `i` has as many signals waiting as it may (RLIMIT_SIGPENDING).
+fn queue_full(w: World, i: u64) -> bool {
+    let most = limit_of(w, i, 11).0
+    let u = w.procs[i].uid
+    let n: u64 = 0
+    for p in 0..w.procs.len() { if w.procs[p].state == 0 && w.procs[p].uid == u { n += w.procs[p].infos.len() } }
+    for t in w.tasks { if t.state != 2 && w.procs[t.proc].uid == u { n += t.infos.len() } }
+    n >= most
+}
+/// A timer went off `n` times more than once. While its signal still waits it sends no second one, it only counts.
+fn timer_due(mut w: World, i: u64, k: u64, x: Clock0, n: u64) {
+    let there = false
+    for y in w.procs[i].infos { if y.code == -2 && y.pid.to_u64() == k && y.sig == x.sig { there = true } }
+    if x.who != 0 { for t in w.tasks { if t.tid == x.who && t.state != 2 { for y in t.infos { if y.code == -2 && y.pid.to_u64() == k && y.sig == x.sig { there = true } } } } }
+    let had = if there { w.procs[i].timers[k].over + 1 } else { 0 }
+    w.procs[i].timers[k].over = std.num.min(had + n, 0x7fffffff)
+    if !there { timer_fire(mut w, i, k, x) }
+}
+
+fn timer_taken(mut w: World, p: u64, x: Info) { let k = x.pid.to_u64(); if k < w.procs[p].timers.len() { w.procs[p].timers[k].last = w.procs[p].timers[k].over } }
+
+fn copy_klog(p: World) -> Vec<Said> { let o: Vec<Said> = []; for x in p.klog { o.push(Said { pri: x.pri, us: x.us, text: x.text.clone() }) }; o }
+/// The number after the last message that can be seen.
+fn klog_end(w: World) -> u64 { w.klog_gone + w.klog.len() - (if w.klog_open { 1 } else { 0 }) }
+const KLOG: u64 = 2048
+/// Puts a message into the kernel's log; the oldest go when there are too many.
+fn klog_add(mut w: World, pri: u32, move text: Vec<u8>) needs { K } {
+    let us = uptime(mut w) / 1000
+    if w.klog.len() >= KLOG { w.klog.drop_front(KLOG / 4); w.klog_gone += KLOG / 4 }
+    w.klog.push(Said { pri, us, text })
+    w.klog_open = false
+    for f in 1..w.files.len() { if w.files[f].kind == F_KMSG { w.files[f].a += 1 } } // news for those told of changes only
+    w.events += 1
+}
+/// A program writes one: "<14>text", the kernel's own names for how urgent it is kept out.
+fn klog_write(mut w: World, parts: [(u64, u64)], n: u64) -> i64 needs { K, std.Unsafe } {
+    if n > 1024 { return -22 }
+    let b: Vec<u8> = []
+    for x in parts { for i in 0..x.1 { let h = user(mut w, x.0 + i, false); if h == 0 { return -14 }; b.push(r8(h)) } }
+    let pri: u32 = 12
+    if b.len() > 0 && b[0] == '<' {
+        let i: u64 = 1; let v: u32 = 0
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' { v = (v & 0xffffff) * 10 + (b[i] - '0').to_u32(); i += 1 }
+        if i < b.len() && b[i] == '>' { pri = v & 7 | (if v >> 3 & 0xff != 0 { v & 0x7f8 } else { 8 }); b.drop_front(i + 1) }
+    }
+    let z = b.len()
+    for i in 0..b.len() { if b[i] == 0 { z = i; break } }
+    b.truncate(z)
+    let whole = b.len() > 0 && b[b.len() - 1] == 10
+    if whole { b.truncate(b.len() - 1) }
+    klog_add(mut w, pri, b)
+    w.klog_open = !whole
+    n.to_i64()
+}
+fn hex_digit(v: u8) -> u8 { if v < 10 { '0' + v } else { 'a' + (v - 10) } }
+/// One message a read, "priority,number,microseconds,-;text".
+fn klog_read(mut w: World, f: u64, va: u64, n: u64, wait: bool) -> i64 needs { K, std.Unsafe } {
+    let at_ = w.files[f].pos
+    if at_ >= klog_end(w) { return if wait { -11 } else { BLOCK } }
+    if at_ < w.klog_gone { w.files[f].pos = w.klog_gone; return -32 }
+    w.files[f].pos = at_ + 1 // a message that doesn't fit is passed over all the same
+    let i = at_ - w.klog_gone
+    let o = std.bytes.of_str("${w.klog[i].pri},$at_,${w.klog[i].us},-;")
+    for c in w.klog[i].text { if c < 32 || c >= 127 || c == 92 { o.push(92); o.push('x'); o.push(hex_digit(c >> 4)); o.push(hex_digit(c & 15)) } else { o.push(c) } }
+    o.push(10)
+    if o.len() > n { return -22 }
+    if !put_bytes(mut w, va, o) { return -14 }
+    o.len().to_i64()
+}
+/// A message as syslog(2) gives it: every line of it with the priority and the time in front.
+fn klog_text(w: World, i: u64) -> Vec<u8> {
+    let x = w.klog[i]
+    let six = "${1000000 + x.us % 1000000}"
+    let secs = "${x.us / 1000000}"
+    while secs.len() < 5 { secs = " $secs" }
+    let head = std.bytes.of_str("<${x.pri}>[$secs.${std.text.from_utf8_lossy(std.bytes.of_str(six)[1..])}] ")
+    let o = head.clone()
+    for c in x.text { o.push(c); if c == 10 { o.push_bytes(head) } }
+    o.push(10)
+    o
+}
+fn klog_say(mut w: World, pri: u32, move text: str) needs { K } { klog_add(mut w, pri, std.bytes.of_str(text)) }
+/// At most ten in five seconds, as Linux does with what programs can bring about.
+fn may_say(mut w: World, what: u64) -> bool needs { K } {
+    let now = uptime(mut w)
+    let x = w.said_often[what]
+    if x.1 == 0 || now < x.0 || now - x.0 > 5000000000 { x = (now, 0) }
+    x.1 += 1
+    w.said_often[what] = x
+    x.1 <= 10
+}
+fn at_right(v: str, n: u64) -> str { let s = v.clone(); while s.len() < n { s = " $s" }; s }
+fn name_of(w: World, p: u64) -> str { for t in w.tasks { if t.proc == p && t.state != 2 { return t.name.clone() } }; "" }
+/// Pages of its address space, pages in use, and bytes of tables for them.
+fn sizes_of(w: World, p: u64) -> (u64, u64, u64) needs { K, std.Unsafe } {
+    let m = w.procs[p].mm
+    let size: u64 = 0; let tables: u64 = 3
+    for v in w.mms[m].maps { size += (v.end - v.start) / PG; let va = v.start; while va < v.end { if look(w, m, va) == 0 { va = past_empty(w, m, va); continue }; tables += 1; va = (va >> 21) + 1 << 21 } }
+    (size, in_use(w, m), tables * PG)
+}
+/// Before a group's biggest program ends for its memory: who asked for more, how the group stands, who was there, whom it hits.
+/// Linux adds the kernel's own calls that led there and the machine's name; there is nothing true to say about those here.
+fn oom_says(mut w: World, g: u32, best: u64) needs { K, std.Unsafe } {
+    if !may_say(mut w, 0) { return }
+    let k = g.to_u64()
+    let c = me(w)
+    let adj = oom_adj_of(w, w.procs[c].no)
+    let name = name_of(w, c)
+    klog_say(mut w, 4, "$name invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=$adj")
+    klog_say(mut w, 4, "CPU: ${w.id} UID: ${w.procs[c].uid} PID: ${w.procs[c].pid} Comm: $name Not tainted $RELEASE #1 PREEMPTLAZY")
+    klog_say(mut w, 6, "memory: usage ${w.sp.groups[k].used * 4}kB, limit ${w.sp.groups[k].mem[0] / 1024}kB, failcnt ${w.sp.groups[k].events[0]}")
+    klog_say(mut w, 6, "swap: usage 0kB, limit 9007199254740988kB, failcnt 0")
+    let to = group_path(w, g, 0)
+    klog_say(mut w, 6, "Memory cgroup stats for $to:")
+    let fl = w.sp.groups[k].files * PG; let mem = w.sp.groups[k].used * PG
+    for x in group_stat(mem, fl).split("\n") { if x != "" { klog_say(mut w, 6, x.clone()) } }
+    klog_say(mut w, 4, "Memory cgroup min protection ${if w.sp.groups[k].mem[3] == NO_END { 0 } else { w.sp.groups[k].mem[3] / 1024 }}kB -- low protection ${if w.sp.groups[k].mem[2] == NO_END { 0 } else { w.sp.groups[k].mem[2] / 1024 }}kB")
+    klog_say(mut w, 6, "Tasks state (memory values in pages):")
+    klog_say(mut w, 6, "[  pid  ]   uid  tgid total_vm      rss rss_anon rss_file rss_shmem pgtables_bytes swapents oom_score_adj name")
+    for i in 1..w.procs.len() {
+        if w.procs[i].state != 0 || !w.procs[i].has_mm || !group_within(w, w.procs[i].own.group, g) { continue }
+        let z = sizes_of(w, i); let pid = "${w.procs[i].pid}"
+        let row = "[${at_right(pid, 7)}] ${at_right("${w.procs[i].uid}", 5)} ${at_right(pid, 5)} ${at_right("${z.0}", 8)} ${at_right("${z.1}", 8)} ${at_right("${z.1}", 8)} ${at_right("0", 8)} ${at_right("0", 9)} ${at_right("${z.2}", 8)} ${at_right("0", 8)}         ${at_right("${oom_adj_of(w, w.procs[i].no)}", 5)} ${name_of(w, i)}"
+        klog_say(mut w, 6, row)
+    }
+    let its = w.procs[best].own.group
+    // the nearest group that has processors of its own to give
+    let c_ = its
+    while c_ != 0 && w.sp.groups[w.sp.groups[c_.to_u64()].up.to_u64()].subs & 8 == 0 { c_ = w.sp.groups[c_.to_u64()].up }
+    let set_ = if c_ == 0 { "/" } else { w.sp.groups[c_.to_u64()].name.clone() }
+    let last = "oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=${set_},mems_allowed=0,oom_memcg=$to,task_memcg=${group_path(w, its, 0)},task=${name_of(w, best)},pid=${w.procs[best].pid},uid=${w.procs[best].uid}"
+    klog_say(mut w, 6, last)
+}
+fn oom_killed(mut w: World, i: u64, whole: bool) needs { K, std.Unsafe } {
+    let z = sizes_of(w, i)
+    klog_say(mut w, 3, "${if whole { "Out" } else { "Memory cgroup out" }} of memory: Killed process ${w.procs[i].pid} (${name_of(w, i)}) total-vm:${z.0 * 4}kB, anon-rss:${z.1 * 4}kB, file-rss:0kB, shmem-rss:0kB, UID:${w.procs[i].uid} pgtables:${z.2 / 1024}kB oom_score_adj:${oom_adj_of(w, w.procs[i].no)}")
+}
+/// Which file a place in a program is from: " in name[place in the file,start+length]".
+fn place_says(w: World, ip: u64) -> str needs { K, std.Unsafe } {
+    for v in w.mms[w.procs[me(w)].mm].maps { if ip >= v.start && ip < v.end && v.ino != 0 {
+        let all = std.text.from_utf8_lossy(path_of(w, v.ino)).split("/")
+        return " in ${all[all.len() - 1]}[${hex_small(ip - v.start + v.off)},${hex_small(v.start)}+${hex_small(v.end - v.start)}]"
+    } }
+    ""
+}
+/// Whether anybody hears of a signal the program brought upon itself: not when it handles it, or is watched.
+fn unheard(w: World, s: u32) -> bool { w.procs[me(w)].acts[s.to_u64()].handler < 2 && w.tasks[w.cur].by == 0 }
+/// x86's words for a page a program may not touch. (On arm64 Linux says nothing unless debug.exception-trace is set.)
+fn segfault_says(mut w: World, addr: u64, ip: u64, sp: u64, err: u64) needs { K, std.Unsafe } {
+    let p = me(w)
+    if !unheard(w, 11) || !may_say(mut w, 1) { return }
+    let pri: u32 = if w.procs[p].pid > 1 { 6 } else { 0 }
+    klog_say(mut w, pri, "${name_of(w, p)}[${w.tasks[w.cur].tid}]: segfault at ${hex_small(addr)} ip ${hx(ip, 16, false)} sp ${hx(sp, 16, false)} error ${hex_small(err)}${place_says(w, ip)} likely on CPU ${w.id} (core ${w.id}, socket 0)")
+    let at_ = ip.wrapping_sub(42)
+    let o = "Code:"
+    for i in 0..64u64 {
+        let h = user(mut w, at_.wrapping_add(i), false)
+        if h == 0 { o = "Code: Unable to access opcode bytes at 0x${hex_small(at_)}."; break }
+        let c = hx(r8(h).to_u64(), 2, false)
+        o.push(if i == 42 { " <$c>" } else { " $c" })
+    }
+    klog_say(mut w, pri, o)
+}
+/// The same for what isn't a page: "general protection fault", "trap invalid opcode", "trap divide error".
+fn trap_says(mut w: World, s: u32, what: str, ip: u64, sp: u64, err: u64) needs { K, std.Unsafe } {
+    let p = me(w)
+    if !unheard(w, s) || !may_say(mut w, 1) { return }
+    klog_say(mut w, 6, "traps: ${name_of(w, p)}[${w.tasks[w.cur].tid}] $what ip:${hex_small(ip)} sp:${hex_small(sp)} error:${hex_small(err)}${place_says(w, ip)}")
+}
+/// Why mount(2) refused the options.
+fn mount_says(mut w: World, kind: str, opts: str) needs { K } {
+    let known = if kind == "tmpfs" { ("size nr_blocks nr_inodes mode uid gid huge mpol", "inode32 inode64 noswap") } else if kind == "proc" { ("gid hidepid subset pidns", "") } else if kind == "cgroup2" { ("", "nsdelegate favordynmods memory_localevents memory_recursiveprot memory_hugetlb_accounting pids_localevents") } else if kind == "sysfs" || kind == "mqueue" { ("", "") } else { return }
+    for o in opts.split(",") {
+        let kv = o.split("=")
+        if kv[0] == "" || one_of(kv[0], ANY_FS) { continue }
+        let k = kv[0].clone()
+        if !one_of(k, known.0) && !one_of(k, known.1) { klog_say(mut w, 3, "$kind: Unknown parameter '$k'"); return }
+        if one_of(k, known.1) { if kv.len() > 1 { klog_say(mut w, 3, "$kind: Unexpected value for '$k'"); return }; continue }
+        let z = Tm {}
+        if kind == "tmpfs" && tm_read(o, mem_total(w) / PG, mut z) < 0 || kv.len() < 2 || kv[1] == "" { klog_say(mut w, 3, "$kind: Bad value for '$k'"); return }
+        if kind == "proc" && k == "hidepid" && !proc_opts(o) { klog_say(mut w, 3, "proc: unknown value of hidepid - ${kv[1]}\n"); return }
+    }
+}
+fn console_level(mut w: World, v: u64) {
+    let row = "$v\t4\t1\t7\n"
+    for i in 0..TABLE.len() { if TABLE[i].0 == "/proc/sys/kernel/printk" { knob_put(mut w, pr(P_TABLE, 0, i.to_u32()), std.bytes.of_str(row)) } }
+    for i in 0..SETTINGS.len() { if SETTINGS[i].0 == "/proc/sys/kernel/printk" { knob_put(mut w, pr(P_TABLE, 0, (TABLE.len() + i).to_u32()), std.bytes.of_str(row)) } }
+}
+fn sys_syslog(mut w: World, what: u64, va: u64, n: i32) -> i64 needs { K, std.Unsafe } {
+    if !((what == 3 || what == 10) && w.all && setting(w, "/proc/sys/kernel/dmesg_restrict", 0) == 0) && !right_in(w, 0, 34) { return -1 }
+    if w.log_read < w.klog_gone { w.log_read = w.klog_gone; w.log_part = 0 }
+    match what {
+        0 | 1 => 0,
+        2 => {
+            if va == 0 || n < 0 { return -22 }
+            if n == 0 { return 0 }
+            if w.log_read >= klog_end(w) { return BLOCK }
+            let o: Vec<u8> = []
+            let at_ = w.log_read; let part = w.log_part
+            while at_ < klog_end(w) && o.len() < n.to_u64() {
+                let t = klog_text(w, at_ - w.klog_gone)
+                let k = std.num.min(t.len() - part, n.to_u64() - o.len())
+                o.push_bytes(t[part..part + k])
+                part += k
+                if part == t.len() { at_ += 1; part = 0 }
+            }
+            if !put_bytes(mut w, va, o) { return -14 }
+            w.log_read = at_; w.log_part = part
+            o.len().to_i64()
+        }
+        3 | 4 => {
+            if va == 0 || n < 0 { return -22 }
+            if n == 0 { return 0 }
+            // whole messages, as many of the newest as fit
+            let from_ = std.num.max(w.log_clear, w.klog_gone)
+            let i = klog_end(w); let sum: u64 = 0
+            while i > from_ { let k = klog_text(w, i - 1 - w.klog_gone).len(); if sum + k > n.to_u64() { break }; sum += k; i -= 1 }
+            let o: Vec<u8> = []
+            while i < klog_end(w) { let t = klog_text(w, i - w.klog_gone); o.push_bytes(t); i += 1 }
+            if !put_bytes(mut w, va, o) { return -14 }
+            if what == 4 { w.log_clear = klog_end(w) }
+            o.len().to_i64()
+        }
+        5 => { w.log_clear = klog_end(w); 0 }
+        6 => { if w.log_level == 0 { w.log_level = setting(w, "/proc/sys/kernel/printk", 7) }; console_level(mut w, 1); 0 }
+        7 => { if w.log_level != 0 { let v = w.log_level; w.log_level = 0; console_level(mut w, v) }; 0 }
+        8 => { if n < 1 || n > 8 { return -22 }; w.log_level = 0; console_level(mut w, n.to_u64()); 0 }
+        9 => { let k: u64 = 0; for i in w.log_read..klog_end(w) { k += klog_text(w, i - w.klog_gone).len() }; (k - w.log_part).to_i64() }
+        10 => 131072,
+        _ => -22
+    }
+}

@@ -1,0 +1,112 @@
+/// Clearing pages takes longer than everything else a fault does, so it is not done with the one lock in hand. Each seat has a small stock of pages for programs and
+/// tables (kind 0) and one for files and shared memory (kind 1). What a turn took out of it is replaced before the turn ends, uncleared; the seat clears it on its way
+/// back to the program, when the lock is free again.
+///
+/// What this reads and who may change it: the stock lies in the seat's own page and only the thread of that seat ever touches it, with the lock or without; so it needs
+/// none. A page in it has one user, the stock, since `take` gave it out: no table shows it, no file has it, and no processor remembers it (`free` only gets pages that
+/// were `forgotten`). Ordering: whoever is shown the page later gets it through `entry`, which has the barrier between the bytes and the entry, or reads it with the lock.
+namespace kern
+
+const S_WASH: u64 = 77824 // for each kind: how many are clean, how many behind them are not, how many this turn took; from 32 on the pages
+const WASH_KIND: u64 = 256
+const WASH_MOST: u64 = 32
+/// One piece of 2 MB, for the next wide page (huge.blood): which (0 none), whether it is still to be cleared, how many turns it lies here, whether this turn made a wide page.
+const S_WIDE: u64 = 79168
+const S_WDIRT: u64 = 79176
+const S_WAGE: u64 = 79184
+const S_WWANT: u64 = 79192
+const W_HOST: u64 = 512
+const W_TELL: u64 = 528 // first told, then cleared: whoever waits for what this seat has changed does not wait for its clearing
+const W_TEASE: u64 = 520 // for a test: the pages are not cleared
+
+/// A cleared page from the stock, 0: there is none.
+@inline fn washed(mut w: World, kind: u64) -> u64 needs { std.Unsafe } {
+    if !w.many || !w.wash_on || w.who >= w.seats.len() { return 0 }
+    let a = w.seats[w.who].page + S_WASH + kind * WASH_KIND
+    w64(a + 16, r64(a + 16) + 1)
+    let n = r64(a)
+    if n == 0 || r64(a + 8) != 0 { return 0 }
+    w64(a, n - 1)
+    w.was_dirty = false
+    (r32(a + 32 + (n - 1) * 4) & ~K_EMPTY).to_u64()
+}
+/// The end of a turn: what was taken is replaced.
+fn wash_open(mut w: World, k: u64) needs { K, std.Unsafe } {
+    let b = w.seats[k].page + S_WASH
+    for kind in 0..2u64 {
+        let a = b + kind * WASH_KIND
+        if room_near(w) && r64(a) + r64(a + 8) != 0 { wash_rest(mut w, k); return }
+        if r64(a + 16) == 0 { continue }
+        w64(a + 16, 0)
+        if w.lean || room_near(w) || w.swaps.len() > 0 || w.counting || w.rec_on || w.fixed || w.forked || w.ended { wash_rest(mut w, k); return }
+        let n = r64(a) + r64(a + 8)
+        if n > WASH_MOST / 2 { continue }
+        while n < WASH_MOST {
+            let f = if kind == 0 { frame_dirty(mut w) } else { file_frame(mut w) }
+            if f == 0 { break }
+            let mark_ = if w.empty_on && !w.was_dirty { w.k_ns[0] += 1; K_EMPTY } else { 0u32 }; w32(a + 32 + n * 4, f.to_u32() | mark_); n += 1
+            w64(a + 8, r64(a + 8) + 1)
+        }
+    }
+    w64(b + W_HOST, w.b.host); w64(b + W_TEASE, w.wash_tease)
+}
+/// The cleared 2 MB of this seat, 0: there are none.
+fn wide_washed(w: World) -> u64 needs { std.Unsafe } {
+    if !w.many || !w.wash_on || !w.rows_on || w.who >= w.seats.len() { return 0 }
+    let a = w.seats[w.who].page
+    w64(a + S_WWANT, 1)
+    let f = r64(a + S_WIDE)
+    if f == 0 || r64(a + S_WDIRT) != 0 { return 0 }
+    w64(a + S_WIDE, 0)
+    f
+}
+/// Lays a used piece ready for this seat, to be cleared on its way back to the program. False: not now.
+fn wide_ready(mut w: World) -> bool needs { std.Unsafe } {
+    if !wide_may(w) { return false }
+    let a = w.seats[w.who].page
+    if r64(a + S_WIDE) != 0 { return r64(a + S_WDIRT) != 0 }
+    if w.pool.wide.try_pop() is .Some(x) { wide_lay(w, x.to_u64()); return true }
+    false
+}
+fn wide_may(w: World) -> bool { w.many && w.wash_on && w.rows_on && w.who < w.seats.len() && !w.lean && !room_near(w) && w.swaps.len() == 0 && !w.rec_on && !w.fixed && !w.forked && !w.ended }
+fn wide_lay(w: World, f: u64) needs { std.Unsafe } { let a = w.seats[w.who].page; w64(a + S_WIDE, f); w64(a + S_WDIRT, 1); w64(a + S_WAGE, 0); w64(a + S_WASH + W_HOST, w.b.host) }
+/// The end of a turn that made a wide page: one that was used before is laid ready for the next, uncleared. Clearing 2 MB is a hundred times all the rest of such a fault, and used to be done
+/// with the one lock. What nobody wants for 64 turns goes back. Pages that were never used need no clearing and stay where they are.
+fn wide_open(mut w: World, k: u64) needs { std.Unsafe } {
+    let a = w.seats[k].page
+    let want = r64(a + S_WWANT) != 0
+    if !want && r64(a + S_WIDE) == 0 { return }
+    w64(a + S_WWANT, 0)
+    let short = w.lean || room_near(w) || w.swaps.len() > 0 || w.rec_on || w.fixed || w.forked || w.ended
+    if r64(a + S_WIDE) != 0 {
+        w64(a + S_WAGE, if want { 0 } else { r64(a + S_WAGE) + 1 })
+        if short || r64(a + S_WAGE) >= 64 { w.pool.wide.push(r64(a + S_WIDE).to_u32()); w64(a + S_WIDE, 0); w64(a + S_WDIRT, 0) }
+        return
+    }
+    if short || w.demand_on { return } // nothing is cleared before somebody asks for it
+    if w.pool.wide.try_pop() is .Some(x) { w64(a + S_WIDE, x.to_u64()); w64(a + S_WDIRT, 1); w64(a + S_WAGE, 0); w64(a + S_WASH + W_HOST, w.b.host) }
+}
+/// The seat lies down: the 2 MB laid ready for its next program are anybody's again.
+fn wide_back(mut w: World) needs { std.Unsafe } {
+    let a = w.seats[w.who].page
+    if r64(a + S_WIDE) != 0 { w.pool.wide.push(r64(a + S_WIDE).to_u32()) }
+    w64(a + S_WIDE, 0); w64(a + S_WDIRT, 0)
+}
+fn wash_rest(mut w: World, k: u64) needs { K, std.Unsafe } {
+    for kind in 0..2u64 {
+        let a = w.seats[k].page + S_WASH + kind * WASH_KIND
+        let n = r64(a) + r64(a + 8)
+        w64(a, 0); w64(a + 8, 0)
+        for i in 0..n { drop_frame(mut w, (r32(a + 32 + i * 4) & ~K_EMPTY).to_u64()) }
+    }
+}
+/// Without the one lock: by the thread of this seat, before its program goes on.
+@inline fn wash(page: u64) needs { K, std.Unsafe } { if r64(page + S_WDIRT) != 0 { let _ = K.fill(r64(page + S_WASH + W_HOST) + r64(page + S_WIDE) * PG, 0, BIG); w64(page + S_WDIRT, 0) }; let b = page + S_WASH; if r64(b + 8) | r64(b + WASH_KIND + 8) != 0 { wash_all(b) } }
+fn wash_all(b: u64) needs { K, std.Unsafe } {
+    for kind in 0..2u64 {
+        let a = b + kind * WASH_KIND
+        let n = r64(a); let m = r64(a + 8)
+        if r64(b + W_TEASE) != 1 { for i in n..n + m { if r32(a + 32 + i * 4) & K_EMPTY == 0 { let _ = K.fill(r64(b + W_HOST) + r32(a + 32 + i * 4).to_u64() * PG, 0, PG) } } }
+        w64(a, n + m); w64(a + 8, 0)
+    }
+}

@@ -1,0 +1,9 @@
+0 0 0 0 ok
+['in'] [0, 0, b'x', b'x', b'x', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'ok', 'ok', 'ok', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'ok', 'ok']
+['src'] [0, 0, 'EACCES', b'x', b'x', b'x', b'x', 'EACCES', 'EACCES', 'EACCES', 'ok', 'ok', 'ok', 'ok', 'EACCES', 'EACCES', 'ok', 'ok']
+['out'] [0, 0, 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', b'x', b'x', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'ok', 'ok', 'EACCES', 'ENOENT']
+['in/deep'] [0, 0, 'EACCES', b'x', b'x', b'x', b'x', 'EACCES', 'EACCES', 'EACCES', 'ok', 'ok', 'ok', 'ok', 'EACCES', 'EACCES', 'ok', 'ok']
+['out/deep'] [0, 0, 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', b'x', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'ok', 'EACCES', 'ENOENT']
+['in/deep/sub', 'out/a'] [0, 'EINVAL', 0, 'EACCES', 'EACCES', b'x', 'EACCES', b'x', 'EACCES', 'EACCES', 'EACCES', 'EACCES', 'ok', 'EACCES', 'ok', 'EACCES', 'EACCES', 'EACCES', 'ENOENT']
+['.'] [0, 0, b'x', b'x', b'x', b'x', b'x', b'x', b'x', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok']
+chroot [0, 0, b'x', b'x', b'x', 'ok', 'ok', 'ok', 'ok', 'ok'] [0, 0, 'EACCES', 'EACCES', b'x', 'EACCES', 'EACCES', 'ok', 'EACCES', 'ENOENT']

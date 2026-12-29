@@ -1,0 +1,161 @@
+/// Generic netlink: families that programs look up by name, and MPTCP's own, by which `ip mptcp` says what its paths may be.
+namespace kern
+
+const GE_CTRL: u32 = 16
+const GE_MPTCP: u32 = 25
+const PATHS_MOST: u64 = 8
+/// Name, number, version, most attributes, its calls (number, flags) and groups.
+pub struct Family { name: str, id: u32, version: u32, most: u32, ops: Vec<(u32, u32)>, groups: Vec<(str, u32)> }
+fn families(w: World) -> Vec<Family> {
+    // flags of a call: 1 for the first user only, 2 does, 4 lists, 8 has rules, 16 for whoever rules this network
+    let o: Vec<Family> = [Family { name: "nlctrl", id: GE_CTRL, version: 2, most: 10, ops: [(3, 14), (10, 12)], groups: [("notify", 16)] }]
+    if setting(w, "/proc/sys/net/mptcp/enabled", 1) != 2 { o.push(Family { name: "mptcp_pm", id: GE_MPTCP, version: 1, most: 7, ops: [(1, 26), (2, 26), (3, 14), (4, 26), (5, 26), (6, 10), (7, 26)], groups: [("mptcp_pm_cmds", 17), ("mptcp_pm_events", 18)] }) }
+    o
+}
+fn family_msg(x: Family) -> Vec<u8> {
+    let b: Vec<u8> = [1, 2, 0, 0]
+    let s = std.bytes.of_str(x.name); s.push(0)
+    nl_attr(mut b, 2, s); nl_attr(mut b, 1, le16(x.id)); nl_attr(mut b, 3, le32(x.version)); nl_attr(mut b, 4, le32(0)); nl_attr(mut b, 5, le32(x.most))
+    let all: Vec<u8> = []; let i: u16 = 1
+    for y in x.ops { let one: Vec<u8> = []; nl_attr(mut one, 1, le32(y.0)); nl_attr(mut one, 2, le32(y.1)); nl_attr(mut all, i, one); i += 1 }
+    if x.ops.len() > 0 { nl_attr(mut b, 6, all) }
+    let gs: Vec<u8> = []; i = 1
+    for y in x.groups { let one: Vec<u8> = []; nl_attr(mut one, 2, le32(y.1)); let t = std.bytes.of_str(y.0); t.push(0); nl_attr(mut one, 1, t); nl_attr(mut gs, i, one); i += 1 }
+    if x.groups.len() > 0 { nl_attr(mut b, 7, gs) }
+    b
+}
+fn ge_take(mut w: World, f: u64, b: Vec<u8>) -> i64 needs { K, std.Unsafe } {
+    let n = w.files[f].netns.to_u64()
+    let i: u64 = 0
+    while i + 16 <= b.len() {
+        let len = nl_get(b, i).to_u64()
+        if len < 16 || i + len > b.len() { break }
+        let m: Vec<u8> = b[i..i + len].to_vec()
+        i += (len + 3) / 4 * 4
+        let kind = nl_get(m, 4) & 0xffff; let flags = nl_get(m, 4) >> 16; let seq = nl_get(m, 8)
+        if kind < 16 { continue }
+        let e: i32 = -2
+        let all = families(w)
+        for x in all { if x.id == kind {
+            if m.len() < 20 { e = -22; break }
+            let call = m[16].to_u32(); let dump = flags & 0x300 == 0x300
+            let how: u32 = 0
+            for y in x.ops { if y.0 == call { how = y.1 } }
+            if how == 0 || (if dump { how & 4 == 0 } else { how & 2 == 0 }) { e = -95; break }
+            if how & 16 != 0 && !(right_in(w, w.sp.nets[n].owner, 12) && opener_right(w, w.files[f].by, w.sp.nets[n].owner, 12)) { e = -1; break }
+            let a = nl_attrs(m, 20)
+            let said: Vec<Vec<u8>> = []
+            e = if kind == GE_CTRL { ge_who(w, a, all, call, dump, mut said) } else { mp_ask(mut w, n, a, call, dump, mut said) }
+            for s in said { nl_put(mut w, f, kind, if dump { 2 } else { 0 }, seq, s) }
+            if dump && e == 0 { nl_put(mut w, f, 3, 2, seq, le32(0)); e = 1 } else if e == 0 && said.len() > 0 && flags & 4 == 0 { e = 1 }
+            break
+        } }
+        if e < 0 || e == 0 && flags & 4 != 0 { nl_error(mut w, f, seq, e, m) }
+    }
+    b.len().to_i64()
+}
+fn ge_who(w: World, a: Vec<(u32, Vec<u8>)>, all: Vec<Family>, call: u32, dump: bool, mut said: Vec<Vec<u8>>) -> i32 {
+    if call != 3 { return 0 }
+    if dump { for x in all { said.push(family_msg(x)) }; return 0 }
+    let id = half_in(a, 1, 0); let name = name_in(a, 2)
+    if id == 0 && attr_of(a, 2).is_none() { return -22 }
+    for x in all { if x.id == id || (id == 0 && x.name == name) { said.push(family_msg(x)); return 0 } }
+    -2
+}
+
+// ---- MPTCP: which addresses may carry another path. Both ends are in this machine or speak plain TCP, so none ever does
+
+pub struct MpPath { id: u32, a: Ad, flags: u32, link: u32 }
+fn mp_on(w: World) -> bool { setting_in(w, my_net(w), "/proc/sys/net/mptcp/enabled", setting(w, "/proc/sys/net/mptcp/enabled", 1)) != 0 }
+fn path_msg(x: MpPath) -> Vec<u8> {
+    let o: Vec<u8> = []
+    nl_attr(mut o, 1, le16(if is_v4(x.a) { 2 } else { 10 }))
+    if x.a.port != 0 { nl_attr(mut o, 5, [(x.a.port & 255).to_u8(), (x.a.port >> 8).to_u8()]) }
+    nl_attr(mut o, 2, [x.id.to_u8()])
+    if x.flags != 0 { nl_attr(mut o, 6, le32(x.flags)) }
+    if x.link != 0 { nl_attr(mut o, 7, le32(x.link)) }
+    nl_attr(mut o, if is_v4(x.a) { 3 } else { 4 }, bytes_of(x.a))
+    let b: Vec<u8> = [3, 1, 0, 0]
+    nl_attr(mut b, 1, o)
+    b
+}
+fn mp_ask(mut w: World, n: u64, a: Vec<(u32, Vec<u8>)>, call: u32, dump: bool, mut said: Vec<Vec<u8>>) -> i32 {
+    if call == 5 {
+        let v = (w.sp.nets[n].mp_take, w.sp.nets[n].mp_more)
+        for k in [2u32, 3u32] { if attr_of(a, k).is_some() { let x = word_in(a, k); if x.to_u64() > PATHS_MOST { return -22 }; if k == 2 { v.0 = x } else { v.1 = x } } }
+        w.sp.nets[n].mp_take = v.0
+        w.sp.nets[n].mp_more = v.1
+        return 0
+    }
+    if call == 6 { let b: Vec<u8> = [6, 1, 0, 0]; nl_attr(mut b, 2, le32(w.sp.nets[n].mp_take)); nl_attr(mut b, 3, le32(w.sp.nets[n].mp_more)); said.push(b); return 0 }
+    if call == 4 { w.sp.nets[n].mp_paths = []; return 0 }
+    if call == 3 && dump { for x in w.sp.nets[n].mp_paths { said.push(path_msg(x)) }; return 0 }
+    let .Some(d) = attr_of(a, 1) else { return -22 }
+    let q = nl_attrs(d, 0)
+    let id: u32 = if attr_of(q, 2) is .Some(v) { if v.len() > 0 { v[0].to_u32() } else { 0 } } else { 0 }
+    let x = MpPath { id, a: Ad {}, flags: word_in(q, 6), link: word_in(q, 7) }
+    let fam = half_in(q, 1, 0)
+    if fam != 0 {
+        if fam != 2 && fam != 10 { return -22 }
+        let .Some(v) = attr_of(q, if fam == 2 { 3 } else { 4 }) else { return -22 }
+        if v.len() != (if fam == 2 { 4 } else { 16 }) { return -22 }
+        x.a = ad_of(v)
+        if attr_of(q, 5) is .Some(p) { if p.len() >= 2 { x.a.port = p[0].to_u32() | p[1].to_u32() << 8 } }
+    } else if call == 1 { return -22 }
+    if call == 1 {
+        if x.flags & ~31u32 != 0 || x.flags & 9 == 9 || x.a.port != 0 && x.flags & 1 == 0 || x.flags & 16 != 0 { return -22 }
+        if w.sp.nets[n].mp_paths.len() >= PATHS_MOST { return -34 }
+        if w.sp.nets[n].mp_paths.any({ y => same_ad(Ad { port: 0, ..y.a }, Ad { port: 0, ..x.a }) && (y.a.port == x.a.port || y.a.port == 0 || x.a.port == 0) || (id != 0 && y.id == id) }) { return -17 }
+        if x.id == 0 { x.id = 1; while w.sp.nets[n].mp_paths.any({ y => y.id == x.id }) { x.id += 1 } }
+        w.sp.nets[n].mp_paths.push(move x)
+        return 0
+    }
+    if call == 2 && id == 0 { return if fam == 0 { -22 } else { 0 } } // the path a connection began with
+    let at_: Option<u64> = .None
+    for i in 0..w.sp.nets[n].mp_paths.len() { let y = w.sp.nets[n].mp_paths[i]; if y.id == id && id != 0 || (call == 7 && id == 0 && fam != 0 && same_ad(Ad { port: 0, ..y.a }, Ad { port: 0, ..x.a })) { at_ = .Some(i) } }
+    let .Some(i) = at_ else { return -22 }
+    if call == 2 { let _ = w.sp.nets[n].mp_paths.try_remove(i) }
+    if call == 3 { said.push(path_msg(w.sp.nets[n].mp_paths[i])) }
+    if call == 7 { w.sp.nets[n].mp_paths[i].flags = w.sp.nets[n].mp_paths[i].flags & ~12u32 | x.flags & 12 }
+    0
+}
+
+// ---- its sockets: a TCP connection that remembers what it was asked to be
+
+const MPTCP: u32 = 262
+const MP_FELL: u8 = 1 // the other end speaks TCP only
+const MP_FULL: u8 = 2
+/// Which options such a socket takes at the level of TCP.
+fn mp_opt(name: u64, setting_: bool) -> bool { match name { 1 | 2 | 3 | 4 | 5 | 6 | 9 | 13 | 23 | 30 | 33 | 34 | 36 => true, 11 | 25 | 26 | 31 | 43 => !setting_, _ => false } }
+/// The level of MPTCP itself (284).
+fn mp_get(w: World, s: u64, name: u64, room: u64, asked: Vec<u8>, mut o: Vec<u8>) -> i64 {
+    if w.socks[s].mp == MP_FELL { return -92 }
+    let paths: u32 = if w.socks[s].st == 2 { 1 } else { 0 }
+    if name == 1 {
+        let v: Vec<u8> = [0, 0, 0, w.sp.nets[w.socks[s].ns.to_u64()].mp_more.to_u8(), 0, w.sp.nets[w.socks[s].ns.to_u64()].mp_take.to_u8(), 0, 0]
+        put_le(mut v, if paths > 0 { 2 } else { 0 }, 4) // the other end's key came
+        put_le(mut v, (s + 1).wrapping_mul(2654435761) & 0xffffffff, 4)
+        put_le(mut v, 1, 8); put_le(mut v, 1, 8); put_le(mut v, 1, 8)
+        v.push(0); v.push(0); v.push(0); while v.len() % 4 != 0 { v.push(0) }
+        while v.len() < 96 { v.push(0) }
+        v[80] = paths.to_u8()
+        o = v
+        return 0
+    }
+    if name == 2 || name == 3 {
+        // how large the caller's two records are, then one of ours for each path
+        if asked.len() < 16 { return -22 }
+        let head_ = nl_get(asked, 0).to_u64(); let one = nl_get(asked, 12).to_u64()
+        if head_ < 16 || head_ > 4096 || nl_get(asked, 4) != 0 || nl_get(asked, 8) != 0 || one > 4096 || room < head_ { return -22 }
+        let size: u64 = if name == 3 { 256 } else { 232 }
+        put_le(mut o, 16, 4); put_le(mut o, paths.to_u64(), 4); put_le(mut o, size, 4); put_le(mut o, std.num.min(size, one), 4)
+        while o.len() < head_ { o.push(0) }
+        if paths > 0 && room >= head_ + one && one > 0 {
+            let r: Vec<u8> = zeros(size)
+            if name == 3 { let x = own_name(w, s, false); let y = own_name(w, s, true); for i in 0..x.len() { r[i] = x[i] }; for i in 0..y.len() { r[128 + i] = y[i] } } else { r[0] = 1 }
+            o.push_bytes(r[..std.num.min(size, one)])
+        }
+        return 0
+    }
+    -95
+}

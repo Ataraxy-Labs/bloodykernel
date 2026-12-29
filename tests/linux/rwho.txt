@@ -1,0 +1,84 @@
+== root
+options mark 0 send force 0 receive force 0 priority 0 0 debug 0 transparent 0 bind to device [0, 0, 0]
+letters [0, 0] low port 0 freeze ENOTSUP EINVAL place on disk EINVAL block size 0
+freeze what is no file ['EINVAL', 'EINVAL', 'EINVAL', 'EINVAL']
+a pipe given away [0, 0, 0, 0, 0] mode 0 one of root [0, 0, 0] 0
+join [('mnt', 0), ('uts', 0), ('ipc', 0), ('net', 0), ('cgroup', 0), ('pid', 0), ('time', 0)]
+names 0 0 nice 0 marks on a file 0 0 xattr 0 0 handles ESTALE
+== without net admin
+options mark 0 send force EPERM receive force EPERM priority 0 0 debug EACCES transparent 0 bind to device [0, 0, 0]
+letters [0, 0] low port 0 freeze ENOTSUP EINVAL place on disk EINVAL block size 0
+freeze what is no file ['EINVAL', 'EINVAL', 'EINVAL', 'EINVAL']
+a pipe given away [0, 0, 0, 0, 0] mode 0 one of root [0, 0, 0] 0
+join [('mnt', 0), ('uts', 0), ('ipc', 0), ('net', 0), ('cgroup', 0), ('pid', 0), ('time', 0)]
+names 0 0 nice 0 marks on a file 0 0 xattr 0 0 handles ESTALE
+== without net admin and raw
+options mark EPERM send force EPERM receive force EPERM priority 0 EPERM debug EACCES transparent EPERM bind to device [0, 'EPERM', 'EPERM']
+letters [0, 0] low port 0 freeze ENOTSUP EINVAL place on disk EINVAL block size 0
+freeze what is no file ['EINVAL', 'EINVAL', 'EINVAL', 'EINVAL']
+a pipe given away [0, 0, 0, 0, 0] mode 0 one of root [0, 0, 0] 0
+join [('mnt', 0), ('uts', 0), ('ipc', 0), ('net', 0), ('cgroup', 0), ('pid', 0), ('time', 0)]
+names 0 0 nice 0 marks on a file 0 0 xattr 0 0 handles ESTALE
+== without resource
+options mark 0 send force 0 receive force 0 priority 0 0 debug 0 transparent 0 bind to device [0, 0, 0]
+letters [0, 'EPERM'] low port 0 freeze ENOTSUP EINVAL place on disk EINVAL block size 0
+freeze what is no file ['EINVAL', 'EINVAL', 'EINVAL', 'EINVAL']
+a pipe given away [0, 0, 0, 0, 0] mode 0 one of root [0, 0, 0] 0
+join [('mnt', 0), ('uts', 0), ('ipc', 0), ('net', 0), ('cgroup', 0), ('pid', 0), ('time', 0)]
+names 0 0 nice 0 marks on a file 0 0 xattr 0 0 handles ESTALE
+== without chroot
+options mark 0 send force 0 receive force 0 priority 0 0 debug 0 transparent 0 bind to device [0, 0, 0]
+letters [0, 0] low port 0 freeze ENOTSUP EINVAL place on disk EINVAL block size 0
+freeze what is no file ['EINVAL', 'EINVAL', 'EINVAL', 'EINVAL']
+a pipe given away [0, 0, 0, 0, 0] mode 0 one of root [0, 0, 0] 0
+join [('mnt', 'EPERM'), ('uts', 0), ('ipc', 0), ('net', 0), ('cgroup', 0), ('pid', 0), ('time', 0)]
+names 0 0 nice 0 marks on a file 0 0 xattr 0 0 handles ESTALE
+== without admin
+options mark 0 send force 0 receive force 0 priority 0 0 debug 0 transparent 0 bind to device [0, 0, 0]
+letters [0, 0] low port 0 freeze EPERM EPERM place on disk EINVAL block size 0
+freeze what is no file ['EPERM', 'EPERM', 'EPERM', 'EPERM']
+a pipe given away [0, 0, 0, 0, 0] mode 0 one of root [0, 0, 0] 0
+join [('mnt', 'EPERM'), ('uts', 'EPERM'), ('ipc', 'EPERM'), ('net', 'EPERM'), ('cgroup', 'EPERM'), ('pid', 'EPERM'), ('time', 'EPERM')]
+names EPERM EPERM nice 0 marks on a file 0 0 xattr EPERM EPERM handles ESTALE
+== without raw io and low ports
+options mark 0 send force 0 receive force 0 priority 0 0 debug 0 transparent 0 bind to device [0, 0, 0]
+letters [0, 0] low port EACCES freeze ENOTSUP EINVAL place on disk EPERM block size 0
+freeze what is no file ['EINVAL', 'EINVAL', 'EINVAL', 'EINVAL']
+a pipe given away [0, 0, 0, 0, 0] mode 0 one of root [0, 0, 0] 0
+join [('mnt', 0), ('uts', 0), ('ipc', 0), ('net', 0), ('cgroup', 0), ('pid', 0), ('time', 0)]
+names 0 0 nice 0 marks on a file 0 0 xattr 0 0 handles ESTALE
+== root of a space of its own
+options mark EPERM send force EPERM receive force EPERM priority 0 EPERM debug EACCES transparent EPERM bind to device [0, 'EPERM', 'EPERM']
+letters [0, 'EPERM'] low port EACCES freeze EPERM EPERM place on disk EPERM block size 0
+freeze what is no file ['EPERM', 'EPERM', 'EPERM', 'EPERM']
+a pipe given away [0, 0, 0, 0, 0] mode 0 one of root [0, 0, 0] 0
+join [('mnt', 'EPERM'), ('uts', 'EPERM'), ('ipc', 'EPERM'), ('net', 'EPERM'), ('cgroup', 'EPERM'), ('pid', 'EPERM'), ('time', 'EPERM')]
+names EPERM EPERM nice EACCES marks on a file EPERM 0 xattr EPERM EPERM handles EPERM
+== and of all the others too
+options mark 0 send force EPERM receive force EPERM priority 0 0 debug EACCES transparent 0 bind to device [0, 0, 0]
+letters [0, 'EPERM'] low port 0 freeze EPERM EPERM place on disk EPERM block size 0
+freeze what is no file ['EPERM', 'EPERM', 'EPERM', 'EPERM']
+a pipe given away [0, 0, 0, 0, 0] mode 0 one of root [0, 0, 0] 0
+join [('mnt', 0), ('uts', 0), ('ipc', 0), ('net', 0), ('cgroup', 0), ('pid', 'EPERM'), ('time', 'EPERM')]
+names 0 0 nice EACCES marks on a file EPERM 0 xattr EPERM EPERM handles EPERM
+== new network without low ports
+options mark 0 send force 0 receive force 0 priority 0 0 debug 0 transparent 0 bind to device [0, 0, 0]
+letters [0, 0] low port EACCES freeze ENOTSUP EINVAL place on disk EINVAL block size 0
+freeze what is no file ['EINVAL', 'EINVAL', 'EINVAL', 'EINVAL']
+a pipe given away [0, 0, 0, 0, 0] mode 0 one of root [0, 0, 0] 0
+join [('mnt', 0), ('uts', 0), ('ipc', 0), ('net', 0), ('cgroup', 0), ('pid', 0), ('time', 0)]
+names 0 0 nice 0 marks on a file 0 0 xattr 0 0 handles ESTALE
+== an ordinary user in a new network
+options mark EPERM send force EPERM receive force EPERM priority 0 EPERM debug EACCES transparent EPERM bind to device [0, 'EPERM', 'EPERM']
+letters [0, 'EPERM'] low port EACCES freeze EPERM EPERM place on disk EPERM block size 0
+freeze what is no file ['EPERM', 'EPERM', 'EPERM', 'EPERM']
+a pipe given away [0, 0, 'EPERM', 'EPERM', 0] mode 0 one of root ['EPERM', 'EPERM', 'EPERM'] EPERM
+join [('mnt', 'EPERM'), ('uts', 'EPERM'), ('ipc', 'EPERM'), ('net', 'EPERM'), ('cgroup', 'EPERM'), ('pid', 'EPERM'), ('time', 'EPERM')]
+names EPERM EPERM nice EACCES marks on a file EPERM EPERM xattr EPERM EPERM handles EPERM
+== an ordinary user
+options mark EPERM send force EPERM receive force EPERM priority 0 EPERM debug EACCES transparent EPERM bind to device [0, 'EPERM', 'EPERM']
+letters [0, 'EPERM'] low port EACCES freeze EPERM EPERM place on disk EPERM block size 0
+freeze what is no file ['EPERM', 'EPERM', 'EPERM', 'EPERM']
+a pipe given away [0, 0, 'EPERM', 'EPERM', 0] mode 0 one of root ['EPERM', 'EPERM', 'EPERM'] EPERM
+join [('mnt', 'EPERM'), ('uts', 'EPERM'), ('ipc', 'EPERM'), ('net', 'EPERM'), ('cgroup', 'EPERM'), ('pid', 'EPERM'), ('time', 'EPERM')]
+names EPERM EPERM nice EACCES marks on a file EPERM EPERM xattr EPERM EPERM handles EPERM

@@ -1,0 +1,211 @@
+/// userfaultfd: a program fills its own missing pages. Costs one test per page fault while nobody uses it.
+namespace kern
+
+@derive(Copy) pub struct UfRange { file: u32, m: u64, start: u64, end: u64, mode: u64 }
+@derive(Copy) pub struct UfWait { file: u32, task: u64, tid: u32, m: u64, page: u64, addr: u64, flags: u64, told: bool }
+const HELD: i64 = 1000
+/// a page that may not be written until its owner says so; without its lowest bit: a poisoned one
+const E_GUARD: u64 = 0x200000000000000
+const UF_DEV: u32 = 0x100a00
+const UF_CAN: u64 = 0x14da1
+
+fn uf_at(w: World, m: u64, page: u64) -> Option<u64> { for i in 0..w.uf_ranges.len() { let r = w.uf_ranges[i]; if r.m == m && r.start <= page && page < r.end { return .Some(i) } }; .None }
+/// What a fault in a watched range comes to: -1 when it is an ordinary one.
+fn uf_fault(mut w: World, m: u64, va: u64, access: u64, s: u64, v: Range) -> i64 needs { K, std.Unsafe } {
+    let page = va / PG * PG
+    let e = r64(s)
+    if e & 1 == 0 && e & E_GUARD != 0 { return BUS }
+    let .Some(i) = uf_at(w, m, page) else { return -1 }
+    let r = w.uf_ranges[i]
+    let flags: u64 = if access == 1 { 1 } else { 0 }
+    if e & 1 == 0 {
+        let there = v.ino != 0 && page_ready(w, v.ino, (page - v.start + v.off) / PG) != 0
+        if there { if r.mode & 4 == 0 { return -1 }; flags = flags | 4 } else if r.mode & 1 == 0 { return -1 }
+    } else if access == 1 && e & E_GUARD != 0 && r.mode & 2 != 0 { flags = flags | 2 } else { return -1 }
+    let f = r.file.to_u64()
+    let how = w.files[f].a
+    // a write of the kernel's own outside any call (a signal's frame) can't wait
+    if !w.in_uf && !w.in_call { return -1 }
+    if how & 0x80 != 0 || (w.in_call && w.files[f].b & 1 != 0) { w.si_code = 2; return BUS }
+    let t = w.cur
+    if w.in_call { w.uf_held = true }
+    for x in w.uf_waits { if x.task == t && x.page == page && x.m == m { return HELD } }
+    w.uf_waits.push(UfWait { file: r.file, task: t, tid: w.tasks[t].tid, m, page, addr: if how & 0x800 != 0 { va } else { page }, flags, told: false })
+    w.events += 1
+    HELD
+}
+fn uf_waits_on(w: World, t: u64) -> bool { for x in w.uf_waits { if x.task == t { return true } }; false }
+fn uf_wake(mut w: World, m: u64, a: u64, b: u64) { w.uf_waits.retain({ x => !(x.m == m && a <= x.page && x.page < b) }); w.events += 1 }
+fn uf_closed(mut w: World, f: u64) {
+    w.uf_ranges.retain({ x => x.file.to_u64() != f })
+    w.uf_waits.retain({ x => x.file.to_u64() != f })
+    w.events += 1
+}
+/// Memory went away: nobody watches it any more.
+fn uf_cut(mut w: World, m: u64, a: u64, b: u64) {
+    let out: Vec<UfRange> = []
+    for r in w.uf_ranges {
+        if r.m != m || r.end <= a || b <= r.start { out.push(r); continue }
+        if r.start < a { out.push(UfRange { end: a, ..r }) }
+        if b < r.end { out.push(UfRange { start: b, ..r }) }
+    }
+    w.uf_ranges = out
+    uf_wake(mut w, m, a, b)
+}
+fn sys_userfaultfd(mut w: World, flags: u64) -> i64 needs { K, std.Unsafe } {
+    if flags & 0xffffffff & ~0x80801u64 != 0 { return -22 }
+    let f = file_new(mut w, F_UFFD, 0, (flags & 0x800).to_u32())
+    w.files[f].b = flags & 1
+    w.files[f].port = w.procs[me(w)].mm.to_u32()
+    fd_new(mut w, f, flags & 0x80000 != 0, 0)
+}
+fn uf_ready(w: World, f: u64) -> u32 { if w.files[f].a == 0 { return 8 }; for x in w.uf_waits { if x.file.to_u64() == f && !x.told { return 1 } }; 0 }
+fn uf_read(mut w: World, f: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    if w.files[f].a == 0 { return -22 }
+    let done: u64 = 0
+    for i in 0..w.uf_waits.len() {
+        if n - done < 32 { break }
+        let x = w.uf_waits[i]
+        if x.file.to_u64() != f || x.told { continue }
+        let at_ = va.wrapping_add(done)
+        if !put64(mut w, at_, 0x12) || !put64(mut w, at_ + 8, x.flags) || !put64(mut w, at_ + 16, x.addr) || !put64(mut w, at_ + 24, if w.files[f].a & 0x100 != 0 { x.tid.to_u64() } else { 0 }) { return if done > 0 { done.to_i64() } else { -14 } }
+        w.uf_waits[i].told = true
+        done += 32
+    }
+    if done > 0 { done.to_i64() } else if n < 32 { -22 } else if w.files[f].flags & O_NONBLOCK != 0 { -11 } else { BLOCK }
+}
+fn uf_bad(a: u64, n: u64) -> bool { a % PG != 0 || n % PG != 0 || n == 0 || a >= LIMIT || n > LIMIT - a }
+fn uf_ioctl(mut w: World, f: u64, c: u64, va: u64) -> i64 needs { K, std.Unsafe } {
+    let m = w.files[f].port.to_u64()
+    if c == 0xc018aa3f {
+        let .Some(api) = get64(mut w, va) else { return -14 }
+        let .Some(want) = get64(mut w, va.wrapping_add(8)) else { return -14 }
+        if api != 0xaa || want & ~UF_CAN != 0 || w.files[f].a != 0 {
+            if w.files[f].a == 0 || true { for k in 0..3u64 { let _ = put64(mut w, va + k * 8, 0) } }
+            return -22
+        }
+        if !put64(mut w, va + 8, UF_CAN) || !put64(mut w, va + 16, 0x8000000000000003) { return -14 }
+        w.files[f].a = want | 1u64 << 63
+        return 0
+    }
+    if w.files[f].a == 0 { return -22 }
+    if w.mms[m].users == 0 { return -3 }
+    if c & 0xffff < 0xaa00 || c & 0xffff > 0xaa08 { return -22 }
+    let .Some(a) = get64(mut w, va) else { return -14 }
+    let .Some(b) = get64(mut w, va.wrapping_add(8)) else { return -14 }
+    if c == 0x8010aa02 { if uf_bad(a, b) { return -22 }; uf_wake(mut w, m, a, a + b); return 0 }
+    if c == 0xc020aa00 || c == 0x8010aa01 {
+        let mode: u64 = 0
+        if c == 0xc020aa00 { let .Some(x) = get64(mut w, va.wrapping_add(16)) else { return -14 }; mode = x; if mode == 0 || mode & ~7u64 != 0 { return -22 } }
+        if uf_bad(a, b) { return -22 }
+        let any = false; let anon = true
+        for v in w.mms[m].maps.clone() { if v.start < a + b && a < v.end {
+            any = true
+            if v.ino != 0 {
+                anon = false
+                if v.flags & SHARED == 0 && mode & ~4u64 != 0 || v.ino & PROC != 0 || w.node(v.ino).host_len != 0 { return -22 }
+            } else if mode & 4 != 0 { return -22 }
+            if v.flags & NO_WRITE != 0 && mode != 0 { return -1 }
+        } }
+        if !any { return -22 }
+        if mode & 2 != 0 && !anon { let _ = stop(mut w, "write protection of shared memory by userfaultfd is not made"); return -22 } // and it is not among what we say we can
+        for r in w.uf_ranges { if r.m == m && r.start < a + b && a < r.end && r.file.to_u64() != f { return if mode != 0 { -16 } else { -22 } } }
+        if mode == 0 { let p = a; while p < a + b { let q = look(w, m, p); if q == 0 { p = past_empty(w, m, p); continue }; let e = r64(q); if e & 1 != 0 && e & E_GUARD != 0 { w64(q, e & ~E_GUARD) }; p += PG } }
+        uf_cut(mut w, m, a, a + b)
+        if mode == 0 { return 0 }
+        // only what is mapped is watched
+        for v in w.mms[m].maps.clone() { let x = std.num.max(v.start, a); let y = std.num.min(v.end, a + b); if x < y { w.uf_ranges.push(UfRange { file: f.to_u32(), m, start: x, end: y, mode }) } }
+        return if put64(mut w, va + 24, 0x13c | (if mode & 2 != 0 { 0x40 } else { 0 }) | (if mode & 4 != 0 { 0x80 } else { 0 }) & ~(if anon { 0u64 } else { 0x20u64 })) { 0 } else { -14 }
+    }
+    if c == 0xc018aa06 {
+        let .Some(mode) = get64(mut w, va.wrapping_add(16)) else { return -14 }
+        if uf_bad(a, b) || mode & ~3u64 != 0 || mode & 3 == 3 { return -22 }
+        let p = a
+        while p < a + b { let ok = false; if uf_at(w, m, p) is .Some(i) { if w.uf_ranges[i].file.to_u64() == f && w.uf_ranges[i].mode & 2 != 0 { ok = true; p = w.uf_ranges[i].end } }; if !ok { return -2 } }
+        p = a
+        while p < a + b {
+            if look(w, m, p) == 0 { p = past_empty(w, m, p); continue }
+            let q = look(w, m, p)
+            // pages come back from the swap for this: when nothing is left the call ends, room is made, and it is done again. What it brought in stays, for nothing is written out while somebody watches
+            if call_full(mut w) { return -14 }
+            if q != 0 && is_swp(r64(q)) { let i = range_at(w, m, p); if i < w.mms[m].maps.len() { let _ = swap_in(mut w, q, w.mms[m].maps[i].prot) } }
+            if q != 0 && r64(q) & 1 != 0 { let s = slot(mut w, m, p); let e = r64(s); w64(s, if mode & 1 != 0 { make_ro(e | E_GUARD) } else { e & ~E_GUARD }); forget(w, m, p) }
+            p += PG
+        }
+        if mode & 3 == 0 { uf_wake(mut w, m, a, a + b) }
+        return 0
+    }
+    // the ones that fill pages
+    let copy = c == 0xc028aa03; let move_ = c == 0xc028aa05; let from_: u64 = 0; let to = a; let n = b
+    if !copy && !move_ && c != 0xc020aa04 && c != 0xc020aa07 && c != 0xc020aa08 { return -22 }
+    let mode_at: u64 = 16
+    if copy || move_ { from_ = b; mode_at = 24; let .Some(x) = get64(mut w, va.wrapping_add(16)) else { return -14 }; n = x }
+    let .Some(mode) = get64(mut w, va.wrapping_add(mode_at)) else { return -14 }
+    if uf_bad(to, n) || (copy && from_.wrapping_add(n) < from_) || (move_ && uf_bad(from_, n)) { return -22 }
+    if mode & ~(if copy || move_ || c == 0xc020aa07 { 3u64 } else { 1u64 }) != 0 { return -22 }
+    let done: u64 = 0
+    let rc: i64 = 0
+    while done < n {
+        // a page each time, and one call may name as many as it likes: what is done is told, and who asked goes on from there, as Linux has it (EAGAIN)
+        if call_full(mut w) { rc = -14; break }
+        let p = to + done
+        let i = range_at(w, m, p)
+        let q = uf_at(w, m, p)
+        if i == w.mms[m].maps.len() || q.is_none() || w.mms[m].maps[i].end < to + n || w.mms[m].maps[i].start > to { rc = -2; break }
+        let watch = w.uf_ranges[q ?? 0]
+        if watch.file.to_u64() != f { rc = -2; break }
+        let v = w.mms[m].maps[i]
+        let guard = (copy || c == 0xc020aa07) && mode & 2 != 0
+        if guard && watch.mode & 2 == 0 { rc = -22; break }
+        let s = slot(mut w, m, p)
+        if r64(s) != 0 { rc = -17; break }
+        let index = (p - v.start + v.off) / PG
+        if c == 0xc020aa08 { w64(s, E_GUARD); done += PG; continue }
+        if c == 0xc020aa07 {
+            if v.ino == 0 { rc = -22; break }
+            let g = page_ready(w, v.ino, index)
+            if g == 0 { rc = -14; break }
+            hold(w, g)
+            w64(s, entry(g, v.prot, false, v.flags & SHARED != 0))
+            done += PG
+            continue
+        }
+        if move_ {
+            let z = range_at(w, m, from_ + done)
+            if v.ino != 0 || z == w.mms[m].maps.len() || w.mms[m].maps[z].ino != 0 || w.mms[m].maps[z].prot & W == 0 { rc = -22; break }
+            let g = slot(mut w, m, from_ + done)
+            if is_swp(r64(g)) && !swap_in(mut w, g, w.mms[m].maps[z].prot) { rc = -14; break }
+            let e = r64(g)
+            if e & 1 == 0 { if mode & 2 == 0 { rc = -2; break }; done += PG; continue }
+            if !own(w, frame_of(e)) || users(w, frame_of(e)) != 1 { rc = -16; break }
+            w64(g, 0); forget(w, m, from_ + done)
+            w64(slot(mut w, m, p), entry(frame_of(e), v.prot, true, false))
+            done += PG
+            continue
+        }
+        if copy {
+            // the source may itself be missing: that is an error here, never a wait
+            let k: u64 = 0
+            let bad = false
+            while k < PG { let h = user(mut w, from_ + done + k, false); if h == 0 { bad = true; break }; let l = std.num.min(PG - k, PG - (from_ + done + k) % PG); let _ = K.copy(w.bounce + k, h, l); k += l }
+            if bad { rc = -14; break }
+        }
+        if v.ino != 0 {
+            if page_ready(w, v.ino, index) != 0 { rc = -17; break }
+            let g = page_to_write(mut w, v.ino, index)
+            if g == 0 { rc = -14; break }
+            if copy { let _ = K.copy(at(w, g), w.bounce, PG) } else { let _ = K.fill(at(w, g), 0, PG) }
+            hold(w, g)
+            w64(slot(mut w, m, p), entry(g, v.prot, true, true))
+        } else {
+            let g = frame(mut w); pay(mut w, g, false)
+            if copy { let _ = K.copy(at(w, g), w.bounce, PG); if v.prot & X != 0 { K.code_changed(at(w, g), PG) } }
+            w64(slot(mut w, m, p), entry(g, v.prot, !guard, false) | (if guard { E_GUARD } else { 0 }))
+        }
+        done += PG
+    }
+    w.uf_held = false
+    if done > 0 && mode & 1 == 0 { uf_wake(mut w, m, to, to + done) }
+    if !put64(mut w, va + mode_at + 8, if done > 0 { done } else { rc.to_u64() }) { return -14 }
+    if done == n { 0 } else if done > 0 { -11 } else { rc }
+}

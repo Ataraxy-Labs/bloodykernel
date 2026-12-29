@@ -1,0 +1,167 @@
+/// Names that are not there, before anybody asked for them; and statx without the one lock.
+///
+/// Whoever looks for a program's parts (Node, Python, a compiler) asks for thousands of names that do not exist, each only once: an answer that is remembered for one path is no help.
+/// So two things are kept that together answer for all names of a folder:
+/// - The sieve: two bits for every name that was ever put into any folder (`enter`), found by folder and name. A bit is never taken away. So a name whose bits are not both there
+///   is not in that folder; one whose bits are there may be, and goes the long way. Written only with the one lock, before the folder's counter moves.
+/// - A door (names.blood, op 48): that a path leads to this folder, for whoever has this number, and that they may look for names there. It is remembered when the long way came through and found a name
+///   missing, and stands on everything the path went through and on the folder itself, as every answer does. By then the folder has been read whole, from its disk or its layers (`dent_of`).
+/// Why the answer is right: the counters are looked at before the sieve and once more after it. They only grow, so all the time between the two the path led to this folder. When the
+/// sieve was read the name had not been put there by a call that was over: such a call's bits would have been seen. So there was a moment within this call at which the name was missing.
+/// Folders where another spelling finds a name (vfat) or somebody else answers (FUSE) turn all these roads off (`disks_odd`).
+namespace kern
+
+const OP_DOOR: u64 = 48
+const N_STATX: u64 = 332
+const STATX_BYTES: u64 = 256
+/// What is asked of a path, and of an open file whose key, number and mount stand where a path would. The low 31 bits are the mask the program gave.
+const STX_PATH: u64 = 1 << 40
+const STX_FD: u64 = 1 << 41
+const S_SIEVE: u64 = 79256
+const S_SIEVEM: u64 = 79264
+const S_PLEN: u64 = 79272 // how long the path at S_PATH is, 0: it was not read to its end
+const S_SHUTS: u64 = 79280 // a road may close what World has open (opens.blood)
+const S_DOORS: u64 = 80256 // the last eight places in that path where a name begins, and the hash up to there
+const DOORS: u64 = 8
+
+// ---- with the one lock
+
+@overflow(wrap) @inline fn sieve_h(h: u64, c: u64) -> u64 { (h ^ c) * 0x100000001b3 }
+@overflow(wrap) @inline fn sieve_0(dir: u64) -> u64 { 0xcbf29ce484222325 ^ dir * 0x9e3779b97f4a7c15 }
+fn sieve_made(mut w: World) needs { K, std.Unsafe } {
+    if w.names == 0 || !w.absent_on { return }
+    // a bit in eight million, 1 MB, where there are 4 GB or more; else a quarter of that
+    let bits: u64 = if w.disks.total >= 1048576 * 9 / 10 { 1 << 23 } else { 1 << 21 }
+    w.sieve = K.pages(bits / 8); w.sieve_m = bits - 1
+    let i: u64 = 1
+    while i < w.dents.len { let e = w.dents.get(i); if e.parent != 0 && e.seq != GONE { sieve_in(w, e.parent, e.name, e.len.to_u64()) }; i += 1 }
+}
+/// The name of `n` bytes at `at_` comes into folder `dir`.
+fn sieve_in(w: World, dir: u32, at_: u64, n: u64) needs { std.Unsafe } {
+    if w.sieve == 0 { return }
+    let h = sieve_0(dir.to_u64())
+    for i in 0..n { h = sieve_h(h, r8(at_ + i).to_u64()) }
+    for b in [h & w.sieve_m, h >> 32 & w.sieve_m] { let p = w.sieve + b / 64 * 8; let v = r64(p); let x = v | 1u64 << b % 64; if x != v { w64(p, x) } }
+}
+fn sieve_has(sieve: u64, m: u64, h: u64) -> bool needs { std.Unsafe } { let a = h & m; let b = h >> 32 & m; r64(sieve + a / 64 * 8) >> a % 64 & 1 != 0 && r64(sieve + b / 64 * 8) >> b % 64 & 1 != 0 }
+/// A path has just ended at a name that is not there. True: from now on the folder's door answers for it.
+fn door_put(mut w: World, dir: u64) -> bool needs { K, std.Unsafe } {
+    let n = w.noted.len()
+    if w.sieve == 0 || w.miss_dir == 0 || w.miss_dir & PROC != 0 || w.miss_left == 0 || w.miss_left > n || n >= PATH_MOST || w.deps.len() == 0 || (w.noted[0] != '/' && dir & 0xffffffff != 0xffffff9c) { return false }
+    let from_ = n - w.miss_left
+    // its bits happen to be there: then only an answer of its own helps
+    let h = sieve_0(w.miss_dir.to_u64())
+    let i = from_
+    while i < n && w.noted[i] != '/' { h = sieve_h(h, w.noted[i].to_u64()); i += 1 }
+    if i == from_ || sieve_has(w.sieve, w.sieve_m, h) { return false }
+    let e = note_lay(mut w, OP_DOOR, from_, 0)
+    if e == 0 { return false }
+    w64(e + N_FACTS + O_INO, w.miss_dir.to_u64())
+    note_shown(e)
+    true
+}
+/// The long way for statx: does it, and remembers. Of an open file only what is in memory of a plain file.
+fn statx_told(mut w: World, dir: u64, va: u64, flags: u64, out: u64) -> i64 needs { K, std.Unsafe } {
+    let mask = arg(w, 3) & 0xffffffff
+    if !w.statx_on || !note_may(w) || mask >> 31 != 0 { return sys_stat(mut w, dir, va, flags, out, true) }
+    if flags & ~0x900u64 == 0 {
+        w.noting = true; w.deps.clear(); w.noted.clear(); w.at_ino = 0; w.miss_dir = 0
+        let rc = sys_stat(mut w, dir, va, flags, out, true)
+        if w.noting && !(rc == -2 && door_put(mut w, dir)) { note_put(mut w, STX_PATH | (flags & 0x100) << 24 | mask, dir, rc) }
+        w.noting = false
+        return rc
+    }
+    let rc = sys_stat(mut w, dir, va, flags, out, true)
+    if rc != 0 || flags & ~0x800u64 != 0x1000 || dir & 0xffffffff >= C_FDS { return rc }
+    if va != 0 { let p: Vec<u8> = []; if get_text(mut w, va, 4096, mut p) < 0 || p.len() != 0 { return rc } }
+    let f = open_of(w, dir)
+    if f == 0 || w.files[f].kind != F_REG || w.files[f].ino == 0 || w.files[f].ino & PROC != 0 { return rc }
+    let ino = w.files[f].ino
+    let x = w.nodes.get(ino.to_u64())
+    if !x.known || x.kind != N_FILE || x.same != 0 || (x.ov != 0 && !w.overs_on) { return rc }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u64_le(bytes_key(x, ino)); b.push_u64_le(ino.to_u64()); b.push_u64_le(w.files[f].m.to_u64())
+    w.noted = b.view_of().to_vec()
+    w.deps.clear(); w.deps.push(gen_node(ino)); if x.pages != 0 { w.deps.push(gen_table(x.pages)) }
+    let e = note_lay(mut w, STX_FD | mask, 24, 0)
+    if e != 0 { let _ = K.copy(e + N_FACTS, w.small + 512, STATX_BYTES); note_shown(e) }
+    rc
+}
+
+// ---- without the one lock from here on
+
+/// The path at S_PATH has no answer of its own. If it comes through a door that is known, and the next name is certainly not behind it, there is no such file.
+fn none_near(page: u64, a: u64, me_: u64, dir: u64) -> i64 needs { K, std.Unsafe } {
+    let sieve = r64(page + S_SIEVE)
+    let n = r64(page + S_PLEN)
+    let t = page + S_PATH
+    if sieve == 0 || n == 0 || n >= PATH_MOST || (r8(t) != '/' && dir != NO_DIR) { return LONG }
+    let h = note_hash(note_hash(0xcbf29ce484222325, me_), OP_DOOR)
+    let k: u64 = 0
+    for i in 0..n {
+        let c = r8(t + i)
+        if c != '/' && (i == 0 || r8(t + i - 1) == '/') { let q = page + S_DOORS + k % DOORS * 16; w64(q, i); w64(q + 8, h); k += 1 }
+        h = note_hash(h, c.to_u64())
+    }
+    // the deepest first: most often it is the folder of the last name, or the one in which that folder is missing
+    for j in 0..std.num.min(k, DOORS) {
+        let q = page + S_DOORS + (k - 1 - j) % DOORS * 16
+        let from_ = r64(q)
+        let was: u64 = 0
+        let e = note_seek(page, a, me_, OP_DOOR, r64(q + 8), from_, mut was)
+        if e == 0 { continue }
+        let x = sieve_0(r64(e + N_FACTS + O_INO))
+        let i = from_
+        while i < n && r8(t + i) != '/' { x = sieve_h(x, r8(t + i).to_u64()); i += 1 }
+        if (i == from_ + 1 && r8(t + from_) == '.') || (i == from_ + 2 && r8(t + from_) == '.' && r8(t + from_ + 1) == '.') { return LONG }
+        std.sync.fence(.SeqCst)
+        if sieve_has(sieve, r64(page + S_SIEVEM), x) { return LONG }
+        std.sync.fence(.SeqCst)
+        if !note_good(a, e) || r64(e) != was { return LONG }
+        w64(page + S_NAMED, r64(page + S_NAMED) + 1)
+        return -2
+    }
+    LONG
+}
+/// statx of a path or of an open file. The space's lock is held.
+fn statx_near(page: u64, f: u64, who: u64, s: u64) -> i64 needs { K, std.Unsafe } {
+    let me_ = r64(page + S_WHO)
+    let a = r64(page + S_NAMES)
+    let flags = r64(f + X_DX) & 0xffffffff
+    let mask = r64(f + X_10) & 0xffffffff
+    let dir = r64(f + X_DI) & 0xffffffff
+    let va = r64(f + X_SI)
+    let out = r64(f + X_8)
+    if me_ == 0 || a == 0 || mask >> 31 != 0 { return LONG }
+    let was: u64 = 0
+    if flags & ~0x900u64 == 0 {
+        let e = note_find(page, s, a, me_, dir, va, STX_PATH | (flags & 0x100) << 24 | mask, mut was)
+        if e == 0 { return none_near(page, a, me_, dir) }
+        let rc = r64(e + N_RC)
+        if rc == 0 && !user_near(page, s, out, 0, e + N_FACTS, STATX_BYTES, true) { return LONG }
+        std.sync.fence(.SeqCst)
+        if r64(e) != was { return LONG }
+        w64(page + S_NAMED, r64(page + S_NAMED) + 1)
+        return 0 - rc.to_i64()
+    }
+    if flags & ~0x800u64 != 0x1000 || dir >= C_FDS { return LONG }
+    let t = page + S_PATH
+    if va != 0 { if !user_near(page, s, va, 0, t, 1, false) || r8(t) != 0 { return LONG } }
+    let g = r64(page + S_CARDS)
+    let b = board_at(g, who - 1, dir)
+    let x = r64(b)
+    if x == 0 || x >> 32 != who - 1 { return LONG }
+    let c = card_file(g, x & 0xffffffff)
+    if !K.swap32(0, 1, c) { return LONG }
+    let rc = LONG
+    if still(page, b, x, c) && (r64(c + F_WHAT) == 1 || r64(c + F_WHAT) == 4) {
+        w64(t, r64(c + F_KEY)); w64(t + 8, r64(c + F_INO)); w64(t + 16, r64(c + F_MORE) >> 8)
+        let op = STX_FD | mask
+        let h = note_hash(note_hash(0xcbf29ce484222325, me_), op)
+        for i in 0..24u64 { h = note_hash(h, r8(t + i).to_u64()) }
+        let e = note_seek(page, a, me_, op, h, 24, mut was)
+        if e != 0 && user_near(page, s, out, 0, e + N_FACTS, STATX_BYTES, true) { std.sync.fence(.SeqCst); if r64(e) == was { rc = 0; w64(page + S_NAMED, r64(page + S_NAMED) + 1) } }
+    }
+    let _ = K.swap32(1, 0, c)
+    rc
+}

@@ -1,0 +1,99 @@
+/// What waits in front of a device (`tc qdisc`): the plain queues and no others. Nothing here ever waits, so they are remembered and told, no more.
+namespace kern
+
+pub struct Queue { link: u32, handle: u32, kind: str, limit: u32 }
+const QUEUES: str = "pfifo bfifo pfifo_head_drop pfifo_fast noqueue mq"
+const ROOT_: u32 = 0xffffffff
+
+fn queue_dev(w: World, n: u64, ix: u32) -> Option<(bool, u32, u32)> { // whether it is on, its mtu, how many may wait
+    if ix == 1 { return .Some((w.sp.nets[n].on, w.sp.nets[n].lo_mtu, 1000)) }
+    if link_at(w, n, ix) is .Some(i) {   .Some((w.sp.nets[n].links[i].was, w.sp.nets[n].links[i].mtu, w.sp.nets[n].links[i].txq)) } else { .None }
+}
+fn queue_at(w: World, n: u64, ix: u32) -> Option<u64> { for i in 0..w.sp.nets[n].queues.len() { if w.sp.nets[n].queues[i].link == ix { return .Some(i) } }; .None }
+fn queue_name(w: World, n: u64, ix: u32, up: bool) -> Vec<u8> { let s = std.bytes.of_str(if queue_at(w, n, ix) is .Some(i) { w.sp.nets[n].queues[i].kind.clone() } else if up { "noqueue" } else { "noop" }); s.push(0); s }
+fn queue_msg(x: Queue) -> Vec<u8> {
+    let b: Vec<u8> = [0, 0, 0, 0]
+    b.push_bytes(le32(x.link)); b.push_bytes(le32(x.handle)); b.push_bytes(le32(ROOT_)); b.push_bytes(le32(2))
+    let s = std.bytes.of_str(x.kind); s.push(0)
+    nl_attr(mut b, 1, s)
+    if x.kind == "pfifo_fast" { let o = le32(3); o.push_bytes([1, 2, 2, 2, 1, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1]); nl_attr(mut b, 2, o) } else if x.kind != "noqueue" && x.kind != "mq" { nl_attr(mut b, 2, le32(x.limit)) }
+    nl_attr(mut b, 12, [0])
+    let two: Vec<u8> = []
+    nl_attr(mut two, 1, zeros(16)); nl_attr(mut two, 3, zeros(20))
+    nl_attr(mut b, 7, two); nl_attr(mut b, 3, zeros(40))
+    b
+}
+/// Every device's queue; one that is off has none.
+fn queue_all(w: World, n: u64) -> Vec<Vec<u8>> {
+    let o: Vec<Vec<u8>> = []
+    let all: Vec<u32> = [1]
+    for x in w.sp.nets[n].links { all.push(x.ix) }
+    for ix in all { if queue_dev(w, n, ix) is .Some(d) { if queue_at(w, n, ix) is .Some(i) { o.push(queue_msg(w.sp.nets[n].queues[i].clone())) } else if d.0 { o.push(queue_msg(Queue { link: ix, handle: 0, kind: "noqueue", limit: 0 })) } } }
+    o
+}
+/// The options of a plain queue: how many (or how many bytes) may wait.
+fn queue_most(kind: str, a: Vec<(u32, Vec<u8>)>, d: (bool, u32, u32), mut limit: u32) -> i32 {
+    if kind == "pfifo_fast" || kind == "noqueue" { return 0 }
+    if attr_of(a, 2) is .Some(o) { if o.len() < 4 { return -22 }; limit = nl_get(o, 0) } else { let t = if d.2 == 0 { 1u32 } else { d.2 }; limit = if kind == "bfifo" { t.wrapping_mul(d.1 + 14) } else { t } }
+    0
+}
+/// RTM_NEWQDISC, RTM_DELQDISC and RTM_GETQDISC for one; `said`: what to answer with.
+fn queue_set(mut w: World, n: u64, m: Vec<u8>, kind: u32, flags: u32, mut said: Vec<u8>) -> i32 {
+    if m.len() < 36 { return -22 }
+    let ix = nl_get(m, 20); let handle = nl_get(m, 24); let parent = nl_get(m, 28)
+    let a = nl_attrs(m, 36)
+    let .Some(d) = queue_dev(w, n, ix) else { return -19 }
+    let at_ = queue_at(w, n, ix)
+    let name = name_in(a, 1)
+    if kind != 36 {
+        if parent == 0 { if handle == 0 || at_.is_none() || w.sp.nets[n].queues[at_ ?? 0].handle != handle { return -2 } } else if parent != ROOT_ { return -2 }
+        if at_.is_none() && !d.0 && kind == 38 { return -2 }
+        let x = if at_ is .Some(i) { w.sp.nets[n].queues[i].clone() } else { Queue { link: ix, handle: 0, kind: "noqueue", limit: 0 } }
+        if handle != 0 && x.handle != handle || attr_of(a, 1).is_some() && name != x.kind { return -22 }
+        if kind == 38 { said = queue_msg(x); return 0 }
+        if parent == 0 { return -22 }
+        let .Some(i) = at_ else { return -2 }
+        let _ = w.sp.nets[n].queues.try_remove(i)
+        return 0
+    }
+    let make = false
+    if parent == ROOT_ {
+        if handle & 0xffff != 0 { return -22 }
+        if at_ is .Some(i) {
+            let h = w.sp.nets[n].queues[i].handle
+            if handle != 0 && h != handle { if flags & 0x100 == 0 { return -17 }; make = true }
+            else if handle == 0 && flags & 0x500 == 0x500 && (flags & 0x200 != 0 || name != w.sp.nets[n].queues[i].kind) { make = true }
+        } else { make = true }
+    } else if parent == 0 { if handle == 0 { return -22 }; if at_.is_none() || w.sp.nets[n].queues[at_ ?? 0].handle != handle { return -2 } } else { return -2 }
+    if make {
+        if flags & 0x400 == 0 { return -2 }
+        if attr_of(a, 1).is_none() || !one_of(name, QUEUES) { return -2 }
+        if name == "mq" { return -95 } // only for a device with several queues
+        let x = Queue { link: ix, handle, kind: name.clone(), limit: 0 }
+        let rc = queue_most(name, a, d, mut x.limit)
+        if rc < 0 { return rc }
+        if handle == 0 { w.queue_no = if w.queue_no >= 0x7fff { 1 } else { w.queue_no + 1 }; x.handle = 0x80000000 | w.queue_no << 16 }
+        if at_ is .Some(i) { let _ = w.sp.nets[n].queues.try_remove(i) }
+        w.sp.nets[n].queues.push(move x)
+        return 0
+    }
+    let i = at_ ?? 0
+    if flags & 0x200 != 0 { return -17 }
+    let have = w.sp.nets[n].queues[i].kind.clone()
+    if attr_of(a, 1).is_some() && name != have { return -22 }
+    if attr_of(a, 2).is_none() { return if have == "pfifo_fast" { 0 } else { let v: u32 = 0; let rc = queue_most(have, a, d, mut v); w.sp.nets[n].queues[i].limit = v; rc } }
+    if have == "pfifo_fast" { return -95 }
+    let v: u32 = 0
+    let rc = queue_most(have, a, d, mut v)
+    if rc == 0 { w.sp.nets[n].queues[i].limit = v }
+    rc
+}
+/// Classes and filters: none of these queues has any.
+fn queue_none(w: World, n: u64, m: Vec<u8>, kind: u32) -> i32 {
+    if m.len() < 36 { return -22 }
+    let ix = nl_get(m, 20); let parent = nl_get(m, 28)
+    if queue_dev(w, n, ix).is_none() { return -19 }
+    if kind >= 44 { return if parent == 0 || parent == ROOT_ || (queue_at(w, n, ix) is .Some(i) && w.sp.nets[n].queues[i].handle >> 16 == parent >> 16) { -22 } else { -22 } }
+    if queue_at(w, n, ix).is_none() { return -2 }
+    -22
+}

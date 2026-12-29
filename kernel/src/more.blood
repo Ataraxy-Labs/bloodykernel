@@ -1,0 +1,127 @@
+/// Calls that daemons and databases use: signals read like a file, shared memory by number, and small ones.
+namespace kern
+
+/// The waiting signals a signalfd would hand to the current program.
+fn sig_waiting(w: World, f: u64) -> u64 { (w.tasks[w.cur].pending | w.procs[me(w)].pending) & w.files[f].a }
+fn sig_read(mut w: World, f: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    if n < 128 { return -22 }
+    let done: u64 = 0
+    let t = w.cur
+    while done + 128 <= n {
+        let have = sig_waiting(w, f)
+        if have == 0 { break }
+        let s: u32 = 1
+        while have & bit(s) == 0 { s += 1 }
+        let x = take_signal(mut w, t, s)
+        let q = w.small + 1024
+        let _ = K.fill(q, 0, 128)
+        w32(q, s); w32(q + 8, x.code.to_u32()); w32(q + 12, info_pid(w, x)); w32(q + 40, x.value.to_u32()); w32(q + 44, x.value.to_u32()); w64(q + 48, x.value)
+        if !to_user(mut w, va.wrapping_add(done), q, 128) { return -14 }
+        done += 128
+    }
+    if done == 0 { return if w.files[f].flags & O_NONBLOCK != 0 { -11 } else { BLOCK } }
+    w.events += 1
+    done.to_i64()
+}
+fn more_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 needs { K, std.Unsafe } {
+    let p = me(w)
+    match nr {
+        74 => {
+            if c != 8 || d & ~0x80800u64 != 0 { return -22 }
+            let .Some(m) = get64(mut w, b) else { return -14 }
+            let mask = m & ~0x40100u64 // KILL and STOP can't be had
+            if a.to_i32() != -1 { let f = open_of(w, a); if f == 0 { return -9 }; if w.files[f].kind != F_SIGNAL { return -22 }; w.files[f].a = mask; w.events += 1; return a.to_i64() }
+            let f = file_new(mut w, F_SIGNAL, 0, 2 | d.to_u32() & O_NONBLOCK)
+            w.files[f].a = mask
+            fd_new(mut w, f, d & 0x80000 != 0, 0)
+        }
+        // writes live in memory: there is nothing to hurry, but the question must make sense
+        84 | 213 => {
+            let f = open_of(w, a)
+            if f == 0 { return -9 }
+            let k = w.files[f].kind
+            if nr == 213 { return if !can_read(w, f) { -9 } else if k == F_REG || k == F_LOOP { 0 } else { -22 } }
+            if w.files[f].flags & O_PATH != 0 { return -9 }
+            if d & 0xfffffff8 != 0 || b >> 63 != 0 || (b.wrapping_add(c)) >> 63 != 0 || b.wrapping_add(c) < b { return -22 }
+            if k == F_REG || k == F_DIR || k == F_LOOP { 0 } else { -29 }
+        }
+        267 => if open_of(w, a) == 0 { -9 } else { save_sync(mut w, 0) },
+        161 => {
+            set_name(mut w, a, b, false)
+        }
+        194 | 195 | 196 | 197 => shm_call(mut w, nr, a, b, c),
+        _ => NOT_MINE
+    }
+}
+/// What /proc/PID/smaps says below one range.
+fn smap(w: World, m: u64, start: u64, end: u64, ino: u32, flags: u32) -> str needs { std.Unsafe } {
+    let mine: u64 = 0; let ours: u64 = 0
+    let va = start
+    while va < end {
+        let q = look(w, m, va)
+        if q == 0 { va = past_empty(w, m, va); continue }
+        let e = r64(q)
+        if e & 1 != 0 { if own(w, frame_of(e)) && users(w, frame_of(e)) == 1 { mine += 4 } else { ours += 4 } }
+        va += PG
+    }
+    let dirty = ino == 0 || flags & SHARED != 0
+    let sd = if dirty { ours } else { 0 }
+    "Size: ${(end - start) / 1024} kB\nKernelPageSize: 4 kB\nMMUPageSize: 4 kB\nRss: ${mine + ours} kB\nPss: ${mine + ours / 2} kB\nShared_Clean: ${ours - sd} kB\nShared_Dirty: $sd kB\nPrivate_Clean: 0 kB\nPrivate_Dirty: $mine kB\nReferenced: ${mine + ours} kB\nAnonymous: ${if ino == 0 { mine + ours } else { 0 }} kB\nLazyFree: 0 kB\nAnonHugePages: ${if WIDE { wide_kb(w, m, start, end) } else { 0 }} kB\nSwap: ${swap_count(w, m, start, end) * 4} kB\nSwapPss: ${swap_count(w, m, start, end) * 4} kB\nLocked: ${if flags & LOCKED != 0 { mine + ours / 2 } else { 0 }} kB\n"
+}
+/// The open files a message carries (SCM_RIGHTS), each held once more.
+fn gift_read(mut w: World, ctl: u64, n: u64, mut out: Vec<u32>) -> i64 needs { K, std.Unsafe } {
+    let at_: u64 = 0
+    while at_ + 16 <= n {
+        let .Some(len) = get64(mut w, ctl.wrapping_add(at_)) else { return -14 }
+        let .Some(level) = get32(mut w, ctl.wrapping_add(at_ + 8)) else { return -14 }
+        let .Some(kind) = get32(mut w, ctl.wrapping_add(at_ + 12)) else { return -14 }
+        if len < 16 || len > n - at_ { return -22 }
+        if level == 1 && kind == 1 {
+            for i in 0..(len - 16) / 4 {
+                let .Some(fd) = get32(mut w, ctl.wrapping_add(at_ + 16 + i * 4)) else { return -14 }
+                let f = open_of(w, fd.to_u64())
+                if f == 0 { for x in out { file_drop(mut w, x.to_u64()) }; out = []; return -9 }
+                w.files[f].refs += 1
+                out.push(f.to_u32())
+            }
+        } else if level == 1 && kind == 2 { } else { return -22 }
+        at_ += (len + 7) / 8 * 8
+    }
+    0
+}
+/// Hands over what came with the bytes before `end`. How much of the caller's room was used.
+fn gift_give(mut w: World, q: u64, end: u64, ctl: u64, room: u64, cloexec: bool) -> u64 needs { K, std.Unsafe } {
+    let got: Vec<u32> = []
+    let keep: Vec<Gift> = []
+    let all = w.pipes[q].gifts.clone()
+    for g in all { if g.at < end { for x in g.files { got.push(x) } } else { keep.push(g.clone()) } }
+    w.pipes[q].gifts = keep
+    let most = if ctl == 0 || room < 20 { 0 } else { (room - 16) / 4 }
+    let n: u64 = 0
+    for x in got {
+        if n >= most { file_drop(mut w, x.to_u64()); continue }
+        let fd = fd_new(mut w, x.to_u64(), cloexec, 0)
+        if fd < 0 { continue }
+        let _ = put32(mut w, ctl.wrapping_add(16 + n * 4), fd.to_u32())
+        n += 1
+    }
+    if n == 0 { return 0 }
+    let _ = put64(mut w, ctl, 16 + n * 4)
+    let _ = put32(mut w, ctl.wrapping_add(8), 1)
+    let _ = put32(mut w, ctl.wrapping_add(12), 1)
+    std.num.min(room, (16 + n * 4 + 7) / 8 * 8)
+}
+
+/// Takes bytes out of a pipe.
+fn pipe_out(mut w: World, p: u64, k0: u64) -> Vec<u8> needs { K, std.Unsafe } {
+    pipe_shut(mut w, p)
+    let k = std.num.min(k0, waiting(w, p))
+    let part: Vec<u8> = pipe_part(w, p, k)
+    pipe_opens(mut w, p)
+    w.pipes[p].from_ += k
+    if w.pipes[p].from_ == w.pipes[p].data.len() { w.pipes[p].data.clear(); w.pipes[p].from_ = 0 }
+    if w.pipes[p].lent.len() > 0 { lent_back(mut w, p) }
+    pipe_pays(mut w, p)
+    noted(mut w, pipe_key(p)); aside(mut w)
+    part
+}

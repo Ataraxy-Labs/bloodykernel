@@ -1,0 +1,211 @@
+/// Everything the kernel asks of what lies below it. The names are those of macOS, where an early version of this kernel ran as a program; here x86/machine.c answers them. Raw memory, and the processor.
+namespace kern
+
+@derive(Show) pub struct Halt { why: str }
+
+shareable extern service K {
+    fn blk_count(line: u64, not_: u64) -> i32 = "blk_count";
+    fn blk_size(k: i32) -> u64 = "blk_size";
+    fn blk_len(k: i32) -> u64 = "blk_len";
+    fn blk_fixed(k: i32) -> i32 = "blk_fixed";
+    fn blk_go(k: i32, write: i32, at: u64, mem: u64, n: u64) -> i32 = "blk_do";
+    fn blk_flush(k: i32) -> i32 = "blk_flush";
+    fn bal_start() -> i32 = "blk_bal_start";
+    fn bal_put(i: u64, at: u64, n: u64) = "blk_bal_put";
+    fn bal_send(n: u64) -> i32 = "blk_bal_send";
+    fn blk_crc(c: u32, p: u64, n: u64) -> u32 = "kern_crc";
+    fn blk_get(n: u64) -> u64 = "malloc";
+    fn blk_give(p: u64) = "free";
+    fn blk_name(k: i32) -> u64 = "blk_name";
+    fn blk_dev(k: i32) -> u32 = "blk_dev";
+    fn blk_root(line: u64) -> i32 = "blk_root";
+    fn again() = "kern_again_";
+    fn blk_line() -> u64 = "kern_line";
+    fn blk_since() -> u64 = "kern_since";
+    fn blk_used() -> u64 = "kern_used";
+    fn kern_left() -> u64 = "kern_pages_left";
+    fn kern_loose() -> u64 = "kern_loose";
+    fn kern_spares() -> u64 = "kern_spares";
+    fn kern_least(n: u64) = "kern_least";
+    fn kern_short() -> i32 = "kern_short";
+    fn answer() = "kern_answer";
+    fn kern_queue() -> i32 = "kern_queue";
+    fn kern_page_in(p: u64) = "kern_page_in";
+    fn kern_page_out() -> u64 = "kern_page_out";
+    fn kern_squeeze() = "kern_squeeze";
+    fn kern_lives(k: i32) -> u64 = "kern_lives";
+    fn blk_room(k: i32) -> i32 = "blk_room";
+    fn blk_send(k: i32, write: i32, at: u64, mem: u64, n: u64) -> i32 = "blk_send";
+    fn blk_ring(k: i32) = "blk_ring";
+    fn blk_state(k: i32, i: i32) -> i32 = "blk_state";
+    fn blk_free(k: i32, i: i32) = "blk_free";
+    fn blk_wait(k: i32, i: i32) = "blk_wait";
+    fn blk_turn() = "blk_turn";
+    fn blk_told(k: i32, what: i32) -> u64 = "blk_told";
+    fn wall_move(d: u64) = "kern_wall_move";
+    fn clock_turned() -> i32 = "kern_clock_turned";
+    fn stir(p: u64, n: u64) = "kern_stir";
+    fn random(what: i32, v: u64) -> u64 = "kern_random";
+    fn config(p: u64) -> u64 = "kern_config";
+    fn card_mac(mac: u64) = "kern_card_mac";
+    fn net_log(to: u64) -> u64 = "kern_net_log";
+    fn net_new() -> u64 = "kern_net_new";
+    // pour.blood: the places in a connection's rings themselves
+    fn so_room(fd: i32, n: u64, to: u64) -> i64 = "kern_so_room";
+    fn so_sent(fd: i32, k: u64) = "kern_so_sent";
+    fn so_has(fd: i32, n: u64, to: u64) -> i64 = "kern_so_has";
+    fn so_took(fd: i32, k: u64) = "kern_so_took";
+    fn so_pour(fd: i32, r: u64) = "kern_so_pour";
+    fn so_poured(r: u64) -> u64 = "kern_so_poured";
+    // into and out of the middle of a list, `skip` bytes behind its beginning
+    fn words_at(@ptr mut to: [u64], skip: u64, from_: u64, bytes: u64) = "kern_words_at";
+    fn words_from(to: u64, @ptr from_: [u64], skip: u64, bytes: u64) = "kern_words_from";
+    fn net_row(i: u64, to: u64) -> u64 = "kern_net_row";
+    fn blk_tree() -> i32 = "kern_tree";
+    fn over_tell(what: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) = "kern_over_tell";
+    fn over_ask(what: u64, k: u64) -> u64 = "kern_over_ask";
+    fn card_ask(what: u64) -> u64 = "kern_card_ask";
+    fn card_also(ip: u64) = "kern_card_also";
+    fn card_tell(ip: u64, mask: u64, gate: u64, mtu: u64) = "kern_card_tell";
+    fn pages(n: u64) -> u64 = "kern_pages";
+    fn pages_if(n: u64) -> u64 = "kern_pages_if";
+    // whether a word of a long table can be read without the one lock
+    fn there(at: u64) -> i32 = "kern_there";
+    // the last page is gone in the middle of a call
+    fn no_room() = "kern_no_room";
+    // virtio.c: the card for vsock packets
+    fn vsk_start(line: u64, cid_at: u64) -> i32 = "vsk_start";
+    fn vsk_heard() -> i32 = "vsk_heard";
+    fn vsk_take(n_at: u64) -> u64 = "vsk_take";
+    fn vsk_done() = "vsk_done";
+    fn vsk_spare() -> u64 = "vsk_spare";
+    fn vsk_slot() -> u64 = "vsk_slot";
+    fn vsk_send(n: u64) = "vsk_send";
+    fn vsk_kick() = "vsk_kick";
+    fn here(q: u64, n: u64) -> u64 = "kern_here";
+    fn vsk_cid() -> u64 = "vsk_cid";
+    fn thread(job: u64, k: u64) -> u64 = "kern_thread"; // our own, in copy.blood
+    fn cpu(crew: u64, k: u64) -> u64 = "kern_cpu"; // our own, in smp.blood
+    fn add(n: i64, at: u64) -> i64 = "OSAtomicAdd64Barrier";
+    fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap";
+    fn munmap(at: u64, bytes: u64) -> i32 = "munmap";
+    fn madvise(at: u64, bytes: u64, how: i32) -> i32 = "madvise";
+    fn open(path: u64, flags: i32, ...mode: u32) -> i32 = "open";
+    fn close(fd: i32) -> i32 = "close";
+    fn read(fd: i32, to: u64, bytes: u64) -> i64 = "read";
+    fn write(fd: i32, from_: u64, bytes: u64) -> i64 = "write";
+    fn write_all(fd: i32, from_: [u8]) -> i64 = "write";
+    fn pread(fd: i32, to: u64, bytes: u64, off: i64) -> i64 = "pread";
+    fn poll(at: u64, n: u32, ms: i32) -> i32 = "poll";
+    fn fstatat(dir: i32, path: u64, to: u64, flags: i32) -> i32 = "fstatat";
+    fn fstat(fd: i32, to: u64) -> i32 = "fstat";
+    fn freadlink(fd: i32, to: u64, room: u64) -> i64 = "freadlink";
+    fn fdopendir(fd: i32) -> u64 = "fdopendir";
+    fn readdir(dir: u64) -> u64 = "readdir";
+    fn closedir(dir: u64) -> i32 = "closedir";
+    fn errno() -> u64 = "__error";
+    // only used below a folder given with --save
+    fn openat(dir: i32, path: u64, flags: i32, ...mode: u32) -> i32 = "openat";
+    fn pwrite(fd: i32, from_: u64, bytes: u64, off: i64) -> i64 = "pwrite";
+    fn ftruncate(fd: i32, size: i64) -> i32 = "ftruncate";
+    fn fchmod(fd: i32, mode: u32) -> i32 = "fchmod";
+    fn fchmodat(dir: i32, path: u64, mode: u32, flags: i32) -> i32 = "fchmodat";
+    fn mkdirat(dir: i32, path: u64, mode: u32) -> i32 = "mkdirat";
+    fn symlinkat(target: u64, dir: i32, path: u64) -> i32 = "symlinkat";
+    fn linkat(dir: i32, path: u64, dir2: i32, path2: u64, flags: i32) -> i32 = "linkat";
+    fn unlinkat(dir: i32, path: u64, flags: i32) -> i32 = "unlinkat";
+    fn renameatx(dir: i32, path: u64, dir2: i32, path2: u64, flags: u32) -> i32 = "renameatx_np";
+    fn readlinkat(dir: i32, path: u64, to: u64, room: u64) -> i64 = "readlinkat";
+    fn utimensat(dir: i32, path: u64, times: u64, flags: i32) -> i32 = "utimensat";
+    fn futimens(fd: i32, times: u64) -> i32 = "futimens";
+    fn fsync(fd: i32) -> i32 = "fsync";
+    fn sync() = "sync";
+    fn ticks() -> u64 = "mach_absolute_time";
+    fn clock_ns(clock: i32) -> u64 = "kern_clock_ns";
+    fn entropy(to: u64, bytes: u64) -> i32 = "getentropy";
+    fn copy(to: u64, from_: u64, bytes: u64) -> u64 = "memmove";
+    fn fill(to: u64, byte: i32, bytes: u64) -> u64 = "memset";
+    fn cmp(a: u64, b: u64, bytes: u64) -> i32 = "memcmp";
+    fn copy_in(to: u64, @ptr from_: [u8], bytes: u64) -> u64 = "memmove";
+    fn copy_out(@ptr mut to: [u8], from_: u64, bytes: u64) -> u64 = "memmove";
+    fn copy_words(@ptr mut to: [u64], from_: u64, bytes: u64) -> u64 = "memmove";
+    fn words_in(to: u64, @ptr from_: [u64], bytes: u64) -> u64 = "memmove";
+    fn code_changed(at: u64, bytes: u64) = "sys_icache_invalidate";
+    fn rusage(pid: i32, flavor: i32, to: u64) -> i32 = "proc_pid_rusage";
+    fn getpid() -> i32 = "getpid";
+    fn usleep(us: u32) -> i32 = "usleep";
+    fn exit(code: i32) = "_exit";
+    fn isatty(fd: i32) -> i32 = "isatty";
+    fn realpath(path: u64, to: u64) -> u64 = "realpath";
+    fn socket(family: i32, kind: i32, proto: i32) -> i32 = "socket";
+    fn bind(fd: i32, addr: u64, n: u32) -> i32 = "bind";
+    fn listen(fd: i32, n: i32) -> i32 = "listen";
+    fn accept(fd: i32, addr: u64, n: u64) -> i32 = "accept";
+    fn connect(fd: i32, addr: u64, n: u32) -> i32 = "connect";
+    fn getsockname(fd: i32, addr: u64, n: u64) -> i32 = "getsockname";
+    fn getpeername(fd: i32, addr: u64, n: u64) -> i32 = "getpeername";
+    fn sendto(fd: i32, from_: u64, bytes: u64, flags: i32, addr: u64, n: u32) -> i64 = "sendto";
+    fn recvfrom(fd: i32, to: u64, bytes: u64, flags: i32, addr: u64, n: u64) -> i64 = "recvfrom";
+    fn setsockopt(fd: i32, level: i32, name: i32, v: u64, n: u32) -> i32 = "setsockopt";
+    fn getsockopt(fd: i32, level: i32, name: i32, v: u64, n: u64) -> i32 = "getsockopt";
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
+    fn fcntl(fd: i32, cmd: i32, ...v: u32) -> i32 = "fcntl";
+
+    fn vm_create(config: u64) -> i32 = "hv_vm_create";
+    fn vm_map(host: u64, guest: u64, bytes: u64, rights: u64) -> i32 = "hv_vm_map";
+    fn vm_unmap(guest: u64, bytes: u64) -> i32 = "hv_vm_unmap";
+    fn vcpu_create(mut cpu: u64, mut exit: u64, config: u64) -> i32 = "hv_vcpu_create";
+    fn vcpu_destroy(cpu: u64) -> i32 = "hv_vcpu_destroy";
+    fn vcpu_run(cpu: u64) -> i32 = "hv_vcpu_run";
+    fn get_reg(cpu: u64, r: u32, mut v: u64) -> i32 = "hv_vcpu_get_reg";
+    fn put_reg(cpu: u64, r: u32, v: u64) -> i32 = "hv_vcpu_set_reg";
+    fn get_sys(cpu: u64, r: u16, mut v: u64) -> i32 = "hv_vcpu_get_sys_reg";
+    fn put_sys(cpu: u64, r: u16, v: u64) -> i32 = "hv_vcpu_set_sys_reg";
+    fn vcpus_exit(cpus: u64, n: u32) -> i32 = "hv_vcpus_exit";
+    fn pipe(to: u64) -> i32 = "pipe";
+    fn select(n: i32, r: u64, w: u64, e: u64, time: u64) -> i32 = "select";
+    fn swap32(old: u32, new: u32, at: u64) -> bool = "OSAtomicCompareAndSwap32Barrier";
+    fn mask_timer(cpu: u64, on: bool) -> i32 = "hv_vcpu_set_vtimer_mask";
+    fn timer_offset(cpu: u64, v: u64) -> i32 = "hv_vcpu_set_vtimer_offset";
+    fn ran_time(cpu: u64, mut to: u64) -> i32 = "hv_vcpu_get_exec_time";
+}
+
+
+@inline fn r64(at: u64) -> u64 needs { std.Unsafe } { let p: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(at); p.read() }
+@inline fn w64(at: u64, v: u64) needs { std.Unsafe } { let p: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(at); p.write(v) }
+@inline fn r32(at: u64) -> u32 needs { std.Unsafe } { let p: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(at); p.read() }
+@inline fn w32(at: u64, v: u32) needs { std.Unsafe } { let p: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(at); p.write(v) }
+@inline fn r16(at: u64) -> u16 needs { std.Unsafe } { let p: std.ffi.MutPtr<u16> = std.ffi.MutPtr.from_raw(at); p.read() }
+@inline fn w16(at: u64, v: u16) needs { std.Unsafe } { let p: std.ffi.MutPtr<u16> = std.ffi.MutPtr.from_raw(at); p.write(v) }
+@inline fn r8(at: u64) -> u8 needs { std.Unsafe } { let p: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw(at); p.read() }
+@inline fn w8(at: u64, v: u8) needs { std.Unsafe } { let p: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw(at); p.write(v) }
+
+fn ns(ticks: u64) -> u64 { ticks * 125 / 3 }
+// The host's files are only reached without a link anywhere on the way: a folder swapped for a link leads nowhere.
+fn host_stat(path: u64, to: u64) -> i32 needs { K } { K.fstatat(-2, path, to, 0x800) }
+fn host_dir(path: u64) -> u64 needs { K } { let fd = K.open(path, 0x21100000, 0); if fd < 0 { 0 } else { K.fdopendir(fd) } }
+fn host_link(path: u64, to: u64, room: u64) -> i64 needs { K } {
+    let fd = K.open(path, 0x21200000, 0)
+    if fd < 0 { return -1 }
+    let n = K.freadlink(fd, to, room)
+    let _ = K.close(fd)
+    n
+}
+fn fresh(bytes: u64) -> u64 needs { K } { K.mmap(0, bytes, 3, 0x1002, -1, 0) }
+
+const PG: u64 = 4096
+const DO_SWITCH: u64 = 1
+const DO_PAGE: u64 = 2
+const DO_ALL: u64 = 4
+const DO_SPACE: u64 = 8
+/// Come back after forgetting, without running the program.
+const DO_STOP: u64 = 16
+const DO_TABLES: u64 = 32 // tables are among what is to be forgotten: no processor may go through them any more, not even by guessing
+const DO_OTHERS: u64 = 64 // other seats changed our space: the program goes on once that is forgotten
+
+/// The one virtual machine this process has: its memory as the host sees it. Shared by every world and processor.
+@derive(Copy) pub struct Box0 { host: u64, high: u64 }
+
+/// One processor, used only by the thread that made it.
+@derive(Copy) pub struct Cpu { id: u64, exit: u64, frame: u64 }
+

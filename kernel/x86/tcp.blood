@@ -1,0 +1,747 @@
+/// TCP. Places in the stream are counted in 64 bits (`abs_seq` turns the 32 on the wire into them), so nothing here wraps around.
+/// Loss is found with selective acknowledgements (RFC 6675) and the clock (RFC 6298); the speed is CUBIC's (RFC 9438); windows are
+/// scaled and times are stamped (RFC 7323); blind attacks meet RFC 5961's checks.
+namespace kern
+
+const T_CLOSED: u8 = 0
+const T_LISTEN: u8 = 1
+const T_SYN_SENT: u8 = 2
+const T_SYN_GOT: u8 = 3
+const T_OPEN: u8 = 4
+const T_FIN1: u8 = 5
+const T_FIN2: u8 = 6
+const T_CLOSING: u8 = 7
+const T_WAIT: u8 = 8
+const T_CLOSE_WAIT: u8 = 9
+const T_LAST_ACK: u8 = 10
+
+const FIN: u64 = 1
+const SYN: u64 = 2
+const RST: u64 = 4
+const PSH: u64 = 8
+const ACK: u64 = 16
+
+const MS: u64 = 1000000
+const RCV_MOST: u64 = 4 << 20
+const SND_MOST: u64 = 4 << 20
+/// After a socket's own words come the stretches that arrived out of order, then those the other side says it has.
+const SO_ROOM: u64 = 2048
+const GOT_AT: u64 = 1024
+const GOT_MOST: u64 = 16
+const HAS_AT: u64 = 1280
+const HAS_MOST: u64 = 48
+
+@derive(Copy) pub struct Plug {
+    kind: u8 = 0, fam: u8 = 2, state: u8 = 0
+    /// a program still has it
+    held_by: bool = true
+    only6: bool = false, reuse: bool = false, reuse_port: bool = false, keep: bool = false, nodelay: bool = false, wide: bool = false, bound: bool = false
+    linger: i64 = -1
+    shut: u8 = 0
+    ttl: u64 = 64
+    tos: u64 = 0
+    lh: u64 = 0, ll: u64 = 0, lport: u64 = 0, ph: u64 = 0, pl: u64 = 0, pport: u64 = 0
+    err: u64 = 0
+    /// the row of over.blood a container's socket speaks through
+    via: u64 = 0
+    /// the port it had there, for when it goes through a tunnel
+    want: u64 = 0
+    pnext: u32 = 0, qnext: u32 = 0
+    // a listener's queue of finished connections, and a connection's listener
+    head: u32 = 0, tail: u32 = 0, queued: u32 = 0, half: u32 = 0, backlog: u32 = 0, parent: u32 = 0, next: u32 = 0
+    // what came
+    rbuf: u64 = 0, rcap: u64 = 0, rat: u64 = 0, rlen: u64 = 0, rlim: u64 = 65536, taken: u64 = 0
+    rnxt: u64 = 0, redge: u64 = 0, fin_at: u64 = 0, fin_in: bool = false
+    got: u64 = 0
+    /// the stretch that came last, which goes first in what we report; and one that came twice
+    last_a: u64 = 0, twice_a: u64 = 0, twice_b: u64 = 0
+    stamps: bool = false, sacks: bool = false, rscale: u64 = 0, sscale: u64 = 0, recent: u64 = 0, recent_at: u64 = 0
+    owed: u64 = 0, owe_at: u64 = 0, quick: u64 = 16, now_ack: bool = false
+    // what goes
+    sbuf: u64 = 0, scap: u64 = 0, sat: u64 = 0, slen: u64 = 0, slim: u64 = 87040
+    first_out: u64 = 0
+    /// the seat that is copying a piece in behind what is there, with the gate open (pour.blood)
+    pour: u64 = 0
+    una: u64 = 0, nxt: u64 = 0, wnd: u64 = 0, wl1: u64 = 0, wl2: u64 = 0, wmost: u64 = 0, mss: u64 = 536
+    fin_seq: u64 = 0
+    cwnd: u64 = 0, ssth: u64 = 0xffffffffffff, srtt: u64 = 0, rvar: u64 = 0, rto: u64 = 1000000000
+    probe_seq: u64 = 0, probe_at: u64 = 0
+    rec: u8 = 0, rec_at: u64 = 0, rx: u64 = 0, rx_at: u64 = 0, dups: u64 = 0, dupmost: u64 = 3, has: u64 = 0
+    due: u64 = 0, tries: u64 = 0, zero_: bool = false
+    heard: u64 = 0, idle: u64 = 7200000000000, gap: u64 = 75000000000, probes: u64 = 9, probed: u64 = 0
+    wmax: f64 = 0.0, kay: f64 = 0.0, epoch: u64 = 0, reno: f64 = 0.0
+    gone_at: u64 = 0, fixed_: bool = false
+    // messages of UDP
+    first: u64 = 0, last: u64 = 0, held: u64 = 0
+}
+
+// ---- sockets by number
+@inline fn tc_at(i: u64) -> u64 needs { Nic, std.Unsafe } { r64(nw(N_TAB) + i * 8) }
+@inline fn tc_there(i: u64) -> bool needs { Nic, std.Unsafe } { i > 0 && i < nw(N_TOP) && tc_at(i) & 1 == 0 && tc_at(i) != 0 }
+@inline fn so(i: u64) -> Plug needs { Nic, std.Unsafe } { let p: std.ffi.MutPtr<Plug> = std.ffi.MutPtr.from_raw(tc_at(i)); p.read() }
+@inline fn tc_put(i: u64, s: Plug) needs { Nic, std.Unsafe } { let p: std.ffi.MutPtr<Plug> = std.ffi.MutPtr.from_raw(tc_at(i)); tc_log(i, s); p.write(s) }
+/// Whoever waits for many looks only at those written down here: see eyes.blood.
+/// Before `s` is written: only the few fields that count are read of what is there.
+fn tc_log(i: u64, s: Plug) needs { Nic, std.Unsafe } {
+    let was = so(i)
+    // bit 24: something came, or an end; bit 25: there is room again. Anything else changed it without an arrival
+    let e = i
+    if s.rnxt != was.rnxt && s.state != T_SYN_GOT || s.held > was.held || s.queued > was.queued || s.shut != was.shut || s.err != was.err && s.err != 0 || (s.state != was.state && (s.state == T_CLOSED || was.state == T_SYN_SENT)) { e = e | 1 << 24 }
+    if s.kind == 1 && (was.slim - std.num.min(was.slim, was.slen)) < was.slim / 3 && (s.slim - std.num.min(s.slim, s.slen)) >= s.slim / 3 { e = e | 2 << 24 }
+    tc_note(i, e)
+}
+fn tc_note(i: u64, e: u64) needs { Nic, std.Unsafe } {
+    let n = nw(N_LOGN)
+    if n > LOGS { return }
+    if n > 0 { let l = r32(nw(N_LOG) + (n - 1) * 4).to_u64(); if l & 0xffffff == i { w32(nw(N_LOG) + (n - 1) * 4, (l | e).to_u32()); return } }
+    if n < LOGS { w32(nw(N_LOG) + n * 4, e.to_u32()) }
+    nset(N_LOGN, n + 1)
+}
+/// A new number, 0 when there is no more room.
+fn tc_new(s: Plug) -> u64 needs { K, Nic, std.Unsafe } {
+    let i = nw(N_FREE)
+    if nw(N_HELD) > nw(N_MOST) { return 0 }
+    if i != 0 { nset(N_FREE, tc_at(i) >> 1) } else { i = nw(N_TOP); if i >= SOCKS { return 0 }; nset(N_TOP, i + 1) }
+    let p = Nic.get(SO_ROOM)
+    let _ = K.fill(p, 0, SO_ROOM)
+    w64(nw(N_TAB) + i * 8, p)
+    nset(N_HELD, nw(N_HELD) + SO_ROOM)
+    tc_put(i, s)
+    i
+}
+/// Forgets a socket altogether.
+fn tc_drop(i: u64) needs { K, Nic, std.Unsafe } {
+    let s = so(i)
+    ports_out(i)
+    pairs_out(i)
+    tcp_empty(mut s)
+    let b = s.first
+    while b != 0 { let n = r64(b); Nic.give(b); b = n }
+    nset(N_HELD, less(nw(N_HELD), s.held + SO_ROOM))
+    Nic.give(tc_at(i))
+    w64(nw(N_TAB) + i * 8, nw(N_FREE) << 1 | 1)
+    nset(N_FREE, i)
+}
+/// Gives back its buffers.
+fn tcp_empty(mut s: Plug) needs { K, Nic, std.Unsafe } {
+    pour_end(mut s)
+    if s.rcap > 0 { let _ = K.munmap(s.rbuf, s.rcap); nset(N_HELD, less(nw(N_HELD), s.rcap)) }
+    if s.scap > 0 { let _ = K.munmap(s.sbuf, s.scap); nset(N_HELD, less(nw(N_HELD), s.scap)) }
+    s.rcap = 0; s.rat = 0; s.rlen = 0; s.scap = 0; s.sat = 0; s.slen = 0; s.got = 0; s.has = 0
+}
+@inline fn port_row(p: u64) -> u64 { ip_mix(p) % ROWS }
+fn pair_row(ll: u64, lport: u64, pl: u64, pport: u64) -> u64 needs { Nic, std.Unsafe } { ip_mix(ip_mix(ll ^ nw(N_SEED)) ^ ip_mix(pl) ^ (lport << 16 | pport)) % ROWS }
+fn ports_in(i: u64) needs { Nic, std.Unsafe } { let s = so(i); let r = nw(N_PORTS) + port_row(s.lport) * 4; s.pnext = r32(r); w32(r, i.to_u32()); tc_put(i, s) }
+fn ports_out(i: u64) needs { Nic, std.Unsafe } {
+    let s = so(i)
+    if s.lport == 0 { return }
+    let r = nw(N_PORTS) + port_row(s.lport) * 4
+    let k = r32(r).to_u64()
+    if k == i { w32(r, s.pnext); return }
+    while k != 0 { let o = so(k); if o.pnext.to_u64() == i { o.pnext = s.pnext; tc_put(k, o); return }; k = o.pnext.to_u64() }
+}
+fn pairs_in(i: u64) needs { Nic, std.Unsafe } { let s = so(i); let r = nw(N_PAIRS) + pair_row(s.ll, s.lport, s.pl, s.pport) * 4; s.next = r32(r); w32(r, i.to_u32()); tc_put(i, s) }
+fn pairs_out(i: u64) needs { Nic, std.Unsafe } {
+    let s = so(i)
+    if s.kind != 1 || s.pport == 0 { return }
+    let r = nw(N_PAIRS) + pair_row(s.ll, s.lport, s.pl, s.pport) * 4
+    let k = r32(r).to_u64()
+    if k == i { w32(r, s.next); return }
+    while k != 0 { let o = so(k); if o.next.to_u64() == i { o.next = s.next; tc_put(k, o); return }; k = o.next.to_u64() }
+}
+fn pair_find(ll: u64, lport: u64, ph: u64, pl: u64, pport: u64) -> u64 needs { Nic, std.Unsafe } {
+    let i = r32(nw(N_PAIRS) + pair_row(ll, lport, pl, pport) * 4).to_u64()
+    while i != 0 { let s = so(i); if s.lport == lport && s.pport == pport && s.pl == pl && s.ph == ph && s.ll == ll { return i }; i = s.next.to_u64() }
+    0
+}
+fn listener(dh: u64, dl: u64, port: u64) -> u64 needs { Nic, std.Unsafe } {
+    let best: u64 = 0
+    let i = r32(nw(N_PORTS) + port_row(port) * 4).to_u64()
+    while i != 0 { let s = so(i); if s.kind == 1 && s.state == T_LISTEN && s.lport == port && fits(s, dh, dl) && (best == 0 || s.lh | s.ll != 0) { best = i }; i = s.pnext.to_u64() }
+    best
+}
+
+/// Neither a program has it nor a listener's queue.
+@inline fn loose(s: Plug) -> bool { !s.held_by && s.parent == 0 }
+
+// ---- places in the stream
+@inline fn abs_seq(wire: u64, near: u64) -> u64 { let d = (wire + 0x100000000 - (near & 0xffffffff)) & 0xffffffff; if d < 0x80000000 { near + d } else { less(near, 0x100000000 - d) } }
+fn stamp_now() -> u64 needs { Nic } { (Nic.since() / MS + 1000) & 0xffffffff }
+
+// ---- stretches: pairs of 64-bit places, in order, never touching each other
+fn row_add(base: u64, mut n: u64, most: u64, a0: u64, b0: u64) -> bool needs { K, std.Unsafe } {
+    let a = a0
+    let b = b0
+    let k: u64 = 0
+    while k < n && r64(base + k * 16 + 8) < a { k += 1 }
+    let e = k
+    while e < n && r64(base + e * 16) <= b { a = std.num.min(a, r64(base + e * 16)); b = std.num.max(b, r64(base + e * 16 + 8)); e += 1 }
+    if e == k { if n >= most { return false }; let _ = K.copy(base + (k + 1) * 16, base + k * 16, (n - k) * 16); n += 1 }
+    else if e > k + 1 { let _ = K.copy(base + (k + 1) * 16, base + e * 16, (n - e) * 16); n -= e - k - 1 }
+    w64(base + k * 16, a); w64(base + k * 16 + 8, b)
+    true
+}
+/// Forgets what lies before `x`.
+fn row_cut(base: u64, mut n: u64, x: u64) needs { K, std.Unsafe } {
+    let k: u64 = 0
+    while k < n && r64(base + k * 16 + 8) <= x { k += 1 }
+    if k > 0 { let _ = K.copy(base, base + k * 16, (n - k) * 16); n -= k }
+    if n > 0 && r64(base) < x { w64(base, x) }
+}
+
+// ---- rings: a power of two of bytes, grown when needed
+fn ring_grow(mut buf: u64, mut cap: u64, mut at_: u64, used: u64, need: u64) -> bool needs { K, Nic, std.Unsafe } {
+    if need <= cap { return true }
+    let c = std.num.max(cap, 8192)
+    while c < need { c *= 2 }
+    if nw(N_HELD) + c > nw(N_MOST) { return false }
+    let b = fresh(c)
+    if cap > 0 {
+        let one = std.num.min(used, cap - at_)
+        let _ = K.copy(b, buf + at_, one)
+        if used > one { let _ = K.copy(b + one, buf, used - one) }
+        let _ = K.munmap(buf, cap)
+    }
+    nset(N_HELD, nw(N_HELD) + c - cap)
+    buf = b; cap = c; at_ = 0
+    true
+}
+/// Copies between a ring and plain memory, `off` bytes after `at_`.
+fn ring_copy(buf: u64, cap: u64, at_: u64, off: u64, mem: u64, n: u64, into: bool) needs { K } {
+    let p = (at_ + off) % cap
+    let one = std.num.min(n, cap - p)
+    if into { let _ = K.copy(buf + p, mem, one); if n > one { let _ = K.copy(buf, mem + one, n - one) } }
+    else { let _ = K.copy(mem, buf + p, one); if n > one { let _ = K.copy(mem + one, buf, n - one) } }
+}
+
+// ---- sending
+/// What we may still take, as the edge of the window: never moved back, and forward only by steps worth telling.
+fn window(mut s: Plug) -> u64 {
+    let most = std.num.min(s.rlim, 65535u64 << s.rscale)
+    let edge = s.rnxt + less(most, s.rlen)
+    if edge >= s.redge + std.num.min(most / 2, s.mss) || s.redge < s.rnxt { s.redge = std.num.max(edge, s.redge) }
+    less(s.redge, s.rnxt)
+}
+/// One segment: `n` bytes of the stream from `seq` on, with these flags.
+fn tcp_seg(i: u64, mut s: Plug, seq: u64, n: u64, flags: u64) -> bool needs { K, Nic, std.Unsafe } {
+    let inside = own_ip(s.ph, s.pl)
+    let six = !is4(s.ph, s.pl)
+    // more than one packet's worth: tcp_out has looked (big_most) that the host may cut it
+    let big = n > s.mss && !inside && !six
+    let p = if big { let b = Nic.big(s.mss); if b == 0 { 0u64 } else { b + 34 } } else { ip_room(s.pl, inside, six, n + 60) }
+    if p == 0 { return false }
+    let at_ = p + 20
+    if flags & SYN != 0 {
+        let m = if inside { 65495u64 } else { mtu_of(s.pl) - 40 }
+        if six { m -= 20 }
+        w8(at_, 2); w8(at_ + 1, 4); p16(at_ + 2, m); at_ += 4
+        let answer = flags & ACK != 0
+        if !answer || s.sacks || s.stamps {
+            if !answer || s.sacks { w8(at_, 4); w8(at_ + 1, 2) } else { w16(at_, 0x101) }
+            if !answer || s.stamps { w8(at_ + 2, 8); w8(at_ + 3, 10); p32(at_ + 4, stamp_now()); p32(at_ + 8, if answer { s.recent } else { 0 }); at_ += 12 } else { w16(at_ + 2, 0x101); at_ += 4 }
+        }
+        if s.rscale > 0 { w8(at_, 1); w8(at_ + 1, 3); w8(at_ + 2, 3); w8(at_ + 3, s.rscale.to_u8()); at_ += 4 }
+    } else {
+        if s.stamps { w8(at_, 1); w8(at_ + 1, 1); w8(at_ + 2, 8); w8(at_ + 3, 10); p32(at_ + 4, stamp_now()); p32(at_ + 8, s.recent); at_ += 12 }
+        if s.sacks && n == 0 && (s.got > 0 || s.twice_b != 0) {
+            let base = tc_at(i) + GOT_AT
+            let room: u64 = if s.stamps { 3 } else { 4 }
+            let h = at_
+            at_ += 4
+            let k: u64 = 0
+            if s.twice_b != 0 { p32(at_, s.twice_a & 0xffffffff); p32(at_ + 4, s.twice_b & 0xffffffff); at_ += 8; k += 1; s.twice_b = 0 }
+            let newest = NEVER
+            for x in 0..s.got { if r64(base + x * 16) <= s.last_a && s.last_a < r64(base + x * 16 + 8) { newest = x } }
+            if newest != NEVER && k < room { p32(at_, r64(base + newest * 16) & 0xffffffff); p32(at_ + 4, r64(base + newest * 16 + 8) & 0xffffffff); at_ += 8; k += 1 }
+            for x in 0..s.got { if x != newest && k < room { p32(at_, r64(base + x * 16) & 0xffffffff); p32(at_ + 4, r64(base + x * 16 + 8) & 0xffffffff); at_ += 8; k += 1 } }
+            w8(h, 1); w8(h + 1, 1); w8(h + 2, 5); w8(h + 3, (2 + k * 8).to_u8())
+        }
+    }
+    let head = at_ - p
+    if n > 0 { ring_copy(s.sbuf, s.scap, s.sat, seq - std.num.max(s.una, s.first_out), at_, n, false) }
+    let win = window(mut s)
+    p16(p, s.lport); p16(p + 2, s.pport); p32(p + 4, seq & 0xffffffff); p32(p + 8, if flags & ACK != 0 { s.rnxt & 0xffffffff } else { 0 })
+    w8(p + 12, (head / 4 << 4).to_u8()); w8(p + 13, flags.to_u8())
+    let shown = if flags & SYN != 0 { std.num.min(win, 65535) } else { std.num.min(win >> s.rscale, 65535) }
+    p16(p + 14, shown); w16(p + 16, 0); w16(p + 18, 0)
+    // the host adds up the rest of a long piece
+    w16(p + 16, if big { ip_fold(ends_sum_of(s.lh, s.ll, s.ph, s.pl, 6, head + n)).to_u16() } else { (~ip_fold(add_up(p, head + n, ends_sum_of(s.lh, s.ll, s.ph, s.pl, 6, head + n))) & 0xffff).to_u16() })
+    let id = nw(N_ID) & 0xffff
+    nset(N_ID, nw(N_ID) + 1)
+    ip_send(p, inside, s.lh, s.ll, s.ph, s.pl, 6, head + n, s.ttl, 0x4000, id)
+    if flags & ACK != 0 { s.owed = 0; s.owe_at = 0; s.now_ack = false; if s.quick > 0 { s.quick -= 1 } }
+    count(4)
+    true
+}
+/// Says no to a segment nobody waits for.
+fn tcp_refuse(sh: u64, sl: u64, dh: u64, dl: u64, sport: u64, dport: u64, seq: u64, ack: u64, n: u64, flags: u64) needs { K, Nic, std.Unsafe } {
+    if flags & RST != 0 { return }
+    let inside = own_ip(sh, sl)
+    let p = ip_room(sl, inside, !is4(sh, sl), 20)
+    if p == 0 { return }
+    let len = n + (if flags & SYN != 0 { 1u64 } else { 0 }) + (if flags & FIN != 0 { 1u64 } else { 0 })
+    p16(p, dport); p16(p + 2, sport)
+    if flags & ACK != 0 { p32(p + 4, ack); p32(p + 8, 0); w8(p + 13, 4) } else { p32(p + 4, 0); p32(p + 8, (seq + len) & 0xffffffff); w8(p + 13, 20) }
+    w8(p + 12, 0x50); w32(p + 14, 0); w16(p + 18, 0)
+    w16(p + 16, (~ip_fold(add_up(p, 20, ends_sum_of(dh, dl, sh, sl, 6, 20))) & 0xffff).to_u16())
+    ip_send(p, inside, dh, dl, sh, sl, 6, 20, 64, 0x4000, 0)
+    count(5)
+}
+/// What the other side has beyond the first gap, and up to where everything not reported is taken for lost.
+fn has_sum(i: u64, s: Plug) -> u64 needs { Nic, std.Unsafe } { let t: u64 = 0; for k in 0..s.has { let e = tc_at(i) + HAS_AT + k * 16; t += r64(e + 8) - r64(e) }; t }
+fn lost_to(i: u64, s: Plug) -> u64 needs { Nic, std.Unsafe } {
+    if s.rec == 2 { return s.rec_at }
+    let above: u64 = 0
+    let k = s.has
+    while k > 0 { k -= 1; let e = tc_at(i) + HAS_AT + k * 16; above += r64(e + 8) - r64(e); if above > (s.dupmost - 1) * s.mss { return r64(e) } }
+    // at least the first one, once we have decided that something was lost
+    if s.rec == 1 { std.num.min(s.una + s.mss, s.rec_at) } else { s.una }
+}
+/// The first gap at or after `from_` and before `to`: its start, and its end in `end`. NEVER when there is none.
+fn hole(i: u64, s: Plug, from_: u64, to: u64, mut end: u64) -> u64 needs { Nic, std.Unsafe } {
+    let a = std.num.max(from_, s.una)
+    for k in 0..s.has { let e = tc_at(i) + HAS_AT + k * 16; if a < r64(e) { end = std.num.min(r64(e), to); return if a < end { a } else { NEVER } }; if a < r64(e + 8) { a = r64(e + 8) } }
+    end = to
+    if a < to { a } else { NEVER }
+}
+fn gaps(i: u64, s: Plug, from_: u64, to: u64) -> u64 needs { Nic, std.Unsafe } { let t: u64 = 0; let a = from_; let e: u64 = 0; while true { let g = hole(i, s, a, to, mut e); if g == NEVER { return t }; t += e - g; a = e }; t }
+
+@inline fn stream_at(s: Plug) -> u64 { std.num.max(s.una, s.first_out) }
+/// Sends whatever may go now.
+fn tcp_out(i: u64, mut s: Plug) needs { K, Nic, std.Unsafe } {
+    if s.state < T_OPEN { return }
+    let has_ = has_sum(i, s)
+    let lost = lost_to(i, s)
+    let end = stream_at(s) + s.slen
+    let most = if s.rec == 0 && end > s.nxt + s.mss { big_most(s.ph, s.pl, s.mss) } else { s.mss }
+    let budget: u64 = if s.state == T_WAIT || s.state == T_FIN2 { 0 } else { 256 }
+    while budget > 0 {
+        budget -= 1
+        let flight = less(less(s.nxt - s.una, has_), if s.rec != 0 { gaps(i, s, s.rx, lost) } else { 0 })
+        if flight > 0 && flight + s.mss > s.cwnd { break }
+        // first what was lost
+        if s.rec != 0 {
+            let e: u64 = 0
+            let g = hole(i, s, s.rx, lost, mut e)
+            if g != NEVER {
+                let k = std.num.min(e - g, s.mss)
+                if s.fin_seq != 0 && g + k > s.fin_seq { k = s.fin_seq - g }
+                let last = s.fin_seq != 0 && g + k == s.fin_seq
+                if !tcp_seg(i, mut s, g, k, ACK | (if last { FIN } else { 0 }) | PSH) { clock_on(mut s); break }
+                if g <= s.una { s.rx_at = Nic.since() }
+                s.rx = g + k + (if last { 1u64 } else { 0 })
+                s.probe_at = 0
+                count(6)
+                clock_on(mut s)
+                continue
+            }
+        }
+        let left = less(end, s.nxt)
+        let win = less(s.una + s.wnd, s.nxt)
+        let k = std.num.min(std.num.min(left, win), most)
+        if k > s.mss { k = std.num.max(std.num.min(k, less(s.cwnd, flight)) / s.mss, 1) * s.mss }
+        let fin = s.shut & 2 != 0 && s.fin_seq == 0 && s.nxt + k == end
+        if k == 0 && !fin { break }
+        if k < s.mss && !fin {
+            // small pieces wait for company: for what is under way to be answered, or for the window to be worth it
+            if k < left && k < std.num.max(s.wmost / 2, 1) { break }
+            if k == left && !s.nodelay && s.nxt > s.una { break }
+        }
+        if !tcp_seg(i, mut s, s.nxt, k, ACK | (if fin { FIN } else { 0 }) | (if k == left && k > 0 { PSH } else { 0 })) { if k > s.mss { most = s.mss; continue }; clock_on(mut s); break }
+        if s.probe_at == 0 && k > 0 { s.probe_at = Nic.since(); s.probe_seq = s.nxt + k }
+        s.nxt += k
+        if fin { s.fin_seq = s.nxt; s.nxt += 1; s.state = if s.state == T_CLOSE_WAIT { T_LAST_ACK } else { T_FIN1 } }
+        clock_on(mut s)
+    }
+    // a closed window is asked about now and then
+    if budget > 0 && s.nxt == s.una && end > s.nxt && s.wnd < std.num.min(end - s.nxt, s.mss) && s.due == 0 { s.zero_ = true; s.due = Nic.since() + s.rto; soon(s.due) }
+    if s.now_ack { let _ = tcp_seg(i, mut s, s.nxt, 0, ACK) } else if s.owed > 0 && s.owe_at == 0 { s.owe_at = Nic.since() + 40 * MS; soon(s.owe_at) }
+}
+fn clock_on(mut s: Plug) needs { Nic, std.Unsafe } { if s.due == 0 || s.zero_ { s.zero_ = false; s.due = Nic.since() + s.rto; soon(s.due) } }
+
+// ---- how fast
+@overflow(wrap) fn cube_root(x: f64) -> f64 { if x <= 0.0 { return 0.0 }; let r = if x > 1.0 { x / 3.0 + 1.0 } else { 1.0 }; for k in 0..40 { r = (2.0 * r + x / (r * r)) / 3.0 }; r }
+fn slow_down(mut s: Plug) {
+    let c = s.cwnd.to_f64()
+    s.wmax = if c < s.wmax { c * 0.85 } else { c }
+    s.ssth = std.num.max((c * 0.7).to_u64(), 2 * s.mss)
+    s.epoch = 0
+}
+fn speed_up(mut s: Plug, acked: u64) needs { Nic } {
+    // only as long as the speed is what holds us back
+    if s.nxt - s.una + acked + 2 * s.mss < s.cwnd { return }
+    if s.cwnd < s.ssth { s.cwnd += std.num.min(acked, 2 * s.mss); if s.cwnd > 1 << 30 { s.cwnd = 1 << 30 }; return }
+    let now = Nic.since()
+    let m = s.mss.to_f64()
+    let c = s.cwnd.to_f64()
+    if s.epoch == 0 { s.epoch = now; s.reno = c; if c < s.wmax { s.kay = cube_root((s.wmax - c) / m / 0.4) } else { s.kay = 0.0; s.wmax = c } }
+    let t = (now - s.epoch + s.srtt).to_f64() / 1000000000.0 - s.kay
+    let want = s.wmax + 0.4 * t * t * t * m
+    s.reno += 0.529 * acked.to_f64() * m / c
+    if want < s.reno { want = s.reno }
+    if want > c * 1.5 { want = c * 1.5 }
+    if want > c { s.cwnd += std.num.max(((want - c) * acked.to_f64() / c).to_u64(), 1) }
+    if s.cwnd > 1 << 30 { s.cwnd = 1 << 30 }
+}
+fn took(mut s: Plug, rtt: u64) {
+    if s.srtt == 0 { s.srtt = std.num.max(rtt, 1); s.rvar = rtt / 2 } else {
+        let d = if rtt > s.srtt { rtt - s.srtt } else { s.srtt - rtt }
+        s.rvar = (3 * s.rvar + d) / 4
+        s.srtt = std.num.max((7 * s.srtt + rtt) / 8, 1)
+    }
+    s.rto = std.num.min(s.srtt + std.num.max(4 * s.rvar, 200 * MS), 120000 * MS)
+}
+
+// ---- ends
+/// The connection is over: what the program has not read stays for it, the rest goes.
+fn tcp_end(i: u64, mut s: Plug) needs { K, Nic, std.Unsafe } {
+    pour_end(mut s)
+    let was = s.state
+    s.state = T_CLOSED
+    s.due = 0; s.owe_at = 0
+    if s.scap > 0 { let _ = K.munmap(s.sbuf, s.scap); nset(N_HELD, less(nw(N_HELD), s.scap)) }
+    s.scap = 0; s.sat = 0; s.slen = 0; s.has = 0; s.got = 0
+    if s.parent != 0 && was == T_SYN_GOT { let l = so(s.parent.to_u64()); l.half = less(l.half.to_u64(), 1).to_u32(); tc_put(s.parent.to_u64(), l); s.parent = 0 }
+    if loose(s) && s.gone_at == 0 { s.gone_at = Nic.since(); s.due = s.gone_at; soon(s.gone_at) }
+}
+fn tcp_wait(mut s: Plug) needs { K, Nic, std.Unsafe } { if loose(s) { tcp_empty(mut s) }; s.state = T_WAIT; s.due = Nic.since() + 60000 * MS; s.zero_ = false; soon(s.due) }
+fn tcp_reset(i: u64, mut s: Plug) needs { K, Nic, std.Unsafe } { let _ = tcp_seg(i, mut s, s.nxt, 0, RST | ACK) }
+
+// ---- the clock of one socket
+/// Whether nothing is due for a socket: then the clock only says again when something will be, and writes the socket down as it does for all. Looks at it where it lies.
+fn tcp_calm(i: u64, now: u64) -> bool needs { Nic, std.Unsafe } {
+    let s = so(i)
+    if s.kind != 1 { return true }
+    if s.state == T_CLOSED && !s.held_by && s.parent == 0 || s.owe_at != 0 && now >= s.owe_at || s.due != 0 && now >= s.due { return false }
+    let at_: u64 = 0
+    if s.keep && s.held_by && s.state >= T_OPEN && s.state != T_WAIT && s.nxt == s.una { at_ = s.heard + s.idle + s.probed * s.gap; if now >= at_ { return false } }
+    if s.owe_at != 0 { soon(s.owe_at) }
+    if s.due != 0 { soon(s.due) }
+    if at_ != 0 { soon(at_) }
+    tc_note(i, i)
+    true
+}
+fn tcp_clock(i: u64, now: u64) needs { K, Nic, std.Unsafe } {
+    if tcp_calm(i, now) { return }
+    let s = so(i)
+    if s.kind != 1 { return }
+    if s.state == T_CLOSED && loose(s) { tc_drop(i); return }
+    if s.owe_at != 0 { if now >= s.owe_at { s.now_ack = true; s.owe_at = 0; tcp_out(i, mut s) } else { soon(s.owe_at) } }
+    if s.due != 0 && now >= s.due {
+        s.due = 0
+        if s.state == T_WAIT || (s.state == T_FIN2 && loose(s)) { if loose(s) { tc_drop(i) } else { tcp_end(i, mut s); tc_put(i, s) }; return }
+        s.tries += 1
+        let most: u64 = if s.state == T_SYN_SENT { 6 } else if s.state == T_SYN_GOT { 5 } else if loose(s) { 8 } else { 15 }
+        if s.tries > most {
+            if s.state >= T_OPEN { tcp_reset(i, mut s) }
+            s.err = 60
+            tcp_end(i, mut s)
+        } else if s.state == T_SYN_SENT || s.state == T_SYN_GOT {
+            s.rto = std.num.min(s.rto * 2, 60000 * MS)
+            s.probe_at = 0
+            if s.tries > 3 && s.state == T_SYN_SENT { s.rscale = 0 }
+            let _ = tcp_seg(i, mut s, s.una, 0, if s.state == T_SYN_SENT { SYN } else { SYN | ACK })
+            s.due = now + s.rto; soon(s.due)
+        } else if s.zero_ || s.wnd == 0 && s.slen > 0 {
+            // the window is shut: one byte finds out whether it still is
+            s.zero_ = false
+            s.rto = std.num.min(s.rto * 2, 120000 * MS)
+            if s.wnd > 0 && s.wnd >= std.num.min(s.slen, s.mss) { tcp_out(i, mut s) } else if s.slen > 0 {
+                let k = std.num.max(std.num.min(std.num.min(s.wnd, s.slen), s.mss), 1)
+                let _ = tcp_seg(i, mut s, s.una, k, ACK | PSH)
+                if s.nxt < s.una + k { s.nxt = s.una + k }
+                s.due = now + s.rto; soon(s.due)
+            }
+        } else if s.nxt > s.una {
+            // nothing was heard for too long: all that was not reported is taken for lost, and it goes on from a single segment
+            if s.rec != 2 || s.tries == 1 { slow_down(mut s) }
+            count(7)
+            s.cwnd = s.mss
+            s.rec = 2; s.rec_at = s.nxt; s.rx = s.una; s.dups = 0; s.dupmost = 3; s.probe_at = 0
+            if s.tries > 1 { s.has = 0 }
+            s.rto = std.num.min(s.rto * 2, 120000 * MS)
+            tcp_out(i, mut s)
+            if s.due == 0 { s.due = now + s.rto }
+            soon(s.due)
+        } else { tcp_out(i, mut s) }
+    } else if s.due != 0 { soon(s.due) }
+    if s.keep && s.held_by && s.state >= T_OPEN && s.state != T_WAIT && s.nxt == s.una {
+        let at_ = s.heard + s.idle + s.probed * s.gap
+        if now >= at_ {
+            if s.probed >= s.probes { tcp_reset(i, mut s); s.err = 60; tcp_end(i, mut s) } else { s.probed += 1; let _ = tcp_seg(i, mut s, s.una - 1, 0, ACK); soon(now + s.gap) }
+        } else { soon(at_) }
+    }
+    if s.state == T_CLOSED && loose(s) { tc_put(i, s); tc_drop(i); return }
+    tc_put(i, s)
+}
+
+// ---- coming in
+@derive(Copy) pub struct Opts { mss: u64 = 0, scale: u64 = 99, sack_ok: bool = false, stamp: bool = false, val: u64 = 0, echo_: u64 = 0, sacks_at: u64 = 0, sacks: u64 = 0 }
+fn tcp_options(p: u64, n: u64) -> Opts needs { std.Unsafe } {
+    let o = Opts {}
+    let k: u64 = 0
+    while k < n {
+        let c = r8(p + k)
+        if c == 0 { break }
+        if c == 1 { k += 1; continue }
+        if k + 1 >= n { break }
+        let l = r8(p + k + 1).to_u64()
+        if l < 2 || k + l > n { break }
+        if c == 2 && l == 4 { o.mss = nb16(p + k + 2) }
+        if c == 3 && l == 3 { o.scale = std.num.min(r8(p + k + 2).to_u64(), 14) }
+        if c == 4 && l == 2 { o.sack_ok = true }
+        if c == 8 && l == 10 { o.stamp = true; o.val = nb32(p + k + 2); o.echo_ = nb32(p + k + 6) }
+        if c == 5 && l >= 10 && l % 8 == 2 { o.sacks_at = p + k + 2; o.sacks = (l - 2) / 8 }
+        k += l
+    }
+    o
+}
+fn scale_for() -> u64 { 7 }
+/// The segment size both sides can live with, less what our stamps take.
+fn tcp_settle(mut s: Plug, o: Opts, inside: bool) needs { Nic, std.Unsafe } {
+    let m = if o.mss == 0 { 536 } else { std.num.max(o.mss, 88) }
+    m = std.num.min(m, if inside { 65495u64 } else { mtu_of(s.pl) - 40 })
+    if !is4(s.ph, s.pl) { m = std.num.min(m, 65475) }
+    s.sacks = o.sack_ok
+    s.stamps = o.stamp
+    if o.stamp { s.recent = o.val; s.recent_at = Nic.since(); m -= 12 }
+    if o.scale == 99 { s.rscale = 0; s.sscale = 0 } else { s.sscale = o.scale }
+    s.mss = m
+    s.cwnd = std.num.min(10 * m, std.num.max(2 * m, 14600))
+    if inside { s.cwnd = 10 * m }
+}
+fn tcp_in(p: u64, n: u64, sh: u64, sl: u64, dh: u64, dl: u64) needs { K, Nic, std.Unsafe } {
+    if n < 20 { count(2); return }
+    let head = (r8(p + 12) >> 4).to_u64() * 4
+    if head < 20 || head > n || nw(N_VOUCH) != p && ip_fold(add_up(p, n, ends_sum_of(sh, sl, dh, dl, 6, n))) != 0xffff { count(2); return }
+    let sport = nb16(p)
+    let dport = nb16(p + 2)
+    let seq32 = nb32(p + 4)
+    let ack32 = nb32(p + 8)
+    let flags = r8(p + 13).to_u64() & 63
+    if sport == 0 || dport == 0 { return }
+    let i = pair_find(dl, dport, sh, sl, sport)
+    let data = n - head
+    let o = tcp_options(p + 20, head - 20)
+    if i != 0 {
+        let s = so(i)
+        if s.state == T_WAIT && flags & (SYN | RST | ACK) == SYN && (abs_seq(seq32, s.rnxt) > s.rnxt || o.stamp && s.stamps && less(o.val, s.recent) > 0) { if loose(s) { tc_drop(i) } else { tcp_end(i, mut s); tc_put(i, s) } } // the program may still have to read what came
+        else if s.state != T_CLOSED {
+            if s.state == T_SYN_SENT { tcp_answered(i, mut s, seq32, ack32, flags, nb16(p + 14), o) } else { tcp_seg_in(i, mut s, p + head, data, seq32, ack32, flags, nb16(p + 14), o) }
+            if s.state == T_CLOSED && loose(s) { tc_put(i, s); tc_drop(i) } else { tc_put(i, s) }
+            return
+        }
+    }
+    let l = listener(dh, dl, dport)
+    if l == 0 || flags & RST != 0 || flags & ACK != 0 || flags & SYN == 0 { tcp_refuse(sh, sl, dh, dl, sport, dport, seq32, ack32, data, flags); return }
+    if flags & FIN != 0 { return }
+    let s = so(l)
+    // a full house: the caller will knock again
+    if s.queued > s.backlog || s.half.to_u64() > std.num.max(s.backlog.to_u64(), 128) || nw(N_HELD) > nw(N_MOST) / 8 * 7 { count(8); return }
+    let c = Plug { kind: 1, fam: s.fam, state: T_SYN_GOT, held_by: false, only6: s.only6, reuse: s.reuse, keep: s.keep, nodelay: s.nodelay, linger: s.linger, ttl: s.ttl, idle: s.idle, gap: s.gap, probes: s.probes, slim: s.slim, rlim: s.rlim,
+        lh: dh, ll: dl, lport: dport, ph: sh, pl: sl, pport: sport, parent: l.to_u32() }
+    c.rnxt = 0x100000000 + seq32 + 1
+    c.una = 0x100000000 + (chance() & 0xffffffff)
+    c.nxt = c.una + 1; c.first_out = c.nxt
+    c.rscale = if o.scale == 99 { 0 } else { scale_for() }
+    tcp_settle(mut c, o, own_ip(sh, sl))
+    c.wnd = nb16(p + 14); c.wmost = c.wnd; c.wl1 = c.rnxt; c.wl2 = c.una; c.heard = Nic.since()
+    let k = tc_new(c)
+    if k == 0 { return }
+    s.half += 1
+    tc_put(l, s)
+    ports_in(k); pairs_in(k)
+    c = so(k)
+    c.probe_at = Nic.since(); c.probe_seq = c.nxt
+    let _ = tcp_seg(k, mut c, c.una, 0, SYN | ACK)
+    c.due = Nic.since() + c.rto; soon(c.due)
+    tc_put(k, c)
+}
+/// Something came back for our first word.
+fn tcp_answered(i: u64, mut s: Plug, seq32: u64, ack32: u64, flags: u64, wnd: u64, o: Opts) needs { K, Nic, std.Unsafe } {
+    let good = flags & ACK != 0 && ack32 == s.nxt & 0xffffffff
+    if flags & ACK != 0 && !good { tcp_refuse(s.ph, s.pl, s.lh, s.ll, s.pport, s.lport, seq32, ack32, 0, flags); return }
+    if flags & RST != 0 { if good { s.err = 61; tcp_end(i, mut s) }; return }
+    if flags & SYN == 0 { return }
+    s.rnxt = 0x100000000 + seq32 + 1
+    s.redge = 0
+    tcp_settle(mut s, o, own_ip(s.ph, s.pl))
+    s.wnd = wnd; s.wmost = wnd; s.wl1 = s.rnxt; s.wl2 = s.nxt; s.heard = Nic.since()
+    if good {
+        if s.probe_at != 0 { took(mut s, Nic.since() - s.probe_at) }
+        s.rto = std.num.max(s.srtt + std.num.max(4 * s.rvar, 200 * MS), 200 * MS)
+        s.probe_at = 0
+        s.una = s.nxt; s.first_out = s.nxt; s.state = T_OPEN; s.due = 0; s.tries = 0; s.now_ack = true
+        if s.keep { soon(s.heard + s.idle) }
+        tcp_out(i, mut s)
+    } else { s.state = T_SYN_GOT; s.probe_at = 0; let _ = tcp_seg(i, mut s, s.una, 0, SYN | ACK) } // both called at once
+}
+fn tcp_seg_in(i: u64, mut s: Plug, at0: u64, n0: u64, seq32: u64, ack32: u64, flags: u64, wnd: u64, o: Opts) needs { K, Nic, std.Unsafe } {
+    let seq = abs_seq(seq32, s.rnxt)
+    let n = n0
+    let len = n + (if flags & FIN != 0 { 1u64 } else { 0 })
+    let edge = std.num.max(s.redge, s.rnxt)
+    // an old stamp is an old segment
+    let old = s.stamps && o.stamp && flags & RST == 0 && ((o.val + 0x100000000 - s.recent) & 0xffffffff) >= 0x80000000 && Nic.since() < s.recent_at + 2000000000000000
+    let fits_ = seq + len >= s.rnxt && seq <= edge && (seq < edge || len == 0 || seq == s.rnxt)
+    if s.state == T_SYN_GOT && flags & SYN != 0 && seq + 1 == s.rnxt { let _ = tcp_seg(i, mut s, s.una, 0, SYN | ACK); return }
+    if !fits_ || old {
+        if flags & RST != 0 { return }
+        if n > 0 && seq + n <= s.rnxt { s.twice_a = seq; s.twice_b = seq + n }
+        if s.state == T_WAIT && flags & FIN != 0 { s.due = Nic.since() + 60000 * MS }
+        let _ = tcp_seg(i, mut s, s.nxt, 0, ACK)
+        return
+    }
+    if flags & RST != 0 {
+        if seq != s.rnxt { let _ = tcp_seg(i, mut s, s.nxt, 0, ACK); return }
+        s.err = if s.state == T_CLOSE_WAIT { 32 } else if s.state == T_SYN_GOT { 61 } else { 54 }
+        if s.state == T_WAIT || s.state == T_CLOSING || s.state == T_LAST_ACK { s.err = 0 }
+        s.fin_in = true
+        tcp_end(i, mut s)
+        return
+    }
+    if flags & SYN != 0 { let _ = tcp_seg(i, mut s, s.nxt, 0, ACK); return }
+    if flags & ACK == 0 { return }
+    s.heard = Nic.since(); s.probed = 0
+    if o.stamp && s.stamps && seq <= s.rnxt { s.recent = o.val; s.recent_at = s.heard }
+    let ack = abs_seq(ack32, s.una)
+    if ack > s.nxt { if s.state == T_SYN_GOT { tcp_refuse(s.ph, s.pl, s.lh, s.ll, s.pport, s.lport, seq32, ack32, n, flags) } else { let _ = tcp_seg(i, mut s, s.nxt, 0, ACK) }; return }
+    if s.state == T_SYN_GOT {
+        if ack != s.nxt { return }
+        s.wnd = wnd << s.sscale; s.wmost = s.wnd; s.wl1 = seq; s.wl2 = ack
+        if s.probe_at != 0 { took(mut s, s.heard - s.probe_at) }
+        s.rto = s.srtt + std.num.max(4 * s.rvar, 200 * MS)
+        s.probe_at = 0; s.una = ack; s.first_out = ack; s.due = 0; s.tries = 0; s.state = T_OPEN
+        if s.keep { soon(s.heard + s.idle) }
+        if s.parent != 0 {
+            let q = s.parent.to_u64()
+            let l = so(q)
+            l.half = less(l.half.to_u64(), 1).to_u32()
+            l.queued += 1
+            if l.tail == 0 { l.head = i.to_u32() } else { let t = so(l.tail.to_u64()); t.qnext = i.to_u32(); tc_put(l.tail.to_u64(), t) }
+            l.tail = i.to_u32()
+            tc_put(q, l)
+        }
+    }
+    tcp_acked(i, mut s, seq, ack, n, wnd << s.sscale, flags, o)
+    if s.state == T_CLOSED || s.state == T_WAIT && flags & FIN == 0 { return }
+    if n > 0 || flags & FIN != 0 { tcp_data(i, mut s, at0, n, seq, flags & FIN != 0) }
+    tcp_out(i, mut s)
+}
+fn tcp_acked(i: u64, mut s: Plug, seq: u64, ack: u64, n: u64, wnd: u64, flags: u64, o: Opts) needs { K, Nic, std.Unsafe } {
+    let has_at = tc_at(i) + HAS_AT
+    let news = false
+    if s.sacks && o.sacks > 0 {
+        for k in 0..o.sacks {
+            let a = abs_seq(nb32(o.sacks_at + k * 8), s.una)
+            let b = abs_seq(nb32(o.sacks_at + k * 8 + 4), s.una)
+            // a report of something it had long ago: our repeat was not needed, the network only mixes things up
+            if k == 0 && a < b && b <= ack { if s.dupmost < 32 { s.dupmost += 1 }; continue }
+            if a >= b || a < s.una || b > s.nxt || b <= ack { continue }
+            let before = has_sum(i, s)
+            let _ = row_add(has_at, mut s.has, HAS_MOST, std.num.max(a, ack), b)
+            if has_sum(i, s) != before { news = true }
+        }
+    }
+    if wnd == 0 { s.tries = 0 }
+    if s.wnd == 0 && wnd > 0 && ack == s.una && s.nxt > s.una { s.rec = 2; s.rec_at = s.nxt; s.rx = s.una; s.zero_ = true } // the byte we asked with was not taken
+    let same = ack == s.una && n == 0 && wnd == s.wnd && flags & FIN == 0 && s.nxt > s.una
+    if ack >= s.una && (seq > s.wl1 || seq == s.wl1 && ack >= s.wl2) { s.wnd = wnd; s.wl1 = seq; s.wl2 = ack; if wnd > s.wmost { s.wmost = wnd }; if wnd > 0 && s.zero_ { s.zero_ = false; s.due = 0; s.tries = 0; if s.srtt > 0 { s.rto = s.srtt + std.num.max(4 * s.rvar, 200 * MS) } } }
+    if ack > s.una {
+        let acked = ack - s.una
+        let from_ = stream_at(s)
+        s.una = ack
+        let gone = std.num.min(less(stream_at(s), from_), s.slen)
+        if s.scap > 0 { s.sat = (s.sat + gone) % s.scap }
+        s.slen -= gone
+        row_cut(has_at, mut s.has, ack)
+        if s.probe_at != 0 && ack >= s.probe_seq { took(mut s, s.heard - s.probe_at); s.probe_at = 0 }
+        else if s.srtt > 0 { s.rto = s.srtt + std.num.max(4 * s.rvar, 200 * MS) }
+        s.tries = 0
+        s.dups = 0
+        s.due = if s.nxt > s.una { s.heard + s.rto } else { 0 }
+        if s.due != 0 { soon(s.due) }
+        if s.rec != 0 {
+            if ack >= s.rec_at { s.rec = 0; s.has = if s.has > 0 { s.has } else { 0 }; if s.cwnd > s.ssth { s.cwnd = std.num.max(s.ssth, 2 * s.mss) } }
+            else if s.rec == 2 { if s.cwnd < s.ssth { s.cwnd += std.num.min(acked, 2 * s.mss) } }
+            else if !s.sacks { s.rx = s.una }
+        } else { speed_up(mut s, acked) }
+        if s.slim < 2 * s.cwnd && !s.fixed_ { s.slim = std.num.min(2 * s.cwnd, SND_MOST) }
+        // our end is known to be over
+        if s.fin_seq != 0 && ack > s.fin_seq {
+            if s.state == T_FIN1 { s.state = T_FIN2; if loose(s) { s.due = s.heard + 60000 * MS; soon(s.due) } }
+            else if s.state == T_CLOSING { tcp_wait(mut s) }
+            else if s.state == T_LAST_ACK { tcp_end(i, mut s); return }
+        }
+    } else if same { s.dups += 1 }
+    if s.nxt == s.una { return }
+    if s.rec == 0 && (s.has > 0 && has_sum(i, s) > (s.dupmost - 1) * s.mss || s.dups >= s.dupmost && !s.sacks) {
+        slow_down(mut s)
+        s.cwnd = s.ssth
+        s.rec = 1; s.rec_at = s.nxt; s.rx = s.una; s.rx_at = 0; s.probe_at = 0
+        count(9)
+    } else if s.rec == 1 && news && s.rx_at != 0 && s.rx > s.una && s.heard > s.rx_at + s.srtt + s.srtt / 2 + 4 * s.rvar { s.rx = s.una; s.rx_at = 0 } // the repeat was lost as well
+    if s.rec == 1 && !s.sacks && same { s.cwnd += s.mss }
+}
+/// Data, and perhaps the end of it. It goes to its place in the ring even when something before it is missing.
+fn tcp_data(i: u64, mut s: Plug, at0: u64, n0: u64, seq0: u64, fin: bool) needs { K, Nic, std.Unsafe } {
+    let a = at0
+    let n = n0
+    let seq = seq0
+    let got_at = tc_at(i) + GOT_AT
+    if s.state != T_OPEN && s.state != T_FIN1 && s.state != T_FIN2 { s.now_ack = true; return }
+    let end = seq + n
+    if n > 0 && loose(s) && end > s.rnxt { tcp_reset(i, mut s); s.err = 32; tcp_end(i, mut s); return } // nobody is left to read it
+    if fin && (s.fin_at == 0 || end < s.fin_at) { s.fin_at = end }
+    if seq < s.rnxt { let k = std.num.min(s.rnxt - seq, n); if k > 0 { s.twice_a = seq; s.twice_b = seq + k; s.now_ack = true }; a += k; n -= k; seq += k }
+    let edge = std.num.max(s.redge, s.rnxt)
+    if s.fin_at != 0 && edge > s.fin_at { edge = s.fin_at }
+    if seq + n > edge { n = less(edge, seq) }
+    if s.shut & 1 != 0 && n > 0 && seq == s.rnxt { s.rnxt += n; n = 0; s.now_ack = true }
+    if n > 0 {
+        let need = s.rlen + (seq - s.rnxt) + n
+        // out of order there are bytes past `rlen`, so all of the ring is moved
+        if need > s.rcap && !ring_grow(mut s.rbuf, mut s.rcap, mut s.rat, s.rcap, need) { count(3); return }
+        if seq == s.rnxt {
+            ring_copy(s.rbuf, s.rcap, s.rat, s.rlen, a, n, true)
+            s.rlen += n; s.rnxt += n
+            if s.got > 0 {
+                s.now_ack = true
+                if r64(got_at) <= s.rnxt { let e = r64(got_at + 8); if e > s.rnxt { s.rlen += e - s.rnxt; s.rnxt = e } }
+                row_cut(got_at, mut s.got, s.rnxt)
+                if s.got > 0 && r64(got_at) == s.rnxt { let e = r64(got_at + 8); s.rlen += e - s.rnxt; s.rnxt = e; row_cut(got_at, mut s.got, s.rnxt) }
+            }
+            s.owed += n
+            if s.owed >= 2 * std.num.min(s.mss, 1448) || s.quick > 0 { s.now_ack = true }
+        } else {
+            let covered = false
+            for k in 0..s.got { if r64(got_at + k * 16) <= seq && r64(got_at + k * 16 + 8) >= seq + n { covered = true } }
+            if covered { s.twice_a = seq; s.twice_b = seq + n } else if row_add(got_at, mut s.got, GOT_MOST, seq, seq + n) { ring_copy(s.rbuf, s.rcap, s.rat, s.rlen + (seq - s.rnxt), a, n, true); s.last_a = seq }
+            s.now_ack = true
+        }
+    } else if n0 > 0 { s.now_ack = true }
+    if s.fin_at != 0 && s.rnxt == s.fin_at && !s.fin_in {
+        s.fin_in = true
+        s.rnxt += 1
+        s.redge = std.num.max(s.redge, s.rnxt)
+        s.now_ack = true
+        if s.state == T_OPEN { s.state = T_CLOSE_WAIT }
+        else if s.state == T_FIN1 { s.state = T_CLOSING }
+        else if s.state == T_FIN2 { let _ = tcp_seg(i, mut s, s.nxt, 0, ACK); tcp_wait(mut s) }
+    } else if fin { s.now_ack = true }
+}
+/// A router on the way takes only smaller ones.
+fn too_big(q: u64, n: u64, mtu: u64) needs { K, Nic, std.Unsafe } {
+    let head = (r8(q) & 15).to_u64() * 4
+    if r8(q + 9) != 6 || head < 20 || head + 8 > n || mtu < 296 || mtu >= nw(N_MTU) { return }
+    let p = q + head
+    let i = pair_find(said(nb32(q + 12)), nb16(p), 0, said(nb32(q + 16)), nb16(p + 2))
+    if i == 0 { return }
+    let s = so(i)
+    let seq = abs_seq(nb32(p + 4), s.una)
+    if s.state < T_OPEN || seq < s.una || seq >= s.nxt || s.mss <= mtu - 52 { return }
+    s.mss = mtu - 40 - (if s.stamps { 12u64 } else { 0 })
+    s.rec = 2; s.rec_at = s.nxt; s.rx = s.una
+    tcp_out(i, mut s)
+    tc_put(i, s)
+}

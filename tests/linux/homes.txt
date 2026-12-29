@@ -1,0 +1,84 @@
+mount 0
+open True
+list ['one']
+mode 0o100640
+size 80
+send 0
+text ['QSIZE:5', 'NOTIFY:0', 'SIGNO:0', 'NOTIFY_PID:0']
+make None
+list ['one', 'two']
+dir EPERM
+link EPERM
+by name True -11
+gone None
+again -2 0
+unlink 0 -2
+list []
+other space -2 []
+umount 0
+own 0 1
+nobody ESRCH
+signal (10, 1)
+umount 0
+disc 0 -22
+old form 0 00050500bf003b8a 0 -14
+hang 0
+read b''
+write EIO
+ask -5
+0x0 [0, 1, 1, 1, 1, 0, 0]
+0x400 [0, 1, 0, 1, 1, 0, 0]
+0x200 [0, 1, 1, 0, 1, 0, 0]
+0x80000000 [0, 1, 1, 1, 1, 0, 0]
+0x40000 [0, 1, 1, 1, 1, 0, 0]
+no such -22 -3 -9
+seek 0 3 8192
+seek 0 4 0
+seek 8191 3 8192
+seek 8191 4 8191
+seek 8192 3 8192
+seek 8192 4 12288
+seek 9000 3 9000
+seek 9000 4 12288
+seek 12288 3 36864
+seek 12288 4 12288
+seek 40000 3 40000
+seek 40000 4 40001
+seek 40960 3 ENXIO
+seek 40960 4 ENXIO
+seek 99999 3 ENXIO
+seek 99999 4 ENXIO
+allocate 0 0 16 8192
+allocate 3 0 8 36864
+allocate 16 -95 8 36864
+allocate 8 -95 8 36864
+allocate 32 -95 8 36864
+1: 0 20 0 True
+-22 -14 -25
+stranger -1 -1
+allocate 0 0 16 8192
+allocate 3 0 8 36864
+allocate 16 -95 8 36864
+allocate 8 -95 8 36864
+allocate 32 -95 8 36864
+1: 0 20 0 True
+-22 -14 -25
+mark 0x0 0
+a EAGAIN
+b EAGAIN
+ignore 0
+EAGAIN
+EAGAIN
+mark 0x10 0
+a [('0x23', True, True)]
+b EAGAIN
+ignore 0
+[('0x20', True, True)]
+[('0x23', True, True)]
+mark 0x100 0
+a [('0x23', True, True)]
+b [('0x23', True, True)]
+ignore 0
+[('0x20', True, True)]
+[('0x23', True, True)]
+folder events of a file 0 -22

@@ -1,0 +1,375 @@
+/// Raw stretches of a disk on their way into memory, for file systems whose bookkeeping is read as bytes and not as blocks: squashfs, and the folders of vfat; and what overlay
+/// folders and exec need of several places at once.
+///
+/// Nobody reads differently because of this. Whoever has the lock and wants bytes of a disk asks `disk_go`, which looks here first. What is new is only a question put before
+/// that: is all that will be read here already? If not it is asked for, the program is put aside, and its call or its fault starts again when it has come.
+///
+/// Who changes a piece: only who has the one lock. The device writes into its memory between piece_ask and piece_land, and nobody looks there in that time (`here`).
+/// Why late is as good as now: a write to the disk marks what it touches (trips_hit), and a marked piece is never read from. Off with a mount go its pieces (piece_void).
+namespace kern
+
+@derive(Copy) pub struct Piece { k: i32, from_: u64, n: u64, buf: u64, id: i32, no: u64, here: bool, bad: bool, turn: u64 }
+const PIECE: u64 = 65536
+/// 3 MB at most. The largest single wish, a folder of vfat, is 2 MB.
+const PIECES: u64 = 48
+
+/// Memory a device can write to, in one piece, as long as there is twice what is kept for a call that is going on. 0: not now, and then it is read the old way.
+/// Large pieces from `blk_get` may be put together from single pages, and the device is not to be told of those.
+fn buf_get(w: World, n: u64) -> u64 needs { K, std.Unsafe } {
+    if K.kern_short() != 0 || pages_left(w) < reserve(w) * 2 + pages_in(n) { return 0 }
+    K.pages_if(pages_in(n) * PG)
+}
+fn buf_give(p: u64, n: u64) needs { K } { let _ = K.munmap(p, pages_in(n) * PG) }
+
+/// Whether the program that runs now can be put aside at all. Such a wait can't be broken off, as in Linux; who has a signal waiting reads now.
+fn may_wait(w: World) -> bool needs { K, std.Unsafe } {
+    let t = w.cur
+    w.many && w.fetching && w.tables_on && !(w.rec_on || w.fixed || w.forked || w.saves.len() > 0 || w.uf_ranges.len() > 0 || w.tasks[t].tr || due(w, t) != 0)
+}
+/// Puts it aside until everything has come that was asked for up to now. False: nothing is on its way, and nobody would ever wake it.
+fn disk_aside(mut w: World) -> bool {
+    if w.disks.looks.len() == 0 && w.disks.coming == 0 { return false }
+    let t = w.cur
+    w.tasks[t].away = true
+    w.tasks[t].away_ino = TABLES
+    w.tasks[t].away_page = w.disks.asked
+    true
+}
+/// Something has come, or will never come: lets go on who has nothing left to wait for. `failed`: they read it themselves now, with the lock, and tell what is wrong.
+fn disk_woken(mut w: World, failed: bool) {
+    w.stir += 1
+    if w.tables_tease == 2 { return }
+    let low: u64 = 0xffffffffffffffff
+    for l in w.disks.looks { low = std.num.min(low, l.no) }
+    for p in w.disks.pieces { if !p.here { low = std.num.min(low, p.no) } }
+    for i in 0..w.tasks.len() {
+        if !w.tasks[i].away || w.tasks[i].away_ino != TABLES { continue }
+        if failed { w.tasks[i].tries = TRIES }
+        if w.tasks[i].away_page >= low { continue }
+        w.tasks[i].away = false
+        if !w.tasks[i].paged { w.tasks[i].woken = true }
+    }
+}
+
+/// The piece that has byte `x` of disk `k`, or will have it: one that is here before one on its way.
+fn piece_at(w: World, k: i32, x: u64) -> u64 {
+    let far_ = SQ_NONE
+    for j in 0..w.disks.pieces.len() {
+        let p = w.disks.pieces[j]
+        if p.k != k || p.bad || x < p.from_ || x >= p.from_ + p.n { continue }
+        if p.here { return j }
+        far_ = j
+    }
+    far_
+}
+/// Copies `n` bytes from `x` on, when all of them are here.
+fn piece_read(mut w: World, k: i32, x: u64, n: u64, mem: u64) -> bool needs { K, std.Unsafe } {
+    let y = x
+    while y < x + n { let j = piece_at(w, k, y); if j == SQ_NONE || !w.disks.pieces[j].here { return false }; y = w.disks.pieces[j].from_ + w.disks.pieces[j].n }
+    y = x
+    while y < x + n {
+        let p = w.disks.pieces[piece_at(w, k, y)]
+        let m = std.num.min(x + n, p.from_ + p.n) - y
+        let _ = K.copy(mem + (y - x), p.buf + (y - p.from_), m)
+        y += m
+    }
+    true
+}
+fn piece_ask(mut w: World, k: i32, x: u64, n: u64) -> bool needs { K, std.Unsafe } {
+    if k >= 64 || K.blk_room(k) == 0 { return false }
+    if w.disks.pieces.len() >= PIECES {
+        let old = SQ_NONE
+        for j in 0..w.disks.pieces.len() { if w.disks.pieces[j].here && (old == SQ_NONE || w.disks.pieces[j].turn < w.disks.pieces[old].turn) { old = j } }
+        if old == SQ_NONE { return false }
+        piece_gone(mut w, old)
+    }
+    let buf = buf_get(w, n)
+    if buf == 0 { return false }
+    w.disks.asked += 1
+    w.disks.coming += 1
+    w.disks.piece_turn += 1
+    w.disks.pieces.push(Piece { k, from_: x, n, buf, id: K.blk_send(k, 0, x, buf, n), no: w.disks.asked, here: false, bad: false, turn: w.disks.piece_turn })
+    true
+}
+fn piece_gone(mut w: World, j: u64) needs { K } { let .Some(p) = w.disks.pieces.try_remove(j) else { return }; buf_give(p.buf, p.n) }
+/// Whether `n` bytes from `x` on are here: 0 yes, 1 on their way, 2 not to be had like this. What has to be asked for is `ahead` bytes long at least.
+fn piece_want(mut w: World, k: i32, x: u64, n: u64, ahead: u64) -> u32 needs { K, std.Unsafe } {
+    if k >= 64 { return 2 }
+    let all = K.blk_len(k) / 512 * 512
+    let y = x / 512 * 512
+    let end = std.num.min((x + n + 511) / 512 * 512, all)
+    let sent: u64 = 0
+    let wait = false
+    let fine = true
+    while y < end {
+        let j = piece_at(w, k, y)
+        if j != SQ_NONE {
+            w.disks.piece_turn += 1
+            w.disks.pieces[j].turn = w.disks.piece_turn
+            if !w.disks.pieces[j].here { wait = true }
+            y = w.disks.pieces[j].from_ + w.disks.pieces[j].n
+            continue
+        }
+        let m = std.num.min(PIECE, std.num.min(std.num.max(end - y, ahead), all - y))
+        for p in w.disks.pieces { if p.k == k && !p.bad && p.from_ > y && p.from_ < y + m { m = p.from_ - y } }
+        if !piece_ask(mut w, k, y, m) { fine = false; break }
+        sent += m
+        wait = true
+        y += m
+    }
+    if sent > 0 { K.blk_ring(k); w.host_reads += 1; if !w.disks.unpaid { pay_disk(mut w, 254 << 8 | k.to_u32() * 16, 0, sent) } }
+    if wait { 1 } else if fine { 0 } else { 2 }
+}
+/// What has come of the pieces; called by disk_turn.
+fn pieces_turn(mut w: World) needs { K, std.Unsafe } {
+    let j: u64 = 0
+    while j < w.disks.pieces.len() {
+        let p = w.disks.pieces[j]
+        let how = if p.here { 0 } else { K.blk_state(p.k, p.id) }
+        if how == 0 { j += 1; continue }
+        K.blk_free(p.k, p.id)
+        w.disks.coming -= 1
+        if how == 1 && (!p.bad || w.tables_tease == 1) { w.disks.pieces[j].here = true; w.disks.pieces[j].bad = false; j += 1 } else { piece_gone(mut w, j) }
+        disk_woken(mut w, how != 1)
+    }
+}
+/// Something is written there (trips_hit): nobody reads these again. The memory of one that is here is had again as the oldest of all.
+@inline fn pieces_hit(mut w: World, k: i32, x: u64, n: u64) { for j in 0..w.disks.pieces.len() { let p = w.disks.pieces[j]; if p.k == k && p.from_ < x + n && x < p.from_ + p.n { w.disks.pieces[j].bad = true; w.disks.pieces[j].turn = 0 } } }
+/// A disk is mounted or let go of: what was kept of it is not for whoever comes next.
+fn piece_void(mut w: World, k: i32) needs { K } {
+    let j: u64 = 0
+    while j < w.disks.pieces.len() { let p = w.disks.pieces[j]; if p.k != k { j += 1; continue }; if p.here { piece_gone(mut w, j) } else { w.disks.pieces[j].bad = true; j += 1 } }
+}
+/// Memory is short: all that is only kept.
+fn pieces_drop(mut w: World) needs { K } { let j: u64 = 0; while j < w.disks.pieces.len() { if w.disks.pieces[j].here { piece_gone(mut w, j) } else { j += 1 } } }
+
+// ---- squashfs. Its readers are gone through once more without telling anybody (`probe`): where something would have to be read they ask for it and give up
+fn probe_on(mut w: World) { w.disks.probe = true; w.disks.probed = false; w.disks.missed = false }
+/// True: something is on its way.
+fn probe_off(mut w: World) -> bool { w.disks.probe = false; w.disks.probed }
+fn sq_near(mut w: World, q: u64, x: u64, n: u64, ahead: u64) -> bool needs { K, std.Unsafe } {
+    if !w.disks.probe { return true }
+    if x > w.disks.sqs[q].used || n > w.disks.sqs[q].used - x { return true } // the reader itself says what is wrong with that
+    let k = w.disks.sqs[q].k
+    let r = piece_want(mut w, k, x, n, ahead)
+    if r == 1 { w.disks.probed = true }
+    if r != 0 { w.disks.missed = true }
+    r == 0
+}
+@inline fn sq_meta_near(mut w: World, q: u64, x: u64) -> bool needs { K, std.Unsafe } { if !w.disks.probe { return true }; let n = std.num.min(8194, less(w.disks.sqs[q].used, x)); sq_near(mut w, q, x, n, PIECE) }
+/// The blocks a folder's names are in, then those of all its inodes.
+fn sq_dir_waits(mut w: World, s: u64) -> bool needs { K, std.Unsafe } {
+    let d = w.disks.kept[s].fs
+    let q = sq_of(w, d)
+    if w.disks.kept[s].tree.len() < 5 || w.disks.sqs[q].room == 0 { return false }
+    let t = w.disks.all[d].jsb
+    let at_ = w.disks.sqs[q].folders + w.disks.kept[s].tree[2]; let off = w.disks.kept[s].tree[3]
+    let left = w.disks.kept[s].tree[4]
+    let blocks: Vec<(u64, bool)> = []
+    probe_on(mut w)
+    let fine = true
+    while fine && left >= 12 {
+        if !sq_copy(mut w, q, mut at_, mut off, t, 12) { break }
+        left -= 12
+        let n = r32(t).to_u64() + 1; let b = w.disks.sqs[q].inodes + r32(t + 4).to_u64()
+        if n > 256 { break }
+        let over_ = false
+        for _ in 0..n {
+            if left < 9 || !sq_copy(mut w, q, mut at_, mut off, t, 8) { fine = false; break }
+            let k = r16(t + 6).to_u64() + 1
+            if r16(t).to_u64() + 128 > 8192 { over_ = true } // goes on in the next block
+            if k > 256 || k + 8 > left || !sq_copy(mut w, q, mut at_, mut off, t + 8, k) { fine = false; break }
+            left -= 8 + k
+        }
+        let l = blocks.len()
+        if l > 0 && blocks[l - 1].0 == b { if over_ { blocks[l - 1].1 = true } } else { blocks.push((b, over_)) }
+    }
+    for x in blocks { let p = sq_meta(mut w, q, x.0); if p != 0 && x.1 { let next = r64(p + 8); let _ = sq_meta(mut w, q, next) } }
+    probe_off(mut w)
+}
+fn sq_block_near(mut w: World, s: u64, b: u64) needs { K, std.Unsafe } {
+    let d = w.disks.kept[s].fs
+    let q = sq_of(w, d)
+    let bs = w.disks.sqs[q].bs
+    if b * 2 + 6 < w.disks.kept[s].tree.len() {
+        let x = w.disks.kept[s].tree[5 + b * 2]; let len = w.disks.kept[s].tree[6 + b * 2] & 0xffffff
+        if len > 0 && len <= bs { let _ = sq_near(mut w, q, x, len, 0) }
+        return
+    }
+    let t = w.disks.all[d].jsb
+    let e = w.disks.kept[s].tree[3]
+    if e >= w.disks.sqs[q].frags { return }
+    let table = w.disks.sqs[q].frag_at
+    if !sq_entry(mut w, q, table, e, 16, t) { return }
+    let x = r64(t); let len = r32(t + 8).to_u64() & 0xffffff
+    for y in 0..w.disks.sqs[q].ends.len() { if w.disks.sqs[q].ends[y].0 == x { return } }
+    if len > 0 && len <= bs { let _ = sq_near(mut w, q, x, len, 0) }
+}
+/// Whether page `i` of a file of an image has to be waited for. Who reads in order has the next block asked for as well.
+fn sq_page_waits(mut w: World, node: u32, i: u64) -> bool needs { K, std.Unsafe } {
+    let n = w.nodes.get(node.to_u64())
+    let s = n.disk.to_u64() - 1
+    let d = w.disks.kept[s].fs
+    let q = sq_of(w, d)
+    if !w.disks.all[d].on || w.disks.all[d].broken || w.disks.sqs[q].room == 0 || w.disks.sqs[q].k >= 64 { return false }
+    let bs = w.disks.sqs[q].bs
+    probe_on(mut w)
+    if sq_blocks(mut w, s, n.host_len) {
+        let b = i * PG / bs
+        sq_block_near(mut w, s, b)
+        let r = w.disks.probed
+        if i > 0 && (b + 1) * bs < n.host_len && page_ready(w, node, i - 1) != 0 && pages_left(w) > 4096 { sq_block_near(mut w, s, b + 1) }
+        w.disks.probed = r
+    }
+    probe_off(mut w)
+}
+
+// ---- vfat: the table of clusters is in memory, so it is known at once where a whole folder lies
+fn vf_dir_waits(mut w: World, s: u64) -> bool needs { K, std.Unsafe } {
+    vf_exts(mut w, s)
+    let k = w.disks.all[w.disks.kept[s].fs].k
+    let left: u64 = 1 << 21
+    let any = false
+    for x in w.disks.kept[s].exts.clone() {
+        let n = std.num.min(x.n * 512, left)
+        if n == 0 { break }
+        if piece_want(mut w, k, x.to * 512, n, 0) == 1 { any = true }
+        left -= n
+    }
+    any
+}
+
+// ---- any folder, and folders laid over each other
+/// Asks for what folder `dir` needs before it can be listed. True: something is on its way. Nothing is changed that listing it would not change the same way.
+fn dir_asks(mut w: World, dir: u32, deep: u64) -> bool needs { K, std.Unsafe } {
+    if dir & PROC != 0 { return false }
+    let n = w.node(dir)
+    if n.kind != N_DIR || n.loaded { return false }
+    if n.ov != 0 { return if deep > 8 { false } else { ov_asks(mut w, n.ov.to_u64() - 1, deep + 1) } }
+    if n.disk == 0 { return false }
+    let s = n.disk.to_u64() - 1
+    let d = w.disks.kept[s].fs
+    if !w.disks.all[d].on || w.disks.all[d].broken || w.disks.all[d].us != 0 || w.disks.all[d].raw || w.disks.all[d].k >= 64 { return false }
+    if w.disks.all[d].sq != 0 { return sq_dir_waits(mut w, s) }
+    if w.disks.all[d].fat != 0 { return vf_dir_waits(mut w, s) }
+    let need = dir_needs(mut w, dir)
+    need.len() > 0 && looks_ask(mut w, d, need)
+}
+/// All layers are asked for together. Once they are here they are listed, for only then it is known which folders in them have to say whether they hide what is below.
+fn ov_asks(mut w: World, k: u64, deep: u64) -> bool needs { K, std.Unsafe } {
+    let layers: Vec<u32> = if w.folds[k].up != 0 { [w.folds[k].up] } else { [] }
+    for x in w.folds[k].lows { layers.push(x) }
+    let any = false
+    for r in layers { if dir_asks(mut w, r, deep) { any = true } }
+    if any { return true }
+    for r in layers {
+        if r & PROC != 0 { continue }
+        if !w.node(r).loaded { load_dir(mut w, r) }
+        let d = w.nodes.get(r.to_u64()).first
+        while d != 0 {
+            let e = w.dents.get(d.to_u64())
+            d = e.sib
+            if e.ino & PROC == 0 && w.node(e.ino).kind == N_DIR && attr_asks(mut w, e.ino) { any = true }
+        }
+    }
+    any
+}
+/// The same for the attributes of a file or a folder.
+fn attr_asks(mut w: World, ino: u32) -> bool needs { K, std.Unsafe } {
+    if ino & PROC != 0 { return false }
+    let n = w.nodes.get(ino.to_u64())
+    if n.disk == 0 { return false }
+    let s = n.disk.to_u64() - 1
+    let d = w.disks.kept[s].fs
+    if w.disks.kept[s].attrs_known || !w.disks.all[d].on || w.disks.all[d].broken || w.disks.all[d].us != 0 || w.disks.all[d].fat != 0 || w.disks.all[d].raw || w.disks.all[d].k >= 64 || w.disks.kept[s].ino == 0 { return false }
+    if w.disks.all[d].sq != 0 {
+        if w.disks.kept[s].tree.len() < 2 { return false }
+        probe_on(mut w)
+        sq_attrs(mut w, s)
+        let r = probe_off(mut w)
+        // half a list is no list: it is read again from the start
+        if w.disks.missed { w.disks.kept[s].attrs = [] } else { w.disks.kept[s].attrs_known = true }
+        return r
+    }
+    let need: Vec<u64> = []
+    let own = w.disks.kept[s].ino.to_u64()
+    let b = inode_blk(mut w, d, own, mut need) ?? SQ_NONE
+    if b != SQ_NONE {
+        if !has_blk(w, d, b) { need.push(b) } else {
+            let r = d_blk(mut w, d, b) + (own - 1) % w.disks.all[d].iper * w.disks.all[d].isz % w.disks.all[d].bs
+            let more = r32(r + 0x68).to_u64() | r16(r + 0x76).to_u64() << 32
+            if more != 0 && !has_blk(w, d, more) && d_may(mut w, d, more, 1) { need.push(more) }
+        }
+    }
+    need.len() > 0 && looks_ask(mut w, d, need)
+}
+/// Whether the program that runs now has to wait for a folder; then all of it that is known by now is on its way.
+fn dir_waits(mut w: World, dir: u32) -> bool needs { K, std.Unsafe } {
+    if !w.may_hold || !may_wait(w) { return false }
+    let t = w.cur
+    if w.tasks[t].tries >= TRIES { w.tasks[t].tries = 0; return false }
+    let was = w.disks.asked
+    if !dir_asks(mut w, dir, 0) { w.tasks[t].tries = 0; return false }
+    // only what is asked for anew counts: waiting for others' questions comes to an end by itself
+    if w.disks.asked != was { w.tasks[t].tries += 1 }
+    if !disk_aside(mut w) { return false }
+    w.disk_held = w.tables_tease != 3
+    true
+}
+
+// ---- exec
+/// Has page `i` of a file brought along, without waiting for it.
+fn page_ask(mut w: World, ino: u32, i: u64) needs { K, std.Unsafe } {
+    let n = w.node(ino)
+    if i * PG >= n.host_len || i * PG >= n.size || page_ready(w, ino, i) != 0 { return }
+    let k = disk_of(w, ino)
+    if k == 0 { return }
+    if w.disks.all[k - 1].sq != 0 { let _ = sq_page_waits(mut w, ino, i); return }
+    let _ = own_pages(mut w, ino, if n.size <= 1 << 28 { pages_in(n.size) } else { std.num.max(i + 1, pages_in(n.host_len)) })
+    let _ = trips_for(mut w, ino, i)
+}
+/// Whether exec has to wait for a file it looks into. Everything it reads there is asked for before the old program is gone: the first page, the rights the file gives, where its
+/// parts are listed, the name of its loader, and the page in which its data end and zeros begin. The page it starts on is brought along.
+fn file_waits(mut w: World, ino: u32) -> bool needs { K, std.Unsafe } {
+    if ino & PROC != 0 || w.node(ino).disk == 0 || w.node(ino).size == 0 || !may_wait(w) { return false }
+    let t = w.cur
+    if page_ready(w, ino, 0) == 0 { if !to_fetch(mut w, ino, 0) { return false }; w.disk_held = true; return true }
+    if w.tasks[t].tries >= TRIES { w.tasks[t].tries = 0; return false }
+    let was = w.disks.asked
+    let any = attr_asks(mut w, ino)
+    let pages: Vec<u64> = []
+    elf_pages(mut w, ino, mut pages)
+    for i in pages { page_ask(mut w, ino, i) }
+    for i in pages { if page_ready(w, ino, i) == 0 && to_fetch(mut w, ino, i) { w.disk_held = true; return true } }
+    if any && disk_aside(mut w) {
+        if w.disks.asked != was { w.tasks[t].tries += 1 }
+        w.disk_held = true
+        return true
+    }
+    w.tasks[t].tries = 0
+    false
+}
+/// Pages of a program that exec itself will read. Nothing here decides whether it is a good one: that is read_elf's.
+fn elf_pages(mut w: World, ino: u32, mut out: Vec<u64>) needs { K, std.Unsafe } {
+    let h = read_bytes(mut w, ino, 0, 64)
+    if h.len() < 64 || h[0] != 127 || h[1] != 'E' || h[2] != 'L' || h[3] != 'F' { return }
+    let at_ = g64(h, 32)
+    let n = g16(h, 56)
+    let start = g64(h, 24)
+    if g16(h, 54) != 56 || n == 0 || n > 64 || at_ > 1 << 40 { return }
+    let first = at_ / PG; let last = (at_ + n * 56 - 1) / PG
+    let whole = true
+    for i in first..last + 1 { if page_ready(w, ino, i) == 0 { out.push(i); whole = false } }
+    if !whole { return }
+    let p = read_bytes(mut w, ino, at_, n * 56)
+    if p.len() != n * 56 { return }
+    for i in 0..n {
+        let b = p[i * 56..i * 56 + 56]
+        let kind = g32(b, 0); let off = g64(b, 8); let va = g64(b, 16); let file = g64(b, 32); let mem = g64(b, 40)
+        if off >= 1 << 40 || file >= 1 << 40 || va >= LIMIT / 2 || mem >= LIMIT / 2 || file == 0 { continue }
+        if kind == 3 && file <= 4096 { out.push(off / PG); if (off + file - 1) / PG != off / PG { out.push((off + file - 1) / PG) } }
+        if kind != 1 { continue }
+        if mem > file && g32(b, 4) & 2 != 0 && (va + file) % PG != 0 { out.push((off + file) / PG) }
+        if start >= va && start < va + file { page_ask(mut w, ino, (start - va + off) / PG) }
+    }
+}

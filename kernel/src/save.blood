@@ -1,0 +1,335 @@
+/// Not used on x86-64. Files that stay. With `--save FOLDER` on a Mac what programs change below that mounted folder is changed in the Mac's folder too, call by call.
+/// Everything goes through a descriptor of the folder and one name at a time, never following a link, so nothing outside it can be reached.
+/// Owners, pipes, sockets and devices stay in memory: the Mac would need root for some of them, and none of them should outlive the run.
+namespace kern
+
+const M_RDWR: i32 = 0x1000106 // read, write, no link, don't wait, not for children
+const M_READ: i32 = 0x1000104
+const M_DIR: i32 = 0x1100100
+
+fn save_error() -> i64 needs { K, std.Unsafe } { let e = r32(K.errno()); if e == 66 { -39 } else if e == 92 { -84 } else if e == 69 { -122 } else { host_error() } }
+/// Tells the kernel that folder `ino`, mounted from `host`, is to be kept.
+fn save_start(mut w: World, ino: u32, host: str) needs { K, std.Unsafe } fails { Halt } {
+    if w.save_buf == 0 { w.save_buf = fresh(32768) }
+    let fd = K.open(w.heap.bytes(std.bytes.of_str(host)), 0x21100000, 0)
+    if fd < 0 { fail Halt { why: "$host can't be opened" } }
+    w.saves.push((ino, fd))
+}
+fn save_index(w: World, ino: u32) -> i32 { for i in 0..w.saves.len() { if w.saves[i].0 == ino { return i.to_i32() } }; -1 }
+/// Which kept folder a folder is in or is, or -1.
+fn save_of(w: World, dir: u32) -> i32 needs { std.Unsafe } {
+    let i = dir
+    while i != 0 && i & PROC == 0 {
+        let k = save_index(w, i)
+        if k >= 0 { return k }
+        if i == w.root || w.save_not.contains(i) { return -1 }
+        i = w.nodes.get(i.to_u64()).parent
+    }
+    -1
+}
+fn on_host(w: World, ino: u32) -> bool needs { std.Unsafe } { if ino == 0 || ino & PROC != 0 || w.save_not.contains(ino) || save_index(w, ino) >= 0 { return false }; let k = w.nodes.get(ino.to_u64()).kind; k == N_FILE || k == N_DIR || k == N_LINK }
+/// A name as macOS wants it, at one of the places kept for that. 0 for what can't be a name.
+fn save_text(w: World, slot: u64, name: [u8]) -> u64 needs { K, std.Unsafe } {
+    if name.len() == 0 || name.len() > 4095 || name.any({ c => c == 0 }) { return 0 }
+    let p = w.save_buf + slot * 4096
+    let _ = K.copy_in(p, name, name.len())
+    w8(p + name.len(), 0)
+    p
+}
+fn save_name_at(w: World, slot: u64, name: [u8]) -> u64 needs { K, std.Unsafe } { if name.any({ c => c == '/' }) || name.len() > 255 || name == b"." || name == b".." { 0 } else { save_text(w, slot, name) } }
+/// Opens a name in a folder. What the program made unreadable is still its own: the rights are lent for a moment.
+fn open_in(w: World, dir: i32, name: u64, flags: i32) -> i32 needs { K, std.Unsafe } {
+    let fd = K.openat(dir, name, flags, 0)
+    if fd >= 0 || r32(K.errno()) != 13 { return fd }
+    let s = w.save_buf + 28000
+    if K.fstatat(dir, name, s, 0x20) != 0 { return -1 }
+    let mode = r16(s + 4).to_u32()
+    if mode & 0xf000 != 0x8000 && mode & 0xf000 != 0x4000 { return -1 }
+    if K.fchmodat(dir, name, mode & 0xfff | 0x1c0, 0x20) != 0 { return -1 }
+    fd = K.openat(dir, name, flags, 0)
+    let _ = K.fchmodat(dir, name, mode & 0xfff, 0x20)
+    fd
+}
+/// The Mac's descriptor of a kept folder, to be closed by the caller, or -1.
+fn save_dir(w: World, dir: u32) -> i32 needs { K, std.Unsafe } {
+    let names: Vec<Vec<u8>> = []
+    let i = dir
+    while true {
+        let k = save_index(w, i)
+        if k >= 0 {
+            let fd = K.openat(w.saves[k.to_u64()].1, save_text(w, 0, b"."), M_DIR, 0)
+            let j = names.len()
+            while j > 0 && fd >= 0 {
+                j -= 1
+                let p = save_name_at(w, 0, names[j])
+                let next = if p == 0 { -1 } else { open_in(w, fd, p, M_DIR) }
+                let _ = K.close(fd)
+                fd = next
+            }
+            return fd
+        }
+        let n = w.nodes.get(i.to_u64())
+        if n.dent == 0 { return -1 }
+        let d = w.dents.get(n.dent.to_u64())
+        names.push(raw_bytes(d.name, d.len.to_u64()))
+        i = d.parent
+    }
+    -1
+}
+/// A folder and a name a file has now. A file may have several, and lose the one it got last.
+fn save_name(mut w: World, ino: u32) -> Option<(u32, Vec<u8>)> needs { K, std.Unsafe } {
+    if ino == 0 || ino & PROC != 0 { return .None }
+    let n = w.nodes.get(ino.to_u64())
+    if n.dent == 0 || n.nlink == 0 { return .None }
+    let e = w.dents.get(n.dent.to_u64())
+    let name = raw_bytes(e.name, e.len.to_u64())
+    if dent_of(mut w, e.parent, name) == n.dent { return if save_of(w, e.parent) >= 0 { .Some((e.parent, name)) } else { .None } }
+    for i in 1..w.dents.len {
+        let x = w.dents.get(i)
+        if x.ino != ino { continue }
+        let y = raw_bytes(x.name, x.len.to_u64())
+        if dent_of(mut w, x.parent, y).to_u64() == i { return if save_of(w, x.parent) >= 0 { .Some((x.parent, y)) } else { .None } }
+    }
+    .None
+}
+/// Opens the Mac's file behind a kept file. -2 when the file isn't kept, -1 when that fails.
+fn save_open(mut w: World, ino: u32, flags: i32) -> i32 needs { K, std.Unsafe } {
+    if !on_host(w, ino) { return -2 }
+    let .Some(at_) = save_name(mut w, ino) else { return -2 }
+    let d = save_dir(w, at_.0)
+    if d < 0 { return -1 }
+    let p = save_name_at(w, 0, at_.1)
+    let fd = if p == 0 { -1 } else { open_in(w, d, p, flags) }
+    let _ = K.close(d)
+    if fd >= 0 { let s = w.save_buf + 28000; if K.fstat(fd, s) != 0 || (r16(s + 4) & 0xf000 != 0x8000 && r16(s + 4) & 0xf000 != 0x4000) { let _ = K.close(fd); return -1 } }
+    fd
+}
+/// Facts of a kept file, like fstatat. 1 when it isn't one.
+fn save_stat(mut w: World, ino: u32, to: u64) -> i32 needs { K, std.Unsafe } {
+    if !on_host(w, ino) { return 1 }
+    let .Some(at_) = save_name(mut w, ino) else { return 1 }
+    let d = save_dir(w, at_.0)
+    if d < 0 { return -1 }
+    let p = save_name_at(w, 0, at_.1)
+    let r = if p == 0 { -1 } else { K.fstatat(d, p, to, 0x20) }
+    let _ = K.close(d)
+    r
+}
+
+/// Makes a file or folder on the Mac before the kernel makes its own. 0 also when there is nothing to do.
+fn save_make(mut w: World, dir: u32, name: [u8], kind: u8, mode: u32, target: [u8]) -> i64 needs { K, std.Unsafe } {
+    if w.saves.len() == 0 || (kind != N_FILE && kind != N_DIR && kind != N_LINK) || save_of(w, dir) < 0 { return 0 }
+    let p = save_name_at(w, 1, name)
+    if p == 0 { return if name.len() > 255 { -36 } else { -22 } }
+    let d = save_dir(w, dir)
+    if d < 0 { return save_error() }
+    let rc: i64 = 0
+    if kind == N_FILE {
+        let fd = K.openat(d, p, 0x1000b02, 0x180) // made now, or not at all
+        if fd < 0 { rc = save_error() } else { let _ = K.fchmod(fd, mode & 0x1ff); let _ = K.close(fd) }
+    } else if kind == N_DIR {
+        if K.mkdirat(d, p, 0x1c0) != 0 { rc = save_error() } else { let _ = K.fchmodat(d, p, mode & 0x1ff, 0x20) }
+    } else {
+        let to = save_text(w, 2, target)
+        if to == 0 { rc = -36 } else if K.symlinkat(to, d, p) != 0 { rc = save_error() }
+    }
+    let _ = K.close(d)
+    rc
+}
+/// A kept file is about to lose a name while somebody may still read it: hold on to the Mac's file.
+fn save_let_go(mut w: World, ino: u32) needs { K, std.Unsafe } {
+    let n = w.node(ino)
+    if n.kind != N_FILE || n.nlink > 1 { return }
+    for i in 0..w.save_fds.len() { if w.save_fds[i].0 == ino { let _ = K.close(w.save_fds[i].1); let _ = w.save_fds.try_remove(i); break } }
+    if n.opens > 0 && n.host_len > 0 && n.hfd < 0 { let fd = save_open(mut w, ino, M_READ); if fd >= 0 { n.hfd = fd; w.host_fds += 1; w.set_node(ino, n) } }
+}
+fn save_remove(mut w: World, dir: u32, name: [u8], ino: u32) -> i64 needs { K, std.Unsafe } {
+    if w.saves.len() == 0 { return 0 }
+    if w.save_not.contains(ino) || save_index(w, ino) >= 0 { return -16 }
+    if save_of(w, dir) < 0 || !on_host(w, ino) { return 0 }
+    save_let_go(mut w, ino)
+    let p = save_name_at(w, 1, name)
+    let d = save_dir(w, dir)
+    if d < 0 { return save_error() }
+    let rc = if p == 0 { -22 } else if K.unlinkat(d, p, if w.nodes.get(ino.to_u64()).kind == N_DIR { 0x80 } else { 0 }) != 0 { save_error() } else { 0 }
+    let _ = K.close(d)
+    rc
+}
+/// Whether two folders are kept in the same place, or neither is: names don't move across.
+fn save_apart(w: World, a: u32, b: u32) -> bool needs { std.Unsafe } { w.saves.len() > 0 && save_of(w, a) != save_of(w, b) }
+fn save_rename(mut w: World, a: Walked, b: Walked, swap: bool) -> i64 needs { K, std.Unsafe } {
+    if w.saves.len() == 0 { return 0 }
+    for x in [a.ino, b.ino] { if x != 0 && (w.save_not.contains(x) || save_index(w, x) >= 0) { return -16 } }
+    if save_of(w, a.dir) < 0 { return 0 }
+    let first = on_host(w, a.ino); let second = on_host(w, b.ino)
+    if !first && !second { return 0 }
+    if !first && !swap { return save_remove(mut w, b.dir, b.name, b.ino) }
+    if second && !swap { save_let_go(mut w, b.ino) }
+    let p = save_name_at(w, 1, a.name); let q = save_name_at(w, 2, b.name)
+    if p == 0 || q == 0 { return -22 }
+    let d = save_dir(w, a.dir)
+    if d < 0 { return save_error() }
+    let e = save_dir(w, b.dir)
+    if e < 0 { let _ = K.close(d); return save_error() }
+    // where nothing is in the way for the program, nothing may be on the Mac either
+    let r = if !first { K.renameatx(e, q, d, p, 4) } else { K.renameatx(d, p, e, q, if swap && second { 2 } else if second { 0 } else { 4 }) }
+    if r != 0 && !second && r32(K.errno()) == 17 && a.dir == b.dir && lower(a.name) == lower(b.name) { r = K.renameatx(d, p, e, q, 0) }
+    let rc = if r != 0 { save_error() } else { 0 }
+    let _ = K.close(d)
+    let _ = K.close(e)
+    rc
+}
+fn lower(a: [u8]) -> Vec<u8> { let v: Vec<u8> = []; for c in a { v.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }; v }
+fn save_link(mut w: World, ino: u32, dir: u32, name: [u8]) -> i64 needs { K, std.Unsafe } {
+    if w.saves.len() == 0 { return 0 }
+    let n = w.node(ino)
+    if n.nlink == 0 {
+        // a file without a name gets one, and with it a place on the Mac
+        if save_of(w, dir) < 0 { return 0 }
+        let rc = save_make(mut w, dir, name, n.kind, n.mode, [])
+        if rc < 0 { return rc }
+        for i in 0..pages_in(n.host_len) { if page_of(mut w, ino, i) == 0 { return -5 } }
+        n = w.node(ino)
+        n.host_time = 0; n.host_len = 0
+        w.set_node(ino, n)
+        save_mark(mut w, ino, 0, std.num.max(pages_in(n.size), 1))
+        return 0
+    }
+    if n.dent != 0 { let from_ = save_name(mut w, ino); if from_.is_some() != (save_of(w, dir) >= 0) { return -18 } }
+    if save_of(w, dir) < 0 || !on_host(w, ino) { return 0 }
+    let .Some(old) = save_name(mut w, ino) else { return -18 }
+    if save_apart(w, old.0, dir) { return -18 }
+    let p = save_name_at(w, 1, old.1); let q = save_name_at(w, 2, name)
+    if p == 0 || q == 0 { return -22 }
+    let d = save_dir(w, old.0)
+    if d < 0 { return save_error() }
+    let e = save_dir(w, dir)
+    if e < 0 { let _ = K.close(d); return save_error() }
+    let rc = if K.linkat(d, p, e, q, 0) != 0 { save_error() } else { 0 }
+    let _ = K.close(d)
+    let _ = K.close(e)
+    rc
+}
+/// Rights (`mode`) or, when `times`, the two times of the node as it now is.
+fn save_facts(mut w: World, ino: u32, times: bool) -> i64 needs { K, std.Unsafe } {
+    if w.saves.len() == 0 || !on_host(w, ino) { return 0 }
+    let .Some(at_) = save_name(mut w, ino) else { return 0 }
+    let d = save_dir(w, at_.0)
+    if d < 0 { return save_error() }
+    let p = save_name_at(w, 0, at_.1)
+    let n = w.node(ino)
+    let r: i32 = 0
+    if times {
+        let s = w.save_buf + 28200
+        w64(s, stamp_s(n.atime)); w64(s + 8, stamp_n(n.atime)); w64(s + 16, stamp_s(n.mtime)); w64(s + 24, stamp_n(n.mtime))
+        r = K.utimensat(d, p, s, 0x20)
+        if r == 0 && n.kind == N_FILE && K.fstatat(d, p, w.save_buf + 28000, 0x20) == 0 { n.host_time = host_mtime(w); w.set_node(ino, n) }
+    } else if n.kind != N_LINK { r = K.fchmodat(d, p, n.mode & 0x1ff, 0x20) }
+    let rc = if r != 0 { save_error() } else { 0 }
+    let _ = K.close(d)
+    rc
+}
+/// The time of last change in the facts just asked for.
+fn host_mtime(w: World) -> u64 needs { std.Unsafe } { let s = w.save_buf + 28000; stamp(r64(s + 48).to_i64(), r64(s + 56)) }
+
+/// Pages lo to hi of a file changed, or only its size.
+fn save_mark(mut w: World, ino: u32, lo: u64, hi: u64) {
+    let k = w.marks.len()
+    if k > 0 && w.marks[k - 1].0 == ino {
+        let x = w.marks[k - 1]
+        if lo == hi || (lo >= x.1 && hi <= x.2) { return }
+        if x.1 == x.2 { w.marks[k - 1] = (ino, lo, hi); return }
+        if lo == x.2 { w.marks[k - 1].2 = hi; return }
+    }
+    w.marks.push((ino, lo, hi))
+}
+/// Pages that programs write to directly: nobody tells us when, so they are looked at again when the program lets go of them or asks.
+fn save_shown(mut w: World, only: u32) needs { K, std.Unsafe } {
+    let was = w.shown.clone()
+    let l: Vec<(u32, u64)> = []
+    for i in in_order(was.len(), { a, b => was[a].0 > was[b].0 || (was[a].0 == was[b].0 && was[a].1 > was[b].1) }) { l.push(was[i]) }
+    let last: (u32, u64) = (0, 0)
+    let told: u32 = 0
+    w.shown = []
+    for x in l {
+        if x == last { continue }
+        last = x
+        if only != 0 && x.0 != only { w.shown.push(x); continue }
+        if x.0 != told { told = x.0; if w.node(x.0).nlink > 0 { touch(mut w, x.0) } }
+        save_mark(mut w, x.0, x.1, x.1 + 1)
+        if w.mms.any({ m => m.maps.any({ v => v.ino == x.0 && v.flags & SHARED != 0 }) }) { w.shown.push(x) }
+    }
+}
+/// Brings the Mac's files up to date. 0, or why that failed.
+fn save_flush(mut w: World) -> i64 needs { K, std.Unsafe } {
+    let l = w.marks.clone()
+    w.marks = []
+    let rc: i64 = 0
+    for x in l { if w.stopped.len() == 0 && on_host(w, x.0) && w.node(x.0).kind == N_FILE { let r = save_pages(mut w, x.0, x.1, x.2); if r < 0 { rc = r } } }
+    rc
+}
+fn save_pages(mut w: World, ino: u32, lo: u64, hi: u64) -> i64 needs { K, std.Unsafe } {
+    let fd: i32 = -1
+    for x in w.save_fds { if x.0 == ino { fd = x.1 } }
+    if fd < 0 {
+        fd = save_open(mut w, ino, M_RDWR)
+        if fd == -2 { return 0 }
+        if fd < 0 { return save_error() }
+        if w.save_fds.len() >= 32 { let _ = K.close(w.save_fds[0].1); let _ = w.save_fds.try_remove(0) }
+        w.save_fds.push((ino, fd))
+    }
+    let s = w.save_buf + 28000
+    let n = w.node(ino)
+    if K.fstat(fd, s) != 0 { return save_error() }
+    if r16(s + 6) == 0 || (n.host_time != 0 && host_mtime(w) != n.host_time) { let _ = stop(mut w, "a file was changed both on the Mac and inside, and neither is thrown away: ${std.text.from_utf8_lossy(path_of(w, ino))}"); return -5 }
+    let there = r64(s + 96)
+    let end = std.num.min(hi, pages_in(n.size))
+    let rc: i64 = 0
+    let p = lo
+    while p < end && rc == 0 {
+        let f = if n.pages != 0 && p < n.room { pg(n, p).to_u64() } else { 0 }
+        if f == 0 && (p * PG < n.host_len || p * PG >= there) { p = if p * PG < n.host_len { p + 1 } else if n.pages != 0 && p < n.room { std.num.min(pg_next(n, p, std.num.min(end, n.room)), end) } else { end }; continue }
+        let from_ = if f == 0 { w.save_buf + 20480 } else { at(w, f) }
+        if f == 0 { let _ = K.fill(from_, 0, PG) }
+        // neighbours in memory go in one piece
+        let q = p + 1
+        while f != 0 && q < end && q < n.room && q - p < 256 { let g = pg(n, q).to_u64(); if g == 0 || at(w, g) != from_ + (q - p) * PG { break }; q += 1 }
+        let len = std.num.min((q - p) * PG, n.size - p * PG)
+        let done: u64 = 0
+        while done < len {
+            let k = K.pwrite(fd, from_ + done, len - done, (p * PG + done).to_i64())
+            if k <= 0 { rc = save_error(); break }
+            done += k.to_u64()
+        }
+        p = q
+    }
+    if K.fstat(fd, s) != 0 || (r64(s + 96) != n.size && rc == 0 && K.ftruncate(fd, n.size.to_i64()) != 0) { rc = save_error() }
+    if !w.fixed { let t = w.save_buf + 28200; w64(t, 0); w64(t + 8, 0xfffffffffffffffe); w64(t + 16, stamp_s(n.mtime)); w64(t + 24, stamp_n(n.mtime)); let _ = K.futimens(fd, t) }
+    if K.fstat(fd, s) == 0 { n.host_time = host_mtime(w); w.set_node(ino, n) }
+    rc
+}
+/// After every call: what it changed goes out before the program hears of it.
+fn save_after(mut w: World, rc: i64) -> i64 needs { K, std.Unsafe } {
+    if w.shown_now { w.shown_now = false; if w.shown.len() > 0 { save_shown(mut w, 0) } }
+    if w.marks.len() == 0 { return rc }
+    let r = save_flush(mut w)
+    if r < 0 && rc >= 0 { r } else { rc }
+}
+/// fsync: only when it is on the Mac's disk. A file of 0 means everything.
+fn save_sync(mut w: World, ino: u32) -> i64 needs { K, std.Unsafe } {
+    if w.saves.len() == 0 { return 0 }
+    save_shown(mut w, ino)
+    let rc = save_flush(mut w)
+    if rc < 0 { return rc }
+    if ino == 0 { K.sync(); return 0 }
+    let fd = if save_index(w, ino) >= 0 { save_dir(w, ino) } else { save_open(mut w, ino, M_READ) }
+    if fd == -2 { return 0 }
+    if fd < 0 { return save_error() }
+    // all the way to the disk, or as far as this kind of disk can say
+    let r = if K.fcntl(fd, 51, 0) < 0 { K.fsync(fd) } else { 0 }
+    let e = if r != 0 { save_error() } else { 0 }
+    let _ = K.close(fd)
+    e
+}
+/// The run is over, however it ended.
+fn save_end(mut w: World) -> bool needs { K, std.Unsafe } { if w.saves.len() == 0 { return true }; save_shown(mut w, 0); save_flush(mut w) >= 0 }

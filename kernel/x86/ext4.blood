@@ -1,0 +1,1983 @@
+/// ext4 on a disk of the machine. The tree in memory stays what programs see; this fills it from the disk when somebody looks, and
+/// brings the disk up to date from it: at sync and fsync, every few seconds, at umount and when the machine ends. One update is one
+/// transaction: file contents go to their places first, everything about them goes to the journal, and only then to its own place.
+namespace kern
+
+// What it asks of the machine (K.blk_*) is at the end of the service K in src/host.blood.
+
+/// A stretch of a file: blocks `at` to `at + n` of it lie at `to` on the disk. `raw`: they were set aside and hold nothing yet.
+@derive(Copy) pub struct Ext { at: u64, n: u64, to: u64, raw: bool }
+/// What is remembered about a file or folder that belongs to a disk.
+pub struct Kept { fs: u64, node: u32, ino: u32, hot: bool, up: u32, known: bool, exts: Vec<Ext>, tree: Vec<u64>, dirty: Vec<u64>, ndirty: u64, listed: Vec<u64>, attrs: Vec<Attr>, attrs_known: bool, attrs_hot: bool, sectors: u64 = 0, gone_: Vec<u64> = [], holes: Vec<(u64, u64)> = [], fat: Vec<u8> = [], links: u32 = 0, asked: Vec<(u64, u64)> = [] } // asked: blocks from, to of the file that are to have a place though nothing was written there (fallocate). links: what a folder of ext4 says, itself, its dot and the ".." of each folder in it; 1 is too many to count, 0 not known. holes: blocks of the disk it no longer has, given back with the next update
+pub struct Disk {
+    few: bool = false, // no more than 65000 links for a folder: this disk has no word for "too many"
+    k: i32, on: bool, raw: bool, fixed: bool, bs: u64, blocks: u64, groups: u64, per: u64, iper: u64, isz: u64, first: u64, dsz: u64, sbb: u64, sbo: u64, sums: bool, gsum: bool, seed: u32
+    root: u32, free: u64, ifree: u64, dirties: u64, late: bool, broken: bool
+    /// blocks of the disk's own bookkeeping, by number: where they are in memory. The eight bytes before each say whether it was changed.
+    cache: std.Map<u64, u64>, hot: Vec<u64>, groups_hot: std.Map<u64, u64>, held: Vec<(u64, u64)>, nodes: std.Map<u64, u32>
+    log: Vec<u64>, logs: bool, seq: u32, jfirst: u64, j64: bool, jseed: u32, jsb: u64, goal: u64
+    /// an image of squashfs: its place in Disks.sqs and one
+    sq: u64 = 0
+    /// it is being brought up to date, or read: what happens to its files meanwhile is no change of theirs
+    busy: bool = false
+    /// mounted with sync: every change is on the disk before its call is over
+    prompt: bool = false
+    /// counts every change of its bookkeeping. The journal is used in two halves, by turns (`side`); `logged`: the disk says that the last update may still have to be put in its place
+    touched: u64 = 0, side: u64 = 0, logged: bool = false
+    /// how many blocks of its bookkeeping the files that wait will change at most, and how many may: an update has to fit into the journal
+    nhot: u64 = 0, most: u64 = 20000
+    /// what this update gave out: on the disk these blocks are still free, so nothing there points at them before the update is finished
+    took: Vec<(u64, u64)> = []
+    /// a file system some program serves: its place in Disks.served and one
+    us: u64 = 0
+    /// a vfat: its place in Disks.fats and one
+    fat: u64 = 0
+    /// where the disk's own bookkeeping lies, in order: (from, to). Nothing a file claims may lie there
+    zones: Vec<(u64, u64)> = []
+}
+pub struct Disks { all: Vec<Disk>, kept: Vec<Kept>, hot: Vec<u32>, next: u64
+    /// files without a name that somebody still has open: they keep their place on the disk until the last one lets go. `leaving`: the disk that is taken off now, plus one
+    open_: Vec<u32> = [], leaving: u64 = 0
+    /// whether any disk was ever mounted with sync
+    prompt: bool = false
+    /// who waits for its write to be on the disk (lands.blood); how many of them nothing was done for yet, and since when
+    lands: Vec<Land> = [], landing: u64 = 0, lands_at: u64 = 0
+    /// how many pages had been handed out when the call began, plus one, 0 outside of calls; and whether it had to end because it used up what is kept for one
+    call_from: u64 = 0, call_full: bool = false
+    /// changed pages of which only some blocks were written, on disks with blocks smaller than a page: which file and page, a bit for each block. The others stay holes
+    parts: std.Map<u64, u32>, part_now: bool = false
+    /// a disk with too much that waits, and one; and how many of `hot` were weighed
+    over: u64 = 0, weighed: u64 = 0
+    /// pages of files in the order they came (which file << 32 | which page), from `head` on; and when to look at the memory again
+    queue: Vec<u64>, head: u64, seen: u64 = 0, seen_head: u64 = 0, seen_len: u64 = 0, seen_at: u64 = 0, total: u64, look_at: u64, back: u64 = 0, tired: u64 = 0, stayed: u64 = 0, conf: u64 = 0 // stayed: kernel memory in pieces that could not be put together again
+    /// the top folder made at the start, when a disk took its place
+    made: u32
+    /// the mount that is going on asks for a disk that is only read
+    calm: bool
+    /// what the disk does now is nobody's: written because it was time to
+    unpaid: bool = false
+    /// images of squashfs, and files that stand for disks
+    sqs: Vec<Squash>, loops: Vec<Loop>, count: i32, called: Vec<str>
+    /// what programs serve (users.blood), whether /dev/fuse was ever opened, and why a name could not be looked up
+    served: Vec<Served>, walks: Vec<Went>, abrupt: bool, user: bool, look_bad: i64
+    /// vxlan.blood: tunnels by their number, and who has which row of over.blood: network, tunnel, address
+    tuns: Vec<Tunnel>, tun_rows: Vec<(u32, u32, u64)>
+    /// places in `kept` that are free again
+    spare: Vec<u32>
+    fats: Vec<Vfat> = []
+    /// pages on their way from the disk (fetch.blood)
+    trips: Vec<Trip> = [], looks: Vec<Ask4> = []
+    /// pieces.blood: what is kept or on its way, how many are on their way, the number of the last question (of `looks` too), who was used last; and a reader that only looks what it would need
+    pieces: Vec<Piece> = [], coming: u64 = 0, asked: u64 = 0, piece_turn: u64 = 0, probe: bool = false, probed: bool = false, missed: bool = false
+    /// room.blood, node_look
+    node_said: str = ""
+    /// spare.blood
+    spare_: Spare
+    /// tidied.blood
+    tidy: Tidy
+    /// blocks of the bookkeeping: the lumps they lie in, and the free places there
+    lumps_on: bool = true, blocks_go: bool = true, lumps: Vec<u64> = [], lump_free: Vec<u64> = []
+}
+fn Disks.none() -> Disks { Disks { parts: std.Map.new<u64, u32>(), all: [], kept: [], hot: [], next: 0, queue: [], head: 0, total: 0, look_at: 0, made: 0, calm: false, sqs: [], loops: [], count: 0, called: [], served: [], walks: [], abrupt: false, user: false, look_bad: 0, tuns: [], tun_rows: [], spare: [], spare_: Spare.none(), tidy: Tidy.none() } }
+
+// ---- numbers as the disk has them
+@inline fn hilo(p: u64, lo: u64, hi: u64) -> u64 needs { std.Unsafe } { r32(p + lo).to_u64() | r32(p + hi).to_u64() << 32 }
+@inline fn low32(v: u64) -> u32 { (v & 0xffffffff).to_u32() }
+fn crc_word(c: u32, v: u32, at_: u64) -> u32 needs { K, std.Unsafe } { w32(at_, v); K.blk_crc(c, at_, 4) }
+fn crc16(c0: u32, p: u64, n: u64) -> u32 needs { std.Unsafe } { let c = c0; for i in 0..n { c = c ^ r8(p + i).to_u32(); for k in 0..8 { c = if c & 1 != 0 { c >> 1 ^ 0xa001 } else { c >> 1 } } }; c }
+
+// ---- blocks
+/// A block of 4 KB and its two words (whether it is changed; its number) are 4112 bytes, for which the kernel's heap takes 5120, or two pages once the memory in one row is used
+/// up. 31 of them fit into 128 KB. `lumps=off` on the command line: each on its own, as before.
+const LUMP: u64 = 131072
+const LUMP_HAS: u64 = 31
+const LUMPED: u64 = 0x8000000000000000
+/// Room for block `n`, unchanged so far.
+fn blk_room_new(mut w: World, bs: u64, n: u64) -> u64 needs { K, std.Unsafe } {
+    if bs == 4096 && w.disks.lumps_on {
+        if w.disks.lump_free.len() == 0 && !room_near(w) { let a = K.pages_if(LUMP); if a != 0 { w.disks.lumps.push(a); for i in 0..LUMP_HAS { w.disks.lump_free.push(a + (LUMP_HAS - 1 - i) * 4112) } } }
+        if w.disks.lump_free.try_pop() is .Some(q) { w64(q, 0); w64(q + 8, n | LUMPED); return q + 16 }
+    }
+    let p = K.blk_get(bs + 16) + 16
+    w64(p - 16, 0); w64(p - 8, n)
+    p
+}
+fn blk_room_over(mut w: World, p: u64) needs { K, std.Unsafe } { if r64(p - 8) & LUMPED != 0 { w.disks.lump_free.push(p - 16) } else { K.blk_give(p - 16) } }
+/// Once no lump holds a block any more all of them go back.
+fn lumps_over(mut w: World) needs { K } {
+    if w.disks.lumps.len() == 0 || w.disks.lump_free.len() != w.disks.lumps.len() * LUMP_HAS { return }
+    for a in w.disks.lumps { let _ = K.munmap(a, LUMP) }
+    w.disks.lumps = []; w.disks.lump_free = []
+}
+/// Memory is so short that a program would have to go: first the blocks that can be read again. False: that was next to nothing, or it can't be done now.
+fn blocks_drop(mut w: World) -> bool needs { K, std.Unsafe } {
+    if !w.disks.blocks_go || w.disks.looks.len() > 0 { return false }
+    let n: u64 = 0
+    for e in 0..w.disks.all.len() { if w.disks.all[e].hot.len() == 0 { n += w.disks.all[e].cache.len() * w.disks.all[e].bs } }
+    if n < 4 << 20 { return false }
+    for e in 0..w.disks.all.len() { if w.disks.all[e].hot.len() == 0 { d_forget(mut w, e) } }
+    true
+}
+fn d_blk(mut w: World, dn: u64, n: u64) -> u64 needs { K, std.Unsafe } {
+    if w.disks.all[dn].cache.lookup(n) is .Some(p) { return p }
+    let bs = w.disks.all[dn].bs
+    let p = blk_room_new(mut w, bs, n)
+    if n >= w.disks.all[dn].blocks || disk_go(mut w, w.disks.all[dn].k, 0, n * w.disks.all[dn].bs, p, w.disks.all[dn].bs) != 0 { let _ = K.fill(p, 0, w.disks.all[dn].bs); w.disks.all[dn].broken = true }
+    let _ = w.disks.all[dn].cache.insert(n, p)
+    p
+}
+fn d_mark(mut w: World, dn: u64, n: u64) needs { std.Unsafe } { w.disks.all[dn].touched += 1; if w.disks.all[dn].cache.lookup(n) is .Some(p) { if r64(p - 16) == 0 { w64(p - 16, 1); w.disks.all[dn].hot.push(n) } } }
+/// A block that starts empty.
+fn d_blank(mut w: World, dn: u64, n: u64) -> u64 needs { K, std.Unsafe } {
+    let p: u64 = 0
+    if n >= w.disks.all[dn].blocks { w.disks.all[dn].broken = true }
+    if w.disks.all[dn].cache.lookup(n) is .Some(q) { p = q } else { let bs = w.disks.all[dn].bs; p = blk_room_new(mut w, bs, n); let _ = w.disks.all[dn].cache.insert(n, p) }
+    let _ = K.fill(p, 0, w.disks.all[dn].bs)
+    d_mark(mut w, dn, n)
+    p
+}
+fn d_sb(mut w: World, dn: u64) -> u64 needs { K, std.Unsafe } { let n = w.disks.all[dn].sbb; let o = w.disks.all[dn].sbo; d_blk(mut w, dn, n) + o }
+
+// ---- groups: 0 block map, 4 inode map, 8 inode table, 12 free blocks, 14 free inodes, 16 folders, 18 flags, 28 unused inodes; the upper halves 32 further
+fn d_gd(mut w: World, dn: u64, g: u64) -> u64 needs { K, std.Unsafe } { let n = w.disks.all[dn].first + 1 + g * w.disks.all[dn].dsz / w.disks.all[dn].bs; let o = g * w.disks.all[dn].dsz % w.disks.all[dn].bs; d_blk(mut w, dn, n) + o }
+fn d_gd_hot(mut w: World, dn: u64, g: u64) needs { std.Unsafe } { let n = w.disks.all[dn].first + 1 + g * w.disks.all[dn].dsz / w.disks.all[dn].bs; d_mark(mut w, dn, n); let _ = w.disks.all[dn].groups_hot.insert(g, 1) }
+fn d_gd_get(mut w: World, dn: u64, g: u64, at_: u64) -> u64 needs { K, std.Unsafe } {
+    let p = d_gd(mut w, dn, g)
+    let wide = w.disks.all[dn].dsz >= 64
+    if at_ < 12 { r32(p + at_).to_u64() | (if wide { r32(p + 32 + at_).to_u64() << 32 } else { 0 }) } else { r16(p + at_).to_u64() | (if wide && at_ != 18 { r16(p + 32 + (if at_ >= 28 { at_ - 10 } else { at_ })).to_u64() << 16 } else { 0 }) }
+}
+fn d_gd_set(mut w: World, dn: u64, g: u64, at_: u64, v: u64) needs { K, std.Unsafe } {
+    let p = d_gd(mut w, dn, g)
+    w16(p + at_, (v & 0xffff).to_u16())
+    if w.disks.all[dn].dsz >= 64 && at_ != 18 { w16(p + 32 + (if at_ >= 28 { at_ - 10 } else { at_ }), (v >> 16 & 0xffff).to_u16()) }
+    d_gd_hot(mut w, dn, g)
+}
+/// The checksum of a group's words.
+fn d_gd_sum(mut w: World, dn: u64, g: u64) -> u16 needs { K, std.Unsafe } {
+    if !w.disks.all[dn].sums && !w.disks.all[dn].gsum { return 0 }
+    let p = d_gd(mut w, dn, g)
+    let t = w.disks.all[dn].jsb - 8
+    let was = r16(p + 0x1e)
+    w16(p + 0x1e, 0)
+    w32(t, low32(g))
+    let c: u32 = 0
+    if w.disks.all[dn].sums { c = K.blk_crc(K.blk_crc(w.disks.all[dn].seed, t, 4), p, w.disks.all[dn].dsz) } else { c = crc16(crc16(crc16(0xffff, d_sb(mut w, dn) + 0x68, 16), t, 4), p, 30); if w.disks.all[dn].dsz > 32 { c = crc16(c, p + 32, w.disks.all[dn].dsz - 32) } }
+    w16(p + 0x1e, was)
+    (c & 0xffff).to_u16()
+}
+/// Whether the groups' own words can be followed, as Linux looks at them when it mounts. What is wrong, or "". Fills `zones`.
+fn d_look_groups(mut w: World, dn: u64) -> str needs { K, std.Unsafe } {
+    let table = (w.disks.all[dn].groups * w.disks.all[dn].dsz + w.disks.all[dn].bs - 1) / w.disks.all[dn].bs
+    let more = r16(d_sb(mut w, dn) + 0xce).to_u64() // kept free behind the table so that the disk can grow
+    if more > w.disks.all[dn].bs / 4 || 1 + table + more > w.disks.all[dn].per || w.disks.all[dn].first + table >= w.disks.all[dn].blocks { return "the superblock makes no sense" }
+    let it = (w.disks.all[dn].iper * w.disks.all[dn].isz + w.disks.all[dn].bs - 1) / w.disks.all[dn].bs
+    let flex = r32(d_sb(mut w, dn) + 0x60) & 0x200 != 0
+    let all: Vec<(u64, u64)> = []
+    for g in 0..w.disks.all[dn].groups {
+        let a = w.disks.all[dn].first + g * w.disks.all[dn].per
+        if has_super(w.disks.all[dn], g) { all.push((a, std.num.min(a + 1 + table + more, w.disks.all[dn].blocks))) }
+        let lo = if flex { w.disks.all[dn].first } else { a }
+        let hi = if flex { w.disks.all[dn].blocks } else { a + group_size(w.disks.all[dn], g) }
+        for y in [(d_gd_get(mut w, dn, g, 0), 1u64), (d_gd_get(mut w, dn, g, 4), 1u64), (d_gd_get(mut w, dn, g, 8), it)] {
+            if y.0 < lo || y.0 >= hi || y.1 > hi - y.0 || y.0 <= w.disks.all[dn].first + table { return "group $g keeps its maps where they can't be" }
+            all.push((y.0, y.0 + y.1))
+        }
+        if !w.disks.all[dn].fixed && (w.disks.all[dn].sums || w.disks.all[dn].gsum) && d_gd_sum(mut w, dn, g) != r16(d_gd(mut w, dn, g) + 0x1e) { return "the words of group $g are damaged" }
+        if w.disks.all[dn].broken { return "the groups can't be read" }
+    }
+    d_zones_of(mut w, dn, all)
+    ""
+}
+/// Puts stretches in order, one where several touch.
+fn d_zones_of(mut w: World, dn: u64, move all: Vec<(u64, u64)>) {
+    let list = all
+    std.sort.sort_by_key(mut list, |y: (u64, u64)| y.0)
+    let out: Vec<(u64, u64)> = []
+    for y in list { let k = out.len(); if k > 0 && y.0 <= out[k - 1].1 { out[k - 1].1 = std.num.max(out[k - 1].1, y.1) } else { out.push(y) } }
+    w.disks.all[dn].zones = out
+}
+/// How many blocks the disk keeps for itself: what mkfs wrote down, or counted.
+fn own_blocks(e: Disk, told: u64) -> u64 { if told != 0 && told < e.blocks { return told }; let n = e.first; for z in e.zones { n += z.1 - z.0 }; n }
+/// Whether `n` blocks from `at_` on may be a file's: on the disk, and none of its bookkeeping.
+fn d_may(mut w: World, dn: u64, at_: u64, n: u64) -> bool {
+    if at_ < w.disks.all[dn].first || at_ >= w.disks.all[dn].blocks || n > w.disks.all[dn].blocks - at_ { return false }
+    let lo: u64 = 0
+    let hi = w.disks.all[dn].zones.len()
+    while lo < hi { let m = (lo + hi) / 2; if w.disks.all[dn].zones[m].1 <= at_ { lo = m + 1 } else { hi = m } }
+    lo == w.disks.all[dn].zones.len() || w.disks.all[dn].zones[lo].0 >= at_ + n
+}
+/// No more blocks than the disk has: a list that says so is made up, and would take all memory.
+fn d_sane(w: World, dn: u64, x: [Ext]) -> bool { let n: u64 = 0; for y in x { n += y.n }; n <= w.disks.all[dn].blocks }
+fn has_super(e: Disk, g: u64) -> bool { if g <= 1 { return true }; for b in [3u64, 5, 7] { let x = b; while x < g { x *= b }; if x == g { return true } }; false }
+fn group_size(e: Disk, g: u64) -> u64 { std.num.min(e.per, e.blocks - e.first - g * e.per) }
+fn set_bits(p: u64, from_: u64, n: u64, on: bool) needs { std.Unsafe } {
+    let i = from_
+    while i < from_ + n { if i % 8 == 0 && from_ + n - i >= 8 { w8(p + i / 8, if on { 255 } else { 0 }); i += 8 } else { let b = r8(p + i / 8).to_u64(); w8(p + i / 8, (if on { b | 1u64 << i % 8 } else { b & ~(1u64 << i % 8) } & 255).to_u8()); i += 1 } }
+}
+@inline fn bit_at(p: u64, i: u64) -> bool needs { std.Unsafe } { r8(p + i / 8).to_u64() >> i % 8 & 1 != 0 }
+/// The map of a group's blocks. One that was never written yet is made up: only the group's own bookkeeping is taken.
+fn d_bmap(mut w: World, dn: u64, g: u64) -> u64 needs { K, std.Unsafe } {
+    let n = d_gd_get(mut w, dn, g, 0)
+    if d_gd_get(mut w, dn, g, 18) & 2 == 0 { return d_blk(mut w, dn, n) }
+    let p = d_blank(mut w, dn, n)
+    let a = w.disks.all[dn].first + g * w.disks.all[dn].per
+    if has_super(w.disks.all[dn], g) { let r = r16(d_sb(mut w, dn) + 0xce).to_u64(); set_bits(p, 0, 1 + (w.disks.all[dn].groups * w.disks.all[dn].dsz + w.disks.all[dn].bs - 1) / w.disks.all[dn].bs + r, true) }
+    let it = (w.disks.all[dn].iper * w.disks.all[dn].isz + w.disks.all[dn].bs - 1) / w.disks.all[dn].bs
+    for x in 0..w.disks.all[dn].groups {
+        for y in [(d_gd_get(mut w, dn, x, 0), 1u64), (d_gd_get(mut w, dn, x, 4), 1u64), (d_gd_get(mut w, dn, x, 8), it)] { let lo = std.num.max(y.0, a); let hi = std.num.min(y.0 + y.1, a + w.disks.all[dn].per); if lo < hi { set_bits(p, lo - a, hi - lo, true) } }
+    }
+    let size = group_size(w.disks.all[dn], g)
+    if size < w.disks.all[dn].bs * 8 { set_bits(p, size, w.disks.all[dn].bs * 8 - size, true) }
+    d_gd_set(mut w, dn, g, 18, d_gd_get(mut w, dn, g, 18) & ~2u64)
+    p
+}
+fn d_imap(mut w: World, dn: u64, g: u64) -> u64 needs { K, std.Unsafe } {
+    let n = d_gd_get(mut w, dn, g, 4)
+    if d_gd_get(mut w, dn, g, 18) & 1 == 0 { return d_blk(mut w, dn, n) }
+    let p = d_blank(mut w, dn, n)
+    set_bits(p, w.disks.all[dn].iper, w.disks.all[dn].bs * 8 - w.disks.all[dn].iper, true)
+    d_gd_set(mut w, dn, g, 18, d_gd_get(mut w, dn, g, 18) & ~1u64)
+    p
+}
+/// Up to `want` blocks in a row, near `goal`. How many is in `got`; 0 when the disk is full. Blocks freed in this same update are left alone: until it is on the disk they still hold what the old state needs.
+fn d_take(mut w: World, dn: u64, goal: u64, want: u64, mut got: u64) -> u64 needs { K, std.Unsafe } {
+    let start = if goal >= w.disks.all[dn].first && goal < w.disks.all[dn].blocks { goal } else { w.disks.all[dn].first }
+    let g0 = (start - w.disks.all[dn].first) / w.disks.all[dn].per
+    got = 0
+    for round in 0..2u64 {
+        let least = if round == 0 { std.num.min(want, 64) } else { 1 }
+        for k in 0..w.disks.all[dn].groups + 1 {
+            let g = (g0 + k) % w.disks.all[dn].groups
+            let free = d_gd_get(mut w, dn, g, 12)
+            if free < least { continue }
+            let p = d_bmap(mut w, dn, g)
+            let size = group_size(w.disks.all[dn], g)
+            let base = w.disks.all[dn].first + g * w.disks.all[dn].per
+            let i = if k == 0 { start - base } else { 0 }
+            while i < size {
+                if i % 64 == 0 && i + 64 <= size && r64(p + i / 8) == NEVER { i += 64; continue }
+                if bit_at(p, i) { i += 1; continue }
+                let n: u64 = 1
+                while n < want && i + n < size && !bit_at(p, i + n) { n += 1 }
+                let over = false
+                for h in w.disks.all[dn].held { if base + i < h.0 + h.1 && h.0 < base + i + n { if h.0 > base + i { n = h.0 - (base + i) } else { over = true; i = std.num.min(h.0 + h.1 - base, size); break } } }
+                if over { continue }
+                if n < least { i += n; continue }
+                set_bits(p, i, n, true)
+                let bn = d_gd_get(mut w, dn, g, 0)
+                d_mark(mut w, dn, bn)
+                d_gd_set(mut w, dn, g, 12, less(free, n))
+                w.disks.all[dn].free = less(w.disks.all[dn].free, n)
+                got = n
+                w.disks.all[dn].goal = base + i + n
+                let l = w.disks.all[dn].took.len()
+                if l > 0 && w.disks.all[dn].took[l - 1].0 + w.disks.all[dn].took[l - 1].1 == base + i { w.disks.all[dn].took[l - 1].1 += n } else { w.disks.all[dn].took.push((base + i, n)) }
+                return base + i
+            }
+        }
+    }
+    w.disks.all[dn].late = true
+    0
+}
+fn d_drop(mut w: World, dn: u64, at_: u64, n0: u64) needs { K, std.Unsafe } {
+    let a = at_
+    let n = n0
+    if a < w.disks.all[dn].first || a >= w.disks.all[dn].blocks || n > w.disks.all[dn].blocks - a { w.disks.all[dn].broken = true; return }
+    w.disks.all[dn].held.push((a, n))
+    while n > 0 {
+        let g = (a - w.disks.all[dn].first) / w.disks.all[dn].per
+        let i = (a - w.disks.all[dn].first) % w.disks.all[dn].per
+        let k = std.num.min(n, w.disks.all[dn].per - i)
+        let p = d_bmap(mut w, dn, g)
+        set_bits(p, i, k, false)
+        let bn = d_gd_get(mut w, dn, g, 0)
+        d_mark(mut w, dn, bn)
+        d_gd_set(mut w, dn, g, 12, d_gd_get(mut w, dn, g, 12) + k)
+        w.disks.all[dn].free += k
+        a += k; n -= k
+    }
+}
+/// The block is nobody's any more: what memory has of it is dropped, or it would be written over its next owner.
+fn d_drop_meta(mut w: World, dn: u64, n: u64) needs { K, std.Unsafe } { if w.disks.all[dn].cache.remove(n) is .Some(p) { blk_room_over(mut w, p) }; if w.disks.looks.len() > 0 { looks_void(mut w, dn, n) }; d_drop(mut w, dn, n, 1) }
+
+// ---- inodes
+fn d_inode(mut w: World, dn: u64, ino: u32, mut n: u64) -> u64 needs { K, std.Unsafe } {
+    let i = less(ino.to_u64(), 1)
+    if ino == 0 || i >= w.disks.all[dn].groups * w.disks.all[dn].iper { w.disks.all[dn].broken = true; i = 1 }
+    let g = i / w.disks.all[dn].iper
+    n = d_gd_get(mut w, dn, g, 8) + i % w.disks.all[dn].iper * w.disks.all[dn].isz / w.disks.all[dn].bs
+    let b = n
+    d_blk(mut w, dn, b) + i % w.disks.all[dn].iper * w.disks.all[dn].isz % w.disks.all[dn].bs
+}
+fn d_iseed(mut w: World, dn: u64, ino: u32, gen: u32) -> u32 needs { K, std.Unsafe } { let t = w.disks.all[dn].jsb - 8; crc_word(crc_word(w.disks.all[dn].seed, ino, t), gen, t) }
+fn d_seal_inode(mut w: World, dn: u64, ino: u32) needs { K, std.Unsafe } {
+    let b: u64 = 0
+    let p = d_inode(mut w, dn, ino, mut b)
+    if w.disks.all[dn].sums {
+        let wide = w.disks.all[dn].isz > 128 && r16(p + 128) >= 4
+        w16(p + 0x7c, 0)
+        if wide { w16(p + 0x82, 0) }
+        let c = K.blk_crc(d_iseed(mut w, dn, ino, r32(p + 0x64)), p, w.disks.all[dn].isz)
+        w16(p + 0x7c, (c & 0xffff).to_u16())
+        if wide { w16(p + 0x82, (c >> 16).to_u16()) }
+    }
+    d_mark(mut w, dn, b)
+}
+fn d_new_inode(mut w: World, dn: u64, near: u32, folder: bool) -> u32 needs { K, std.Unsafe } {
+    let g0 = (near.to_u64() - 1) / w.disks.all[dn].iper
+    for k in 0..w.disks.all[dn].groups {
+        let g = (g0 + k) % w.disks.all[dn].groups
+        let free = d_gd_get(mut w, dn, g, 14)
+        if free == 0 { continue }
+        let p = d_imap(mut w, dn, g)
+        let i: u64 = if g == 0 { std.num.max(r32(d_sb(mut w, dn) + 0x54).to_u64(), 11) - 1 } else { 0 }
+        while i < w.disks.all[dn].iper && bit_at(p, i) { i += if i % 8 == 0 && r8(p + i / 8) == 255 { 8 } else { 1 } }
+        if i >= w.disks.all[dn].iper { continue }
+        set_bits(p, i, 1, true)
+        let bn = d_gd_get(mut w, dn, g, 4)
+        d_mark(mut w, dn, bn)
+        d_gd_set(mut w, dn, g, 14, free - 1)
+        if folder { d_gd_set(mut w, dn, g, 16, d_gd_get(mut w, dn, g, 16) + 1) }
+        if (w.disks.all[dn].sums || w.disks.all[dn].gsum) && d_gd_get(mut w, dn, g, 28) > w.disks.all[dn].iper - i - 1 { d_gd_set(mut w, dn, g, 28, w.disks.all[dn].iper - i - 1) }
+        w.disks.all[dn].ifree = less(w.disks.all[dn].ifree, 1)
+        let b: u64 = 0
+        let ino = (g * w.disks.all[dn].iper + i + 1).to_u32()
+        let q = d_inode(mut w, dn, ino, mut b)
+        let _ = K.fill(q, 0, w.disks.all[dn].isz)
+        w32(q + 0x64, low32(chance_disk()))
+        if w.disks.all[dn].isz > 128 { w16(q + 128, 32) }
+        d_mark(mut w, dn, b)
+        return ino
+    }
+    w.disks.all[dn].late = true
+    0
+}
+fn chance_disk() -> u64 needs { K, std.Unsafe } { let t = K.blk_get(8); let _ = K.entropy(t, 8); let v = r64(t); K.blk_give(t); v }
+fn d_drop_inode(mut w: World, dn: u64, ino: u32, folder: bool) needs { K, std.Unsafe } {
+    let b: u64 = 0
+    let p = d_inode(mut w, dn, ino, mut b)
+    // a block of further attributes, perhaps shared with others
+    let x = r32(p + 0x68).to_u64() | r16(p + 0x76).to_u64() << 32
+    if x != 0 && !d_may(mut w, dn, x, 1) { w.disks.all[dn].broken = true }
+    else if x != 0 {
+        let q = d_blk(mut w, dn, x)
+        if r32(q) != 0xea020000 { w.disks.all[dn].broken = true } else { let c = r32(q + 4); if c > 1 { w32(q + 4, c - 1); if w.disks.all[dn].sums { w32(q + 16, 0); let t = w.disks.all[dn].jsb - 8; w64(t, x); w32(q + 16, K.blk_crc(K.blk_crc(w.disks.all[dn].seed, t, 8), q, w.disks.all[dn].bs)) }; d_mark(mut w, dn, x) } else { d_drop_meta(mut w, dn, x) } }
+    }
+    p = d_inode(mut w, dn, ino, mut b)
+    let gen = r32(p + 0x64)
+    let _ = K.fill(p, 0, w.disks.all[dn].isz)
+    w32(p + 0x64, gen)
+    w32(p + 0x14, low32(wall_clock(w) / 1000000000))
+    if w.disks.all[dn].isz > 128 { w16(p + 128, 32) }
+    d_seal_inode(mut w, dn, ino)
+    let g = (ino.to_u64() - 1) / w.disks.all[dn].iper
+    let m = d_imap(mut w, dn, g)
+    set_bits(m, (ino.to_u64() - 1) % w.disks.all[dn].iper, 1, false)
+    let bn = d_gd_get(mut w, dn, g, 4)
+    d_mark(mut w, dn, bn)
+    d_gd_set(mut w, dn, g, 14, d_gd_get(mut w, dn, g, 14) + 1)
+    if folder { d_gd_set(mut w, dn, g, 16, less(d_gd_get(mut w, dn, g, 16), 1)) }
+    w.disks.all[dn].ifree += 1
+}
+
+// ---- where a file lies
+fn d_walk_tree(mut w: World, dn: u64, p: u64, room: u64, depth: u64, mut out: Vec<Ext>, mut tree: Vec<u64>) needs { K, std.Unsafe } {
+    let n = r16(p + 2).to_u64()
+    let d = r16(p + 6).to_u64()
+    if r16(p) != 0xf30a || n > room || d > 5 || (depth < 9 && d != depth) { w.disks.all[dn].broken = true; return }
+    for i in 0..n {
+        let q = p + 12 + i * 12
+        if d == 0 {
+            let l = r16(q + 4).to_u64()
+            let to = r32(q + 8).to_u64() | r16(q + 6).to_u64() << 32
+            let x = Ext { at: r32(q).to_u64(), n: if l > 32768 { l - 32768 } else { l }, to, raw: l > 32768 }
+            if x.n == 0 || !d_may(mut w, dn, to, x.n) || (out.len() > 0 && out[out.len() - 1].at + out[out.len() - 1].n > x.at) { w.disks.all[dn].broken = true; return }
+            out.push(x)
+        } else {
+            let to = r32(q + 4).to_u64() | r16(q + 8).to_u64() << 32
+            if !d_may(mut w, dn, to, 1) || tree.len() > 100000 { w.disks.all[dn].broken = true; return }
+            tree.push(to)
+            let b = d_blk(mut w, dn, to)
+            d_walk_tree(mut w, dn, b, (w.disks.all[dn].bs - 12) / 12, d - 1, mut out, mut tree)
+            if w.disks.all[dn].broken { return }
+        }
+    }
+}
+/// The old way, through lists of blocks.
+fn d_walk_lists(mut w: World, dn: u64, n: u64, deep: u64, mut at_: u64, mut out: Vec<Ext>, mut tree: Vec<u64>) needs { K, std.Unsafe } {
+    let span: u64 = 1
+    for k in 0..deep { span *= w.disks.all[dn].bs / 4 }
+    if n == 0 { at_ += span; return }
+    if !d_may(mut w, dn, n, 1) || tree.len() > w.disks.all[dn].blocks || out.len() > w.disks.all[dn].blocks { w.disks.all[dn].broken = true; return }
+    if deep == 0 { let k = out.len(); if k > 0 && out[k - 1].at + out[k - 1].n == at_ && out[k - 1].to + out[k - 1].n == n { out[k - 1].n += 1 } else { out.push(Ext { at: at_, n: 1, to: n, raw: false }) }; at_ += 1; return }
+    tree.push(n)
+    for i in 0..w.disks.all[dn].bs / 4 { let p = d_blk(mut w, dn, n); let x = r32(p + i * 4).to_u64(); d_walk_lists(mut w, dn, x, deep - 1, mut at_, mut out, mut tree); if w.disks.all[dn].broken { return } }
+}
+fn d_load_exts(mut w: World, dn: u64, ino: u32, mut out: Vec<Ext>, mut tree: Vec<u64>) needs { K, std.Unsafe } {
+    let b: u64 = 0
+    let p = d_inode(mut w, dn, ino, mut b)
+    let kind = r16(p) & 0xf000
+    if kind != 0x8000 && kind != 0x4000 && !(kind == 0xa000 && r32(p + 0x20) & 0x80000 != 0) { return }
+    if r32(p + 0x20) & 0x80000 != 0 { d_walk_tree(mut w, dn, p + 0x28, 4, 9, mut out, mut tree); return }
+    let at_: u64 = 0
+    for i in 0..15u64 { let q = d_inode(mut w, dn, ino, mut b); d_walk_lists(mut w, dn, r32(q + 0x28 + i * 4).to_u64(), if i < 12 { 0 } else { i - 11 }, mut at_, mut out, mut tree); if w.disks.all[dn].broken { return } }
+}
+/// Writes the list of stretches into the inode, or into blocks of their own when there are more than four.
+fn d_store_exts(mut w: World, dn: u64, ino: u32, exts: [Ext], mut tree: Vec<u64>) -> bool needs { K, std.Unsafe } {
+    let b: u64 = 0
+    let gen = r32(d_inode(mut w, dn, ino, mut b) + 0x64)
+    let iseed = d_iseed(mut w, dn, ino, gen)
+    let most = (w.disks.all[dn].bs - 12 - 4) / 12
+    // the lowest row, then the rows above it until one fits into the inode: (first block of the file, where)
+    let row: Vec<(u64, u64)> = []
+    let used: u64 = 0
+    let fits_ = exts.len() <= 4
+    let depth: u64 = 0
+    if !fits_ {
+        let i: u64 = 0
+        while i < exts.len() {
+            let k = std.num.min(most, exts.len() - i)
+            let n = d_tree_block(mut w, dn, ino, mut tree, mut used)
+            if n == 0 { return false }
+            let p = d_blank_same(mut w, dn, n)
+            w16(p, 0xf30a); w16(p + 2, k.to_u16()); w16(p + 4, most.to_u16())
+            for j in 0..k { put_ext(p + 12 + j * 12, exts[i + j]) }
+            d_seal_tree(mut w, dn, n, iseed, most)
+            row.push((exts[i].at, n))
+            i += k
+        }
+        depth = 1
+        while row.len() > 4 {
+            let up: Vec<(u64, u64)> = []
+            let i: u64 = 0
+            while i < row.len() {
+                let k = std.num.min(most, row.len() - i)
+                let n = d_tree_block(mut w, dn, ino, mut tree, mut used)
+                if n == 0 { return false }
+                let p = d_blank_same(mut w, dn, n)
+                w16(p, 0xf30a); w16(p + 2, k.to_u16()); w16(p + 4, most.to_u16()); w16(p + 6, depth.to_u16())
+                for j in 0..k { put_idx(p + 12 + j * 12, row[i + j]) }
+                d_seal_tree(mut w, dn, n, iseed, most)
+                up.push((row[i].0, n))
+                i += k
+            }
+            row = up
+            depth += 1
+        }
+    }
+    while tree.len() > used { let n = tree[tree.len() - 1]; let _ = tree.try_pop(); d_drop_meta(mut w, dn, n) }
+    let p = d_inode(mut w, dn, ino, mut b) + 0x28
+    let _ = K.fill(p, 0, 60)
+    w16(p, 0xf30a); w16(p + 4, 4); w16(p + 6, depth.to_u16())
+    if fits_ { w16(p + 2, exts.len().to_u16()); for j in 0..exts.len() { put_ext(p + 12 + j * 12, exts[j]) } } else { w16(p + 2, row.len().to_u16()); for j in 0..row.len() { put_idx(p + 12 + j * 12, row[j]) } }
+    w32(p - 8, r32(p - 8) | 0x80000)
+    d_mark(mut w, dn, b)
+    true
+}
+fn put_ext(q: u64, x: Ext) needs { std.Unsafe } { w32(q, x.at.to_u32()); w16(q + 4, (x.n + (if x.raw { 32768u64 } else { 0 })).to_u16()); w16(q + 6, (x.to >> 32).to_u16()); w32(q + 8, low32(x.to)) }
+fn put_idx(q: u64, x: (u64, u64)) needs { std.Unsafe } { w32(q, x.0.to_u32()); w32(q + 4, low32(x.1)); w16(q + 8, (x.1 >> 32).to_u16()); w16(q + 10, 0) }
+fn d_tree_block(mut w: World, dn: u64, ino: u32, mut tree: Vec<u64>, mut used: u64) -> u64 needs { K, std.Unsafe } {
+    if used < tree.len() { used += 1; return tree[used - 1] }
+    let got: u64 = 0
+    let goal = w.disks.all[dn].goal
+    let n = d_take(mut w, dn, goal, 1, mut got)
+    if n == 0 { return 0 }
+    tree.push(n)
+    used += 1
+    n
+}
+fn d_blank_same(mut w: World, dn: u64, n: u64) -> u64 needs { K, std.Unsafe } { d_blank(mut w, dn, n) }
+fn d_seal_tree(mut w: World, dn: u64, n: u64, iseed: u32, most: u64) needs { K, std.Unsafe } { let p = d_blk(mut w, dn, n); if w.disks.all[dn].sums { w32(p + 12 + most * 12, K.blk_crc(iseed, p, 12 + most * 12)) }; d_mark(mut w, dn, n) }
+
+/// Where block `at_` of the file is: an index into the list, or of the first stretch after it with `hit` false.
+fn ext_at(x: [Ext], at_: u64, mut hit: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = x.len()
+    while lo < hi { let m = (lo + hi) / 2; if x[m].at + x[m].n <= at_ { lo = m + 1 } else { hi = m } }
+    hit = lo < x.len() && x[lo].at <= at_
+    lo
+}
+/// Adds a stretch where there was none, growing its neighbour when they touch.
+fn ext_add(mut x: Vec<Ext>, y: Ext) {
+    let hit = false
+    let i = ext_at(x, y.at, mut hit)
+    if i > 0 && x[i - 1].at + x[i - 1].n == y.at && x[i - 1].to + x[i - 1].n == y.to && x[i - 1].raw == y.raw && x[i - 1].n + y.n <= 32767 { x[i - 1].n += y.n; return }
+    let _ = try x.insert(i, y)
+}
+
+// ---- mounting
+fn bad_disk(mut w: World, why: str) -> i64 needs { K } { say_disk("ext4: $why"); -22 }
+fn say_disk(s: str) needs { K } { let b = std.bytes.of_str("kern: $s\n"); let _ = K.write_all(3, b) }
+/// Brings disk `k` into the tree: one of the machine's, or a file behind a loop device. The number of its top folder's node, or a negative error.
+fn disk_mount(mut w: World, k: i32, fixed: bool) -> i64 needs { K, std.Unsafe } {
+    let had = w.disks.all.len()
+    let s = K.blk_get(1024)
+    // once more when the journal had something to bring in, and never again: it is empty then
+    let r = disk_try(mut w, k, fixed, s)
+    if r == NOT_MINE { disk_back(mut w, had); r = disk_try(mut w, k, fixed, s); if r == NOT_MINE { r = -5 } }
+    K.blk_give(s)
+    if r < 0 { disk_back(mut w, had) }
+    r
+}
+/// A disk that was not mounted after all leaves nothing, unless some of its files are in the tree already.
+fn disk_back(mut w: World, had: u64) needs { K, std.Unsafe } {
+    if w.disks.all.len() == had { return }
+    w.disks.all[had].on = false
+    d_forget(mut w, had)
+    if w.disks.all[had].root != 0 { return }
+    K.blk_give(w.disks.all[had].jsb - 64)
+    w.disks.all.truncate(had)
+}
+fn disk_try(mut w: World, k: i32, fixed: bool, s: u64) -> i64 needs { K, std.Unsafe } {
+    if k < 0 || !disk_here(w, k) || k >= 64 && loop_of(w, k) == SQ_NONE { return -6 }
+    for i in 0..w.disks.all.len() { if w.disks.all[i].k == k && w.disks.all[i].on && !w.disks.all[i].raw { return w.disks.all[i].root.to_i64() } }
+    raw_close(mut w, k)
+    if disk_size(w, k) < 65536 || disk_go(mut w, k, 0, 1024, s, 1024) != 0 || r16(s + 0x38) != 0xef53 { return -22 }
+    let inc = r32(s + 0x60)
+    let ro = r32(s + 0x64)
+    if inc & ~0x22c6u32 != 0 { return bad_disk(mut w, "features ${hex8(inc.to_u64())} are not made") }
+    let lg = r32(s + 0x18)
+    let sums = ro & 0x400 != 0
+    if lg > 2 || (sums && K.blk_crc(0xffffffff, s, 0x3fc) != r32(s + 0x3fc)) { return bad_disk(mut w, "the superblock is damaged") }
+    let bs = 1024u64 << lg
+    let blocks = r32(s + 4).to_u64() | (if inc & 0x80 != 0 { r32(s + 0x150).to_u64() << 32 } else { 0 })
+    let per = r32(s + 0x20).to_u64()
+    let iper = r32(s + 0x28).to_u64()
+    let first = r32(s + 0x14).to_u64()
+    let isz = r16(s + 0x58).to_u64()
+    let dsz = if inc & 0x80 != 0 { r16(s + 0xfe).to_u64() } else { 32 }
+    if per == 0 || per > bs * 8 || iper == 0 || iper > bs * 8 || first != (if bs == 1024 { 1u64 } else { 0 }) || blocks <= first || blocks > disk_size(w, k) / bs || isz < 128 || isz > bs || isz & (isz - 1) != 0 || dsz < 32 || dsz > 1024 || dsz & (dsz - 1) != 0 { return bad_disk(mut w, "the superblock makes no sense") }
+    let groups = (blocks - first + per - 1) / per
+    if groups * iper != r32(s).to_u64() || iper < bs / isz || r32(s + 0x54) < 11 || r32(s + 0x54) > 0x7fffffff || r32(s + 0x24).to_u64() != per { return bad_disk(mut w, "the superblock makes no sense") }
+    let hold = fixed || disk_ro(w, k)
+    // what we can read but would not keep right is only read
+    if ro & ~0x1047bu32 != 0 || inc & 0x40 == 0 { if !hold { say_disk("ext4: this disk is only read (features ${hex8(ro.to_u64())})") }; hold = true }
+    let t = K.blk_get(1024 + 64) + 64
+    let _ = K.fill(t, 0, 1024)
+    let seed = if inc & 0x2000 != 0 { r32(s + 0x270) } else { K.blk_crc(0xffffffff, s + 0x68, 16) }
+    let dn = w.disks.all.len()
+    w.disks.all.push(Disk { k, on: true, raw: false, few: ro & 0x20 == 0 || r32(s + 0x5c) & 0x20 == 0, fixed: hold, bs, blocks, groups, per, iper, isz, first, dsz, sbb: if bs == 1024 { 1 } else { 0 }, sbo: if bs == 1024 { 0 } else { 1024 }, sums, gsum: ro & 0x10 != 0, seed,
+        root: 0, free: 0, ifree: 0, dirties: 0, late: false, broken: false, cache: std.Map.new<u64, u64>(), hot: [], groups_hot: std.Map.new<u64, u64>(), held: [], nodes: std.Map.new<u64, u32>(),
+        log: [], logs: false, seq: 1, jfirst: 1, j64: false, jseed: 0, jsb: t, goal: 0 })
+    let wrong = d_look_groups(mut w, dn)
+    if wrong != "" { return bad_disk(mut w, wrong) }
+    if r32(s + 0x5c) & 4 != 0 {
+        let x: Vec<Ext> = []; let tr: Vec<u64> = []
+        d_load_exts(mut w, dn, r32(s + 0xe0), mut x, mut tr)
+        if !d_sane(w, dn, x) { w.disks.all[dn].broken = true } else { for y in x { for i in 0..y.n { w.disks.all[dn].log.push(y.to + i) } } }
+        if !w.disks.all[dn].broken && w.disks.all[dn].log.len() > 8 && disk_go(mut w, k, 0, w.disks.all[dn].log[0] * bs, t, 1024) == 0 && nb32(t) == 0xc03b3998 && nb32(t + 4) == 4 && nb32(t + 12) == bs && nb32(t + 16) <= w.disks.all[dn].log.len() && nb32(t + 16) > 8 && nb32(t + 40) & ~0x13 == 0 {
+            w.disks.all[dn].log.truncate(nb32(t + 16))
+            w.disks.all[dn].logs = true
+            w.disks.all[dn].jfirst = nb32(t + 20)
+            if w.disks.all[dn].jfirst == 0 || w.disks.all[dn].jfirst >= w.disks.all[dn].log.len() { return bad_disk(mut w, "the journal begins behind its end") }
+            for y in x { w.disks.all[dn].zones.push((y.to, y.to + y.n)) }
+            for y in tr { w.disks.all[dn].zones.push((y, y + 1)) }
+            let all: Vec<(u64, u64)> = []
+            std.mem.swap(mut all, mut w.disks.all[dn].zones)
+            d_zones_of(mut w, dn, all)
+            w.disks.all[dn].jseed = K.blk_crc(0xffffffff, t + 48, 16)
+            w.disks.all[dn].j64 = nb32(t + 40) & 2 != 0
+            w.disks.all[dn].seq = low32(nb32(t + 24))
+            if inc & 4 != 0 && nb32(t + 28) != 0 {
+                if disk_ro(w, k) { let _ = bad_disk(mut w, "the journal has work to do, but the disk can't be written"); return -30 }
+                let n = d_recover(mut w, dn)
+                if n < 0 { return bad_disk(mut w, "the journal could not be read") }
+                say_disk("ext4: $n updates brought in from the journal")
+                return NOT_MINE
+            }
+        } else if !hold { say_disk("ext4: this journal is not one we can write, so the disk is only read"); hold = true; w.disks.all[dn].fixed = true }
+    }
+    for g in 0..groups { w.disks.all[dn].free += d_gd_get(mut w, dn, g, 12); w.disks.all[dn].ifree += d_gd_get(mut w, dn, g, 14) }
+    if !w.disks.all[dn].fixed {
+        // from now on somebody who finds the disk after a crash has to look into the journal
+        if sums { p32(t + 40, 0x10 | (if inc & 0x80 != 0 { 2u64 } else { 0 })); w8(t + 80, 4); w.disks.all[dn].j64 = inc & 0x80 != 0 }
+        d_jsb_write(mut w, dn, 0)
+        let q = d_sb(mut w, dn)
+        w16(q + 0x34, (r16(q + 0x34).to_u32() + 1 & 0xffff).to_u16())
+        w32(q + 0x2c, low32(wall_clock(w) / 1000000000))
+        // without a journal it says that somebody is at work on it instead
+        if w.disks.all[dn].logs { w32(q + 0x60, r32(q + 0x60) | 4) } else { w16(q + 0x3a, (r16(q + 0x3a).to_u32() & 0xfffe).to_u16()) }
+        d_sb_write(mut w, dn)
+        if w.disks.all[dn].broken { return bad_disk(mut w, "the disk can't be written") }
+    }
+    let b: u64 = 0
+    let p = d_inode(mut w, dn, 2, mut b)
+    if w.disks.all[dn].broken || r16(p) & 0xf000 != 0x4000 { return bad_disk(mut w, "there is no top folder") }
+    if w.disks.all[dn].logs { w.disks.all[dn].most = update_room(w.disks.all[dn]) }
+    let i = disk_node(mut w, dn, 2, 0)
+    if i == 0 { return bad_disk(mut w, "there is no top folder") }
+    w.disks.all[dn].root = i
+    if !w.disks.all[dn].fixed && disk_waifs(mut w, dn) < 0 { return bad_disk(mut w, "what a crash left behind could not be put in order") }
+    i.to_i64()
+}
+/// Files that had lost their name but were still open when the machine stopped, and files caught while they were cut: Linux writes them down,
+/// in a list through the inodes or in a file of its own. They go, or are cut to their size, in one update with the list.
+fn disk_waifs(mut w: World, d: u64) -> i64 needs { K, std.Unsafe } {
+    let q = d_sb(mut w, d)
+    let inodes = w.disks.all[d].groups * w.disks.all[d].iper
+    let found: Vec<u32> = []
+    let met = std.Map.new<u32, u32>()
+    let least = r32(q + 0x54) // the inodes before it are the disk's own and never lose their name
+    let b: u64 = 0
+    let i = r32(q + 0xe8)
+    while i >= least && i.to_u64() <= inodes && !met.contains(i) { let _ = met.insert(i, 1); found.push(i); i = r32(d_inode(mut w, d, i, mut b) + 0x14) }
+    let chain = found.len()
+    let spots: Vec<(u64, u64)> = [] // where the disk's own file names those after the chain
+    let own_ = r32(q + 0x280)
+    let sealed: u32 = 0
+    if r32(q + 0x64) & 0x10000 != 0 && own_ != 0 {
+        let x: Vec<Ext> = []; let tr: Vec<u64> = []
+        d_load_exts(mut w, d, own_, mut x, mut tr)
+        let bs = w.disks.all[d].bs
+        let gen = r32(d_inode(mut w, d, own_, mut b) + 0x64)
+        sealed = d_iseed(mut w, d, own_, gen)
+        if !d_sane(w, d, x) { return -1 }
+        for y in x { for j in 0..y.n {
+            let p = d_blk(mut w, d, y.to + j)
+            if w.disks.all[d].broken || r32(p + bs - 8) != 0x0b10ca04 { return -1 }
+            for z in 0..(bs - 8) / 4 { let v = r32(p + z * 4); if v != 0 { found.push(v); spots.push((y.to + j, z)) } }
+        } }
+    }
+    let q2 = d_sb(mut w, d)
+    if found.len() == 0 && r32(q2 + 0x64) & 0x10000 == 0 && r32(q2 + 0xe8) == 0 { return 0 }
+    // so many at once as are one update; what is still to come stays written down
+    let step = std.num.max(w.disks.all[d].most / 8, 4)
+    let bs = w.disks.all[d].bs
+    let gone: u64 = 0
+    let from_: u64 = 0
+    while true {
+        let to = std.num.min(from_ + step, found.len())
+        let q3 = d_sb(mut w, d)
+        w32(q3 + 0xe8, if to < chain { found[to] } else { 0 })
+        if to == found.len() { w32(q3 + 0x64, r32(q3 + 0x64) & ~0x10000u32) }
+        if w.disks.all[d].sums { w32(q3 + 0x3fc, K.blk_crc(0xffffffff, q3, 0x3fc)) }
+        let sbb = w.disks.all[d].sbb
+        d_mark(mut w, d, sbb)
+        for i in from_..to {
+            let v = found[i]
+            if i >= chain {
+                let x = spots[i - chain]
+                let p = d_blk(mut w, d, x.0)
+                w32(p + x.1 * 4, 0)
+                if w.disks.all[d].sums { let t = K.blk_get(8); w64(t, x.0); let c = K.blk_crc(K.blk_crc(sealed, t, 8), p, bs - 8); K.blk_give(t); w32(p + bs - 4, c) }
+                d_mark(mut w, d, x.0)
+                if v < least || v.to_u64() > inodes || met.contains(v) { continue }
+                let _ = met.insert(v, 1)
+            }
+            let p = d_inode(mut w, d, v, mut b)
+            let links = r16(p + 0x1a)
+            if r16(p) == 0 { continue }
+            w32(p + 0x14, 0)
+            let n = disk_node(mut w, d, v, 0)
+            if n == 0 { continue }
+            if links == 0 { let m = w.node(n); m.nlink = 0; w.set_node(n, m); gone += 1 }
+            let s = w.nodes.get(n.to_u64()).disk
+            disk_hot(mut w, s.to_u64() - 1)
+        }
+        // an update there must be, whatever became of these
+        disk_hot(mut w, w.nodes.get(w.disks.all[d].root.to_u64()).disk.to_u64() - 1)
+        let r = disk_sync(mut w, d)
+        if r != 0 { return r }
+        from_ = to
+        if to == found.len() { break }
+    }
+    if found.len() > 0 { say_disk("ext4: $gone files without a name removed, ${found.len() - gone} cut to size") }
+    0
+}
+/// The superblock at once, outside the journal: only for the word that says whether the journal counts.
+fn d_sb_write(mut w: World, dn: u64) needs { K, std.Unsafe } {
+    let q = d_sb(mut w, dn)
+    w32(q + 12, low32(w.disks.all[dn].free)); w32(q + 0x158, if r32(q + 0x60) & 0x80 != 0 { (w.disks.all[dn].free >> 32).to_u32() } else { 0 }); w32(q + 16, low32(w.disks.all[dn].ifree))
+    w32(q + 0x30, low32(wall_clock(w) / 1000000000))
+    if w.disks.all[dn].sums { w32(q + 0x3fc, K.blk_crc(0xffffffff, q, 0x3fc)) }
+    if disk_go(mut w, w.disks.all[dn].k, 1, 1024, q, 1024) != 0 || disk_flush(mut w, w.disks.all[dn].k) != 0 { w.disks.all[dn].broken = true }
+}
+fn d_jsb_write(mut w: World, dn: u64, start: u64) needs { K, std.Unsafe } {
+    if !w.disks.all[dn].logs { return }
+    let t = w.disks.all[dn].jsb
+    p32(t + 24, w.disks.all[dn].seq.to_u64()); p32(t + 28, start)
+    if nb32(t + 40) & 0x18 != 0 { w32(t + 252, 0); p32(t + 252, K.blk_crc(0xffffffff, t, 1024).to_u64()) }
+    if disk_go(mut w, w.disks.all[dn].k, 1, w.disks.all[dn].log[0] * w.disks.all[dn].bs, t, 1024) != 0 || disk_flush(mut w, w.disks.all[dn].k) != 0 { w.disks.all[dn].broken = true }
+}
+/// Reads the journal and puts every update that was finished in its place. How many, or -1.
+fn d_recover(mut w: World, dn: u64) -> i64 needs { K, std.Unsafe } { let bs = w.disks.all[dn].bs; let h = K.blk_get(bs); let d = K.blk_get(bs); let r = d_replay(mut w, dn, h, d); K.blk_give(h); K.blk_give(d); r }
+fn d_replay(mut w: World, dn: u64, h: u64, d: u64) -> i64 needs { K, std.Unsafe } {
+    let bs = w.disks.all[dn].bs
+    let t = w.disks.all[dn].jsb
+    let inc = nb32(t + 40)
+    let v3 = inc & 0x10 != 0
+    let wide = inc & 2 != 0
+    let tag: u64 = if v3 { 16 } else if wide { 12 } else { 8 }
+    let n = w.disks.all[dn].log.len()
+    let gone = std.Map.new<u64, u64>()
+    let seq0 = nb32(t + 24)
+    let done: u64 = 0
+    // first how many are whole, and what they take back; then again to write
+    for round in 0..2u64 {
+        let at_ = nb32(t + 28)
+        let seq = seq0
+        let steps: u64 = 0
+        while steps < n && !(round == 1 && seq == seq0 + done) {
+            steps += 1
+            if at_ < w.disks.all[dn].jfirst || at_ >= n { return -1 }
+            if disk_go(mut w, w.disks.all[dn].k, 0, w.disks.all[dn].log[at_] * bs, h, bs) != 0 { return -1 }
+            if nb32(h) != 0xc03b3998 || nb32(h + 8) != seq & 0xffffffff { break }
+            let kind = nb32(h + 4)
+            at_ += 1; if at_ == n { at_ = w.disks.all[dn].jfirst }
+            if kind == 2 {
+                if v3 { let c = nb32(h + 16); w32(h + 16, 0); if K.blk_crc(w.disks.all[dn].jseed, h, bs).to_u64() != c { break } }
+                seq += 1
+                if round == 0 { done += 1 }
+                continue
+            }
+            // a block of the journal's own that is not whole is where it ends
+            if v3 && (kind == 1 || kind == 5) { let c = nb32(h + bs - 4); w32(h + bs - 4, 0); if K.blk_crc(w.disks.all[dn].jseed, h, bs).to_u64() != c { break } }
+            if kind == 5 {
+                let end = std.num.min(nb32(h + 12), bs)
+                let q: u64 = 16
+                if round == 0 { while q + (if wide { 8u64 } else { 4 }) <= end { let _ = gone.insert(if wide { nb64(h + q) } else { nb32(h + q) }, seq); q += if wide { 8 } else { 4 } } }
+                continue
+            }
+            if kind != 1 { break }
+            let q: u64 = 12
+            let whole = true
+            while q + tag <= bs {
+                let b = nb32(h + q)
+                let fl = if v3 { nb32(h + q + 4) } else { nb16(h + q + 6) }
+                if wide || v3 { b = b | nb32(h + q + 8) << 32 }
+                let sum = if v3 { nb32(h + q + 12) } else { 0 }
+                q += tag
+                if fl & 2 == 0 { q += 16 }
+                if disk_go(mut w, w.disks.all[dn].k, 0, w.disks.all[dn].log[at_] * bs, d, bs) != 0 { return -1 }
+                at_ += 1; steps += 1; if at_ == n { at_ = w.disks.all[dn].jfirst }
+                if v3 { let x = K.blk_get(8); p32(x, seq & 0xffffffff); let c = K.blk_crc(K.blk_crc(w.disks.all[dn].jseed, x, 4), d, bs); K.blk_give(x); if c.to_u64() != sum { whole = false; break } }
+                if round == 1 && b < w.disks.all[dn].blocks {
+                    let back = if gone.lookup(b) is .Some(s) { s >= seq } else { false }
+                    if !back { if fl & 1 != 0 { p32(d, 0xc03b3998) }; if disk_go(mut w, w.disks.all[dn].k, 1, b * bs, d, bs) != 0 { return -1 } }
+                }
+                if fl & 8 != 0 { break }
+            }
+            if !whole { break }
+        }
+    }
+    if disk_flush(mut w, w.disks.all[dn].k) != 0 { return -1 }
+    w.disks.all[dn].seq = low32(seq0 + done + 1)
+    d_jsb_write(mut w, dn, 0)
+    // the word that sent us here has done its work
+    let s = K.blk_get(1024)
+    if disk_go(mut w, w.disks.all[dn].k, 0, 1024, s, 1024) != 0 { return -1 }
+    w32(s + 0x60, r32(s + 0x60) & ~4u32)
+    if w.disks.all[dn].sums { w32(s + 0x3fc, K.blk_crc(0xffffffff, s, 0x3fc)) }
+    if disk_go(mut w, w.disks.all[dn].k, 1, 1024, s, 1024) != 0 || disk_flush(mut w, w.disks.all[dn].k) != 0 { return -1 }
+    done.to_i64()
+}
+
+// ---- from the disk into the tree
+/// Seconds are signed on the disk, with two more bits above them.
+fn disk_time(p: u64, at_: u64, more: u64) -> u64 needs { std.Unsafe } { let s = r32(p + at_).to_u64(); let x = if more == 0 { 0 } else { r32(p + more).to_u64() }; let e = (x & 3) << 32; if s >= 0x80000000 && e == 0 { return 0 }; (if s >= 0x80000000 { e + s - 0x100000000 } else { e + s }) * 1000000000 + std.num.min(x >> 2, 999999999) }
+/// The node for an inode, made when it is met first.
+fn disk_node(mut w: World, d: u64, ino: u32, up: u32) -> u32 needs { K, std.Unsafe } {
+    if w.disks.all[d].nodes.lookup(ino.to_u64()) is .Some(i) { return i }
+    let b: u64 = 0
+    let p = d_inode(mut w, d, ino, mut b)
+    let m = r16(p).to_u32()
+    let kind = match m >> 12 { 4 => N_DIR, 8 => N_FILE, 10 => N_LINK, 1 => N_FIFO, 12 => N_SOCK, 2 => N_CHAR, 6 => N_BLOCK, _ => 0 }
+    if kind == 0 || w.disks.all[d].broken { return 0 }
+    let size = r32(p + 4).to_u64() | (if kind == N_FILE { r32(p + 0x6c).to_u64() << 32 } else { 0 })
+    let wide = w.disks.all[d].isz > 128 && r16(p + 128) >= 16
+    let n = Node { kind, loaded: kind != N_DIR, mode: m & 0xfff, uid: r16(p + 2).to_u32() | r16(p + 0x78).to_u32() << 16, gid: r16(p + 0x18).to_u32() | r16(p + 0x7a).to_u32() << 16, nlink: if kind == N_DIR { 1 } else { r16(p + 0x1a).to_u32() }, size: std.num.min(size, MOST),
+        atime: disk_time(p, 8, if wide { 0x8c } else { 0 }), ctime: disk_time(p, 12, if wide { 0x84 } else { 0 }), mtime: disk_time(p, 16, if wide { 0x88 } else { 0 }) }
+    if kind == N_FILE { n.host_len = n.size }
+    if kind == N_FILE || kind == N_DIR { n.marks = r32(p + 0x20) & 0xf8 } // chattr's words have the same places here
+    if kind == N_CHAR || kind == N_BLOCK { n.rdev = r32(p + 0x28); if n.rdev == 0 { let v = r32(p + 0x2c); n.rdev = v >> 8 & 0xfff << 8 | v & 255 } }
+    if kind == N_LINK {
+        let bs = w.disks.all[d].bs
+        n.size = std.num.min(size, bs)
+        let a = w.heap.alloc(n.size + 1)
+        if n.size < 60 && r32(p + 0x20) & 0x80000 == 0 { let _ = K.copy(a, p + 0x28, n.size) } else {
+            let x: Vec<Ext> = []; let tr: Vec<u64> = []
+            d_load_exts(mut w, d, ino, mut x, mut tr)
+            if x.len() > 0 { let _ = K.copy(a, d_blk(mut w, d, x[0].to), n.size) } else { n.size = 0 }
+        }
+        w8(a + n.size, 0)
+        n.link = a
+    }
+    let at_ = kept_new(mut w, Kept { fs: d, node: 0, ino, hot: false, up, known: false, exts: [], tree: [], dirty: [], ndirty: 0, listed: [], attrs: [], links: if kind == N_DIR { r16(p + 0x1a).to_u32() } else { 0 }, attrs_known: false, attrs_hot: false, sectors: r32(p + 0x1c).to_u64() | r16(p + 0x74).to_u64() << 32 })
+    n.disk = at_.to_u32() + 1
+    acl_from_disk(mut w, at_, mut n)
+    let i = node_new(mut w, n)
+    w.disks.kept[at_].node = i
+    let _ = w.disks.all[d].nodes.insert(ino.to_u64(), i)
+    i
+}
+fn disk_exts(mut w: World, s: u64) needs { K, std.Unsafe } {
+    if w.disks.kept[s].known { return }
+    if w.disks.all[w.disks.kept[s].fs].fat != 0 { vf_exts(mut w, s); return }
+    let x: Vec<Ext> = []; let tr: Vec<u64> = []
+    let d = w.disks.kept[s].fs
+    let ino = w.disks.kept[s].ino
+    if ino != 0 { d_load_exts(mut w, d, ino, mut x, mut tr) }
+    w.disks.kept[s].exts = x
+    w.disks.kept[s].tree = tr
+    w.disks.kept[s].known = true
+    disk_moved(w, s)
+}
+/// The names in a folder of a disk.
+fn disk_list(mut w: World, dir: u32) needs { K, std.Unsafe } { disk_names(mut w, dir) }
+/// A folder has one name. A second one, or its own top folder as a name, would make a ring of the tree.
+fn placed(w: World, dir: u32, i: u32) -> bool needs { std.Unsafe } { let k = w.nodes.get(i.to_u64()); k.kind == N_DIR && (k.dent != 0 || i == dir || k.disk != 0 && w.disks.all[w.disks.kept[k.disk.to_u64() - 1].fs].root == i) }
+fn disk_names(mut w: World, dir: u32) needs { K, std.Unsafe } {
+    let n = w.node(dir)
+    let s = n.disk.to_u64() - 1
+    if w.disks.all[w.disks.kept[s].fs].sq != 0 { let was = w.loading; w.loading = true; n.loaded = true; w.set_node(dir, n); sq_names(mut w, dir, s); w.loading = was; w.dirs_loaded += 1; return }
+    let d = w.disks.kept[s].fs
+    let busy = w.disks.all[d].busy
+    let was = w.loading
+    w.disks.all[d].busy = true
+    w.loading = true
+    n.loaded = true
+    w.set_node(dir, n)
+    if w.disks.all[d].fat == 0 { tables_now(mut w, dir) }
+    if w.disks.all[d].fat != 0 { vf_names(mut w, dir, s); w.loading = was; w.disks.all[d].busy = busy; w.dirs_loaded += 1; return }
+    disk_exts(mut w, s)
+    let bs = w.disks.all[d].bs
+    let names: Vec<(Vec<u8>, u32)> = []
+    if !d_sane(w, d, w.disks.kept[s].exts) { w.disks.all[d].broken = true; w.disks.kept[s].exts = [] }
+    for k in 0..w.disks.kept[s].exts.len() {
+        let x = w.disks.kept[s].exts[k]
+        for i in 0..x.n {
+            if (x.at + i) * bs >= n.size { break }
+            let p = d_blk(mut w, d, x.to + i)
+            let q: u64 = 0
+            while q + 8 <= bs {
+                let l = r16(p + q + 4).to_u64()
+                let k = r8(p + q + 6).to_u64()
+                let ino = r32(p + q)
+                if l < 8 || l % 4 != 0 || q + l > bs || k + 8 > l || ino.to_u64() > w.disks.all[d].groups * w.disks.all[d].iper { say_disk("ext4: a folder is damaged (inode ${w.disks.kept[s].ino})"); w.disks.all[d].broken = true; break }
+                if ino != 0 && k > 0 && !(r8(p + q + 8) == '.' && (k == 1 || k == 2 && r8(p + q + 9) == '.')) { names.push((raw_bytes(p + q + 8, k), ino)) }
+                q += l
+            }
+        }
+    }
+    let mine_ = w.disks.kept[s].ino
+    for x in names {
+        if x.0.contains('/') { continue }
+        let i = disk_node(mut w, d, x.1, mine_)
+        if i == 0 || placed(w, dir, i) { continue }
+        enter(mut w, dir, x.0, i)
+    }
+    w.loading = was
+    w.disks.all[d].busy = busy
+    w.dirs_loaded += 1
+}
+/// Page `i` of a file that is still only on the disk, with its neighbours.
+fn disk_in(mut w: World, ino: u32, i: u64) -> u64 needs { K, std.Unsafe } { let f = trip_now(mut w, ino, i); if f != 0 { f } else { disk_page_in(mut w, ino, i) } }
+fn disk_page_in(mut w: World, ino: u32, i: u64) -> u64 needs { K, std.Unsafe } {
+    let n = w.nodes.get(ino.to_u64())
+    let s = n.disk.to_u64() - 1
+    if w.disks.all[w.disks.kept[s].fs].sq != 0 { return sq_page_in(mut w, ino, i) }
+    disk_exts(mut w, s)
+    let d = w.disks.kept[s].fs
+    let k = w.disks.all[d].k
+    let bs = w.disks.all[d].bs
+    let from_ = i / 16 * 16
+    let last = std.num.min(from_ + 16, pages_in(n.host_len))
+    let buf = if k < 64 { through(w) } else { K.blk_get(65536) } // see file_out
+    let _ = K.fill(buf, 0, 65536)
+    let fine = true
+    // all that the disk has of these pages, stretch by stretch
+    let a = from_ * PG / bs
+    let end = (last * PG + bs - 1) / bs
+    let hit = false
+    let x = ext_at(w.disks.kept[s].exts, a, mut hit)
+    while x < w.disks.kept[s].exts.len() {
+        let y = w.disks.kept[s].exts[x]
+        if y.at >= end { break }
+        let lo = std.num.max(a, y.at)
+        let hi = std.num.min(end, y.at + y.n)
+        if !y.raw && lo < hi && disk_go(mut w, k, 0, (y.to + lo - y.at) * bs, buf + (lo * bs - from_ * PG), (hi - lo) * bs) != 0 { say_disk("${disk_word(k)} would not be read"); fine = false; break }
+        x += 1
+    }
+    if !fine { if k >= 64 { K.blk_give(buf) }; return 0 }
+    for p in from_..last {
+        if pg(n, p) != 0 { continue }
+        let f = file_frame(mut w)
+        let have = std.num.min(n.host_len - p * PG, PG)
+        let _ = K.copy(at(w, f), buf + (p - from_) * PG, have)
+        if have < PG { let _ = K.fill(at(w, f) + have, 0, PG - have) }
+        pg_put(mut w, n, p, f.to_u32())
+        listed(mut w, s, p)
+    }
+    if k >= 64 { K.blk_give(buf) }
+    w.host_reads += 1
+    pg(n, i).to_u64()
+}
+
+// ---- what changed
+/// Bytes `a` to `b` of a file, whole pages, become a hole. Its blocks are given back with the next update: until then the disk still says they are the file's.
+fn disk_punch(mut w: World, ino: u32, a: u64, b: u64) -> bool needs { K, std.Unsafe } {
+    let n = w.nodes.get(ino.to_u64())
+    let s = n.disk.to_u64() - 1
+    let d = w.disks.kept[s].fs
+    if n.kind != N_FILE || w.disks.all[d].raw || w.disks.all[d].sq != 0 || w.disks.all[d].us != 0 || w.disks.all[d].fat != 0 || w.disks.all[d].fixed || w.disks.all[d].busy { return false }
+    disk_exts(mut w, s)
+    if w.disks.all[d].broken { return false }
+    if n.pages != 0 {
+        n = own_pages(mut w, ino, n.room)
+        for i in a / PG..std.num.min(b / PG, n.room) {
+            let f = pg(n, i).to_u64()
+            if f != 0 { unshow(mut w, ino, i, f); pg_put(mut w, n, i, 0); list_clear(mut w, s, i); drop_frame(mut w, f) }
+            if i / 64 < w.disks.kept[s].dirty.len() && w.disks.kept[s].dirty[i / 64] >> i % 64 & 1 != 0 {
+                w.disks.kept[s].dirty[i / 64] = w.disks.kept[s].dirty[i / 64] & ~(1u64 << i % 64)
+                w.disks.kept[s].ndirty -= 1
+                w.disks.all[d].dirties = less(w.disks.all[d].dirties, 1)
+            }
+        }
+    }
+    let bs = w.disks.all[d].bs
+    let lo = a / bs
+    let hi = b / bs
+    let left: Vec<Ext> = []
+    let some = false
+    for x in w.disks.kept[s].exts {
+        if x.at + x.n <= lo || x.at >= hi { left.push(x); continue }
+        some = true
+        let p = std.num.max(lo, x.at)
+        let q = std.num.min(hi, x.at + x.n)
+        if x.at < p { left.push(Ext { at: x.at, n: p - x.at, to: x.to, raw: x.raw }) }
+        w.disks.kept[s].holes.push((x.to + p - x.at, q - p))
+        if x.at + x.n > q { left.push(Ext { at: q, n: x.at + x.n - q, to: x.to + q - x.at, raw: x.raw }) }
+    }
+    if some { w.disks.kept[s].exts = left; disk_moved(w, s) }
+    disk_hot(mut w, s)
+    true
+}
+/// fallocate: `a` to `b` of a file are to have a place on the disk. -28 when there is not enough.
+fn disk_reserve(mut w: World, ino: u32, a: u64, b: u64) -> i64 needs { K, std.Unsafe } {
+    let n = w.nodes.get(ino.to_u64())
+    let s = n.disk.to_u64() - 1
+    let d = w.disks.kept[s].fs
+    if n.kind != N_FILE || b <= a || w.disks.all[d].raw || w.disks.all[d].sq != 0 || w.disks.all[d].us != 0 || w.disks.all[d].fat != 0 || w.disks.all[d].fixed { return 0 }
+    disk_exts(mut w, s)
+    let bs = w.disks.all[d].bs
+    let lo = a / bs
+    let hi = (b + bs - 1) / bs
+    let need = hi - lo
+    for x in w.disks.kept[s].exts { let p = std.num.max(lo, x.at); let q = std.num.min(hi, x.at + x.n); if p < q { need -= q - p } }
+    if need == 0 { return 0 }
+    let more = need + need / 128 + 64
+    if w.disks.all[d].dirties * PG / bs + more > w.disks.all[d].free { let r = disk_sync(mut w, d); if r != 0 { return r }; if more > w.disks.all[d].free { return -28 } }
+    w.disks.kept[s].asked.push((lo, hi))
+    disk_hot(mut w, s)
+    // the room is taken now, or the next one who asks would get it as well
+    disk_sync(mut w, d)
+}
+/// Whether `n` bytes at `a` of a file all have their blocks already: writing over them needs no room, however full the disk is.
+fn disk_placed(mut w: World, ino: u32, a: u64, n: u64) -> bool needs { K, std.Unsafe } {
+    let x = w.nodes.get(ino.to_u64())
+    if x.kind != N_FILE || x.disk == 0 || n == 0 || a >> 62 != 0 || n > x.size || a > x.size - n { return false }
+    let s = x.disk.to_u64() - 1
+    let d = w.disks.kept[s].fs
+    if w.disks.all[d].raw || w.disks.all[d].sq != 0 || w.disks.all[d].us != 0 || w.disks.all[d].fat != 0 { return false }
+    disk_exts(mut w, s)
+    let bs = w.disks.all[d].bs
+    let lo = a / bs; let hi = (a + n + bs - 1) / bs; let need = hi - lo
+    for y in w.disks.kept[s].exts { if y.raw { continue }; let p = std.num.max(lo, y.at); let q = std.num.min(hi, y.at + y.n); if p < q { need -= q - p } }
+    need == 0
+}
+/// Whether a write of `n` bytes goes over what the file already has. To its end is never that.
+fn disk_over(mut w: World, nr: u64, f: u64, at_: u64, n: u64) -> bool needs { K, std.Unsafe } {
+    if nr != 64 && nr != 66 && nr != 68 && nr != 70 && nr != 287 { return false }
+    if w.files[f].flags & 0x400 != 0 || nr == 287 && arg(w, 5) & 0x10 != 0 { return false }
+    let along = nr == 64 || nr == 66 || nr == 287 && at_ == 0xffffffffffffffff
+    disk_placed(mut w, w.files[f].ino, if along { w.pos_of(f) } else { at_ }, n)
+}
+fn asked_out(mut w: World, s: u64, keep: u64) -> bool needs { K, std.Unsafe } {
+    let d = w.disks.kept[s].fs
+    let all: Vec<(u64, u64)> = []
+    std.mem.swap(mut all, mut w.disks.kept[s].asked)
+    for y in all {
+        let l = y.0
+        let end = std.num.min(y.1, keep)
+        while l < end {
+            let hit = false
+            let x = ext_at(w.disks.kept[s].exts, l, mut hit)
+            if hit { l = w.disks.kept[s].exts[x].at + w.disks.kept[s].exts[x].n; continue }
+            let want = std.num.min(end - l, 32000)
+            if x < w.disks.kept[s].exts.len() { want = std.num.min(want, w.disks.kept[s].exts[x].at - l) }
+            let goal = if x > 0 { w.disks.kept[s].exts[x - 1].to + w.disks.kept[s].exts[x - 1].n } else { w.disks.all[d].goal }
+            let got: u64 = 0
+            let to = d_take(mut w, d, goal, want, mut got)
+            if to == 0 { return false }
+            ext_add(mut w.disks.kept[s].exts, Ext { at: l, n: got, to, raw: true })
+            l += got
+        }
+    }
+    true
+}
+fn holes_out(mut w: World, s: u64) -> bool needs { K, std.Unsafe } {
+    if w.disks.kept[s].holes.len() == 0 { return false }
+    let d = w.disks.kept[s].fs
+    let all: Vec<(u64, u64)> = []
+    std.mem.swap(mut all, mut w.disks.kept[s].holes)
+    for x in all { d_drop(mut w, d, x.0, x.1) }
+    true
+}
+/// How many blocks these pieces have. None is longer than the disk (`sane`), so the sum can not run over.
+@overflow(wrap) fn blocks_in(l: [Ext]) -> u64 { let n: u64 = 0; for x in l { n += x.n }; n }
+/// What the disk says a file takes, or what it will say once it is up to date.
+fn disk_blocks(w: World, n: Node) -> u64 {
+    let s = n.disk.to_u64() - 1
+    let d = w.disks.kept[s].fs
+    if w.disks.all[d].sq != 0 || w.disks.all[d].raw { return if n.kind == N_FILE { pages_in(n.size) * 8 } else { 0 } }
+    if w.disks.all[d].fat != 0 { let z = w.disks.fats[vf_of(w, d)].shape.spc; return (n.size + z * 512 - 1) / (z * 512) * z }
+    if !w.disks.kept[s].known { return w.disks.kept[s].sectors }
+    let bs = w.disks.all[d].bs
+    let k = (w.disks.kept[s].tree.len() + blocks_in(w.disks.kept[s].exts)) * (bs / 512)
+    if n.kind == N_DIR && k == 0 { return bs / 512 }
+    if w.disks.kept[s].ndirty > 0 {
+        let e: u64 = 0
+        let per = PG / bs
+        for j in 0..w.disks.kept[s].dirty.len() {
+            let word = w.disks.kept[s].dirty[j]
+            if word == 0 { continue }
+            for b in 0..64u64 {
+                if word >> b == 0 { break }
+                if word >> b & 1 == 0 { continue }
+                let at_ = (j * 64 + b) * per
+                let bits: u32 = if w.disks.parts.len() > 0 { w.disks.parts.lookup(s << 32 | j * 64 + b) ?? 0xffffffff } else { 0xffffffff }
+                for y in at_..std.num.min(at_ + per, (n.size + bs - 1) / bs) {
+                    while e < w.disks.kept[s].exts.len() && w.disks.kept[s].exts[e].at + w.disks.kept[s].exts[e].n <= y { e += 1 }
+                    if bits >> (y - at_).to_u32() & 1 != 0 && (e == w.disks.kept[s].exts.len() || w.disks.kept[s].exts[e].at > y) { k += bs / 512 }
+                }
+            }
+        }
+    }
+    k
+}
+/// Room for what is remembered about one more file: where one was that is gone, else at the end.
+fn kept_new(mut w: World, move k: Kept) -> u64 {
+    if w.disks.spare.try_pop() is .Some(s) { if w.disks.parts.len() > 0 { for x in w.disks.parts.keys() { if x >> 32 == s.to_u64() { let _ = w.disks.parts.remove(x) } } }; w.disks.kept[s.to_u64()] = k; return s.to_u64() }
+    w.disks.kept.push(k)
+    w.disks.kept.len() - 1
+}
+/// For tidy_files: what has yet to go to a disk stays, and so do files that stand for disks.
+fn disk_held(mut w: World, mut todo: Vec<u32>) {
+    todo.push(w.disks.made)
+    for s in w.disks.hot { todo.push(w.disks.kept[s.to_u64()].node) }
+    for s in w.disks.open_ { todo.push(w.disks.kept[s.to_u64()].node) }
+    for x in w.disks.all { if x.on { todo.push(x.root) } }
+    for l in w.disks.loops { todo.push(l.ino) }
+}
+/// What is remembered about files that are gone goes too. `on` says which nodes are in use.
+fn disk_forget(mut w: World, on: Vec<bool>) needs { K, std.Unsafe } {
+    let some = false
+    for s in 0..w.disks.kept.len() {
+        let i = w.disks.kept[s].node.to_u64()
+        if i == 0 || i < on.len() && on[i] { continue }
+        let n = w.nodes.get(i)
+        let d = w.disks.kept[s].fs
+        // a served file is known by the number its program gave it
+        let ino = if w.disks.all[d].us != 0 { if w.disks.kept[s].tree.len() > 0 { w.disks.kept[s].tree[0] } else { 0 } } else { w.disks.kept[s].ino.to_u64() }
+        if ino != 0 && w.disks.all[d].nodes.lookup(ino) == .Some(i.to_u32()) { let _ = w.disks.all[d].nodes.remove(ino) }
+        if n.pages != 0 { drop_node(mut w, i.to_u32()); n = w.nodes.get(i) }
+        n.disk = 0
+        w.nodes.put(mut w.heap, i, n)
+        w.disks.kept[s] = Kept { fs: d, node: 0, ino: 0, hot: w.disks.kept[s].hot, up: 0, known: true, exts: [], tree: [], dirty: [], ndirty: 0, listed: [], attrs: [], attrs_known: true, attrs_hot: false }
+        some = true
+    }
+    if !some { return }
+    w.disks.spare.clear()
+    let s = w.disks.kept.len()
+    while s > 0 { s -= 1; if w.disks.kept[s].node == 0 && !w.disks.kept[s].hot { w.disks.spare.push(s.to_u32()) } }
+    // pages of such files leave the row
+    let to: u64 = 0
+    for q in w.disks.head..w.disks.queue.len() { let x = w.disks.queue[q]; if w.disks.kept[x >> 32].node != 0 { w.disks.queue[to] = x; to += 1 } }
+    w.disks.queue.truncate(to)
+    w.disks.head = 0
+}
+/// How many blocks of bookkeeping the files of one update may change: half of what the journal holds beside the maps of all groups and the blocks
+/// that say what is in it; the other half is for the call that goes beyond.
+fn update_room(e: Disk) -> u64 {
+    let all = less(e.log.len(), e.jfirst + 2 + e.log.len() / 32)
+    let maps = 2 * e.groups + (e.groups * e.dsz + e.bs - 1) / e.bs + 1
+    std.num.max(if maps < all / 2 { (all - maps) / 2 } else { all / 4 }, 8)
+}
+fn disk_hot(mut w: World, s: u64) {
+    if w.disks.kept[s].hot { return }
+    w.disks.kept[s].hot = true
+    w.disks.hot.push(s.to_u32())
+}
+/// Whether file `f` lies on a real disk, or is one.
+/// A mount with sync (1) or without it (2); 0: nothing was said.
+fn disk_prompt(mut w: World, ino: u32, how: u8) needs { std.Unsafe } { let k = disk_of(w, ino); if how != 0 && k > 0 { w.disks.all[k - 1].prompt = how == 1; if how == 1 { w.disks.prompt = true } } }
+fn disk_prompted(w: World, ino: u32) -> bool needs { std.Unsafe } { let k = disk_of(w, ino); k > 0 && w.disks.all[k - 1].prompt }
+/// What chattr can set here beside what every file system knows: S on ext4.
+fn disk_marks(w: World, ino: u32) -> u32 needs { std.Unsafe } { let k = disk_of(w, ino); if k > 0 && !w.disks.all[k - 1].raw && w.disks.all[k - 1].sq == 0 && w.disks.all[k - 1].us == 0 && w.disks.all[k - 1].fat == 0 { 8 } else { 0 } }
+/// Whether what is written to `f` has to be on the disk before the call is over. `how`: the call's own flags (RWF_DSYNC 2, RWF_SYNC 4). A file some program serves is that program's.
+fn must_land(w: World, f: u64, how: u64) -> bool needs { std.Unsafe } {
+    if w.files[f].kind != F_REG { return false }
+    let k = disk_of(w, w.files[f].ino)
+    if k == 0 || w.disks.all[k - 1].us != 0 { return false }
+    how & 6 != 0 || w.files[f].flags & 0x101000 != 0 || w.disks.all[k - 1].prompt || w.nodes.get(w.files[f].ino.to_u64()).marks & 8 != 0
+}
+fn on_disk(w: World, f: u64) -> bool needs { std.Unsafe } { disk_of(w, w.files[f].ino) != 0 || block_file(w, f) }
+/// Between two calls, and between two operations of a ring: is the update big enough? No change is half made here.
+fn disk_fits(mut w: World) needs { K, std.Unsafe } {
+    if w.disks.weighed < w.disks.hot.len() { disk_weigh(mut w) }
+    if w.disks.over != 0 { let e = w.disks.over - 1; w.disks.over = 0; let _ = disk_sync(mut w, e) }
+}
+/// Linux closes an update before it outgrows the journal. So does this: what became new since the last call is weighed in blocks of the disk's
+/// bookkeeping that it can change. Blocks that are new themselves do not count, for they need no journal (d_commit).
+fn disk_weigh(mut w: World) needs { K, std.Unsafe } {
+    while w.disks.weighed < w.disks.hot.len() {
+        let s = w.disks.hot[w.disks.weighed].to_u64()
+        w.disks.weighed += 1
+        let d = w.disks.kept[s].fs
+        if !w.disks.all[d].on || w.disks.all[d].raw || w.disks.all[d].us != 0 { continue }
+        // its inode, and a block of attributes it may share with others
+        let n: u64 = 2
+        if w.disks.kept[s].ino != 0 {
+            if !w.disks.all[d].broken { disk_exts(mut w, s) }
+            n += w.disks.kept[s].tree.len() + 2 * w.disks.kept[s].holes.len() // a hole marks the map and the words of its group
+            if w.nodes.get(w.disks.kept[s].node.to_u64()).kind == N_DIR { for x in w.disks.kept[s].exts { n += x.n } }
+        }
+        w.disks.all[d].nhot += n
+        if w.disks.all[d].nhot > w.disks.all[d].most { w.disks.over = d + 1 }
+    }
+}
+/// A node of a disk is about to be `n`.
+/// The size of a new folder: one block of its disk.
+fn dir_room(w: World, up: Node) -> u64 { if up.disk == 0 { return 4096 }; let d = w.disks.kept[up.disk.to_u64() - 1].fs; if w.disks.all[d].bs == 0 { 4096 } else if w.disks.all[d].fat != 0 { w.disks.fats[vf_of(w, d)].shape.spc * 512 } else { w.disks.all[d].bs } }
+fn disk_note(mut w: World, ino: u32, n: Node) needs { std.Unsafe } {
+    let s = n.disk.to_u64() - 1
+    if w.disks.kept[s].hot || w.disks.all[w.disks.kept[s].fs].busy { return }
+    // nothing is ever written to a disk that is only read: a mark there would never go again and would hold the file, and all it leads to, when the disk is gone
+    let on_ = w.disks.kept[s].fs
+    if w.disks.all[on_].fixed || !w.disks.all[on_].on { return }
+    let o = w.nodes.get(ino.to_u64())
+    if o.disk != 0 && (o.opens != n.opens || o.loaded != n.loaded || o.kind != N_DIR && o.mode == n.mode && o.uid == n.uid && o.gid == n.gid && o.nlink == n.nlink && o.size == n.size && o.mtime == n.mtime && o.ctime == n.ctime && o.atime == n.atime && o.marks == n.marks) { return }
+    disk_hot(mut w, s)
+}
+/// Something new in a folder of a disk (`up` is that folder's word for it) belongs to the disk too.
+const MOST_LINKS: u64 = 65000
+/// A folder came into this one, or left it. Once there are too many it says 1, and stays with that, as Linux does; e2fsck knows it.
+fn disk_kid(mut w: World, up: u32, ino: u32, here: bool) needs { std.Unsafe } {
+    let s = up.to_u64() - 1
+    let had = w.disks.kept[s].links
+    if had < 2 || w.disks.all[w.disks.kept[s].fs].busy || (ino & PROC == 0 && w.nodes.get(ino.to_u64()).kind != N_DIR) { return }
+    if !here { if had > 2 { w.disks.kept[s].links = had - 1 }; return }
+    w.disks.kept[s].links = if had.to_u64() + 1 > MOST_LINKS { 1 } else { had + 1 }
+}
+/// How many links a node says it has.
+fn links_told(w: World, n: Node) -> u32 { if n.kind == N_DIR && n.disk != 0 && n.nlink > 0 { let k = w.disks.kept[n.disk.to_u64() - 1].links; if k > 0 { return k } }; n.nlink }
+/// Whether a folder can take no further folder.
+fn dir_most(w: World, dir: u32) -> bool needs { std.Unsafe } {
+    if dir & PROC != 0 { return false }
+    let n = w.nodes.get(dir.to_u64())
+    if n.disk == 0 { return false }
+    let s = n.disk.to_u64() - 1
+    w.disks.all[w.disks.kept[s].fs].few && w.disks.kept[s].links.to_u64() >= MOST_LINKS
+}
+fn disk_new(mut w: World, up: u32, ino: u32) -> u32 needs { std.Unsafe } {
+    let d = w.disks.kept[up.to_u64() - 1].fs
+    // attributes it was given before it had its name
+    let had: Vec<Attr> = []
+    if w.attrs.len() > 0 { if w.attrs.remove(ino) is .Some(all) { for x in all { for f in [1u8, 4, 6] { let q = std.bytes.of_str(family_name(f)); if begins(x.0, q) { had.push(Attr { family: f, name: x.0[q.len()..].to_vec(), value: x.1.clone() }) } } } } }
+    let hot = had.len() > 0
+    let s = 1 + kept_new(mut w, Kept { fs: d, node: ino, ino: 0, links: if w.disks.all[d].iper > 1 && w.nodes.get(ino.to_u64()).kind == N_DIR { 2 } else { 0 }, hot: false, up: 0, known: true, exts: [], tree: if w.disks.all[d].us != 0 { [0, NEVER, 0, 1, NEVER] } else { [] }, dirty: [], ndirty: 0, listed: [], attrs: move had, attrs_known: hot, attrs_hot: hot })
+    disk_hot(mut w, s - 1)
+    s.to_u32()
+}
+/// Bytes `lo` to `hi` of a page are about to be written: page_to_write comes next. `lo` = `hi`: it changes, but no block of it that was a hole; above 0 the file ends there now.
+fn disk_part(mut w: World, ino: u32, i: u64, lo: u64, hi: u64) needs { K, std.Unsafe } {
+    if ino & PROC != 0 || (lo == 0 && hi == PG) { return }
+    let z = w.nodes.get(ino.to_u64()).disk
+    if z == 0 { return }
+    let s = z.to_u64() - 1
+    let d = w.disks.kept[s].fs
+    let bs = w.disks.all[d].bs
+    if bs >= PG || w.disks.all[d].iper < 2 || w.disks.all[d].busy { return }
+    let all: u32 = (1u32 << (PG / bs).to_u32()) - 1
+    let now: u32 = 0
+    if lo < hi { for k in lo / bs..(hi + bs - 1) / bs { now = now | 1u32 << k.to_u32() } }
+    let key = s << 32 | i
+    if i / 64 < w.disks.kept[s].dirty.len() && w.disks.kept[s].dirty[i / 64] >> i % 64 & 1 != 0 { now = now | (w.disks.parts.lookup(key) ?? all) }
+    if lo == hi && lo > 0 { now = now & (1u32 << ((lo + bs - 1) / bs).to_u32()) - 1 }
+    disk_moved(w, key >> 32)
+    if now == all { let _ = w.disks.parts.remove(key) } else { let _ = w.disks.parts.insert(key, now) }
+    w.disks.part_now = true
+}
+fn disk_page(mut w: World, disk: u32, i: u64) needs { K, std.Unsafe } {
+    // whoever does not say which part has written all of it: a program with the file in its memory
+    if !w.disks.part_now && w.disks.parts.len() > 0 { disk_moved(w, disk.to_u64() - 1); let _ = w.disks.parts.remove((disk.to_u64() - 1) << 32 | i) }
+    w.disks.part_now = false
+    if w.disks.all[w.disks.kept[disk.to_u64() - 1].fs].busy { return }
+    page_hot(mut w, disk.to_u64() - 1, i)
+    disk_hot(mut w, disk.to_u64() - 1)
+}
+/// A page nobody wrote, all zeros: a hole that was only looked at, which stays one.
+fn only_read(w: World, s: u64, i: u64, f: u32) -> bool needs { std.Unsafe } {
+    if i / 64 < w.disks.kept[s].dirty.len() && w.disks.kept[s].dirty[i / 64] >> i % 64 & 1 != 0 { return false }
+    let p = at(w, f.to_u64())
+    for k in 0..PG / 8 { if r64(p + k * 8) != 0 { return false } }
+    true
+}
+fn page_hot(mut w: World, s: u64, i: u64) needs { K, std.Unsafe } {
+    listed(mut w, s, i)
+    while w.disks.kept[s].dirty.len() <= i / 64 { w.disks.kept[s].dirty.push(0) }
+    let b = 1u64 << i % 64
+    if w.disks.kept[s].dirty[i / 64] & b != 0 { return }
+    w.disks.kept[s].dirty[i / 64] = w.disks.kept[s].dirty[i / 64] | b
+    w.disks.kept[s].ndirty += 1
+    disk_moved(w, s)
+    let d = w.disks.kept[s].fs
+    w.disks.all[d].dirties += 1
+}
+
+// ---- from the tree to the disk
+/// Folders: entries of names that are gone or lead elsewhere go, new names find a gap or a new block at the end.
+fn dir_out(mut w: World, s: u64) -> bool needs { K, std.Unsafe } {
+    let dir = w.disks.kept[s].node
+    let n = w.node(dir)
+    if !n.loaded { disk_list(mut w, dir); n = w.node(dir) }
+    let d = w.disks.kept[s].fs
+    let ino = w.disks.kept[s].ino
+    let bs = w.disks.all[d].bs
+    let sums = w.disks.all[d].sums
+    let end = if sums { bs - 12 } else { bs }
+    disk_exts(mut w, s)
+    let b: u64 = 0
+    let p = d_inode(mut w, d, ino, mut b)
+    let iseed = d_iseed(mut w, d, ino, r32(p + 0x64))
+    let up = if dir == w.disks.all[d].root { 2 } else { let u = w.nodes.get(n.parent.to_u64()).disk; if u == 0 { 2 } else { w.disks.kept[u.to_u64() - 1].ino } }
+    let list: Vec<u64> = []
+    if !d_sane(w, d, w.disks.kept[s].exts) { w.disks.all[d].broken = true; return false }
+    for x in w.disks.kept[s].exts { if x.at != list.len() { w.disks.all[d].broken = true; return false }; for i in 0..x.n { list.push(x.to + i) } }
+    if list.len() * bs > 0xffffffff { w.disks.all[d].broken = true; return false }
+    let grew = false
+    if list.len() == 0 {
+        let got: u64 = 0
+        let goal = w.disks.all[d].goal
+        let q = d_take(mut w, d, goal, 1, mut got)
+        if q == 0 { return false }
+        list.push(q)
+        ext_add(mut w.disks.kept[s].exts, Ext { at: 0, n: 1, to: q, raw: false })
+        let a = d_blank(mut w, d, q)
+        w32(a, ino); w16(a + 4, 12); w8(a + 6, 1); w8(a + 7, 2); w8(a + 8, '.')
+        w32(a + 12, up); w16(a + 16, (end - 12).to_u16()); w8(a + 18, 2); w8(a + 19, 2); w8(a + 20, '.'); w8(a + 21, '.')
+        if sums { dir_tail(a, bs) }
+        grew = true
+    }
+    let flags = r32(d_inode(mut w, d, ino, mut b) + 0x20)
+    if flags & 0x1000 != 0 {
+        // a hashed folder becomes a plain list, which every ext4 reads: its inner nodes turn into empty blocks
+        let rows: Vec<u64> = []
+        let a = d_blk(mut w, d, list[0])
+        let deep = r8(a + 0x1e)
+        let level: Vec<u64> = []
+        if deep > 3 { w.disks.all[d].broken = true; return false }
+        for i in 0..std.num.min(r16(a + 0x22).to_u64(), bs / 8 - 5) { level.push(r32(a + 0x20 + i * 8 + 4).to_u64() & 0xfffffff) }
+        for k in 0..deep {
+            let below: Vec<u64> = []
+            for x in level { if x == 0 || x >= list.len() { continue }; rows.push(x); if rows.len() > list.len() { w.disks.all[d].broken = true; return false }; let q = d_blk(mut w, d, list[x]); for i in 0..std.num.min(r16(q + 10).to_u64(), bs / 8 - 2) { below.push(r32(q + 8 + i * 8 + 4).to_u64() & 0xfffffff) } }
+            level = below
+        }
+        w16(a + 16, (end - 12).to_u16())
+        let _ = K.fill(a + 24, 0, bs - 24)
+        if sums { dir_tail(a, bs); dir_seal(a, bs, iseed) }
+        d_mark(mut w, d, list[0])
+        for x in rows { let q = d_blank(mut w, d, list[x]); w16(q + 4, end.to_u16()); if sums { dir_tail(q, bs); dir_seal(q, bs, iseed) } }
+        w32(d_inode(mut w, d, ino, mut b) + 0x20, flags & ~0x1000u32)
+    }
+    let seen = std.Map.new<u32, u32>()
+    let room: Vec<u64> = []
+    for x in list {
+        let a = d_blk(mut w, d, x)
+        let q: u64 = 0
+        let before = NEVER
+        let changed = false
+        let widest: u64 = 0
+        while q + 8 <= end {
+            let l = r16(a + q + 4).to_u64()
+            let k = r8(a + q + 6).to_u64()
+            let to = r32(a + q)
+            if l < 8 || q + l > bs || k + 8 > l { w.disks.all[d].broken = true; return false }
+            let gone = false
+            if to != 0 && r8(a + q + 8) == '.' && (k == 1 || k == 2 && r8(a + q + 9) == '.') { if k == 2 && to != up { w32(a + q, up); changed = true } }
+            else if to != 0 {
+                let e = dent_of(mut w, dir, raw_bytes(a + q + 8, k))
+                gone = true
+                if e != 0 { let c = w.dents.get(e.to_u64()).ino; if c & PROC == 0 { let z = w.nodes.get(c.to_u64()).disk; if z != 0 && w.disks.kept[z.to_u64() - 1].ino == to { gone = false; let _ = seen.insert(e, 1) } } }
+            }
+            if gone {
+                changed = true
+                if before != NEVER { w16(a + before + 4, (r16(a + before + 4).to_u64() + l).to_u16()); let _ = K.fill(a + q, 0, 8); widest = std.num.max(widest, spare_in(a + before)); q += l; continue }
+                w32(a + q, 0)
+            }
+            widest = std.num.max(widest, spare_in(a + q))
+            before = q
+            q += l
+        }
+        room.push(widest)
+        if changed { if sums { dir_seal(a, bs, iseed) }; d_mark(mut w, d, x) }
+    }
+    if grew && sums { dir_seal(d_blk(mut w, d, list[0]), bs, iseed) }
+    let folders: u64 = 0
+    let at_: u64 = 0
+    let e = n.first
+    while e != 0 {
+        let t = w.dents.get(e.to_u64())
+        let me_ = e
+        e = t.sib
+        if t.ino & PROC != 0 { continue }
+        let c = w.nodes.get(t.ino.to_u64())
+        if c.disk == 0 { continue }
+        if c.kind == N_DIR { folders += 1 }
+        if seen.contains(me_) { continue }
+        let need = (8 + t.len.to_u64() + 3) / 4 * 4
+        let to = w.disks.kept[c.disk.to_u64() - 1].ino
+        if to == 0 { continue }
+        let i = at_
+        while i < room.len() && room[i] < need { if room[i] < 12 && i == at_ { at_ += 1 }; i += 1 }
+        if i == room.len() {
+            let got: u64 = 0
+            let l = w.disks.kept[s].exts.len()
+            let goal = if l > 0 { w.disks.kept[s].exts[l - 1].to + w.disks.kept[s].exts[l - 1].n } else { w.disks.all[d].goal }
+            let q = d_take(mut w, d, goal, 1, mut got)
+            if q == 0 { return false }
+            ext_add(mut w.disks.kept[s].exts, Ext { at: i, n: 1, to: q, raw: false })
+            list.push(q)
+            room.push(end)
+            let a = d_blank(mut w, d, q)
+            w16(a + 4, end.to_u16())
+            if sums { dir_tail(a, bs) }
+            grew = true
+        }
+        let a = d_blk(mut w, d, list[i])
+        let q: u64 = 0
+        let widest: u64 = 0
+        let placed = false
+        while q + 8 <= end {
+            let l = r16(a + q + 4).to_u64()
+            if l < 8 || q + l > bs { w.disks.all[d].broken = true; return false }
+            let sp = spare_in(a + q)
+            if !placed && sp >= need {
+                let used = l - sp
+                if used > 0 { w16(a + q + 4, used.to_u16()); q += used }
+                w32(a + q, to); w16(a + q + 4, sp.to_u16()); w8(a + q + 6, t.len.to_u8())
+                w8(a + q + 7, match c.kind { N_FILE => 1, N_DIR => 2, N_CHAR => 3, N_BLOCK => 4, N_FIFO => 5, N_SOCK => 6, _ => 7 })
+                let _ = K.copy(a + q + 8, t.name, t.len.to_u64())
+                placed = true
+                l = sp
+                sp -= need
+            }
+            widest = std.num.max(widest, sp)
+            q += l
+        }
+        room[i] = widest
+        if sums { dir_seal(a, bs, iseed) }
+        d_mark(mut w, d, list[i])
+    }
+    let q = d_inode(mut w, d, ino, mut b)
+    if grew { w32(q + 4, (list.len() * bs).to_u32()); let x: Vec<Ext> = w.disks.kept[s].exts.clone(); let tr: Vec<u64> = w.disks.kept[s].tree.clone(); let ok = d_store_exts(mut w, d, ino, x, mut tr); w.disks.kept[s].tree = tr; if !ok { return false } }
+    q = d_inode(mut w, d, ino, mut b)
+    w16(q + 0x1a, (if folders + 2 > MOST_LINKS || w.disks.kept[s].links == 1 { 1u64 } else { folders + 2 }).to_u16())
+    true
+}
+/// How much of an entry is not used by its name.
+@inline fn spare_in(p: u64) -> u64 needs { std.Unsafe } { let l = r16(p + 4).to_u64(); if r32(p) == 0 { l } else { less(l, (8 + r8(p + 6).to_u64() + 3) / 4 * 4) } }
+fn dir_tail(a: u64, bs: u64) needs { std.Unsafe } { w32(a + bs - 12, 0); w16(a + bs - 8, 12); w16(a + bs - 6, 0xde00) }
+fn dir_seal(a: u64, bs: u64, iseed: u32) needs { K, std.Unsafe } { w32(a + bs - 4, K.blk_crc(iseed, a, bs - 12)) }
+
+/// Contents: what was cut off is given back, changed pages go to the disk now, before anything speaks of them.
+fn file_out(mut w: World, s: u64) -> bool needs { K, std.Unsafe } {
+    let ino = w.disks.kept[s].node
+    let n = w.nodes.get(ino.to_u64())
+    let d = w.disks.kept[s].fs
+    let bs = w.disks.all[d].bs
+    let k = w.disks.all[d].k
+    disk_exts(mut w, s)
+    if w.disks.all[d].broken { return false }
+    // a file behind a loop device has a disk below it that uses the same place itself
+    let buf = if k < 64 { through(w) } else { K.blk_get(65536) }
+    let fine = file_put_out(mut w, s, k, bs, buf)
+    if k >= 64 { K.blk_give(buf) }
+    fine
+}
+fn file_put_out(mut w: World, s: u64, k: i32, bs: u64, buf: u64) -> bool needs { K, std.Unsafe } {
+    let ino = w.disks.kept[s].node
+    let n = w.nodes.get(ino.to_u64())
+    let d = w.disks.kept[s].fs
+    let changed = holes_out(mut w, s)
+    let keep = (std.num.min(n.host_len, n.size) + bs - 1) / bs
+    while w.disks.kept[s].exts.len() > 0 {
+        let l = w.disks.kept[s].exts.len() - 1
+        let x = w.disks.kept[s].exts[l]
+        if x.at + x.n <= keep { break }
+        changed = true
+        if x.at >= keep { let _ = w.disks.kept[s].exts.try_pop(); d_drop(mut w, d, x.to, x.n) } else { let m = keep - x.at; w.disks.kept[s].exts[l].n = m; d_drop(mut w, d, x.to + m, x.n - m) }
+    }
+    if w.disks.kept[s].asked.len() > 0 { if !asked_out(mut w, s, (n.size + bs - 1) / bs) { return false }; changed = true }
+    if w.disks.kept[s].ndirty > 0 {
+        let shown = false
+        for m in w.mms { if m.users > 0 { for v in m.maps { if v.ino == ino { shown = true } } } }
+        let end = (n.size + bs - 1) / bs
+        // a program that has a page before it writes to it must come by again. Before it is copied: on another processor one may be writing there right now
+        if shown {
+            for i in 0..std.num.min(std.num.min(w.disks.kept[s].dirty.len() * 64, pages_in(n.size)), n.room) { if w.disks.kept[s].dirty[i / 64] >> i % 64 & 1 != 0 && pg(n, i) != 0 { unshow(mut w, ino, i, pg(n, i).to_u64()) } }
+            if w.many { settle(mut w, 0); forget_now(mut w) }
+        }
+        // changed pages, one stretch of the disk at a time
+        let run_at: u64 = 0 // where on the disk what lies in our buffer belongs
+        let run: u64 = 0
+        let pages = std.num.min(w.disks.kept[s].dirty.len() * 64, pages_in(n.size))
+        let i: u64 = 0
+        while i < pages {
+            let word = w.disks.kept[s].dirty[i / 64]
+            if word == 0 { i = (i / 64 + 1) * 64; continue }
+            if word >> i % 64 & 1 == 0 || i >= n.room || pg(n, i) == 0 { i += 1; continue }
+            // how many follow, to ask for all their room at once
+            let more: u64 = 1
+            let some_ = w.disks.parts.len() > 0
+            let bits: u32 = if some_ { w.disks.parts.lookup(s << 32 | i) ?? 0xffffffff } else { 0xffffffff }
+            if some_ { let _ = w.disks.parts.remove(s << 32 | i) }
+            while bits == 0xffffffff && i + more < pages && more < 2048 && !(some_ && w.disks.parts.contains(s << 32 | i + more)) && w.disks.kept[s].dirty[(i + more) / 64] >> (i + more) % 64 & 1 != 0 { more += 1 }
+            let f = pg(n, i).to_u64()
+            for z in 0..std.num.max(PG / bs, 1) {
+                let l = i * PG / bs + z
+                if l >= end { break }
+                let hit = false
+                let x = ext_at(w.disks.kept[s].exts, l, mut hit)
+                let to: u64 = 0
+                if hit && !w.disks.kept[s].exts[x].raw { to = w.disks.kept[s].exts[x].to + l - w.disks.kept[s].exts[x].at }
+                else if hit {
+                    // room that was set aside: this block of it holds something now
+                    let y = w.disks.kept[s].exts[x]
+                    to = y.to + l - y.at
+                    let _ = w.disks.kept[s].exts.try_remove(x)
+                    if l > y.at { ext_add(mut w.disks.kept[s].exts, Ext { at: y.at, n: l - y.at, to: y.to, raw: true }) }
+                    if y.at + y.n > l + 1 { ext_add(mut w.disks.kept[s].exts, Ext { at: l + 1, n: y.at + y.n - l - 1, to: to + 1, raw: true }) }
+                    ext_add(mut w.disks.kept[s].exts, Ext { at: l, n: 1, to, raw: false })
+                    changed = true
+                } else {
+                    if bits >> z.to_u32() & 1 == 0 { continue } // a hole nobody wrote to
+                    if w.disks.all[d].raw { return false } // past the end of a whole disk: there is no room to take
+                    let want = std.num.min(std.num.min(more * (PG / bs) - z, end - l), 32000)
+                    if bits != 0xffffffff { let c: u64 = 1; while c < want && bits >> (z + c).to_u32() & 1 != 0 { c += 1 }; want = c }
+                    if x < w.disks.kept[s].exts.len() { want = std.num.min(want, w.disks.kept[s].exts[x].at - l) }
+                    let goal = if x > 0 { w.disks.kept[s].exts[x - 1].to + w.disks.kept[s].exts[x - 1].n } else { w.disks.all[d].goal }
+                    let got: u64 = 0
+                    to = d_take(mut w, d, goal, want, mut got)
+                    if to == 0 { return false }
+                    ext_add(mut w.disks.kept[s].exts, Ext { at: l, n: got, to, raw: false })
+                    changed = true
+                }
+                if run > 0 && (to * bs != run_at + run || run + bs > 65536) { if disk_go(mut w, k, 1, run_at, buf, run) != 0 { w.disks.all[d].broken = true; return false }; run = 0 }
+                if run == 0 { run_at = to * bs }
+                let _ = K.copy(buf + run, at(w, f) + z * bs, bs)
+                run += bs
+            }
+            i += 1
+        }
+        if run > 0 && disk_go(mut w, k, 1, run_at, buf, run) != 0 { w.disks.all[d].broken = true; return false }
+        w.disks.all[d].dirties = less(w.disks.all[d].dirties, w.disks.kept[s].ndirty)
+        w.disks.kept[s].dirty = []
+        w.disks.kept[s].ndirty = 0
+    }
+    let i = w.disks.kept[s].ino
+    if changed || w.disks.kept[s].exts.len() == 0 { let x: Vec<Ext> = w.disks.kept[s].exts.clone(); let tr: Vec<u64> = w.disks.kept[s].tree.clone(); let ok = d_store_exts(mut w, d, i, x, mut tr); w.disks.kept[s].tree = tr; if !ok { return false } }
+    let m = w.nodes.get(ino.to_u64())
+    m.host_len = m.size
+    w.set_node(ino, m)
+    true
+}
+fn time_out(p: u64, at_: u64, more: u64, t: u64) needs { std.Unsafe } { let s = t / 1000000000; w32(p + at_, low32(s)); if more != 0 { w32(p + more, low32((t % 1000000000) << 2 | s + 0x80000000 >> 32 & 3)) } }
+/// Owner, rights, times, size, links.
+fn inode_out(mut w: World, s: u64) needs { K, std.Unsafe } {
+    let n = w.nodes.get(w.disks.kept[s].node.to_u64())
+    let d = w.disks.kept[s].fs
+    let ino = w.disks.kept[s].ino
+    let b: u64 = 0
+    let bs = w.disks.all[d].bs
+    let p = d_inode(mut w, d, ino, mut b)
+    let kind = r16(p).to_u32() & 0xf000
+    let fresh_ = kind == 0
+    if fresh_ { kind = match n.kind { N_DIR => 0x4000, N_FILE => 0x8000, N_LINK => 0xa000, N_CHAR => 0x2000, N_BLOCK => 0x6000, N_FIFO => 0x1000, _ => 0xc000 } }
+    w16(p, (kind | n.mode & 0xfff).to_u16())
+    w16(p + 2, (n.uid & 0xffff).to_u16()); w16(p + 0x78, (n.uid >> 16).to_u16()); w16(p + 0x18, (n.gid & 0xffff).to_u16()); w16(p + 0x7a, (n.gid >> 16).to_u16())
+    let wide = w.disks.all[d].isz > 128 && r16(p + 128) >= 16
+    time_out(p, 8, if wide { 0x8c } else { 0 }, n.atime); time_out(p, 12, if wide { 0x84 } else { 0 }, n.ctime); time_out(p, 16, if wide { 0x88 } else { 0 }, n.mtime)
+    if fresh_ && w.disks.all[d].isz > 128 && r16(p + 128) >= 24 { time_out(p, 0x90, 0x94, n.ctime) }
+    if n.kind != N_DIR { w16(p + 0x1a, std.num.min(n.nlink, 65000).to_u16()) }
+    if n.kind == N_FILE { w32(p + 4, low32(n.size)); w32(p + 0x6c, (n.size >> 32).to_u32()) }
+    if fresh_ && (n.kind == N_CHAR || n.kind == N_BLOCK) { w32(p + 0x28, n.rdev) }
+    if n.kind == N_FILE || n.kind == N_DIR { w32(p + 0x20, r32(p + 0x20) & ~0xf8u32 | n.marks & 0xf8) }
+    if n.kind == N_FILE || n.kind == N_DIR || n.kind == N_LINK && w.disks.kept[s].exts.len() > 0 {
+        let t = w.disks.kept[s].tree.len()
+        for x in w.disks.kept[s].exts { t += x.n }
+        let x = r32(p + 0x68)
+        if x != 0 { t += 1 }
+        t = t * bs / 512
+        w32(p + 0x1c, low32(t)); w16(p + 0x74, (t >> 32).to_u16())
+    }
+    d_seal_inode(mut w, d, ino)
+}
+/// A new link's text: in the inode when it is short.
+fn link_out(mut w: World, s: u64) -> bool needs { K, std.Unsafe } {
+    let n = w.nodes.get(w.disks.kept[s].node.to_u64())
+    let d = w.disks.kept[s].fs
+    let ino = w.disks.kept[s].ino
+    let b: u64 = 0
+    let p = d_inode(mut w, d, ino, mut b)
+    w32(p + 4, low32(n.size))
+    if n.size < 60 { let _ = K.copy(p + 0x28, n.link, n.size); return true }
+    let got: u64 = 0
+    let goal = w.disks.all[d].goal
+    let q = d_take(mut w, d, goal, 1, mut got)
+    if q == 0 { return false }
+    // the text is contents and not bookkeeping, so it is written like a file's
+    let bs = w.disks.all[d].bs
+    let buf = K.blk_get(bs)
+    let _ = K.fill(buf, 0, bs)
+    let _ = K.copy(buf, n.link, std.num.min(n.size, bs))
+    let bad = disk_go(mut w, w.disks.all[d].k, 1, q * bs, buf, bs) != 0
+    K.blk_give(buf)
+    if bad { w.disks.all[d].broken = true; return false }
+    let x = Ext { at: 0, n: 1, to: q, raw: false }
+    w.disks.kept[s].exts.push(x)
+    let tr: Vec<u64> = []
+    d_store_exts(mut w, d, ino, [x], mut tr)
+}
+/// Whether file `s` has lost its name while somebody has it open. As on Linux it stays on the disk then, however long it is, and what is written to it goes there.
+fn still_open(w: World, s: u64) -> bool needs { std.Unsafe } {
+    let n = w.nodes.get(w.disks.kept[s].node.to_u64())
+    n.nlink == 0 && n.opens > 0 && n.kind == N_FILE && w.disks.kept[s].ino != 0 && w.disks.leaving != w.disks.kept[s].fs + 1
+}
+/// Those of disk `d` that nobody has open any more, or that have a name again, are looked at by this update.
+fn open_look(mut w: World, d: u64) needs { std.Unsafe } {
+    if w.disks.open_.len() == 0 { return }
+    let list = std.mem.take(mut w.disks.open_)
+    for s in list { if w.disks.kept[s.to_u64()].fs != d || still_open(w, s.to_u64()) { w.disks.open_.push(s) } else { disk_hot(mut w, s.to_u64()) } }
+}
+fn open_note(mut w: World, s: u64) { for x in w.disks.open_ { if x.to_u64() == s { return } }; w.disks.open_.push(s.to_u32()) }
+/// Before disk `d` is taken off: room for the files without a name that somebody still has open, as they come into memory whole (disk_gone). Not later, for in the middle of an
+/// update nothing may be written to other disks, some of which may lie on this one.
+fn open_room(mut w: World, d: u64) needs { K, std.Unsafe } {
+    if w.ended { return }
+    let list = w.disks.open_.clone()
+    for s in w.disks.hot { list.push(s) }
+    let need: u64 = 0
+    for s in list { if w.disks.kept[s.to_u64()].fs != d { continue }; let n = w.nodes.get(w.disks.kept[s.to_u64()].node.to_u64()); if n.nlink == 0 && n.opens > 0 && n.kind == N_FILE { need += pages_in(std.num.min(n.host_len, n.size)) } }
+    if need > 0 { let _ = room_for(mut w, need) }
+}
+/// All of file `i`, whose name is gone and whose place on the disk goes now, comes into memory for whoever has it open. What can't be had is an error for them from then on (`lost`).
+fn keep_open(mut w: World, i: u32) needs { K, std.Unsafe } {
+    let n = w.nodes.get(i.to_u64())
+    if n.opens == 0 || n.kind != N_FILE || w.ended { return }
+    for p in 0..pages_in(std.num.min(n.host_len, n.size)) {
+        let why = if p % 64 == 63 && room_tight(w) { "is too long to be kept" } else if page_of(mut w, i, p) == 0 { "can't be read" } else { continue }
+        say_disk("a file without a name $why while its disk goes")
+        if !w.lost.contains(i) { w.lost.push(i) }
+        return
+    }
+}
+/// The disk is taken off. Whoever still has the file open keeps reading it: what is only on the disk comes into memory before its place is given away.
+fn disk_gone(mut w: World, s: u64) needs { K, std.Unsafe } {
+    let i = w.disks.kept[s].node
+    let n = w.nodes.get(i.to_u64())
+    let d = w.disks.kept[s].fs
+    let ino = w.disks.kept[s].ino
+    disk_exts(mut w, s)
+    let _ = holes_out(mut w, s)
+    keep_open(mut w, i)
+    for x in w.disks.kept[s].exts.clone() { if n.kind == N_DIR { for k in 0..x.n { d_drop_meta(mut w, d, x.to + k) } } else { d_drop(mut w, d, x.to, x.n) } }
+    for x in w.disks.kept[s].tree.clone() { d_drop_meta(mut w, d, x) }
+    d_drop_inode(mut w, d, ino, n.kind == N_DIR)
+    let _ = w.disks.all[d].nodes.remove(ino.to_u64())
+}
+/// Takes what waits for disk `d` out of the list.
+fn hot_of(mut w: World, d: u64) -> Vec<u64> {
+    let list: Vec<u64> = []; let rest: Vec<u32> = []; let seen: u64 = 0
+    for i in 0..w.disks.hot.len() {
+        let s = w.disks.hot[i]
+        if w.disks.kept[s.to_u64()].fs == d { list.push(s.to_u64()) } else { rest.push(s); if i < w.disks.weighed { seen += 1 } }
+    }
+    w.disks.hot = rest
+    w.disks.weighed = seen
+    w.disks.all[d].nhot = 0
+    list
+}
+/// Brings disk `d` up to date. 0, or an error.
+fn disk_sync(mut w: World, d: u64) -> i64 needs { K, std.Unsafe } { disk_sync_of(mut w, d, [], false) }
+/// The same for the files `only` alone, when there are any and each can go alone. `light`: their contents count, not when they were written. Then a file whose blocks and length
+/// stay as they are costs its pages and one flush, and its times wait for the next whole update.
+fn disk_sync_of(mut w: World, d: u64, only0: Vec<u64>, light: bool) -> i64 needs { K, std.Unsafe } {
+    if w.disks.all[d].busy || !w.disks.all[d].on { return 0 }
+    // behind a loop device is a file, and behind that maybe a disk
+    if w.disks.all[d].raw && w.disks.all[d].k >= 64 { let z = loop_of(w, w.disks.all[d].k); if z == SQ_NONE { return 0 }; let q = disk_of(w, w.disks.loops[z].ino); return if q == 0 || q - 1 == d { 0 } else { disk_sync(mut w, q - 1) } }
+    if w.disks.all[d].broken { return -5 }
+    if w.disks.all[d].fixed { return 0 }
+    if w.disks.all[d].raw { return raw_sync(mut w, d) }
+    let only = only0.clone()
+    for s in only.clone() { if !goes_alone(mut w, d, s) { only = []; break } }
+    if only.len() == 0 { open_look(mut w, d) }
+    let list = if only.len() == 0 { hot_of(mut w, d) } else { hot_some(mut w, d, only) }
+    if list.len() == 0 { return 0 }
+    let later: Vec<u64> = []
+    w.disks.all[d].busy = true
+    let fine = true
+    let flat = w.disks.all[d].fat != 0
+    if flat { fine = vf_sync(mut w, d, list); list = [] }
+    // numbers first, so that every folder can name what is in it
+    for s in list {
+        w.disks.kept[s].hot = false
+        let n = w.nodes.get(w.disks.kept[s].node.to_u64())
+        if w.disks.kept[s].ino == 0 && n.nlink > 0 {
+            let u = w.nodes.get(n.parent.to_u64()).disk
+            let near = if u != 0 { w.disks.kept[u.to_u64() - 1].ino } else { 0 }
+            let i = d_new_inode(mut w, d, if near == 0 { 2 } else { near }, n.kind == N_DIR)
+            if i == 0 { fine = false; break }
+            w.disks.kept[s].ino = i
+            let _ = w.disks.all[d].nodes.insert(i.to_u64(), w.disks.kept[s].node)
+            if n.kind == N_LINK && !link_out(mut w, s) { fine = false; break }
+            // whatever memory has of it is new to the disk
+            w.disks.kept[s].known = true
+            if n.kind == N_FILE && n.pages != 0 { for x in 0..std.num.min(n.room, pages_in(n.size)) { let g = pg(n, x); if g != 0 && !only_read(w, s, x, g) { page_hot(mut w, s, x) } } }
+        }
+    }
+    if fine { for s in list { let n = w.nodes.get(w.disks.kept[s].node.to_u64()); if n.kind == N_DIR && n.nlink > 0 && w.disks.kept[s].ino != 0 && !dir_out(mut w, s) { fine = false; break } } }
+    if fine {
+        for s in list {
+            let i = w.disks.kept[s].node
+            let n = w.nodes.get(i.to_u64())
+            if w.disks.kept[s].ino == 0 { w.disks.all[d].dirties = less(w.disks.all[d].dirties, w.disks.kept[s].ndirty); w.disks.kept[s].dirty = []; w.disks.kept[s].ndirty = 0; continue }
+            let open_ = still_open(w, s)
+            if open_ { open_note(mut w, s) }
+            if n.nlink > 0 || open_ {
+                let was = w.disks.all[d].touched
+                if n.kind == N_FILE { let ok = file_out(mut w, s); disk_moved(w, s); if !ok { fine = false; break } }
+                if light && only.len() > 0 && w.disks.all[d].touched == was && !w.disks.kept[s].attrs_hot && same_size(mut w, d, s) { later.push(s); continue }
+                acl_to_disk(mut w, s)
+                if !attrs_out(mut w, s) { fine = false; break }
+                inode_out(mut w, s)
+                disk_moved(w, s)
+            } else {
+                disk_gone(mut w, s)
+                w.disks.all[d].dirties = less(w.disks.all[d].dirties, w.disks.kept[s].ndirty)
+                w.disks.kept[s].ino = 0; w.disks.kept[s].exts = []; w.disks.kept[s].tree = []; w.disks.kept[s].dirty = []; w.disks.kept[s].ndirty = 0
+                let m = w.nodes.get(i.to_u64()); m.host_len = 0; w.set_node(i, m)
+            }
+        }
+    }
+    if fine && !flat { fine = d_commit(mut w, d) }
+    w.disks.all[d].busy = false
+    for s in later { disk_hot(mut w, s) }
+    if !fine {
+        // the disk stays as the last finished update left it
+        let why = if w.disks.all[d].late { "it is full" } else { "it is damaged or does not answer" }
+        say_disk("ext4: ${disk_word(w.disks.all[d].k)} takes nothing more: $why")
+        w.disks.all[d].broken = true
+        return if w.disks.all[d].late { -28 } else { -5 }
+    }
+    0
+}
+/// Everything marked goes to the journal, then to its place.
+/// Writes that lie next to each other on the disk go there as one: every request is a way out to the host.
+pub struct Heap64 { k: i32, buf: u64, at: u64 = 0, n: u64 = 0 }
+fn heap_out(mut w: World, mut g: Heap64) -> bool needs { K, std.Unsafe } { let n = g.n; g.n = 0; n == 0 || disk_go(mut w, g.k, 1, g.at, g.buf, n) == 0 }
+fn heap_add(mut w: World, mut g: Heap64, at_: u64, p: u64, n: u64) -> bool needs { K, std.Unsafe } {
+    if g.n > 0 && (at_ != g.at + g.n || g.n + n > 65536) && !heap_out(mut w, mut g) { return false }
+    if g.n == 0 { g.at = at_ }
+    let _ = K.copy(g.buf + g.n, p, n)
+    g.n += n
+    true
+}
+/// Whether the block was given out in this update. `took` is in order.
+fn just_taken(e: Disk, b: u64) -> bool {
+    let lo: u64 = 0; let hi = e.took.len()
+    while lo < hi { let m = (lo + hi) / 2; if e.took[m].0 + e.took[m].1 <= b { lo = m + 1 } else { hi = m } }
+    lo < e.took.len() && e.took[lo].0 <= b
+}
+fn d_commit(mut w: World, dn: u64) -> bool needs { K, std.Unsafe } {
+    if w.disks.all[dn].broken || w.disks.all[dn].late { return false }
+    if w.disks.all[dn].hot.len() == 0 { return disk_flush(mut w, w.disks.all[dn].k) == 0 }
+    let t = w.disks.all[dn].jsb - 8
+    for g in w.disks.all[dn].groups_hot.keys() {
+        let p = d_gd(mut w, dn, g)
+        if w.disks.all[dn].sums {
+            if d_gd_get(mut w, dn, g, 18) & 2 == 0 { let c = K.blk_crc(w.disks.all[dn].seed, d_blk(mut w, dn, d_gd_get(mut w, dn, g, 0)), w.disks.all[dn].per / 8); w16(p + 0x18, (c & 0xffff).to_u16()); if w.disks.all[dn].dsz >= 64 { w16(p + 0x38, (c >> 16).to_u16()) } }
+            if d_gd_get(mut w, dn, g, 18) & 1 == 0 { let c = K.blk_crc(w.disks.all[dn].seed, d_blk(mut w, dn, d_gd_get(mut w, dn, g, 4)), w.disks.all[dn].iper / 8); w16(p + 0x1a, (c & 0xffff).to_u16()); if w.disks.all[dn].dsz >= 64 { w16(p + 0x3a, (c >> 16).to_u16()) } }
+        }
+        w16(p + 0x1e, d_gd_sum(mut w, dn, g))
+    }
+    w.disks.all[dn].groups_hot.clear()
+    // the superblock stays as it is until the end, as with Linux: it lies in two sectors, and half of a new one would be a disk nobody opens
+    let now = wall_clock(w) / 1000000000
+    w.disks.all[dn].hot.sort()
+    w.disks.all[dn].took.sort()
+    // blocks that are new go to their place now, as contents do: the disk still calls them free. A block that was given back since is nobody's
+    let g = Heap64 { k: w.disks.all[dn].k, buf: K.blk_get(65536) }
+    let old: Vec<u64> = []
+    for i in 0..w.disks.all[dn].hot.len() {
+        let b = w.disks.all[dn].hot[i]
+        let .Some(p) = w.disks.all[dn].cache.lookup(b) else { continue }
+        if !just_taken(w.disks.all[dn], b) { if old.len() == 0 || old[old.len() - 1] != b { old.push(b) }; continue }
+        w64(p - 16, 0)
+        if !heap_add(mut w, mut g, b * w.disks.all[dn].bs, p, w.disks.all[dn].bs) { return false }
+    }
+    if !heap_out(mut w, mut g) { return false }
+    w.disks.all[dn].hot = old
+    let v3 = nb32(w.disks.all[dn].jsb + 40) & 0x10 != 0
+    let tag: u64 = if v3 { 16 } else if w.disks.all[dn].j64 { 12 } else { 8 }
+    let most = (w.disks.all[dn].bs - 12 - 16 - 4) / tag
+    let need = w.disks.all[dn].hot.len() + (w.disks.all[dn].hot.len() + most - 1) / most + 1
+    // An update that fits into half of the journal takes the half the last one did not take. Until the word at the front of the journal names it nothing points at it, so contents, new
+    // blocks and the update itself need one flush together, and that also puts the last update's blocks in their place for good. The word takes the second. A bigger one goes the long way.
+    let half = less(w.disks.all[dn].log.len(), w.disks.all[dn].jfirst) / 2
+    let short_ = w.disks.all[dn].logs && need < half
+    if !short_ {
+        // contents must be there before anything points at them
+        if disk_flush(mut w, w.disks.all[dn].k) != 0 { return false }
+        if w.disks.all[dn].logged { d_jsb_write(mut w, dn, 0); w.disks.all[dn].logged = false; if w.disks.all[dn].broken { return false } }
+    }
+    let first = w.disks.all[dn].jfirst + (if short_ { w.disks.all[dn].side * half } else { 0 })
+    if need + w.disks.all[dn].jfirst > w.disks.all[dn].log.len() { if w.disks.all[dn].logs { say_disk("ext4: an update of ${w.disks.all[dn].hot.len()} blocks is bigger than the journal and was written without it") } } else {
+        let at_ = first
+        let h = K.blk_get(w.disks.all[dn].bs)
+        let c = K.blk_get(w.disks.all[dn].bs)
+        let i: u64 = 0
+        while i < w.disks.all[dn].hot.len() {
+            let k = std.num.min(most, w.disks.all[dn].hot.len() - i)
+            let _ = K.fill(h, 0, w.disks.all[dn].bs)
+            p32(h, 0xc03b3998); p32(h + 4, 1); p32(h + 8, w.disks.all[dn].seq.to_u64())
+            let o: u64 = 12
+            for j in 0..k {
+                let b = w.disks.all[dn].hot[i + j]
+                let p = d_blk(mut w, dn, b)
+                let fl: u64 = (if j > 0 { 2u64 } else { 0 }) | (if j == k - 1 { 8u64 } else { 0 })
+                // a block that looks like one of the journal's own is changed a little
+                if nb32(p) == 0xc03b3998 { let _ = K.copy(c, p, w.disks.all[dn].bs); w32(c, 0); p = c; fl = fl | 1 }
+                p32(h + o, b & 0xffffffff)
+                if v3 { p32(h + o + 4, fl); p32(h + o + 8, b >> 32); p32(t, w.disks.all[dn].seq.to_u64()); p32(h + o + 12, K.blk_crc(K.blk_crc(w.disks.all[dn].jseed, t, 4), p, w.disks.all[dn].bs).to_u64()) } else { p16(h + o + 6, fl); if w.disks.all[dn].j64 { p32(h + o + 8, b >> 32) } }
+                o += tag
+                if j == 0 { let _ = K.copy(h + o, w.disks.all[dn].jsb + 48, 16); o += 16 }
+            }
+            if v3 { p32(h + w.disks.all[dn].bs - 4, K.blk_crc(w.disks.all[dn].jseed, h, w.disks.all[dn].bs).to_u64()) }
+            if !heap_add(mut w, mut g, w.disks.all[dn].log[at_] * w.disks.all[dn].bs, h, w.disks.all[dn].bs) { return false }
+            for j in 0..k {
+                let p = d_blk(mut w, dn, w.disks.all[dn].hot[i + j])
+                if nb32(p) == 0xc03b3998 { let _ = K.copy(c, p, w.disks.all[dn].bs); w32(c, 0); p = c }
+                if !heap_add(mut w, mut g, w.disks.all[dn].log[at_ + 1 + j] * w.disks.all[dn].bs, p, w.disks.all[dn].bs) { return false }
+            }
+            at_ += k + 1
+            i += k
+        }
+        let _ = K.fill(h, 0, w.disks.all[dn].bs)
+        p32(h, 0xc03b3998); p32(h + 4, 2); p32(h + 8, w.disks.all[dn].seq.to_u64()); p64(h + 0x30, now)
+        if v3 { p32(h + 16, K.blk_crc(w.disks.all[dn].jseed, h, w.disks.all[dn].bs).to_u64()) }
+        if !heap_add(mut w, mut g, w.disks.all[dn].log[at_] * w.disks.all[dn].bs, h, w.disks.all[dn].bs) || !heap_out(mut w, mut g) || disk_flush(mut w, w.disks.all[dn].k) != 0 { return false }
+        K.blk_give(h); K.blk_give(c)
+        // this one sector makes the update real
+        d_jsb_write(mut w, dn, first)
+        if w.disks.all[dn].broken { return false }
+        w.disks.all[dn].logged = true
+    }
+    let i: u64 = 0
+    while i < w.disks.all[dn].hot.len() { let b = w.disks.all[dn].hot[i]; let p = d_blk(mut w, dn, b); w64(p - 16, 0); if !heap_add(mut w, mut g, b * w.disks.all[dn].bs, p, w.disks.all[dn].bs) { return false }; i += 1 }
+    if !heap_out(mut w, mut g) { return false }
+    K.blk_give(g.buf)
+    if !short_ && disk_flush(mut w, w.disks.all[dn].k) != 0 { return false }
+    w.disks.all[dn].seq = if w.disks.all[dn].seq == 0xffffffff { 1 } else { w.disks.all[dn].seq + 1 }
+    if short_ { w.disks.all[dn].side = 1 - w.disks.all[dn].side } else { d_jsb_write(mut w, dn, 0); w.disks.all[dn].logged = false }
+    w.disks.all[dn].hot.clear()
+    w.disks.all[dn].held.clear()
+    w.disks.all[dn].took.clear()
+    !w.disks.all[dn].broken
+}
+/// What memory has of the bookkeeping, when none of it is changed.
+fn d_forget(mut w: World, dn: u64) needs { K, std.Unsafe } { let all: Vec<u64> = []; for p in w.disks.all[dn].cache.values() { all.push(p) }; for p in all { blk_room_over(mut w, p) }; w.disks.all[dn].cache.clear(); lumps_over(mut w) }
+/// Off again: everything written, and the word that the journal need not be looked at.
+/// The last update is in its place for good, and the journal says so before anything else is written.
+fn d_settle(mut w: World, d: u64) needs { K, std.Unsafe } {
+    if !w.disks.all[d].logged || w.disks.all[d].broken { return }
+    if disk_flush(mut w, w.disks.all[d].k) == 0 { d_jsb_write(mut w, d, 0) } else { w.disks.all[d].broken = true }
+    w.disks.all[d].logged = false
+}
+fn disk_off(mut w: World, d: u64) -> i64 needs { K, std.Unsafe } {
+    if w.disks.all[d].fat != 0 { return vf_off(mut w, d) }
+    open_room(mut w, d)
+    w.disks.leaving = d + 1
+    let r = disk_sync(mut w, d)
+    w.disks.leaving = 0
+    d_settle(mut w, d)
+    if !w.disks.all[d].fixed && !w.disks.all[d].broken && w.disks.all[d].on && !w.disks.all[d].raw { let q = d_sb(mut w, d); w32(q + 0x60, r32(q + 0x60) & ~4u32); if !w.disks.all[d].logs { w16(q + 0x3a, (r16(q + 0x3a).to_u32() | 1).to_u16()) }; d_sb_write(mut w, d) }
+    w.disks.all[d].on = false
+    // what could not be written holds nothing any more
+    for s in hot_of(mut w, d) { w.disks.kept[s].hot = false }
+    r
+}
+fn disk_beat(mut w: World) needs { K, std.Unsafe } { w.disks.unpaid = true; let _ = disk_all(mut w, false); w.disks.unpaid = false }
+fn disk_all(mut w: World, off: bool) -> i64 needs { K, std.Unsafe } { let r: i64 = 0; let d = w.disks.all.len(); while d > 0 { d -= 1; let x = if off { disk_off(mut w, d) } else { disk_sync(mut w, d) }; if x != 0 { r = x } }; r }
+
+// ---- what programs ask that concerns disks; everything else goes on as before
+fn disk_of(w: World, ino: u32) -> u64 needs { std.Unsafe } { if ino == 0 || ino & PROC != 0 { return 0 }; let s = w.nodes.get(ino.to_u64()).disk; if s == 0 { 0 } else { w.disks.kept[s.to_u64() - 1].fs + 1 } }
+fn disk_call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
+    let a = arg(w, 0); let b = arg(w, 1); let c = arg(w, 2); let d = arg(w, 3)
+    if nr == 40 {
+        // the file system itself is made in disk_sb, which can't see whether it is to be only read
+        w.disks.calm = d & 0x1e3021 == 1
+        if d & 0x1020 == 0x20 {
+            let i: u32 = 0
+            if find_node(mut w, 0xffffff9c, b, true, mut i) >= 0 {
+                let k = disk_of(w, i)
+                if k > 0 { if w.disks.all[k - 1].fixed && d & 1 == 0 { return -30 }; if d & 1 != 0 { let _ = disk_sync(mut w, k - 1); d_settle(mut w, k - 1) } }
+            }
+        }
+        let r = front_plain(mut w, nr)
+        w.disks.calm = false
+        if r >= 0 && (d & 0x1020 == 0x20 || d & 0x1e3030 == 0x10) { let i: u32 = 0; if find_node(mut w, 0xffffff9c, b, true, mut i) >= 0 { disk_prompt(mut w, i, if d & 0x10 != 0 { 1 } else { 2 }) } }
+        return r
+    }
+    if w.disks.all.len() == 0 { return front_plain(mut w, nr) }
+    // what the disks keep of themselves is looked at now and then, not at every call
+    if w.calls & 63 == 0 { for e in 0..w.disks.all.len() { if w.disks.all[e].cache.len() * w.disks.all[e].bs > std.num.min(w.disks.total * PG / 32, 128 << 20) && w.disks.all[e].hot.len() == 0 { d_forget(mut w, e) } } }
+    let now: u64 = 0
+    disk_fits(mut w)
+    if w.disks.hot.len() + w.disks.open_.len() > 0 { now = K.blk_since(); if now > w.disks.next && nr != 81 && nr != 82 && nr != 83 { w.disks.next = now + 5000000000; disk_beat(mut w) } }
+    let r: i64 = 0
+    if w.swaps.len() > 0 && (nr == 45 || (nr == 56 || nr == 437) && (if nr == 56 { c } else { get64(mut w, c) ?? 0 }) & 0x200 != 0) {
+        let i: u32 = 0
+        if find_node(mut w, if nr == 45 { 0xffffff9c } else { a }, if nr == 45 { a } else { b }, true, mut i) >= 0 && i != 0 && swap_held(w, i, false) != 0 { return -26 }
+    }
+    if w.swaps.len() > 0 && (nr == 35 || nr == 46) {
+        // what is swapped to is neither cut nor removed
+        let i: u32 = 0
+        if nr == 46 { let f = open_of(w, a); if f != 0 { i = w.files[f].ino } } else { let t = nowhere(); if find(mut w, a, b, false, mut t) >= 0 { i = t.ino } }
+        if i != 0 && swap_held(w, i, nr == 35) != 0 { return swap_held(w, i, nr == 35) }
+    }
+    if w.disks.fats.len() > 0 { r = vf_call(mut w, nr); if r != NOT_MINE { return r }; r = 0 }
+    if nr == 29 || nr == 46 || nr == 47 || nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 71 || nr == 76 || nr == 285 || nr == 287 { r = block_call(mut w, nr); if r != NOT_MINE { return r }; r = 0 }
+    match nr {
+        39 => {
+            if b & 2 == 0 && (w.disks.loops.len() > 0 || w.swaps.len() > 0) { loops_tidy(mut w); let t = nowhere(); if find(mut w, 0xffffff9c, a, true, mut t) >= 0 && loop_below(w, t.ino) { return -16 } }
+            // a file that is only in view keeps its disk where it is, too
+            let t = nowhere()
+            if b & 2 == 0 && find(mut w, 0xffffff9c, a, true, mut t) >= 0 && t.ino != w.root {
+                let k = disk_of(w, t.ino)
+                if k > 0 && w.disks.all[k - 1].root == t.ino { for m in w.mms { if m.users > 0 { for v in m.maps { if v.ino != 0 && disk_of(w, v.ino) == k { return -16 } } } } }
+            }
+            r = front_plain(mut w, nr)
+        }
+        81 => { let _ = disk_all(mut w, false); return 0 }
+        82 | 83 | 267 => { let f = open_of(w, a); if f == 0 { return -9 }; let k = disk_of(w, w.files[f].ino); if k == 0 { return if nr == 267 { 0 } else { front_plain(mut w, nr) } }; return disk_sync(mut w, k - 1) }
+        43 | 44 => {
+            r = front_plain(mut w, nr)
+            let i: u32 = 0
+            if nr == 43 { let _ = find_node(mut w, 0xffffff9c, a, true, mut i) } else { let f = open_of(w, a); if f != 0 { i = w.files[f].ino } }
+            let k = disk_of(w, i)
+            if r == 0 && k > 0 && w.disks.all[k - 1].sq != 0 {
+                let e = k - 1; let s = w.small + 512
+                w64(s, 0x73717368); w64(s + 8, w.disks.all[e].bs); w64(s + 16, w.disks.all[e].blocks); w64(s + 24, 0); w64(s + 32, 0); w64(s + 40, w.disks.all[e].ifree); w64(s + 48, 0); w64(s + 56, 0); w64(s + 64, 256); w64(s + 72, w.disks.all[e].bs)
+                if !to_user(mut w, b, s, 80) { return -14 }
+            } else if r == 0 && k > 0 && w.disks.all[k - 1].fat != 0 {
+                let s = w.small + 512
+                vf_stat(w, k - 1, s)
+                if !to_user(mut w, b, s, 80) { return -14 }
+            } else if r == 0 && k > 0 {
+                let e = k - 1
+                let s = w.small + 512
+                let q = d_sb(mut w, e)
+                let keep = r32(q + 8).to_u64()
+                let used = w.disks.all[e].dirties * PG / w.disks.all[e].bs
+                w64(s, 0xef53); w64(s + 8, w.disks.all[e].bs); w64(s + 16, less(w.disks.all[e].blocks, own_blocks(w.disks.all[e], r32(q + 0x248).to_u64()))); w64(s + 24, less(w.disks.all[e].free, used)); w64(s + 32, less(w.disks.all[e].free, used + keep)); w64(s + 40, w.disks.all[e].groups * w.disks.all[e].iper); w64(s + 48, w.disks.all[e].ifree); w64(s + 72, w.disks.all[e].bs)
+                if !to_user(mut w, b, s, 120) { return -14 }
+            }
+        }
+        64 | 66 | 68 | 70 | 47 | 71 | 76 | 285 | 287 => {
+            let f = open_of(w, if nr == 285 || nr == 76 { c } else { a })
+            let k = if f == 0 { 0 } else { disk_of(w, w.files[f].ino) }
+            if k > 0 {
+                let e = k - 1
+                let bs = w.disks.all[e].bs
+                let n = if nr == 64 || nr == 68 { c } else { 0 }
+                // a copy is no longer than what its source still holds
+                if nr == 71 { n = vf_source(mut w, b, c, d) } else if nr == 76 || nr == 285 { n = vf_source(mut w, a, b, arg(w, 4)) }
+                let odd = false
+                if (nr == 66 || nr == 70 || nr == 287) && c <= 1024 { for i in 0..c { if get64(mut w, b.wrapping_add(i * 16 + 8)) is .Some(l) { n = n.saturating_add(l); if l >> 63 != 0 { odd = true } } } }
+                // room that is asked for must be there
+                if nr == 47 && b & 0xfe == 0 && c >> 62 == 0 && d >> 62 == 0 && c + d > w.nodes.get(w.files[f].ino.to_u64()).size && (c + d - w.nodes.get(w.files[f].ino.to_u64()).size) / bs > w.disks.all[e].free { return if w.files[f].flags & 3 == 0 { -9 } else { -28 } }
+                // a length that makes no sense is refused for that, not for room
+                if odd || n >> 63 != 0 { n = 0 }
+                let asked = n
+                n = std.num.min(n, 1 << 31) + 65536
+                if (w.disks.all[e].dirties * PG + n) / bs + 64 > w.disks.all[e].free || w.disks.all[e].dirties > std.num.min(16384, w.disks.total / 16) { let s = disk_sync(mut w, e); if s != 0 { return s }; if w.disks.all[e].fat == 0 && n / bs > w.disks.all[e].free && !disk_over(mut w, nr, f, d, asked) { return -28 } }
+            }
+            if f != 0 && swap_held(w, w.files[f].ino, false) != 0 { return -26 }
+            r = front_plain(mut w, nr)
+            if nr == 47 && r == 0 && k > 0 && b & 0xfe == 0 { let i = w.files[f].ino; let end = std.num.min(c + d, w.node(i).size); return disk_reserve(mut w, i, c, end) }
+        }
+        33 | 34 | 36 | 56 => {
+            if nr != 56 || c & 0x40 != 0 { for e in 0..w.disks.all.len() { if w.disks.all[e].on && !w.disks.all[e].fixed && w.disks.all[e].ifree < w.disks.all[e].nhot + 16 {
+                let _ = disk_sync(mut w, e)
+                if w.disks.all[e].ifree < 2 { let x = nowhere(); if find(mut w, a, if nr == 36 { c } else { b }, true, mut x) >= 0 && x.ino == 0 && disk_of(w, x.dir) == e + 1 { return -28 } }
+            } } }
+            r = front_plain(mut w, nr)
+        }
+        _ => { r = front_plain(mut w, nr) }
+    }
+    if r == BLOCK { all_rest(mut w) }
+    r
+}
+/// Before everybody sleeps, what is new goes to the disk, unless that has only just happened.
+fn all_rest(mut w: World) needs { K, std.Unsafe } {
+    if w.disks.hot.len() + w.disks.open_.len() > 0 && K.blk_since() + 4800000000 > w.disks.next && !somebody_ready(w) { w.disks.next = K.blk_since() + 5000000000; disk_beat(mut w) }
+}
+/// The first disk as the top of the tree. The folders that are laid over it have to be there.
+fn disk_root(mut w: World) -> bool needs { K, std.Unsafe } {
+    let made = w.root
+    let r = disk_mount(mut w, K.blk_root(K.blk_line()), false)
+    if r < 0 { return false }
+    w.root = r.to_u32()
+    w.disks.made = made
+    for x in ["dev", "proc", "sys"] { let name = std.bytes.of_str(x); let up = w.root; if lookup(mut w, up, name) == 0 && !w.disks.all[0].fixed { let _ = make_node(mut w, up, name, N_DIR, 0x1ed) } }
+    true
+}
+fn disk_tree() -> bool needs { K } { K.blk_tree() != 0 }
+/// Where the machine ends. After sysrq's b, o and c the disks get nothing more, as with Linux: what was not synced is lost.
+fn disk_stop(mut w: World) needs { K, std.Unsafe } { if w.disks.abrupt { return }; let _ = disk_all(mut w, true) }
+/// What a mounted disk is called in the table of file systems: 254 and its number, the first above bit 20.
+fn disk_minor(k: i32) -> u32 needs { K } { if k >= 64 { 7 << 20 | (k - 64).to_u32() } else { let d = K.blk_dev(k); d >> 8 << 20 | d & 255 } }
+/// Makes the file system of a disk, or finds it: there is only one of it, however often it is mounted.
+fn disk_sb(mut w: World, kind: str, src: str, opts: str) -> i64 needs { K, std.Unsafe } {
+    if kind == "fuse" || kind.starts_with("fuse.") { return us_mount(mut w, kind, src, opts) }
+    let packed = kind == "squashfs"
+    if !packed && kind != "ext4" && kind != "ext3" && kind != "ext2" && kind != "vfat" { return -19 }
+    if !right_in(w, 0, 21) { return -1 }
+    let calm = w.disks.calm || packed
+    let t = nowhere()
+    let from_ = w.procs[me(w)].cwd
+    let rc = walk(mut w, from_, std.bytes.of_str(src), true, mut t)
+    if rc < 0 { return rc }
+    if t.ino == 0 { return -2 }
+    if t.ino & PROC != 0 || w.node(t.ino).kind != N_BLOCK { return -15 }
+    let k = disk_number(w.node(t.ino))
+    if k >= 0 && swap_disk(w, k) { return -16 }
+    for i in 1..w.sbs.len() { if w.sbs[i].kind != "" && k >= 0 && w.sbs[i].minor == disk_minor(k) { return if calm != w.sbs[i].ro { -16 } else { i.to_i64() } } }
+    if k < 0 || !disk_here(w, k) { return -6 }
+    let flat = kind == "vfat"
+    let shown = ""
+    let r = if packed { sq_mount(mut w, k) } else if flat && (calm || !disk_ro(w, k)) { vf_mount(mut w, k, calm, opts, mut shown) } else if !calm && k >= 64 && disk_ro(w, k) { -13 } else if flat { -13 } else { disk_mount(mut w, k, calm) }
+    if r < 0 { return r }
+    let id = sb_new(mut w, if packed { "squashfs" } else if flat { "vfat" } else { "ext4" }, src, if packed { "errors=continue" } else if flat { std.text.from_utf8_lossy(std.bytes.of_str(shown)[1..]) } else { "" }, r.to_u32())
+    w.sbs[id.to_u64()].minor = disk_minor(k)
+    w.sbs[id.to_u64()].ro = w.disks.all[disk_of(w, r.to_u32()) - 1].fixed
+    id.to_i64()
+}
+fn sb_disk(mut w: World, id: u32) needs { K, std.Unsafe } { let k = disk_of(w, w.root); if k > 0 { w.sbs[id.to_u64()].minor = disk_minor(w.disks.all[k - 1].k); w.sbs[id.to_u64()].ro = w.disks.all[k - 1].fixed } }
+/// Nothing shows this disk any more.
+fn disk_left(mut w: World, root: u32) needs { K, std.Unsafe } { let k = disk_of(w, root); if k > 0 && root != w.root && w.disks.all[k - 1].root == root { if w.disks.all[k - 1].us != 0 { us_off(mut w, k - 1) } else if w.disks.all[k - 1].sq != 0 { sq_off(mut w, k - 1) } else { let _ = disk_off(mut w, k - 1); d_forget(mut w, k - 1) }; w.disks.all[k - 1].nodes = std.Map.new<u64, u32>(); if w.disks.loops.len() > 0 { loops_tidy(mut w) } } }
+fn root_disk(w: World) -> str needs { K, std.Unsafe } { let k = disk_of(w, w.root); if k == 0 { "" } else { "/dev/${disk_word(w.disks.all[k - 1].k)}" } }
+fn letter(k: i32) -> str { std.text.from_utf8_lossy([(97 + k).to_u8()]) }
+/// The folder of devices made at the start, wherever it is mounted.
+fn made_dev(mut w: World) -> u32 needs { K, std.Unsafe } { lookup(mut w, if w.disks.made != 0 { w.disks.made } else { w.root }, b"dev") }

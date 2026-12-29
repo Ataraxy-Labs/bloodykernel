@@ -1,0 +1,25 @@
+info 0 7 True ((1, 5, 2, 6, 3, 7, 2, 6), 0)
+exit asked early 0
+bad ('EINVAL', 0, (0, 0), (0, 0, 0, 0, 0, 0, 0, 0), 0) ENOTTY ENOTTY 0
+dead 0 7
+gone ESRCH (0, 12) 9 ESRCH
+left 1792
+as user (0, 'EPERM')
+folder 0 EINVAL EINVAL EBADF EBADF EBADF 0
+folder of one gone ESRCH
+from another space [('EREMOTE', 'EREMOTE', 'EREMOTE', (1, 1))]
+folders have numbers of their own True True
+not waiting EAGAIN 0
+then 0 ECHILD
+the same number again ('ok', 0, 'ESRCH', 'ESRCH', 1792, 'ECHILD')
+a number in use ok (True, None, 0)
+last number EINVAL EINVAL 'EPERM'
+pipes [65536, (0, 4096), (1, 4096), (4097, 8192), (65536, 65536), (65537, 131072), (1048576, 1048576)] [65536, (0, 4096), (1, 4096), (4097, 8192), (65536, 65536), (65537, 131072), (1048576, 1048576), (1048577, 'EPERM'), (2147483648, 'EPERM'), (2147483649, 'EINVAL'), 9000, 'EBUSY']
+most ok 8192
+
+pipes then [65536, (0, 4096), (1, 4096), (4097, 8192), (65536, 65536), (65537, 131072), (1048576, 1048576), (1048577, 2097152), (2147483648, 'ENOMEM'), (2147483649, 'EINVAL'), 9000, 'EBUSY'] [8192, (0, 4096), (1, 4096), (4097, 8192), (65536, 'EPERM'), (65537, 'EPERM'), (1048576, 'EPERM'), (1048577, 'EPERM'), (2147483648, 'EPERM'), (2147483649, 'EINVAL'), 8192, 'EBUSY']
+most [('ok', '4096\n'), ('ok', '4096\n'), ('EINVAL', '4096\n'), ('EINVAL', '4096\n'), ('ok', '131072\n'), ('ok', '1048576\n')] 'EACCES'
+slack (50000, '50000\n') 0 (1, '1\n') 0 (70000, '70000\n') ((70000, '70000\n'), 0, (5, '5\n'), 0, (70000, '70000\n')) 0 (50000, '50000\n') ok (123, '123\n') ok (50000, '50000\n')
+slack of another ok 9
+
+few (4, 'EMFILE', 'EMFILE') (4, 0, 'EMFILE') EINVAL

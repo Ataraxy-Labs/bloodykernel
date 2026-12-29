@@ -1,0 +1,6 @@
+persistent ['ok', 'ok', 'EPERM', 'EPERM'] ['ok', 'ok', 'ok']
+persistent in a space (None, ['ok', 'ok', 'EINVAL', 'EINVAL', 'EINVAL'])
+own ['ok', 'EACCES', 'EACCES', 'ok', 'EACCES', 'ok'] ['ok', 'ok', 'ok', 'ok', 'ok', 'ok']
+own in a space (None, ['ok', 'ok', 'EINVAL', 'EINVAL', 'EINVAL', 'ok'])
+foreign (None, 'EACCES', 'EACCES', 'ok') (None, 'ok', 'ok', 'ok') (None, 'EACCES', 'EACCES', 'ok')
+to the parent ("'ok'", True) ("'ok'", True) ("'EPERM'", False)

@@ -1,0 +1,10 @@
+#!/bin/sh
+# start PROGRAM ARGS   the first program in the machine, on Linux and on ours: prepares the folders every program expects, then runs PROGRAM
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root
+on() { grep -q " $3 $1 " /proc/mounts 2>/dev/null || { [ -d $3 ] || mkdir -p $3; mount -t $1 $2 $3; } 2>/dev/null; }
+on proc proc /proc; on sysfs sysfs /sys; on devtmpfs dev /dev; on devpts pts /dev/pts; on tmpfs shm /dev/shm; on mqueue mq /dev/mqueue; on cgroup2 cg /sys/fs/cgroup; on tmpfs tmp /tmp
+chmod 1777 /tmp /dev/shm; echo "0 2147483647" > /proc/sys/net/ipv4/ping_group_range 2>/dev/null; hostname blood 2>/dev/null
+ip link set lo up 2>/dev/null
+echo "MACHINE-STARTS"
+cd /; "$@"; echo "MACHINE-ENDS $?"
+sleep 1; echo b > /proc/sysrq-trigger; sleep 5

@@ -1,0 +1,189 @@
+/// perf_event_open: the software counters. A counter follows one task, with those it makes when asked to, or one processor. There is no hardware counter
+/// and no tracepoint here, as on a Linux in a virtual machine without them; sampling is in sample.blood.
+namespace kern
+
+const F_PERF: u8 = 58
+const PERF_ON: u64 = 0x2400
+/// One task a counter looks at: from where on it counts, and what was counted before that.
+pub struct Look { tid: u32, from_: u64 = 0, time: u64 = 0, on: bool = false, left: u64 = 0 }
+pub struct Perf { ring: Sampler, live: bool = false, what: u64, form: u64, inherit: bool, begins: bool, by: u32, cpu: i64, whole: bool, looks: Vec<Look>, sum: u64 = 0, time: u64 = 0, kid_time: u64 = 0, on: bool = false, lead: u64 = 0, id: u64, over: bool = false }
+
+/// What a task has had so far: 0 and 1 its time, 2 and 5 its page faults, 3 how often it gave up the processor. The others never happen here.
+/// The same for all a processor did, whoever ran.
+fn perf_seat(w: World, k: u64, what: u64) -> u64 needs { K } { match what { 0 | 1 => cpu_now(w), 2 | 5 => w.seat_faults.get(k) ?? 0, 3 => w.seat_turns.get(k) ?? 0, _ => 0 } }
+fn perf_had(w: World, t: u64, what: u64) -> u64 { match what { 0 | 1 => w.tasks[t].cpu, 2 | 5 => w.tasks[t].faults, 3 => w.tasks[t].naps, _ => 0 } }
+fn perf_task(w: World, tid: u32) -> Option<u64> { for i in 0..w.tasks.len() { if w.tasks[i].state != 2 && w.tasks[i].tid == tid { return .Some(i) } }; .None }
+/// Its value and how long it counted, all tasks together.
+fn perf_now(mut w: World, i: u64) -> (u64, u64) needs { K } {
+    charge_all(mut w)
+    let v = w.perfs[i].sum; let n = w.perfs[i].time + w.perfs[i].kid_time; let what = w.perfs[i].what
+    for x in w.perfs[i].looks { if x.on {
+        if w.perfs[i].whole { let c = cpu_now(w); n += c - std.num.min(c, x.time); let h = perf_seat(w, w.perfs[i].cpu.to_u64(), what); v += h - std.num.min(h, x.from_) }
+        else if perf_task(w, x.tid) is .Some(t) { v += perf_had(w, t, what) - std.num.min(perf_had(w, t, what), x.from_); n += w.tasks[t].cpu - std.num.min(w.tasks[t].cpu, x.time) }
+    } }
+    (v, n)
+}
+/// A member of a group counts only while its leader does.
+fn perf_runs(w: World, i: u64) -> bool { w.perfs[i].on && (w.perfs[i].lead == i + 1 || w.perfs[i].lead == 0 || w.perfs[w.perfs[i].lead - 1].on) }
+fn perf_again(mut w: World, i: u64, run: bool) needs { K } {
+    let (v, n) = perf_now(mut w, i)
+    w.perfs[i].sum = v; w.perfs[i].time = n - w.perfs[i].kid_time
+    let what = w.perfs[i].what; let c = cpu_now(w)
+    for k in 0..w.perfs[i].looks.len() {
+        w.perfs[i].looks[k].on = run
+        if !run { continue }
+        if w.perfs[i].whole { let h = perf_seat(w, w.perfs[i].cpu.to_u64(), what); w.perfs[i].looks[k].from_ = h; w.perfs[i].looks[k].time = c } else if perf_task(w, w.perfs[i].looks[k].tid) is .Some(t) { let a = perf_had(w, t, what); let b = w.tasks[t].cpu; w.perfs[i].looks[k].from_ = a; w.perfs[i].looks[k].time = b }
+    }
+}
+fn perf_turn(mut w: World, i: u64, on: bool) needs { K } {
+    let group: Vec<u64> = []
+    for k in 0..w.perfs.len() { if w.perfs[k].live && (k == i || w.perfs[k].lead == i + 1) { group.push(k) } }
+    let was: Vec<bool> = []
+    for k in group { was.push(perf_runs(w, k)) }
+    w.perfs[i].on = on
+    for j in 0..group.len() { let now = perf_runs(w, group[j]); if now != was[j] { perf_again(mut w, group[j], now) } }
+}
+
+fn perf_open(mut w: World, va: u64, pid0: u64, cpu0: u64, grp0: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    let pid = (pid0 & 0xffffffff).to_u32().to_i32().to_i64(); let cpu = (cpu0 & 0xffffffff).to_u32().to_i32().to_i64(); let grp = (grp0 & 0xffffffff).to_u32().to_i32().to_i64()
+    if flags & ~15u64 != 0 { return -22 }
+    let .Some(size) = get32(mut w, va.wrapping_add(4)) else { return -14 }
+    if size == 0 { size = 64 }
+    if size < 64 || size > 4096 { let _ = put32(mut w, va.wrapping_add(4), 136); return -7 }
+    let .Some(b) = user_bytes(mut w, va, size.to_u64()) else { return -14 }
+    for i in 136..b.len() { if b[i] != 0 { let _ = put32(mut w, va.wrapping_add(4), 136); return -7 } }
+    while b.len() < 136 { b.push(0) }
+    let kind = r_le(b, 0, 4); let what = r_le(b, 8, 8); let period = r_le(b, 16, 8); let form = r_le(b, 32, 8); let f = r_le(b, 40, 8)
+    if f >> 40 != 0 || r_le(b, 110, 2) != 0 { return -22 }
+    if r_le(b, 24, 8) & ~0x1ffffffu64 != 0 || form & ~31u64 != 0 { return -22 }
+    if f >> 5 & 1 == 0 && !perf_may(w) { return -13 } // the kernel's own work is not for everybody
+    if f >> 10 & 1 != 0 && period > 100000 { return -22 }
+    if flags & 4 != 0 && (pid == -1 || cpu == -1) { return -22 }
+    if flags & 4 != 0 { return -9 }
+    if pid == -1 && cpu == -1 { return -22 }
+    if pid == -1 && !perf_may(w) { return -13 }
+    let lead: u64 = 0
+    if grp != -1 {
+        let g = open_of(w, grp.to_u64())
+        if grp < 0 || g == 0 || w.files[g].kind != F_PERF { return -9 }
+        lead = w.files[g].a + 1
+    }
+    let t = w.cur
+    if pid != -1 && pid != 0 {
+        if pid < 0 { return -3 }
+        let real = pid_real_in(w, w.procs[me(w)].own.pid, pid.to_u32())
+        let .Some(x) = perf_task(w, real) else { return -3 }
+        t = x
+        if w.tasks[t].proc != me(w) && !may_watch(w, w.tasks[t].proc, true) { return -13 }
+    }
+    if cpu != -1 && (cpu < 0 || cpu.to_u64() >= cpus(w)) { return -22 }
+    if kind == 5 { return if r_le(b, 52, 4) == 0 || r_le(b, 52, 4) & 7 == 7 { -22 } else { -28 } } // a breakpoint: as on a machine that has no register for one
+    if kind != 1 || what > 11 { return -2 }
+    let (bad, ring) = ring_asked(b, kind, what)
+    if bad < 0 { return bad }
+    ring.space = w.procs[me(w)].own.pid
+    let _ = period
+    if lead != 0 {
+        if flags & 1 == 0 {
+            let l = lead - 1
+            if w.perfs[l].lead != l + 1 || w.perfs[l].cpu != cpu || w.perfs[l].whole != (pid == -1) || (pid != -1 && w.perfs[l].by != w.tasks[t].tid) || f & 0xc != 0 { return -22 }
+        } else { lead = 0 }
+    }
+    let i = w.perfs.len()
+    for k in 0..w.perfs.len() { if !w.perfs[k].live { i = k; break } }
+    if i >= 4096 { return -24 } // each start of a program and each turn looks at all of them with the lock held
+    let file = file_new(mut w, F_PERF, 0, 2)
+    w.files[file].a = i
+    let fd = fd_new(mut w, file, flags & 8 != 0, 0)
+    if fd < 0 { return fd }
+    w.perf_ids += 1
+    let tid = w.tasks[t].tid
+    let p = Perf { live: true, ring, what, form, inherit: f & 2 != 0, begins: f >> 12 & 1 != 0, by: tid, cpu, whole: pid == -1, looks: [Look { tid }], lead: if lead == 0 { i + 1 } else { lead }, id: w.perf_ids }
+    if i == w.perfs.len() { w.perfs.push(move p) } else { w.perfs[i] = move p }
+    w.perf_by.retain({ x => x.0 != i })
+    w.perf_by.push((i, w.tasks[w.cur].tid))
+    sampling_look(mut w)
+    if f & 1 == 0 { perf_turn(mut w, i, true) }
+    fd
+}
+fn perf_may(w: World) -> bool { right_in(w, 0, 38) || right_in(w, 0, 21) }
+
+fn perf_read(mut w: World, f: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    let i = w.files[f].a
+    let o = perf_value(mut w, i)
+    if n < o.len() { return -28 }
+    if put_bytes(mut w, va, o) { o.len().to_i64() } else { -14 }
+}
+fn perf_value(mut w: World, i0: u64) -> Vec<u8> needs { K } {
+    let i = i0; let form = w.perfs[i].form
+    if form & 8 != 0 { i = w.perfs[i].lead - 1 } // a group is told as a whole, whichever of it is asked
+    let all: Vec<u64> = [i]
+    if form & 8 != 0 { for k in 0..w.perfs.len() { if k != i && w.perfs[k].live && w.perfs[k].lead == i + 1 { all.push(k) } } }
+    let o: Vec<u8> = []; let (v, t) = perf_now(mut w, i)
+    if form & 8 != 0 { put_le(mut o, all.len(), 8) } else { put_le(mut o, v, 8) }
+    if form & 1 != 0 { put_le(mut o, t, 8) }
+    if form & 2 != 0 { put_le(mut o, t, 8) }
+    if form & 8 != 0 { for k in all { let (x, _) = perf_now(mut w, k); put_le(mut o, x, 8); if form & 4 != 0 { put_le(mut o, w.perfs[k].id, 8) }; if form & 16 != 0 { put_le(mut o, w.perfs[k].ring.lost_all, 8) } } } else { if form & 4 != 0 { put_le(mut o, w.perfs[i].id, 8) }; if form & 16 != 0 { put_le(mut o, w.perfs[i].ring.lost_all, 8) } }
+    o
+}
+fn perf_ioctl(mut w: World, f: u64, c: u64, v: u64) -> i64 needs { K, std.Unsafe } {
+    let i = w.files[f].a
+    if c == 0x80082407 { return if put64(mut w, v, w.perfs[i].id) { 0 } else { -14 } }
+    if c == 0x40082404 { let .Some(x) = get64(mut w, v) else { return -14 }; if w.perfs[i].ring.period == 0 || x == 0 || x >> 63 != 0 || w.perfs[i].ring.freq && x > 100000 { return -22 }
+        w.perfs[i].ring.period = if w.perfs[i].what < 2 { std.num.max(if w.perfs[i].ring.freq { 1000000000 / x } else { x }, 10000) } else if w.perfs[i].ring.freq { 1 } else { x }
+        for k in 0..w.perfs[i].looks.len() { w.perfs[i].looks[k].left = w.perfs[i].ring.period }
+        return 0
+    }
+    if c == 0x40042409 { let r = perf_out(w, i); if w.perfs[r].ring.ino == 0 { return -22 }; w.perfs[r].ring.paused = v != 0; return 0 }
+    if c == 0x2405 { return ring_output(mut w, i, v) }
+    if c < PERF_ON || c > 0x2403 { return -25 }
+    if c == 0x2402 { if w.perfs[i].ring.period == 0 || w.perfs[i].inherit { return -22 }; w.perfs[i].ring.most += v; perf_turn(mut w, i, true); return 0 } // so many more samples
+    let all: Vec<u64> = [i]
+    if v & 1 != 0 { all.clear(); let l = w.perfs[i].lead; for k in 0..w.perfs.len() { if w.perfs[k].live && w.perfs[k].lead == l { all.push(k) } } }
+    for k in all { if c == 0x2403 { let run = perf_runs(w, k); perf_again(mut w, k, run); w.perfs[k].sum = 0 } else { perf_turn(mut w, k, c == PERF_ON) } }
+    0
+}
+/// All counters this task made, off or on (prctl).
+fn perf_mine(mut w: World, on: bool) -> i64 needs { K } {
+    let tid = w.tasks[w.cur].tid
+    for x in w.perf_by.clone() { if x.1 == tid && w.perfs[x.0].live { perf_turn(mut w, x.0, on) } }
+    0
+}
+fn perf_closed(mut w: World, i: u64) needs { K, std.Unsafe } {
+    if i >= w.perfs.len() || !w.perfs[i].live { return } // there was no descriptor left for it
+    // the others of its group go on by themselves
+    for k in 0..w.perfs.len() { if k != i && w.perfs[k].live && w.perfs[k].lead == i + 1 { let was = perf_runs(w, k); w.perfs[k].lead = k + 1; if perf_runs(w, k) != was { perf_again(mut w, k, !was) } } }
+    w.perfs[i].live = false; w.perfs[i].looks = []
+    for k in 0..w.perfs.len() { if w.perfs[k].ring.out == i + 1 { w.perfs[k].ring.out = 0 } }
+    let ino = w.perfs[i].ring.ino; w.perfs[i].ring.ino = 0; release_ino(mut w, ino)
+    w.perf_by.retain({ x => x.0 != i })
+    let any = false
+    for x in w.perfs { if x.live { any = true } }
+    if !any { w.perfs = [] }
+    sampling_look(mut w)
+}
+/// Task `t` made task `i`.
+fn perf_born(mut w: World, t: u64, i: u64) needs { K, std.Unsafe } {
+    let up = w.tasks[t].tid; let tid = w.tasks[i].tid
+    for k in 0..w.perfs.len() { if w.perfs[k].live && w.perfs[k].inherit && !w.perfs[k].whole && w.perfs[k].looks.any({ x => x.tid == up }) { let on = perf_runs(w, k); w.perfs[k].looks.push(Look { tid, on }) } }
+    let p = w.procs[w.tasks[t].proc].pid
+    perf_task_told(mut w, 7, i, p, up, t)
+}
+fn perf_died(mut w: World, t: u64) needs { K, std.Unsafe } {
+    let tid = w.tasks[t].tid
+    let up = w.procs[w.tasks[t].proc].ppid
+    perf_task_told(mut w, 4, t, up, up, t)
+    for k in 0..w.perfs.len() { if w.perfs[k].live && !w.perfs[k].whole && w.perfs[k].looks.any({ x => x.tid == tid }) {
+        let run = perf_runs(w, k)
+        perf_again(mut w, k, run)
+        w.perfs[k].looks.retain({ x => x.tid != tid })
+        if w.perfs[k].by == tid { w.perfs[k].over = true }
+        w.events += 1
+    } }
+}
+fn perf_exec(mut w: World, t: u64) needs { K, std.Unsafe } {
+    let tid = w.tasks[t].tid
+    for k in 0..w.perfs.len() { if w.perfs[k].live && w.perfs[k].begins && !w.perfs[k].on && w.perfs[k].looks.any({ x => x.tid == tid }) { w.perfs[k].begins = false; perf_turn(mut w, k, true) } }
+    perf_name(mut w, t, true)
+    perf_mapped(mut w, 0, LIMIT)
+}

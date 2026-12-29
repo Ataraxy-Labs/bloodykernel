@@ -1,0 +1,118 @@
+/// Shared memory that lies in memory alone (mmap without a file, memfd, tmpfs, shmget), shown without the one lock. The file lends its list of pages: a card says where the list is, and a fault finds the
+/// page there and shows it, for writing too, for nobody has to learn of a write to such a file. A page that is not there yet goes the long way, like everything unusual.
+///
+/// Locks: the space's (near.blood), then the card's. Who has a card's lock waits for nobody. With the one lock in hand a card is lent (`loan`, at the end of a turn) and taken back (`loan_shut`).
+/// The counts of pages belong to the one lock. So a fault that shows a page writes it on the card, and the count is raised later, but always before anybody could go by it:
+/// - whoever takes pages out of a program has its space first, and with that everything is counted in (`loan_due`, in space_take and space_sit). The note is on the card before the space's lock is open;
+/// - whoever takes a page from a file, or moves its list, takes the card back first, and with that all its notes (`loan_shut` in unshow, loan_look in set_node). In the same turn it is not lent again.
+namespace kern
+
+const LENTS: u64 = 32
+/// Words of a card, one page each, behind a page whose first word says that some card has a note. Word 56 is card_lock's.
+const L_INO: u64 = 8
+const L_PAGES: u64 = 16
+const L_LAST: u64 = 24
+const L_N: u64 = 32
+const L_ZERO: u64 = 40
+const L_LIST: u64 = 64
+const LENT_MOST: u64 = 960
+@inline fn loan_card(g: u64, ino: u64) -> u64 { g + PG + ino % LENTS * PG }
+
+/// Whether range `v` may be on a space's card. What the file is like is asked when it is lent.
+fn loan_fit(w: World, v: Range) -> bool { w.lend_on && w.lents != 0 && w.shares_on && v.ino != 0 && v.ino & PROC == 0 && v.flags & (NO_WRITE | GUARDED) == 0 && v.prot & W != 0 && v.prot & X == 0 && v.pol == 0 && v.off % PG == 0 }
+/// The long way has just answered a fault in this file. From here on others may find its pages by themselves.
+fn loan(mut w: World, ino: u32) needs { K, std.Unsafe } {
+    if w.lents == 0 || !w.lend_on || ino == 0 || ino & PROC != 0 { return }
+    let n = w.nodes.get(ino.to_u64())
+    if n.kind != N_FILE || n.disk != 0 || n.host != 0 || n.pages == 0 || n.room > FLAT || n.by != w.id || w.forked || w.lean || w.asides.len() > 0 || !w.many { return }
+    let d = loan_card(w.lents, ino.to_u64())
+    let last = std.num.min(n.room, pages_in(n.size))
+    if r64(d + L_INO) == ino.to_u64() && r64(d + L_PAGES) == n.pages && r64(d + L_LAST) == last { return }
+    card_lock(w, d)
+    loan_in(w, d)
+    w64(d + L_PAGES, n.pages); w64(d + L_LAST, last); w64(d + L_ZERO, w.zeros); w64(d + L_INO, ino.to_u64())
+    card_free(w, d)
+}
+/// What is written on the card is counted. Its lock is held.
+fn loan_in(w: World, d: u64) needs { std.Unsafe } { let n = r64(d + L_N); for i in 0..n { hold(w, r32(d + L_LIST + i * 4).to_u64()) }; if n != 0 { w64(d + L_N, 0) } }
+fn loan_back(w: World, d: u64) needs { K, std.Unsafe } { card_lock(w, d); w64(d + L_INO, 0); loan_in(w, d); card_free(w, d) }
+/// A space was just taken: all that was shown in it is counted.
+@inline fn loan_due(mut w: World) needs { K, std.Unsafe } { if w.lents != 0 && r64(w.lents) != 0 { loan_all(mut w) } }
+fn loan_all(mut w: World) needs { K, std.Unsafe } {
+    w64(w.lents, 0)
+    std.sync.fence(.SeqCst)
+    for i in 0..LENTS { let d = loan_card(w.lents, i); if r64(d + L_N) != 0 { card_lock(w, d); loan_in(w, d); card_free(w, d) } }
+}
+/// The file's pages are about to change.
+fn loan_shut(mut w: World, ino: u32) needs { K, std.Unsafe } { if w.lents == 0 { return }; let d = loan_card(w.lents, ino.to_u64()); if r64(d + L_INO) == ino.to_u64() { loan_back(w, d) } }
+/// The node is written anew: with another list, or shorter, the card is not true any more.
+@inline fn loan_look(mut w: World, ino: u32, n: Node) needs { K, std.Unsafe } {
+    if w.lents == 0 { return }
+    let d = loan_card(w.lents, ino.to_u64())
+    if r64(d + L_INO) == ino.to_u64() && (r64(d + L_PAGES) != n.pages || n.kind != N_FILE || std.num.min(n.room, pages_in(n.size)) < r64(d + L_LAST)) { loan_back(w, d) }
+}
+/// Somebody counts or watches pages: none is shown this way.
+fn loan_off(mut w: World) needs { K, std.Unsafe } { if w.lents == 0 { return }; for i in 0..LENTS { let d = loan_card(w.lents, i); if r64(d + L_INO) != 0 { loan_back(w, d) } } }
+
+// ---- without the one lock
+
+fn no_list(q: u64) needs { std.Unsafe } { w64(q + K_NOLIST, r64(q + K_NOLIST) + 1) }
+/// A fault at `va` in area `v` of card `c`, which is shared memory; `s` is its place in the table. The space's lock is held, near_page has looked at the rights and the tables.
+@overflow(wrap) fn near_loan(q: u64, c: u64, v: u64, va: u64, s: u64, write: bool) -> bool needs { K, std.Unsafe } {
+    let e = r64(s)
+    if e != 0 {
+        if e & 1 == 0 || e & E_USER == 0 || (write && is_ro(e)) { return long_way(q, 10) }
+        // another thread was here first, as in near_page
+        if r64(q + 72) == va { w64(q + 72, 0); return long_way(q, 11) }
+        w64(q + 72, va)
+        return true
+    }
+    let g = r64(q + K_LENT)
+    if g == 0 { return long_way(q, 7) }
+    // as for new pages: a third thread may still see what was here before
+    if r64(c + C_SOLO) == 0 { let owed: u64 = 0; let _ = K.get_sys(0xfff8, 7, mut owed); if owed != 0 { return long_way(q, 13) } }
+    let ino = r32(c + C_INO + v * 4).to_u64()
+    let d = loan_card(g, ino)
+    if r64(d + L_INO) != ino { return long_way(q, 7) }
+    let tries: u64 = 0
+    while !K.swap32(0, 1, d) { tries += 1; if tries == 200 { return long_way(q, 2) } }
+    let list = r64(d + L_PAGES); let last = r64(d + L_LAST); let zero = r64(d + L_ZERO)
+    let base = r64(c + C_BASE + v * 8)
+    let k = va / PG + base
+    let n = r64(d + L_N)
+    let fine = r64(d + L_INO) == ino && k < last && n + 16 <= LENT_MOST
+    // Lists lie in the kernel's heap, whose memory comes into being page by page (far in machine.c). Where the file has no page yet, a page of the list may not exist, and only who has the one lock
+    // can make it: so it is asked for before it is read, as in file_copy
+    let seen = (list + k * 4) / PG
+    if fine && K.there(list + k * 4) == 0 { fine = false; no_list(q) }
+    if fine { let f = r32(list + k * 4).to_u64(); fine = f != 0 && f != zero && near_own(q, f * PG) }
+    if fine {
+        std.sync.fence(.Acquire)
+        let prot = r64(c + C_RANGES + v * 24 + 16).to_u32()
+        let p = std.num.max(va / 65536 * 65536, r64(c + C_RANGES + v * 24))
+        let to = std.num.min(va / 65536 * 65536 + 65536, r64(c + C_RANGES + v * 24 + 8))
+        let x = s - (va / PG - p / PG) * 8
+        let had = n
+        w64(g, 1)
+        // the group begins before `va`: if the list's page there is missing, only what lies behind it is shown
+        if K.there(list + (p / PG + base) * 4) == 0 { no_list(q); x += (va / PG - p / PG) * 8; p = va / PG * PG }
+        while p < to {
+            let i = p / PG + base
+            let y = list + i * 4
+            if y / PG != seen && i < last { if K.there(y) == 0 { no_list(q); break }; seen = y / PG }
+            if i < last && r64(x) == 0 {
+                let f = r32(list + i * 4).to_u64()
+                if f != 0 && f != zero && near_own(q, f * PG) { w32(d + L_LIST + n * 4, f.to_u32()); n += 1; w64(x, entry(f, prot, true, true)) }
+            }
+            p += PG; x += 8
+        }
+        w64(d + L_N, n)
+        std.sync.fence(.Release)
+        w64(g, 1)
+        w64(q + K_FAULTS, r64(q + K_FAULTS) + 1)
+        w64(q + K_SHOWN, r64(q + K_SHOWN) + (n - had))
+    }
+    let _ = K.swap32(1, 0, d)
+    if !fine { return long_way(q, 7) }
+    true
+}

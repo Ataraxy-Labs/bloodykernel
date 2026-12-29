@@ -1,0 +1,11 @@
+pidfd (True, True, 7, True, 'ESRCH', 'ESRCH', 'EINVAL', 'EINVAL')
+kill by descriptor (15, 'EBADF')
+take a descriptor (b'root:', 'EBADF')
+clone3 (True, 5, 'EINVAL', 'EINVAL', 'EINVAL')
+clone3 clears handlers 1
+threads 8
+openat2 [b'in', b'out', 'EXDEV', 'EXDEV', 'EXDEV', b'in', b'in', b'in', b'in', b'in', 'EXDEV', 'ELOOP', b'in', 'ENOENT', 'EINVAL', 'EINVAL', 'open', 'EINVAL']
+futexes ['EAGAIN', 'ETIMEDOUT', 'EINVAL', 1, 0, 'EAGAIN', 'ETIMEDOUT', 0, 'EINVAL', 0, 'EAGAIN']
+mq [0, 0, 0, 'ETIMEDOUT', 'EMSGSIZE', (0, 3, 16, 3), True, (4, b'high', 9), (3, b'low', 1), (4, b'low2', 1), 'ETIMEDOUT', 'EMSGSIZE', 0, 'EBUSY', [10], (4, b'ring', 0), (5, b'later', 2), 'EEXIST', 0, 'ENOENT', 'ENOENT', 'EACCES', 'ETIMEDOUT']
+aio [0, 1, 1, 'EBADF', 1, 2, [(11, 9), (22, 5)], b'o aio', 0, 0, 'EINVAL', 'EINVAL']
+misc [0, 0, 0, b'home', 'EINVAL', 0, [12], 'ESRCH', 0, 3, 0, 1, 8192, 'EINVAL', 'EINVAL']

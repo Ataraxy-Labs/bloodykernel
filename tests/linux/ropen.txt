@@ -1,0 +1,17 @@
+opened by None written by None {'uid one': '8', 'uid root': '5', 'uid many': '14', 'gid one': '8', 'gid one denied': '8', 'gid many': '14', 'groups': '4', 'clock': '13'}
+opened by None written by 1000 {'uid one': "'EPERM'", 'uid root': "'EPERM'", 'uid many': "'EPERM'", 'gid one': "'EPERM'", 'gid one denied': "'EPERM'", 'gid many': "'EPERM'", 'groups': '4', 'clock': '13'}
+opened by None written by 2000 {'uid one': "'EPERM'", 'uid root': "'EPERM'", 'uid many': "'EPERM'", 'gid one': "'EPERM'", 'gid one denied': "'EPERM'", 'gid many': "'EPERM'", 'groups': '4', 'clock': '13'}
+opened by 1000 written by None {'uid one': '8', 'uid root': "'EPERM'", 'uid many': "'EPERM'", 'gid one': "'EPERM'", 'gid one denied': '8', 'gid many': "'EPERM'", 'groups': '4', 'clock': "'EACCES'"}
+opened by 1000 written by 1000 {'uid one': '8', 'uid root': "'EPERM'", 'uid many': "'EPERM'", 'gid one': "'EPERM'", 'gid one denied': '8', 'gid many': "'EPERM'", 'groups': '4', 'clock': "'EACCES'"}
+opened by 1000 written by 2000 {'uid one': '8', 'uid root': "'EPERM'", 'uid many': "'EPERM'", 'gid one': "'EPERM'", 'gid one denied': '8', 'gid many': "'EPERM'", 'groups': '4', 'clock': "'EACCES'"}
+opened by 2000 written by None {'uid one': "'EACCES'", 'uid root': "'EACCES'", 'uid many': "'EACCES'", 'gid one': "'EACCES'", 'gid one denied': "'EACCES'", 'gid many': "'EACCES'", 'groups': "'EACCES'", 'clock': "'EACCES'"}
+opened by 2000 written by 1000 {'uid one': "'EACCES'", 'uid root': "'EACCES'", 'uid many': "'EACCES'", 'gid one': "'EACCES'", 'gid one denied': "'EACCES'", 'gid many': "'EACCES'", 'groups': "'EACCES'", 'clock': "'EACCES'"}
+opened by 2000 written by 2000 {'uid one': "'EACCES'", 'uid root': "'EACCES'", 'uid many': "'EACCES'", 'gid one': "'EACCES'", 'gid one denied': "'EACCES'", 'gid many': "'EACCES'", 'groups': "'EACCES'", 'clock': "'EACCES'"}
+how soon it goes (['ok'], "['ok', 'ok', 'ok', 'EACCES']") (['ok'], "['ok', 'ok', 'EACCES']") (['ok'], "['ok', 'ok', 'EACCES']")
+another name EINVAL
+group ('/a', '/b', "'EACCES'")
+group ('/a', '/a/in', "'ok'")
+group ('/a/in', '/a', "'ok'")
+group ('/b', '/a', "'EACCES'")
+group ('open by root', 'True')
+group ('open by 1000', 'EACCES')

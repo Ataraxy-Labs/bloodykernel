@@ -1,0 +1,45 @@
+/// The machine's network card as programs see it: eth0 of the first network, with its address and its ways out. The connections over it, and
+/// those of the first network with itself, are made in ip.blood and tcp.blood; what containers say among themselves never becomes a packet and
+/// stays in sock.blood. A container that turns to the world gets a connection of the machine's own (so_outside), which is what masquerading comes to.
+///
+/// The stack below knows one address and one gate. More of them can be written down with `ip`, and are shown, but only the first counts.
+namespace kern
+
+fn card_link(w: World) -> Option<u64> { for i in 0..w.sp.nets[0].links.len() { if w.sp.nets[0].links[i].kind == CARD { return .Some(i) } }; .None }
+fn four(v: u64) -> Vec<u8> { let o: Vec<u8> = []; put_be(mut o, v, 4); o }
+fn card_add(mut w: World) needs { K, std.Unsafe } {
+    if K.card_ask(0) == 0 { return }
+    let ip = K.card_ask(1); let mask = K.card_ask(2); let gate = K.card_ask(3)
+    let ix: u32 = 2
+    let m: Vec<u8> = []
+    put_be(mut m, K.card_ask(4), 6)
+    w.sp.nets[0].links.push(Link { ix, name: "eth0", kind: CARD, mac: m, up: ip != 0, mtu: K.card_ask(5).to_u32() })
+    w.sp.nets[0].next = 3
+    w.nets_on = true
+    lo_switch(mut w, 0, true)
+    if ip == 0 { return }
+    let len: u32 = 0
+    while len < 32 && mask >> (31 - len).to_u64() & 1 != 0 { len += 1 }
+    let x = Ip { link: ix, fam: 2, b: four(ip), len, scope: 0, cast: four(ip | ~mask & 0xffffffff), label: "eth0" }
+    if gate != 0 { w.sp.nets[0].ways.push(Way { fam: 2, dst: zeros(4), len: 0, gw: four(gate), link: ix, table: 254, proto: 3, scope: 0, kind: 1, prio: 0, src: [] }); ways_sort(mut w, 0) }
+    way_for(mut w, 0, x)
+    w.sp.nets[0].ips.push(move x)
+}
+/// Somebody changed devices, addresses or ways of network `n`: the stack below hears what concerns the card.
+fn card_told(mut w: World, n: u64) needs { K } {
+    if n != 0 { return }
+    let .Some(i) = card_link(w) else { return }
+    if w.sp.nets[0].links[i].mac.len() == 6 { K.card_mac(be(w.sp.nets[0].links[i].mac, 0, 6)) }
+    K.card_also(0)
+    for x in w.sp.nets[0].ips { if x.fam == 2 { if link_at(w, 0, x.link) is .Some(j) { if w.sp.nets[0].links[j].kind != CARD && w.sp.nets[0].links[j].up { K.card_also(be(x.b, 0, 4)) } } } }
+    let ix = w.sp.nets[0].links[i].ix
+    let ip: u64 = 0; let mask: u64 = 0; let gate: u64 = 0
+    if w.sp.nets[0].links[i].up {
+        for x in w.sp.nets[0].ips { if x.link == ix && x.fam == 2 && ip == 0 { ip = be(x.b, 0, 4); mask = be(cut_to([255, 255, 255, 255], x.len), 0, 4) } }
+        let least: u32 = 0xffffffff
+        for y in w.sp.nets[0].ways { if y.link == ix && y.fam == 2 && y.len == 0 && y.table == 254 && y.gw.len() == 4 && y.prio < least { gate = be(y.gw, 0, 4); least = y.prio } }
+    }
+    K.card_tell(ip, mask, gate, w.sp.nets[0].links[i].mtu.to_u64())
+}
+/// The card's row of /proc/net/dev.
+fn card_text(name: str) -> str needs { K } { "${left(name, 6)}: ${left("${K.card_ask(6)}", 7)} ${left("${K.card_ask(7)}", 7)}    0    0    0     0          0         0 ${left("${K.card_ask(8)}", 8)} ${left("${K.card_ask(9)}", 7)}    0    0    0     0       0          0\n" }

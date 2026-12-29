@@ -1,0 +1,267 @@
+/// Devices that sit on others: macvlan, ipvlan and vlan on one below them, and a bond above its ports.
+///
+/// `low` and `lnet` say which device is below and in which network; `tag` is what tells it from its brothers (a mode, or the number of a vlan).
+namespace kern
+
+const MACVLAN: u8 = 16
+const IPVLAN: u8 = 17
+const VLAN: u8 = 18
+const BOND: u8 = 19
+const ON_LOWER: u32 = 1 // aux of a vlan: flags in the lower half, its protocol in the upper
+
+fn dev_kind(s: str) -> u8 { if s == "macvlan" { MACVLAN } else if s == "ipvlan" { IPVLAN } else if s == "vlan" { VLAN } else if s == "bond" { BOND } else { 0 } }
+fn dev_word(k: u8) -> str { if k == MACVLAN { "macvlan" } else if k == IPVLAN { "ipvlan" } else if k == VLAN { "vlan" } else if k == BOND { "bond" } else { "" } }
+fn dev_rides(k: u8) -> bool { k == MACVLAN || k == IPVLAN || k == VLAN }
+fn half_in(a: Vec<(u32, Vec<u8>)>, k: u32, other: u32) -> u32 { if attr_of(a, k) is .Some(v) { if v.len() >= 2 { return v[0].to_u32() | v[1].to_u32() << 8 } }; other }
+fn le16(v: u32) -> Vec<u8> { [(v & 255).to_u8(), (v >> 8 & 255).to_u8()] }
+
+/// Those that ride on a device: (network, place in its list).
+fn dev_kids(w: World, n: u64, ix: u32) -> Vec<(u64, u64)> {
+    let o: Vec<(u64, u64)> = []
+    if !w.layered { return o }
+    for q in 0..w.sp.nets.len() { for i in 0..w.sp.nets[q].links.len() { let k = w.sp.nets[q].links[i].kind; if dev_rides(k) && w.sp.nets[q].links[i].low == ix && w.sp.nets[q].links[i].lnet.to_u64() == n { o.push((q, i)) } } }
+    o
+}
+fn dev_mode_ok(k: u8, v: u32) -> bool { if k == MACVLAN { v == 1 || v == 2 || v == 4 || v == 8 || v == 16 } else { v <= 2 } }
+/// What a new one asks for: its device below, its tag and the rest; or why not. `n` is the network the message speaks of.
+fn dev_wants(w: World, n: u64, k: u8, a: Vec<(u32, Vec<u8>)>, info: Vec<(u32, Vec<u8>)>, mut low: u32, mut tag: u32, mut aux: u32) -> i32 {
+    let d = nl_attrs(attr_of(info, 2) ?? [], 0)
+    if k == BOND {
+        tag = if attr_of(d, 1) is .Some(v) { if v.len() > 0 { v[0].to_u32() } else { 0 } } else { 0 }
+        aux = word_in(d, 3)
+        return if tag > 6 { -22 } else { 0 }
+    }
+    if attr_of(a, 5).is_none() { return -22 }
+    low = word_in(a, 5)
+    if k == VLAN {
+        let .Some(b) = attr_of(d, 1) else { return -22 }
+        if b.len() < 2 { return -34 }
+        tag = half_in(d, 1, 0)
+        if tag >= 4095 { return -34 }
+        let p = attr_of(d, 5) ?? [0x81, 0]
+        if p.len() < 2 { return -34 }
+        let proto = be(p, 0, 2).to_u32()
+        if proto != 0x8100 && proto != 0x88a8 { return -93 }
+        let f: u32 = 1
+        if attr_of(d, 2) is .Some(x) { if x.len() >= 8 { f = f & ~nl_get(x, 4) | (nl_get(x, 0) & nl_get(x, 4)); if nl_get(x, 0) & nl_get(x, 4) & ~31u32 != 0 { return -22 } } }
+        aux = f | proto << 16
+    } else if k == MACVLAN {
+        tag = if attr_of(d, 1).is_some() { word_in(d, 1) } else { 2 }
+        if !dev_mode_ok(k, tag) { return -22 }
+        aux = half_in(d, 2, 0)
+        if aux & ~3u32 != 0 { return -22 }
+    } else {
+        tag = half_in(d, 1, 1)
+        aux = half_in(d, 2, 0)
+        if tag > 2 || aux > 2 { return -22 }
+    }
+    if low == 1 { return if k == VLAN { -95 } else { -22 } }
+    let .Some(i) = link_at(w, n, low) else { return -19 }
+    // one on another of its kind has the same device below
+    if k != VLAN && w.sp.nets[n].links[i].kind == k { let q = w.sp.nets[n].links[i].clone(); if q.lnet.to_u64() == n { low = q.low } else { return -22 } }
+    let below = w.sp.nets[n].links[link_at(w, n, low) ?? 0].kind
+    if below == TUN || below == WIREGUARD { return if k == VLAN { -95 } else { -22 } }
+    for x in dev_kids(w, n, low) {
+        let y = w.sp.nets[x.0].links[x.1].clone()
+        if k == VLAN && y.kind == VLAN && y.tag == tag && y.aux >> 16 == aux >> 16 { return -17 }
+        if k == MACVLAN && y.kind == IPVLAN || k == IPVLAN && y.kind == MACVLAN { return -16 }
+        if k == MACVLAN && y.kind == MACVLAN && (tag == 8 || y.tag == 8) { return -22 }
+    }
+    if k != VLAN { if link_at(w, n, low) is .Some(j) { if w.sp.nets[n].links[j].master != 0 { return -16 } } }
+    0
+}
+/// A new one was put into the list of `home`: what it has from the device below.
+fn dev_made(mut w: World, n: u64, home: u64, ix: u32, k: u8, a: Vec<(u32, Vec<u8>)>, low: u32, tag: u32, aux: u32) {
+    let .Some(i) = link_at(w, home, ix) else { return }
+    w.sp.nets[home].links[i].tag = tag; w.sp.nets[home].links[i].aux = aux
+    w.layered = true
+    if k == BOND { return }
+    w.sp.nets[home].links[i].low = low; w.sp.nets[home].links[i].lnet = n.to_u32()
+    let .Some(j) = link_at(w, n, low) else { return }
+    let m = link_mac(w, n, j); let mtu = w.sp.nets[n].links[j].mtu
+    if attr_of(a, 4).is_none() { w.sp.nets[home].links[i].mtu = mtu }
+    if attr_of(a, 1).is_none() && (k != MACVLAN || tag == 8) { w.sp.nets[home].links[i].mac = m }
+    if k == IPVLAN { for x in dev_kids(w, n, low) { w.sp.nets[x.0].links[x.1].tag = tag; w.sp.nets[x.0].links[x.1].aux = aux } } // one mode for all on a device
+}
+/// `ip link set … type …` for one that is there.
+fn dev_change(mut w: World, n: u64, i: u64, info: Vec<(u32, Vec<u8>)>) -> i32 {
+    let k = w.sp.nets[n].links[i].kind
+    let d = nl_attrs(attr_of(info, 2) ?? [], 0)
+    if d.len() == 0 { return 0 }
+    if k == MACVLAN && attr_of(d, 1).is_some() { let v = word_in(d, 1); if !dev_mode_ok(k, v) || (v == 8) != (w.sp.nets[n].links[i].tag == 8) { return -22 }; w.sp.nets[n].links[i].tag = v }
+    if k == IPVLAN {
+        let v = half_in(d, 1, w.sp.nets[n].links[i].tag); let f = half_in(d, 2, w.sp.nets[n].links[i].aux)
+        if v > 2 || f > 2 { return -22 }
+        let (q, low) = (w.sp.nets[n].links[i].lnet.to_u64(), w.sp.nets[n].links[i].low)
+        for x in dev_kids(w, q, low) { w.sp.nets[x.0].links[x.1].tag = v; w.sp.nets[x.0].links[x.1].aux = f }
+    }
+    if k == BOND {
+        let ix = w.sp.nets[n].links[i].ix
+        if attr_of(d, 1) is .Some(v) { if v.len() == 0 || v[0] > 6 { return -22 }; if v[0].to_u32() != w.sp.nets[n].links[i].tag { if w.sp.nets[n].links.any({ x => x.master == ix }) { return -39 }; if w.sp.nets[n].links[i].up { return -16 }; w.sp.nets[n].links[i].tag = v[0].to_u32() } }
+        if attr_of(d, 3).is_some() { w.sp.nets[n].links[i].aux = word_in(d, 3) }
+        for a in [2u32, 11u32] { if attr_of(d, a).is_some() { let v = word_in(d, a); if v != 0 { let .Some(j) = link_at(w, n, v) else { return -22 }; if w.sp.nets[n].links[j].master != ix || !matches_active(w.sp.nets[n].links[i].tag) { return -22 } }; w.sp.nets[n].links[i].low = v } }
+    }
+    0
+}
+fn matches_active(mode: u32) -> bool { mode == 1 || mode == 5 || mode == 6 }
+/// The port a bond sends by: the one it was told, else the first that runs.
+fn bond_by(w: World, n: u64, i: u64) -> u32 {
+    let (ix, want) = (w.sp.nets[n].links[i].ix, w.sp.nets[n].links[i].low)
+    let best: u32 = 0
+    for j in 0..w.sp.nets[n].links.len() { if w.sp.nets[n].links[j].master == ix && link_runs(w, n, j) { let x = w.sp.nets[n].links[j].ix; if x == want { return x }; if best == 0 { best = x } } }
+    best
+}
+/// A device becomes a port: it must be off, and is switched on; the first gives the bond its address, and all have that one from then on.
+fn bond_take(mut w: World, n: u64, i: u64, j: u64) -> i32 {
+    if w.sp.nets[n].links[i].up { return -1 }
+    let k = w.sp.nets[n].links[i].kind
+    if k == BOND || k == TUN || k == WIREGUARD { return -95 }
+    let b = w.sp.nets[n].links[j].ix
+    if !w.sp.nets[n].links[j].set_mac && !w.sp.nets[n].links.any({ x => x.master == b }) { w.sp.nets[n].links[j].mac = w.sp.nets[n].links[i].mac.clone() }
+    w.sp.nets[n].links[i].mac = w.sp.nets[n].links[j].mac.clone()
+    w.sp.nets[n].links[i].mtu = w.sp.nets[n].links[j].mtu
+    w.sp.nets[n].links[i].master = b
+    link_switch(mut w, n, i, true)
+    0
+}
+/// Whether what is below lets something through.
+fn dev_runs(w: World, n: u64, i: u64) -> bool {
+    if w.sp.nets[n].links[i].kind == BOND { return bond_by(w, n, i) != 0 }
+    let q = w.sp.nets[n].links[i].lnet.to_u64()
+    if link_at(w, q, w.sp.nets[n].links[i].low) is .Some(j) { link_runs(w, q, j) } else { false }
+}
+fn dev_info(w: World, n: u64, i: u64) -> Vec<u8> {
+    let x = w.sp.nets[n].links[i].clone()
+    let o: Vec<u8> = []
+    if x.kind == MACVLAN { nl_attr(mut o, 1, le32(x.tag)); nl_attr(mut o, 2, le16(x.aux)) }
+    if x.kind == IPVLAN { nl_attr(mut o, 1, le16(x.tag)); nl_attr(mut o, 2, le16(x.aux)) }
+    if x.kind == VLAN { nl_attr(mut o, 5, [(x.aux >> 24).to_u8(), (x.aux >> 16 & 255).to_u8()]); nl_attr(mut o, 1, le16(x.tag)); let f = le32(x.aux & 0xffff); f.push_bytes(le32(0xffffffff)); nl_attr(mut o, 2, f) }
+    if x.kind == BOND {
+        nl_attr(mut o, 1, [x.tag.to_u8()])
+        let by = bond_by(w, n, i)
+        if by != 0 && matches_active(x.tag) { nl_attr(mut o, 2, le32(by)) }
+        nl_attr(mut o, 3, le32(x.aux)); nl_attr(mut o, 4, le32(0)); nl_attr(mut o, 5, le32(0)); nl_attr(mut o, 6, [1]); nl_attr(mut o, 7, le32(0)); nl_attr(mut o, 9, le32(0)); nl_attr(mut o, 10, le32(0))
+        if x.low != 0 { nl_attr(mut o, 11, le32(x.low)) }
+        nl_attr(mut o, 12, [0]); nl_attr(mut o, 13, [0]); nl_attr(mut o, 14, [0]); nl_attr(mut o, 15, le32(1)); nl_attr(mut o, 16, [1]); nl_attr(mut o, 17, [0]); nl_attr(mut o, 18, le32(0)); nl_attr(mut o, 19, le32(1)); nl_attr(mut o, 20, le32(1)); nl_attr(mut o, 21, [0]); nl_attr(mut o, 22, [0]); nl_attr(mut o, 27, [1])
+    }
+    o
+}
+/// A device is switched on or off: vlans on it go off with it, and can't be on without it.
+fn dev_switched(mut w: World, n: u64, ix: u32, on: bool) { if !on { for x in dev_kids(w, n, ix) { if w.sp.nets[x.0].links[x.1].kind == VLAN && w.sp.nets[x.0].links[x.1].aux & 4 == 0 { link_switch(mut w, x.0, x.1, false) } } } }
+fn dev_may(w: World, n: u64, i: u64) -> i32 {
+    if w.sp.nets[n].links[i].kind != VLAN || w.sp.nets[n].links[i].aux & 4 != 0 { return 0 }
+    let q = w.sp.nets[n].links[i].lnet.to_u64()
+    if link_at(w, q, w.sp.nets[n].links[i].low) is .Some(j) { if w.sp.nets[q].links[j].up { return 0 } }
+    -100
+}
+/// A device is gone, and with it all that rode on it.
+fn dev_gone(mut w: World, n: u64, ix: u32) {
+    while true { let k = dev_kids(w, n, ix); if k.len() == 0 { return }; let y = w.sp.nets[k[0].0].links[k[0].1].ix; link_drop(mut w, k[0].0, y) }
+}
+
+// ---- who hears it
+
+/// wire() where devices ride on others: a walk over what leaves a device (out) and what comes to one, with the numbers of the vlans it is in.
+fn spread_out(w: World, n: u64, ix: u32, vx: bool) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    let todo: Vec<(u64, u32, bool, u64)> = [(n, ix, true, 0)] // network, device, leaving, vlans: 13 bits each, the innermost lowest
+    let seen: Vec<(u64, u32, bool, u64)> = [(n, ix, true, 0)]
+    while todo.try_pop() is .Some(t) {
+        let (q, d, leaving, tags) = t
+        let .Some(j) = link_at(w, q, d) else { continue }
+        if !w.sp.nets[q].links[j].up { continue }
+        let x = w.sp.nets[q].links[j].clone()
+        let next: Vec<(u64, u32, bool, u64)> = []
+        if leaving {
+            if x.kind == VETH { if link_runs(w, q, j) { next.push((x.far.to_u64(), x.peer, false, tags)) } }
+            else if x.kind == VXLAN { if vx { for y in vx_ends(w, q, d) { next.push((y.0, y.1, false, tags)) } } }
+            else if x.kind == BRIDGE { for y in w.sp.nets[q].links { if y.master == d { next.push((q, y.ix, true, tags)) } } }
+            else if x.kind == BOND { let by = bond_by(w, q, j); if by != 0 { next.push((q, by, true, tags)) } }
+            else if x.kind == VLAN { if tags >> 39 == 0 { next.push((x.lnet.to_u64(), x.low, true, tags << 13 | (x.tag + 1).to_u64())) } }
+            else if x.kind == MACVLAN || x.kind == IPVLAN {
+                next.push((x.lnet.to_u64(), x.low, true, tags))
+                let near_ = if x.kind == MACVLAN { x.tag == 4 } else { x.aux == 0 }
+                if near_ { if link_at(w, x.lnet.to_u64(), x.low) is .Some(l) { if w.sp.nets[x.lnet.to_u64()].links[l].up { for y in dev_kids(w, x.lnet.to_u64(), x.low) { let z = w.sp.nets[y.0].links[y.1].clone(); if (y.0 != q || z.ix != d) && z.kind == x.kind && z.tag == x.tag { next.push((y.0, z.ix, false, tags)) } } } } }
+            }
+        } else {
+            let taken = false
+            for y in dev_kids(w, q, d) {
+                let z = w.sp.nets[y.0].links[y.1].clone()
+                if z.kind == VLAN { if tags & 0x1fff == (z.tag + 1).to_u64() { next.push((y.0, z.ix, false, tags >> 13)); taken = true } } else { next.push((y.0, z.ix, false, tags)); if z.kind == MACVLAN && z.tag == 8 { taken = true } }
+            }
+            if !taken {
+                if x.master != 0 {
+                    if link_at(w, q, x.master) is .Some(b) { if w.sp.nets[q].links[b].up {
+                        next.push((q, x.master, false, tags))
+                        if w.sp.nets[q].links[b].kind == BRIDGE { for y in w.sp.nets[q].links { if y.master == x.master && y.ix != d { next.push((q, y.ix, true, tags)) } } }
+                    } }
+                } else if tags == 0 { out.push((q, d)) }
+            }
+        }
+        for y in next { if !seen.any({ s => s.0 == y.0 && s.1 == y.1 && s.2 == y.2 && s.3 == y.3 }) { seen.push(y); todo.push(y) } }
+    }
+    out
+}
+
+// ---- frames, for those who make them themselves
+
+fn frame_mac(f: Vec<u8>) -> u64 { be(f, 0, 6) }
+/// A frame leaves through one of these.
+fn dev_leave(mut w: World, n: u64, i: u64, frame: Vec<u8>, proto: u64, deep: u32) needs { K, std.Unsafe } {
+    if deep > 8 { return }
+    let x = w.sp.nets[n].links[i].clone()
+    if !x.up || frame.len() < 14 { return }
+    if x.kind == BOND { let by = bond_by(w, n, i); if by != 0 { pk_leave(mut w, n, by, frame, proto, .None, deep + 1) }; return }
+    let q = x.lnet.to_u64()
+    if x.kind == VLAN {
+        let f: Vec<u8> = frame[..12].to_vec()
+        put_be(mut f, (x.aux >> 16).to_u64(), 2); put_be(mut f, x.tag.to_u64(), 2)
+        f.push_bytes(frame[12..])
+        pk_leave(mut w, q, x.low, f, (x.aux >> 16).to_u64(), .None, deep + 1)
+        return
+    }
+    let near_ = if x.kind == MACVLAN { x.tag == 4 } else { x.aux == 0 }
+    if near_ {
+        for y in dev_kids(w, q, x.low) {
+            let z = w.sp.nets[y.0].links[y.1].clone()
+            if y.0 == n && z.ix == x.ix || z.kind != x.kind || z.tag != x.tag { continue }
+            let own = x.kind == MACVLAN && frame_mac(frame) == be(z.mac, 0, 6)
+            if own || frame[0] & 1 != 0 || x.kind == IPVLAN { pk_come(mut w, y.0, z.ix, frame, deep + 1) }
+            if own { return }
+        }
+    }
+    pk_leave(mut w, q, x.low, frame, proto, .None, deep + 1)
+}
+/// A frame came to a device with others on it, or to a port of a bond. True: it is theirs alone.
+fn dev_come(mut w: World, n: u64, ix: u32, frame: Vec<u8>, deep: u32) -> bool needs { K, std.Unsafe } {
+    let kids = dev_kids(w, n, ix)
+    let p = be(frame, 12, 2)
+    let mine = false
+    for y in kids {
+        let z = w.sp.nets[y.0].links[y.1].clone()
+        if z.kind == VLAN {
+            if p != (z.aux >> 16).to_u64() || frame.len() < 18 || be(frame, 14, 2) & 0xfff != z.tag.to_u64() { continue }
+            let f: Vec<u8> = frame[..12].to_vec(); f.push_bytes(frame[16..])
+            pk_come(mut w, y.0, z.ix, f, deep + 1)
+            return true
+        }
+        let own = z.kind == IPVLAN || frame_mac(frame) == be(z.mac, 0, 6) || z.tag == 8
+        if own || frame[0] & 1 != 0 { pk_come(mut w, y.0, z.ix, frame, deep + 1) }
+        if own && z.kind == MACVLAN { mine = true; break }
+    }
+    mine
+}
+/// /proc/net/vlan/config and the bonds' own files are not made: `ip -d link` says the same.
+fn bond_text(w: World, n: u64, i: u64, f: str) -> str {
+    let x = w.sp.nets[n].links[i].clone()
+    let names = ["balance-rr", "active-backup", "balance-xor", "broadcast", "802.3ad", "balance-tlb", "balance-alb"]
+    if f == "mode" { return "${names[x.tag.to_u64()]} ${x.tag}" }
+    if f == "miimon" { return "${x.aux}" }
+    if f == "mii_status" { return if link_runs(w, n, i) { "up" } else { "down" } }
+    if f == "active_slave" { if matches_active(x.tag) { let by = bond_by(w, n, i); if link_at(w, n, by) is .Some(j) { return w.sp.nets[n].links[j].name.clone() } }; return "" }
+    let s = ""
+    for y in w.sp.nets[n].links { if y.master == x.ix { if s != "" { s.push(" ") }; s.push(y.name) } }
+    s
+}
+const BOND_FILES: str = "active_slave miimon mii_status mode slaves"
+const WIREGUARD: u8 = 20

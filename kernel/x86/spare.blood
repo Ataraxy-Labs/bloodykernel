@@ -1,0 +1,198 @@
+/// Memory nobody uses goes back to the host, so that a server holds what its machines need now and not the most they ever needed. The way out is the
+/// reporting queue of a virtio balloon (virtio.c); without such a device nothing here runs.
+///
+/// What is free is put aside in `rest` for two seconds. Pages that somebody needs are taken from there only when `free` is empty, so what is still in
+/// it afterwards was not used in that time. That goes to the host in stretches of 64 kB and more, and waits in `away` until it is needed again. Its bytes are
+/// then whatever the host gives (zeros), and whoever takes a page fills it, as with every page that was used before.
+///
+/// Pages of files that the disk has as well go too, once the machine has done next to nothing for ten seconds.
+namespace kern
+
+pub struct Spare { looked: u64 = 0,
+    /// 0 not looked yet, 1 there is a device, 2 there is none
+    on: u8 = 0
+    at: u64 = 0
+    rest: Vec<u32>, cold: Vec<u64>, cold_n: u64 = 0, word: u64 = 0
+    /// first page and how many, what the host has; and all of them together
+    away: Vec<(u32, u32)>, away_n: u64 = 0
+    /// pages in pieces too small to be sent, which stay in `free`
+    small: u64 = 0
+    file_at: u64 = 0, file_spent: u64 = 0, file_calls: u64 = 0, file_stay: u64 = 0, file_go: bool = false
+    /// Pieces of 2 MB in a row: how many of those in `pool.wide` nobody has asked for since the wait began, when it ends, and the ones the host has, by their first page.
+    /// `bigback=off` on the command line: pieces that came back stay with us, as before.
+    wide_low: u64 = 0, wide_at: u64 = 0, wide_away: Vec<u32> = [], big_off: bool = false, wide_n: u64 = 0
+}
+fn Spare.none() -> Spare { Spare { rest: [], cold: [], away: [] } }
+
+const AWAY_LEAST: u64 = 1024
+const AWAY_RUN: u64 = 16
+const AWAY_WAIT: u64 = 2000000000
+const FILES_WAIT: u64 = 120000000000
+/// So many pages in one stretch, stretches in one request, and requests before others have a turn.
+const AWAY_MOST: u64 = 512
+const AWAY_ROW: u64 = 32
+
+@inline fn spare_pages(w: World) -> u64 { w.disks.spare_.rest.len() + w.disks.spare_.cold_n + w.disks.spare_.away_n + w.disks.spare_.wide_away.len() * 512 + tidy_pages(w) }
+
+/// Called when nothing is in `free`: some of what was put aside comes back, what the host has last.
+@inline fn cold_in(mut w: World) needs { K, std.Unsafe } { if w.disks.spare_.on == 1 && w.free.len() == 0 { cold_back(mut w) } }
+fn cold_back(mut w: World) needs { K, std.Unsafe } {
+    let n: u64 = 0
+    while n < 256 { if w.disks.spare_.rest.try_pop() is .Some(f) { w.free.push(f); n += 1 } else { break } }
+    if n > 0 { return }
+    if w.disks.spare_.cold_n > 0 {
+        // from the far end, where sending has not come yet
+        let i = w.disks.spare_.cold.len()
+        while i > 0 && n < 64 {
+            i -= 1
+            let m = w.disks.spare_.cold[i]
+            if m == 0 { continue }
+            for b in 0..64u64 { if m >> b & 1 != 0 { w.free.push((i * 64 + b).to_u32()); n += 1 } }
+            w.disks.spare_.cold[i] = 0
+        }
+        w.disks.spare_.cold_n -= n
+        if n > 0 { return }
+    }
+    // what the host has costs it memory again; a used piece of 2 MB that lies here does not, so `take` cuts that up first
+    if !w.disks.spare_.big_off && (w.pool.wide.len() > 0 || w.pool.back.len() > 0 || w.next != w.end) { return }
+    if w.disks.spare_.away.len() == 0 { if w.disks.spare_.wide_away.try_pop() is .Some(x) { w.disks.spare_.away.push((x, 512)); w.disks.spare_.away_n += 512 } }
+    if w.disks.spare_.away.try_pop() is .Some(r) {
+        let k = std.num.min(r.1.to_u64(), 64)
+        let left = r.1.to_u64() - k
+        if left > 0 { w.disks.spare_.away.push((r.0, left.to_u32())) }
+        for i in 0..k { w.free.push((r.0.to_u64() + left + i).to_u32()) }
+        w.disks.spare_.away_n -= k
+    }
+}
+/// The next stretch of pages that lie side by side: its first page and how many, or 0 of them at the end. Short ones go back to `free` on the way.
+fn cold_run(mut w: World) -> (u64, u64) needs { std.Unsafe } {
+    let words = w.disks.spare_.cold.len()
+    while w.disks.spare_.word < words {
+        let i = w.disks.spare_.word
+        let m = w.disks.spare_.cold[i]
+        if m == 0 { w.disks.spare_.word = i + 1; continue }
+        let b: u64 = 0
+        while m >> b & 1 == 0 { b += 1 }
+        let first = i * 64 + b
+        let n: u64 = 0
+        while n < AWAY_MOST {
+            let p = first + n
+            if p / 64 >= words { break }
+            // a stretch ends where 2 MB end, so that 2 MB of which all is free are one stretch and can be had again as one page
+            if n > 0 && p % 512 == 0 && !w.disks.spare_.big_off { break }
+            let x = w.disks.spare_.cold[p / 64]
+            if x >> p % 64 & 1 == 0 { break }
+            w.disks.spare_.cold[p / 64] = x & ~(1u64 << p % 64)
+            n += 1
+        }
+        w.disks.spare_.cold_n -= n
+        if n >= AWAY_RUN { return (first, n) }
+        for k in 0..n { w.free.push((first + k).to_u32()) }
+        w.disks.spare_.small += n
+    }
+    (0, 0)
+}
+/// Has its turn whenever the kernel looks for something to run, and says when it wants the next, 0 for never: a machine with nothing to give back sleeps on.
+@inline fn cold_look(mut w: World, now: u64) -> u64 needs { K, std.Unsafe } { if w.disks.spare_.on == 2 { 0 } else { w.disks.spare_.looked = now; cold_turn(mut w, now) } }
+/// Whether nothing is missed when `alarms` is left out: it has looked less than a millisecond ago, or never will. A machine that is always busy gives back too.
+@inline fn cold_still(w: World) -> bool needs { K } { w.disks.spare_.on == 2 || turn_clock(w) < w.disks.spare_.looked + 1000000 }
+fn cold_turn(mut w: World, now: u64) -> u64 needs { K, std.Unsafe } {
+    if w.disks.spare_.on == 0 { w.disks.spare_.on = if !w.fixed && !disk_tree() && K.bal_start() != 0 { 1 } else { 2 }; if w.disks.spare_.on == 2 { return 0 } }
+    let next = files_turn(mut w, now)
+    next = first_of(next, wide_turn(mut w, now))
+    if w.disks.spare_.on == 2 { return 0 }
+    if w.disks.spare_.cold_n > 0 || w.disks.spare_.word < w.disks.spare_.cold.len() {
+        if now < w.disks.spare_.at { return first_of(next, w.disks.spare_.at) }
+        // each request is waited for, about a tenth of a millisecond; then others may have the lock
+        for _ in 0..4 { if !send_away(mut w) { break } }
+        let more = w.disks.spare_.word < w.disks.spare_.cold.len()
+        if !more { w.disks.spare_.cold = []; w.disks.spare_.word = 0; w.disks.spare_.cold_n = 0 }
+        // after the last one too: what came free meanwhile has its own two seconds, and an idle machine would not come by for it
+        w.disks.spare_.at = now + 1000000
+        return first_of(next, w.disks.spare_.at)
+    }
+    if w.disks.spare_.rest.len() > 0 {
+        if now < w.disks.spare_.at { return first_of(next, w.disks.spare_.at) }
+        let rest = std.mem.take(mut w.disks.spare_.rest)
+        let top: u64 = 0
+        for f in rest { top = std.num.max(top, f.to_u64()) }
+        w.disks.spare_.cold = Vec.filled(top / 64 + 1, 0u64)
+        for f in rest { let i = f.to_u64(); w.disks.spare_.cold[i / 64] = w.disks.spare_.cold[i / 64] | 1u64 << i % 64 }
+        w.disks.spare_.cold_n = rest.len(); w.disks.spare_.word = 0; w.disks.spare_.small = 0
+        w.disks.spare_.at = now
+        return now + 1
+    }
+    // what the kernel gave back within itself counts too, when it is much
+    if K.kern_loose() > w.disks.stayed + AWAY_LEAST { K.kern_squeeze(); w.disks.stayed = K.kern_loose() }
+    if K.kern_spares() > ours_least(w) + AWAY_LEAST { let all = w.disks.total; let _ = squeeze(mut w, all, false) }
+    w.disks.spare_.small = std.num.min(w.disks.spare_.small, w.free.len())
+    if w.free.len() < w.disks.spare_.small + AWAY_LEAST { return next }
+    w.disks.spare_.rest = std.mem.take(mut w.free)
+    w.disks.spare_.at = now + AWAY_WAIT
+    first_of(next, w.disks.spare_.at)
+}
+/// One request. False when nothing is left to send, or the device does not answer: what it was told is then never used again, since it may still go.
+fn send_away(mut w: World) -> bool needs { K, std.Unsafe } {
+    let row: Vec<(u32, u32)> = []
+    while row.len() < AWAY_ROW {
+        let (f, n) = cold_run(mut w)
+        if n == 0 { break }
+        K.bal_put(row.len(), f * PG, n * PG)
+        row.push((f.to_u32(), n.to_u32()))
+    }
+    if row.len() == 0 { return false }
+    if K.bal_send(row.len()) == 0 { bal_deaf(mut w); return false }
+    for r in row { if r.1 == 512 && r.0 % 512 == 0 && !w.disks.spare_.big_off { w.disks.spare_.wide_away.push(r.0) } else { w.disks.spare_.away.push(r); w.disks.spare_.away_n += r.1.to_u64() } }
+    true
+}
+fn bal_deaf(mut w: World) needs { K, std.Unsafe } {
+    say_disk("the balloon does not answer")
+    while w.disks.spare_.cold_n > 0 { let (f, n) = cold_run(mut w); if n == 0 { break }; for k in 0..n { w.free.push((f + k).to_u32()) } }
+    w.disks.spare_.on = 2
+    // what is with the host stays to be had again
+    for r in w.disks.spare_.away { for k in 0..r.1.to_u64() { w.free.push((r.0.to_u64() + k).to_u32()) } }
+    for x in w.disks.spare_.wide_away { w.pool.wide.push(x) }
+    w.disks.spare_.away = []; w.disks.spare_.away_n = 0; w.disks.spare_.wide_away = []; w.disks.spare_.cold = []; w.disks.spare_.word = 0
+}
+/// Pieces of 2 MB that came back (huge.blood) and that nobody asked for in two seconds go to the host as well. The last one in is the first one out, so those at the
+/// bottom of the row are the ones not needed. Eight in one request, and one request in a millisecond: the host takes 16 MB back while everybody waits.
+fn wide_turn(mut w: World, now: u64) -> u64 needs { K, std.Unsafe } {
+    let n = w.pool.wide.len()
+    if n == 0 || w.disks.spare_.big_off { w.disks.spare_.wide_at = 0; return 0 }
+    if w.disks.spare_.wide_at == 0 { w.disks.spare_.wide_at = now + AWAY_WAIT; w.disks.spare_.wide_low = n; return w.disks.spare_.wide_at }
+    w.disks.spare_.wide_low = std.num.min(w.disks.spare_.wide_low, n)
+    if now < w.disks.spare_.wide_at { return w.disks.spare_.wide_at }
+    let k = std.num.min(w.disks.spare_.wide_low, 8)
+    if k == 0 { w.disks.spare_.wide_at = now + AWAY_WAIT; w.disks.spare_.wide_low = n; return w.disks.spare_.wide_at }
+    let all = std.mem.take(mut w.pool.wide)
+    for i in 0..n { if i < k { K.bal_put(i, all[i].to_u64() * PG, 512 * PG) } else { w.pool.wide.push(all[i]) } }
+    // no answer: what it was told of may still go, and is never used again
+    if K.bal_send(k) == 0 { bal_deaf(mut w); return 0 }
+    for i in 0..k { w.disks.spare_.wide_away.push(all[i]) }
+    w.disks.spare_.wide_n += k
+    w.disks.spare_.wide_low -= k
+    w.disks.spare_.wide_at = now + (if w.disks.spare_.wide_low > 0 { 1000000 } else { AWAY_WAIT })
+    if w.disks.spare_.wide_low == 0 { w.disks.spare_.wide_low = n - k }
+    w.disks.spare_.wide_at
+}
+/// 2 MB in a row that the host has, to be used again; 0: none. Asked when no fresh ones are left.
+fn wide_home(mut w: World) -> u64 { if w.disks.spare_.wide_away.try_pop() is .Some(x) { x.to_u64() } else { 0 } }
+/// Pages of files, when the programs used less than a hundredth of one processor for ten seconds.
+fn files_turn(mut w: World, now: u64) -> u64 needs { K, std.Unsafe } {
+    let n = w.disks.queue.len() - w.disks.head
+    if w.disks.spare_.file_go {
+        let had = pages_left(w)
+        reclaim(mut w, 1024, false)
+        if pages_left(w) + w.limbo.len() < had + 512 { w.disks.spare_.file_go = false; w.disks.spare_.file_stay = w.disks.queue.len() - w.disks.head; w.disks.spare_.file_at = 0; return 0 }
+        return now + 1000000
+    }
+    w.disks.spare_.file_stay = std.num.min(w.disks.spare_.file_stay, n)
+    if n < w.disks.spare_.file_stay + AWAY_LEAST { w.disks.spare_.file_at = 0; return 0 }
+    if w.disks.spare_.file_at == 0 || now >= w.disks.spare_.file_at {
+        if w.many { charge_others(mut w) }
+        let calm = w.disks.spare_.file_at != 0 && w.spent - w.disks.spare_.file_spent < FILES_WAIT / 100 && w.calls - w.disks.spare_.file_calls < 20000
+        w.disks.spare_.file_at = now + FILES_WAIT; w.disks.spare_.file_spent = w.spent; w.disks.spare_.file_calls = w.calls
+        if calm { w.disks.spare_.file_go = true; return now + 1 }
+    }
+    w.disks.spare_.file_at
+}

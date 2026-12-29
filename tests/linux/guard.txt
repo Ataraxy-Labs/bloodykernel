@@ -1,0 +1,15 @@
+landlock asks [7, 'EFAULT', 'EINVAL', 'ENOMSG', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'E2BIG', 'E2BIG', 'EINVAL', 'ENOMSG', 0, 'EBADF', 'EBADFD', 'EBADF', 'EINVAL', 'EINVAL', 'EFAULT', 'EINVAL', 'EBADF', 'EBADFD', 'EINVAL', 'EINVAL', 'ENOMSG', 'EINVAL', 0, 'EINVAL', 'EINVAL']
+landlock walls [0, 0, 0, (0, 0), 'ok', 'EACCES', 'ok', 'ok', 'EACCES', 'EACCES', 'ok', 'EACCES', 'ok', 'ok', 'EACCES', 'ok', 'EACCES', 'ok', 'EACCES', 'ok', 'EACCES', 'ok', 'EACCES', 'ok', 'ok', 'EACCES', 'EACCES', 'ok', 'EACCES', 'EXDEV', 'ok', 'EACCES', 'ok', 'ok', 'ok', 'ok', 'ok', 1]
+landlock twice [0, (0, 0), 0, (0, 0), 'EACCES', 'EACCES', 'ok', 'EACCES', 'ok', 'EXDEV', 'ok']
+landlock layers [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'E2BIG']
+landlock running [0, 0, (0, 0), 13, 2]
+landlock ports [0, 0, (0, 0), 'ok', 'EACCES', 'ok', 'EACCES']
+landlock scopes [(0, 0), 'EPERM', 'EPERM', 'ok', 'ok']
+landlock needs a promise ('EPERM', (0, 0))
+sealed memory ['EINVAL', 'EINVAL', 0, 0, 0, 0, 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EINVAL', True, True, 0, b'\x00', 0, 0, 'ENOMEM', 'EINVAL', 0, 'EPERM', 0, 0, b'B\x00']
+secret memory [True, True, 'EINVAL', False, 'ok', 8192, 'EINVAL', 'EINVAL', 'ESPIPE', -1, True, b'CCC', 'EINVAL', 4]
+keys [True, True, (6, b'secret'), (22, b'user;0;0;3f010000;one\x00'), (26, b'keyring;0;0;3f030000;_ses\x00'), 6, True, True, 'ENOKEY', True, 'ENOKEY', True, (3, b'new'), 0, (5, b'third'), 'EINVAL', 'EINVAL', 'ENODEV', 'EPERM', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'ENOKEY', 'EINVAL', 'EINVAL', 'ENOTDIR', True, 'ENOTSUP', (26, b'logon;0;0;3d010000;svc:me\x00'), True, True, (27, b'keyring;0;0;3f010000;inner\x00'), True, 'EDEADLOCK', 0, 0, 'ENOENT', 'ENOTDIR', 0, 0, 'EACCES', 0, (5, b'third'), 'EINVAL', 0, 'EACCES', 'EACCES', 0, (1, b'z'), 0, 'EKEYREVOKED', 'EKEYREVOKED', 'ENOKEY', 0, 'ENOKEY', 0, (0, b''), 'EKEYREVOKED', 0, 'ENOTSUP', 0, 'EEXIST', 'EPERM', 'ENOKEY', True, 'ENOKEY', True, True, True, 'EINVAL', 'ENOKEY', (26, b'keyring;0;0;3f010000;_tid\x00'), (26, b'keyring;0;0;3f010000;_pid\x00'), (32, b'keyring;0;65534;1f3f0000;_uid.0\x00'), (36, b'keyring;0;65534;1f3f0000;_uid_ses.0\x00'), 0, 0, 3, 'EINVAL', 3, True, 5000, 'ENODEV', 'EKEYEXPIRED']
+keys and children ("(True, (1, b'v'), 'ENOKEY', True, True, 'ENOKEY', (27, b'keyring;0;0;3f130000;named\\x00'))", "((1, b'v'), 0, 0, 'EKEYREVOKED', 'EKEYREVOKED')", False)
+rseq sizes (28, 32)
+rseq alone ['']
+lsm (True, True, True, 'E2BIG', True, 'EINVAL', 'EFAULT', 'EINVAL')

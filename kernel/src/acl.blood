@@ -1,0 +1,135 @@
+/// Access lists of files, system.posix_acl_access and system.posix_acl_default: who else may do what, beside owner, group and others.
+///
+/// A list is kept once in w.acls and a file has its number, so that asking for permission needs nothing but the file's record.
+/// The marks here are Linux's: 1 the owner, 2 a user, 4 the group, 8 a group, 16 the most that 2, 4 and 8 can give, 32 everybody else.
+namespace kern
+
+@derive(Copy) pub struct AclLine { tag: u32, perm: u32, id: u32 = 0xffffffff }
+
+/// The number of a list, counted from 1.
+fn acl_no(mut w: World, a: Vec<AclLine>) -> u32 {
+    for i in 0..w.acls.len() { if w.acls[i].len() == a.len() {
+        let same_ = true
+        for k in 0..a.len() { let x = w.acls[i][k]; if x.tag != a[k].tag || x.perm != a[k].perm || x.id != a[k].id { same_ = false; break } }
+        if same_ { return i.to_u32() + 1 }
+    } }
+    // a place that was given back is empty; no list that is kept is
+    if w.acl_free.try_pop() is .Some(i) { w.acls[i.to_u64()] = a.clone(); return i + 1 }
+    w.acls.push(a.clone())
+    w.acls.len().to_u32()
+}
+/// Gives back the places of lists that no file has any more. Only between calls: a number that is not in a file's record yet would be lost.
+fn acl_sweep(mut w: World) needs { std.Unsafe } {
+    if w.acl_free.len() > 0 || w.acls.len() < w.acl_most { return }
+    let used: Vec<bool> = Vec.filled(w.acls.len() + 1, false)
+    for i in 1..w.nodes.len { let n = w.nodes.get(i); used[n.acl.to_u64()] = true; used[n.dacl.to_u64()] = true }
+    for i in 0..w.acls.len() { if !used[i + 1] { w.acls[i] = []; w.acl_free.push(i.to_u32()) } }
+    w.acl_most = std.num.max((w.acls.len() - w.acl_free.len()) * 2, 256)
+}
+/// Reads what setxattr was given. An empty list means none.
+fn acl_read(w: World, b: Vec<u8>, mut a: Vec<AclLine>) -> i64 {
+    if b.len() == 0 { return 0 }
+    if b.len() < 4 { return -22 }
+    if r_le(b, 0, 4) != 2 { return -95 }
+    if (b.len() - 4) % 8 != 0 { return -22 }
+    for i in 0..(b.len() - 4) / 8 {
+        let x = AclLine { tag: r_le(b, 4 + i * 8, 2).to_u32(), perm: r_le(b, 6 + i * 8, 2).to_u32() }
+        if x.tag == 2 || x.tag == 8 { let id = r_le(b, 8 + i * 8, 4).to_u32(); x.id = if x.tag == 2 { uid_real(w, id) } else { gid_real(w, id) }; if x.id == 0xffffffff { return -22 } }
+        else if x.tag != 1 && x.tag != 4 && x.tag != 16 && x.tag != 32 { return -22 }
+        a.push(x)
+    }
+    0
+}
+/// Whether the lines stand in their order, with a limit where somebody is named.
+fn acl_good(a: Vec<AclLine>) -> bool {
+    let next: u32 = 1
+    let named = false
+    for x in a {
+        if x.perm > 7 { return false }
+        if x.tag == 1 { if next != 1 { return false }; next = 2 }
+        else if x.tag == 2 { if next != 2 { return false }; named = true }
+        else if x.tag == 4 { if next != 2 { return false }; next = 8 }
+        else if x.tag == 8 { if next != 8 { return false }; named = true }
+        else if x.tag == 16 { if next != 8 { return false }; next = 32 }
+        else { if next != 32 && (next != 8 || named) { return false }; next = 0 }
+    }
+    next == 0
+}
+/// The nine bits a list stands for, and whether it says more than they do.
+fn acl_bits(a: Vec<AclLine>) -> (u32, bool) {
+    let m: u32 = 0
+    let more_ = false
+    for x in a { if x.tag == 1 { m = m | x.perm << 6 } else if x.tag == 4 { m = m | x.perm << 3 } else if x.tag == 32 { m = m | x.perm } else { more_ = true } }
+    for x in a { if x.tag == 16 { m = m & ~0x38u32 | x.perm << 3 } }
+    (m, more_)
+}
+/// What a list says to a program that is not the owner.
+fn acl_allows(w: World, n: Node, p: u64, want: u32) -> bool {
+    let a = w.acls[n.acl.to_u64() - 1].clone()
+    let most: u32 = 7
+    for x in a { if x.tag == 16 { most = x.perm } }
+    let found = false
+    for x in a {
+        if x.tag == 2 && x.id == fs_user(w.procs[p]) { return x.perm & most & want == want }
+        if x.tag == 4 || x.tag == 8 {
+            let g = if x.tag == 4 { n.gid } else { x.id }
+            if fs_group(w.procs[p]) == g || w.procs[p].groups.contains(g) { found = true; if x.perm & want == want { return x.perm & most & want == want } }
+        }
+        if x.tag == 32 { return !found && x.perm & want == want }
+    }
+    false
+}
+/// The list of something new in a folder that has one to hand on; takes out of the mode what the list doesn't give, and the other way round.
+fn acl_born(mut w: World, from_: u32, mut mode: u32) -> u32 {
+    let a = w.acls[from_.to_u64() - 1].clone()
+    let limit = a.any({ x => x.tag == 16 })
+    let more_ = false
+    for i in 0..a.len() {
+        let t = a[i].tag
+        let by: u32 = if t == 1 { 6 } else if t == 32 { 0 } else if t == 16 || t == 4 && !limit { 3 } else { 9 }
+        if t == 2 || t == 8 || t == 16 { more_ = true }
+        if by < 9 { a[i].perm = a[i].perm & mode >> by & 7; mode = mode & ~(7u32 << by) | a[i].perm << by }
+    }
+    if more_ { acl_no(mut w, a) } else { 0 }
+}
+/// After chmod: the list follows the mode.
+fn acl_follow(mut w: World, mut n: Node) {
+    if n.acl == 0 { return }
+    let a = w.acls[n.acl.to_u64() - 1].clone()
+    let limit = a.any({ x => x.tag == 16 })
+    for i in 0..a.len() { let t = a[i].tag; if t == 1 { a[i].perm = n.mode >> 6 & 7 } else if t == 32 { a[i].perm = n.mode & 7 } else if t == 16 || t == 4 && !limit { a[i].perm = n.mode >> 3 & 7 } }
+    n.acl = acl_no(mut w, a)
+}
+fn acl_bytes(w: World, k: u32) -> Vec<u8> {
+    let o: Vec<u8> = [2, 0, 0, 0]
+    for x in w.acls[k.to_u64() - 1] { put_le(mut o, x.tag.to_u64(), 2); put_le(mut o, x.perm.to_u64(), 2); put_le(mut o, (if x.tag == 2 { uid_seen(w, x.id) } else if x.tag == 8 { gid_seen(w, x.id) } else { 0xffffffff }).to_u64(), 4) }
+    o
+}
+/// Gives a file its list, or takes it away. `what`: 0 set, 3 remove.
+fn acl_set(mut w: World, m: u32, ino0: u32, by_default: bool, value: Vec<u8>) -> i64 needs { K, std.Unsafe } {
+    acl_sweep(mut w)
+    let ino = ino0
+    let n = w.node(ino)
+    let a: Vec<AclLine> = []
+    let rc = acl_read(w, value, mut a)
+    if rc < 0 { return rc }
+    if by_default && n.kind != N_DIR { return if a.len() > 0 { -13 } else { 0 } }
+    if !power_of(w, n, 3) && fs_user(w.procs[me(w)]) != n.uid { return -1 }
+    if a.len() > 0 && !acl_good(a) { return -22 }
+    if w.overs.len() > 0 { let r = ov_change(mut w, m, mut ino, false); if r < 0 { return r }; n = w.node(ino) }
+    if w.rec_on { never(mut w, "it gave a file an access list") }
+    if by_default { n.dacl = if a.len() > 0 { acl_no(mut w, a) } else { 0 } } else if a.len() == 0 { n.acl = 0 } else {
+        let b = acl_bits(a)
+        n.mode = n.mode & ~0x1ffu32 | b.0
+        if n.gid != fs_group(w.procs[me(w)]) && !w.procs[me(w)].groups.contains(n.gid) && !power_of(w, n, 4) { n.mode = n.mode & ~0x400u32 }
+        n.acl = if b.1 { acl_no(mut w, a) } else { 0 }
+    }
+    let fits = acl_fits(mut w, ino, n)
+    if fits < 0 { return fits }
+    n.ctime = wall_clock(w)
+    w.set_node(ino, n)
+    let kept = save_facts(mut w, ino, false)
+    if kept < 0 { return kept }
+    if w.listen { tell(mut w, ino, 4) }
+    0
+}

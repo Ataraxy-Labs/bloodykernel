@@ -1,0 +1,4 @@
+namespace kern
+
+/// How many of the `n` entries from `q` on have a page.
+@inline fn here_in(q: u64, n: u64) -> u64 needs { K } { K.here(q, n) }

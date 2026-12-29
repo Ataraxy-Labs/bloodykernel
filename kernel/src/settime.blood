@@ -1,0 +1,128 @@
+/// Setting the clock. The kernel's own clock never jumps: all waiting is counted by it. What the time of day is lies `shift` beside it, and is added
+/// where a program asks for the time or a file gets one. So a new time of day moves nobody's sleep, but those who wait for a time of day.
+namespace kern
+
+/// What adjtimex keeps. The clock itself is not made faster or slower by it.
+@derive(Copy) pub struct Ntp { status: u64 = 64, offset: i64 = 0, freq: i64 = 0, max: i64 = 16000000, est: i64 = 16000000, slow: i64 = 2, tick: i64 = 10000, tai: i64 = 0, left: i64 = 0, west: u32 = 0, dst: u32 = 0, zoned: bool = false }
+
+/// The time of day.
+fn wall_clock(w: World) -> u64 needs { K } { let t = quiet_clock(w); t.wrapping_add(w.shift.to_u64()) }
+/// When on our own clock it is this time of day.
+fn from_wall(w: World, t: u64) -> u64 { if w.shift < 0 { t.saturating_add((0 - w.shift).to_u64()) } else if t > w.shift.to_u64() { t - w.shift.to_u64() } else { 1 } }
+/// The time of day is `d` later than it was. Whoever waits for a time of day waits less or longer, and those who asked to be told are.
+fn clock_jump(mut w: World, d: i64) needs { K, std.Unsafe } {
+    if d == 0 { return }
+    w.shift += d
+    for i in 0..w.tasks.len() {
+        let t = w.tasks[i]
+        if t.state != 1 || i == w.cur || t.limit == 0 || t.regs.len() < 9 { continue }
+        let nr = t.regs[8]; let op = t.regs[1]
+        let wall = if nr == 115 { op & 1 != 0 && (t.regs[0] == 0 || t.regs[0] == 8 || t.regs[0] == 11) } else if nr == 98 { op & 127 == 6 || (op & 256 != 0 && (op & 127 == 9 || op & 127 == 11)) } else if nr == 449 { t.regs[4] == 0 } else { nr == 182 || nr == 183 }
+        if !wall { continue }
+        let ends = t.limit; let wakes = t.deadline
+        w.tasks[i].limit = moved(ends, d); if wakes != 0 { w.tasks[i].deadline = moved(wakes, d) }
+    }
+    for i in 0..w.procs.len() { for k in 0..w.procs[i].timers.len() { let x = w.procs[i].timers[k]; if x.used && x.wall && x.at != 0 { w.procs[i].timers[k].at = moved(x.at, d) } } }
+    for f in 1..w.files.len() { if w.files[f].refs > 0 && w.files[f].kind == F_TIMER && w.files[f].want & 1 != 0 {
+        if w.files[f].a != 0 { w.files[f].a = moved(w.files[f].a, d) }
+        if w.files[f].want & 2 != 0 { w.files[f].want = w.files[f].want | 4 }
+    } }
+    w.events += 1; w.stir += 1; w.repoll = true
+}
+fn moved(t: u64, d: i64) -> u64 { if d < 0 { t.saturating_add((0 - d).to_u64()) } else if t > d.to_u64() { t - d.to_u64() } else { 1 } }
+/// Sets the time of day, unless it would lie before the machine's start.
+fn wall_set(mut w: World, t: u64) -> i64 needs { K, std.Unsafe } {
+    let now = quiet_clock(w)
+    if t < now - std.num.min(w.boot, now) { return -22 }
+    let d = t.wrapping_sub(wall_clock(w)).to_i64()
+    clock_jump(mut w, d)
+    if w.quick { clock_tell(mut w) }
+    w.ntp.status = w.ntp.status | 64; w.ntp.max = 16000000; w.ntp.est = 16000000; w.ntp.offset = 0; w.ntp.left = 0
+    0
+}
+/// clock_settime: which clock, then the time, then whether this program may.
+fn sys_clock_settime(mut w: World, id: u64, va: u64) -> i64 needs { K, std.Unsafe } {
+    let k = id.to_u32()
+    if k != 0 && (k >> 31 == 0 || k & 7 == 3) { return -22 }
+    let .Some(s) = get64(mut w, va) else { return -14 }
+    let .Some(n) = get64(mut w, va + 8) else { return -14 }
+    if k != 0 { return if cpu_owner(w, id).is_some() { -1 } else { -22 } }
+    if s >= 8277292036 || n >= 1000000000 { return -22 }
+    if !right_in(w, 0, 25) { return -1 }
+    wall_set(mut w, s * 1000000000 + n)
+}
+fn sys_settimeofday(mut w: World, tv: u64, tz: u64) -> i64 needs { K, std.Unsafe } {
+    let s: u64 = 0; let u: u64 = 0; let west: u32 = 0; let dst: u32 = 0
+    if tv != 0 { let .Some(a) = get64(mut w, tv) else { return -14 }; let .Some(b) = get64(mut w, tv + 8) else { return -14 }; if b > 1000000 { return -22 }; s = a; u = b }
+    if tz != 0 { let .Some(a) = get32(mut w, tz) else { return -14 }; let .Some(b) = get32(mut w, tz + 4) else { return -14 }; west = a; dst = b }
+    if tv != 0 && (s >= 8277292036 || u >= 1000000) { return -22 }
+    if !right_in(w, 0, 25) { return -1 }
+    if tz != 0 {
+        let m = west.to_i32()
+        if m > 900 || m < -900 { return -22 }
+        w.ntp.west = west; w.ntp.dst = dst
+        // the first who names the zone and no time says that the machine's clock was a local one
+        if !w.ntp.zoned { w.ntp.zoned = true; if tv == 0 && m != 0 { let t = wall_clock(w).wrapping_add((m.to_i64() * 60000000000).to_u64()); return wall_set(mut w, t) } }
+    }
+    if tv != 0 { return wall_set(mut w, s * 1000000000 + u * 1000) }
+    0
+}
+fn within(v: i64, a: i64, b: i64) -> i64 { std.num.min(std.num.max(v, a), b) }
+/// adjtimex and clock_adjtime.
+fn sys_adjtime(mut w: World, id: u64, va: u64) -> i64 needs { K, std.Unsafe } {
+    let b: Vec<u8> = []
+    let rc = raw_in(mut w, va, 104, mut b)
+    if rc < 0 { return -14 }
+    let k = id.to_u32()
+    if k != 0 { return if cpu_owner(w, id).is_some() || k == 1 || (k >= 4 && k <= 9) || k == 11 { -95 } else { -22 } }
+    let m = rt_le(b, 0, 4)
+    let offset = rt_le(b, 8, 8).to_i64(); let freq = rt_le(b, 16, 8).to_i64(); let status = rt_le(b, 40, 4); let slow = rt_le(b, 48, 8).to_i64(); let tick = rt_le(b, 88, 8).to_i64()
+    let may = right_in(w, 0, 25)
+    if m & 0x8000 != 0 {
+        if m & 1 == 0 { return -22 }
+        if m & 0x2000 == 0 && !may { return -1 }
+    } else {
+        if m != 0 && !may { return -1 }
+        if m & 0x4000 != 0 && (tick < 9000 || tick > 11000) { return -22 }
+    }
+    if m & 0x100 != 0 {
+        if !may { return -1 }
+        let u = rt_le(b, 80, 8).to_i64()
+        if u < 0 || u >= (if m & 0x2000 != 0 { 1000000000 } else { 1000000 }) { return -22 }
+    }
+    if m & 2 != 0 && (freq > 140737488355 || freq < -140737488355) { return -22 }
+    if m & 0x100 != 0 {
+        let s = rt_le(b, 72, 8).to_i64()
+        if s >= 8277292036 || s < -8277292036 { return -22 }
+        let t = wall_clock(w).to_i64() / 1000000000 + s
+        if t < 0 || t >= 8277292036 { return -22 }
+        let rc = wall_set(mut w, wall_clock(w).wrapping_add((s * 1000000000 + rt_le(b, 80, 8).to_i64() * (if m & 0x2000 != 0 { 1 } else { 1000 })).to_u64()))
+        if rc < 0 { return rc }
+    }
+    let n = w.ntp
+    let told: i64 = 0
+    if m & 0x8000 != 0 { told = n.left; if m & 0x2000 == 0 { n.left = offset } } else {
+        if m & 0x10 != 0 {
+            if n.status & 1 != 0 && status & 1 == 0 { n.status = 64 }
+            n.status = n.status & 0xff00 | status & 0xff
+        }
+        if m & 0x2000 != 0 { n.status = n.status | 0x2000 }
+        if m & 0x1000 != 0 { n.status = n.status & ~0x2000u64 }
+        if m & 2 != 0 { n.freq = within(freq, -32768000, 32768000) }
+        if m & 4 != 0 { n.max = within(rt_le(b, 24, 8).to_i64(), 0, 16000000) }
+        if m & 8 != 0 { n.est = within(rt_le(b, 32, 8).to_i64(), 0, 16000000) }
+        if m & 0x20 != 0 { n.slow = within(within(slow, 0, 10) + (if n.status & 0x2000 == 0 { 4 } else { 0 }), 0, 10) }
+        if m & 0x80 != 0 && slow >= 0 && slow <= 100000 { n.tai = slow }
+        if m & 1 != 0 && n.status & 1 != 0 { n.offset = within(if n.status & 0x2000 != 0 { offset } else { within(offset, -1000000, 1000000) * 1000 }, -500000000, 500000000) }
+        if m & 0x4000 != 0 { n.tick = tick }
+        told = if n.status & 0x2000 != 0 { n.offset } else { n.offset / 1000 }
+    }
+    w.ntp = n
+    let now = wall_clock(w)
+    let s = w.small + 1024
+    let _ = K.fill(s, 0, 208)
+    w32(s, m.to_u32()); w64(s + 8, told.to_u64()); w64(s + 16, n.freq.to_u64()); w64(s + 24, n.max.to_u64()); w64(s + 32, n.est.to_u64()); w32(s + 40, n.status.to_u32()); w64(s + 48, n.slow.to_u64())
+    w64(s + 56, 1); w64(s + 64, 32768000); w64(s + 72, now / 1000000000); w64(s + 80, if n.status & 0x2000 != 0 { now % 1000000000 } else { now % 1000000000 / 1000 }); w64(s + 88, n.tick.to_u64()); w32(s + 160, n.tai.to_u32())
+    if !to_user(mut w, va, s, 208) { return -14 }
+    if n.status & (64 | 0x1000) != 0 { 5 } else { 0 }
+}

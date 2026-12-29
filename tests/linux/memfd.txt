@@ -1,0 +1,34 @@
+flags 0x0 ['0o777', '0x1', '0o777', '0o600', '0o644', 'EPERM', 'x ok']
+flags 0x1 ['0o777', '0x1', '0o777', '0o600', '0o644', 'EPERM', 'x ok']
+flags 0x2 ['0o777', '0x0', '0o777', '0o600', '0o644', '0x20', 'EPERM']
+flags 0x3 ['0o777', '0x0', '0o777', '0o600', '0o644', '0x20', 'EPERM']
+flags 0x8 ['0o666', '0x20', 'EPERM', '0o600', '0o644', '0x20', 'EPERM']
+flags 0x9 ['0o666', '0x20', 'EPERM', '0o600', '0o644', '0x20', 'EPERM']
+flags 0xa ['0o666', '0x20', 'EPERM', '0o600', '0o644', '0x20', 'EPERM']
+flags 0x10 ['0o777', '0x1', '0o777', '0o600', '0o644', 'EPERM', 'x ok']
+flags 0x11 ['0o777', '0x1', '0o777', '0o600', '0o644', 'EPERM', 'x ok']
+flags 0x12 ['0o777', '0x0', '0o777', '0o600', '0o644', '0x20', 'EPERM']
+flags 0x18 EINVAL
+flags 0x1a EINVAL
+flags 0x20 EINVAL
+flags 0x40 EINVAL
+flags 0x80 EINVAL
+flags 0x100 EINVAL
+run 0
+run, exec 0
+run, sealed 13
+run, mode taken away 13
+long name EINVAL
+name that fits True
+no more running, of one that may run ['0x3e', 'EPERM', 'EPERM', 'EPERM', None]
+of one that may not ['0x20', 1, None, None, 'EPERM']
+one after the other ['0x2', '0x6', '0x26', '0x27', 'EPERM', 'EPERM', 'EPERM', None, 'EPERM']
+unknown seals ['EINVAL', 'EINVAL', '0x0', 1, None, None, None]
+future writes ['0x10', 'EPERM', None, None, None]
+through a handle for reading EPERM
+mapped, then no future writes ['sealed', b'A', 'EPERM', 'ok', 'ok', -1]
+mapped, then no writes ['EBUSY', b'A', 'ok', 'ok', 'ok', 0]
+mapped for reading first ['EBUSY', 0]
+mapped and let go ['sealed']
+made writable later ['sealed', 13]
+and with future writes [['sealed', 13], ['sealed', 0]]

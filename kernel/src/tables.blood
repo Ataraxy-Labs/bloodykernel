@@ -1,0 +1,299 @@
+/// The rules of the older iptables (iptables-legacy): one block of bytes for a whole table, put in and taken out with setsockopt and getsockopt.
+///
+/// The block is checked as Linux checks it, kept as it came, and handed back. `passes` walks it at its place among the chains of nf_tables.
+/// An extension that isn't known here is refused (ENOENT), never kept and ignored. Counters say only what was put into them.
+namespace kern
+
+/// `heads` and `unders`: where each hook begins, and where it goes on after a RETURN that has nowhere to return to.
+pub struct OldTable { fam: u8, name: str, heads: Vec<u64>, unders: Vec<u64>, num: u64, b: Vec<u8> }
+
+/// How an entry is laid out: where its target's distance is written, how long it is without matches, where its counters are.
+@inline fn ot_shape(fam: u8) -> (u64, u64, u64) { if fam == 2 { (88, 112, 96) } else { (140, 168, 152) } }
+/// The hooks a table has, and its place among the others for each.
+fn ot_hooks(name: str) -> u64 { match name { "filter" | "security" => 14, "mangle" => 31, "nat" => 27, "raw" => 9, _ => 0 } }
+fn ot_prio(name: str, hook: i64) -> i32 { match name { "raw" => -300, "mangle" => -150, "nat" => if hook == 0 || hook == 3 { -100 } else { 100 }, "security" => 50, _ => 0 } }
+/// Name, revision, size, only for this protocol, only for this family.
+fn ot_matches() -> Vec<(str, u64, u64, u64, u8)> {
+    [("tcp", 0, 16, 6, 0), ("udp", 0, 16, 17, 0), ("icmp", 0, 8, 1, 2), ("icmp6", 0, 8, 58, 10), ("comment", 0, 256, 0, 0), ("mark", 1, 16, 0, 0), ("multiport", 1, 48, 0, 0), ("state", 0, 8, 0, 0), ("statistic", 0, 24, 0, 0), ("recent", 0, 216, 0, 0), ("recent", 1, 232, 0, 0), ("owner", 1, 24, 0, 0), ("iprange", 1, 72, 0, 0), ("connmark", 1, 16, 0, 0),
+        ("conntrack", 1, 152, 0, 0), ("conntrack", 2, 160, 0, 0), ("conntrack", 3, 168, 0, 0), ("addrtype", 0, 16, 0, 2), ("addrtype", 1, 8, 0, 0), ("set", 0, 32, 0, 2), ("set", 1, 8, 0, 0), ("set", 2, 8, 0, 0), ("set", 3, 48, 0, 0), ("set", 4, 48, 0, 0)]
+}
+/// Name, revision, size, only in this table, only from these hooks, only for this family.
+fn ot_targets() -> Vec<(str, u64, u64, str, u64, u8)> {
+    [("", 0, 8, "", 0, 0), ("ERROR", 0, 32, "", 0, 0), ("REJECT", 0, 8, "filter", 14, 0), ("MASQUERADE", 0, 24, "nat", 16, 2), ("MASQUERADE", 0, 40, "nat", 16, 10), ("SNAT", 0, 24, "nat", 18, 2), ("DNAT", 0, 24, "nat", 9, 2),
+        ("SNAT", 1, 40, "nat", 18, 0), ("DNAT", 1, 40, "nat", 9, 0), ("SNAT", 2, 48, "nat", 18, 0), ("DNAT", 2, 48, "nat", 9, 0), ("REDIRECT", 0, 24, "nat", 9, 2), ("REDIRECT", 0, 40, "nat", 9, 10), ("NETMAP", 0, 24, "nat", 27, 2), ("NETMAP", 0, 40, "nat", 27, 10),
+        ("MARK", 2, 8, "", 0, 0), ("LOG", 0, 32, "", 0, 0), ("TCPMSS", 0, 8, "mangle", 0, 0), ("CHECKSUM", 0, 8, "mangle", 0, 0), ("CONNMARK", 1, 16, "", 0, 0), ("CONNMARK", 2, 16, "", 0, 0), ("CT", 0, 40, "raw", 0, 0), ("CT", 1, 72, "raw", 0, 0), ("CT", 2, 72, "raw", 0, 0), ("SET", 0, 64, "", 0, 2), ("SET", 1, 8, "", 0, 0), ("SET", 2, 16, "", 0, 0), ("SET", 3, 24, "", 0, 0)]
+}
+fn ot_name(b: Vec<u8>, i: u64, n: u64) -> str { let s = some_of(b, i, n); c_word(s) }
+fn ot_int(b: Vec<u8>, i: u64) -> i64 { le_at(b, i, 4).to_u32().to_i32().to_i64() }
+/// Asks for nothing: every packet fits.
+fn ot_all(b: Vec<u8>, at: u64, fam: u8) -> bool {
+    let s = ot_shape(fam)
+    if le_at(b, at + s.0, 2) != s.1 { return false }
+    for i in 0..(if fam == 2 { 84u64 } else { 136u64 }) { if b[at + i] != 0 { return false } }
+    true
+}
+fn ot_put(mut b: Vec<u8>, i: u64, v: u64, n: u64) { for k in 0..n { b[i + k] = (v >> (k * 8) & 255).to_u8() } }
+
+/// The table as it is before anybody has said anything: everything may pass.
+fn ot_first(fam: u8, name: str) -> OldTable {
+    let s = ot_shape(fam)
+    let t = OldTable { fam, name: name.clone(), heads: ot_nowhere(), unders: ot_nowhere(), num: 0, b: [] }
+    let hooks = ot_hooks(name)
+    for h in 0..5u64 { if hooks >> h & 1 != 0 {
+        let at_ = t.b.len()
+        t.heads[h] = at_; t.unders[h] = at_; t.num += 1
+        let e = zeros(s.1 + 40)
+        ot_put(mut e, s.0, s.1, 2); ot_put(mut e, s.0 + 2, s.1 + 40, 2); ot_put(mut e, s.0 + 4, 1 << h, 4)
+        ot_put(mut e, s.1, 40, 2); ot_put(mut e, s.1 + 32, 0xfffffffe, 4)
+        t.b.push_bytes(e)
+    } }
+    let e = zeros(s.1 + 64)
+    ot_put(mut e, s.0, s.1, 2); ot_put(mut e, s.0 + 2, s.1 + 64, 2)
+    ot_put(mut e, s.1, 64, 2)
+    let word = b"ERROR"
+    for i in 0..5u64 { e[s.1 + 2 + i] = word[i]; e[s.1 + 32 + i] = word[i] }
+    t.b.push_bytes(e); t.num += 1
+    t
+}
+/// Nowhere, for five hooks.
+fn ot_nowhere() -> Vec<u64> { [0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff] }
+/// The table of that name, made when it is first asked for. None: there is no such table.
+fn ot_find(mut w: World, n: u64, fam: u8, name: str) -> Option<u64> {
+    for i in 0..w.sp.nets[n].fw.old.len() { if w.sp.nets[n].fw.old[i].fam == fam && w.sp.nets[n].fw.old[i].name == name { return .Some(i) } }
+    if ot_hooks(name) == 0 { return .None }
+    let t = ot_first(fam, name)
+    w.sp.nets[n].fw.old.push(move t)
+    .Some(w.sp.nets[n].fw.old.len() - 1)
+}
+
+/// Looks at every entry as Linux does, in its order, and writes into each which hooks lead to it.
+fn ot_check(mut t: OldTable, asked: u64) -> i64 {
+    let s = ot_shape(t.fam)
+    let len = t.b.len()
+    let starts: Vec<u64> = []
+    let at_: u64 = 0
+    let seen_h: u64 = 0; let seen_u: u64 = 0
+    while at_ < len {
+        if at_ % 8 != 0 || at_ + s.1 >= len { return -22 }
+        let to = le_at(t.b, at_ + s.0, 2); let next = le_at(t.b, at_ + s.0 + 2, 2)
+        if at_ + next > len || next < s.1 + 32 { return -22 }
+        let odd = if t.fam == 2 { le_at(t.b, at_ + 82, 1) & ~3u64 | le_at(t.b, at_ + 83, 1) & ~0x7fu64 } else { le_at(t.b, at_ + 131, 1) & ~7u64 | le_at(t.b, at_ + 132, 1) & ~0x7fu64 }
+        if odd != 0 || to < s.1 || to + 32 > next { return -22 }
+        let size = le_at(t.b, at_ + to, 2)
+        if size < 32 || to + size > next { return -22 }
+        let name = ot_name(t.b, at_ + to + 2, 29)
+        if name == "" {
+            if to + 40 != next { return -22 }
+            let v = ot_int(t.b, at_ + to + 32)
+            if v == 0 || (v < 0 && v != -1 && v != -2 && v != -4 && v != -5) { return -22 }
+        } else if name == "ERROR" { if size != 64 || le_at(t.b, at_ + to + 32 + 29, 1) != 0 && ot_name(t.b, at_ + to + 32, 30).len() >= 30 { return -22 } }
+        let m = s.1
+        while m < to {
+            let l = le_at(t.b, at_ + m, 2)
+            if to - m < 32 || l < 32 || l > to - m || (m + l) % 8 != 0 { return -22 }
+            m += l
+        }
+        for h in 0..5u64 { if asked >> h & 1 != 0 {
+            if t.heads[h] == at_ { seen_h = seen_h | 1 << h }
+            if t.unders[h] == at_ {
+                if !ot_all(t.b, at_, t.fam) || name != "" { return -22 }
+                let v = ot_int(t.b, at_ + to + 32)
+                if v != -1 && v != -2 { return -22 }
+                seen_u = seen_u | 1 << h
+            }
+        } }
+        ot_put(mut t.b, at_ + s.0 + 4, 0, 4); ot_put(mut t.b, at_ + s.2, 0, 8); ot_put(mut t.b, at_ + s.2 + 8, 0, 8)
+        starts.push(at_)
+        at_ += next
+    }
+    if starts.len() != t.num { return -22 }
+    let last_h: i64 = -1; let last_u: i64 = -1
+    for h in 0..5u64 { if asked >> h & 1 != 0 {
+        if seen_h >> h & 1 == 0 || seen_u >> h & 1 == 0 { return -22 }
+        if t.heads[h].to_i64() <= last_h || t.unders[h].to_i64() <= last_u { return -22 }
+        last_h = t.heads[h].to_i64(); last_u = t.unders[h].to_i64()
+    } }
+    // where every hook leads: a way that comes back to itself is refused, and so is a jump to where no entry begins
+    let is_start = Vec.filled(len, false)
+    for x in starts { is_start[x] = true }
+    for h in 0..5u64 { if asked >> h & 1 != 0 {
+        let look: Vec<u8> = Vec.filled(len / 8 + 1, 0) // per entry: 1 on the way, 2 done
+        let way: Vec<(u64, u8)> = [(t.heads[h], 0)]
+        look[t.heads[h] / 8] = 1
+        while way.len() > 0 {
+            let k = way.len() - 1
+            let x = way[k].0; let step = way[k].1
+            let to = le_at(t.b, x + s.0, 2)
+            let plain = ot_name(t.b, x + to + 2, 29) == ""
+            let v = if plain { ot_int(t.b, x + to + 32) } else { -1 }
+            if step == 0 { let was = le_at(t.b, x + s.0 + 4, 4); ot_put(mut t.b, x + s.0 + 4, was | 1 << h, 4) }
+            let go: i64 = -1
+            if step == 0 && plain && v >= 0 { go = v; way[k].1 = 1 }
+            else if step <= 1 { way[k].1 = 2; if !(plain && v < 0 && ot_all(t.b, x, t.fam)) { go = (x + le_at(t.b, x + s.0 + 2, 2)).to_i64() } }
+            else { look[x / 8] = 2; let _ = way.try_pop(); continue }
+            if go < 0 { continue }
+            let g = go.to_u64()
+            if g >= len || !is_start[g] { return -40 }
+            if look[g / 8] == 1 { return -40 }
+            if look[g / 8] == 0 { look[g / 8] = 1; way.push((g, 0)) }
+        }
+    } }
+    let ms = ot_matches(); let ts = ot_targets()
+    for x in starts {
+        let to = le_at(t.b, x + s.0, 2); let mask = le_at(t.b, x + s.0 + 4, 4)
+        let proto = le_at(t.b, x + (if t.fam == 2 { 80 } else { 128 }), 2)
+        if t.fam == 10 && le_at(t.b, x + 131, 1) & 1 == 0 { proto = 0 }
+        let not = le_at(t.b, x + (if t.fam == 2 { 83 } else { 132 }), 1) & 0x40 != 0
+        let m = s.1
+        while m < to {
+            let l = le_at(t.b, x + m, 2); let name = ot_name(t.b, x + m + 2, 29); let rev = le_at(t.b, x + m + 31, 1)
+            let hit = false
+            for y in ms { if y.0 == name && y.1 == rev && (y.4 == 0 || y.4 == t.fam) { hit = true; if y.2 != l - 32 || (y.3 != 0 && (y.3 != proto || not)) { return -22 } } }
+            if !hit { return -2 }
+            let d = x + m + 32
+            if !xt_ok(name, some_of(t.b, d, l - 32)) { return -22 }
+            if name == "owner" && mask & ~0x18u64 != 0 { return -22 }
+            if name == "multiport" && (!(proto == 6 || proto == 17 || proto == 33 || proto == 132 || proto == 136) || not || le_at(t.b, d, 1) > 2 || le_at(t.b, d + 1, 1) > 15) { return -22 }
+            m += l
+        }
+        let name = ot_name(t.b, x + to + 2, 29); let rev = le_at(t.b, x + to + 31, 1); let l = le_at(t.b, x + to, 2)
+        let hit = false
+        for y in ts { if y.0 == name && y.1 == rev && (y.5 == 0 || y.5 == t.fam) { hit = true; if y.2 != l - 32 || (y.3 != "" && y.3 != t.name) || (y.4 != 0 && mask & ~y.4 != 0) { return -22 } } }
+        if !hit { return -2 }
+        // the old way of saying a range counts them first: exactly one
+        if name == "NETMAP" && le_at(t.b, x + to + (if t.fam == 2 { 36 } else { 32 }), 4) & 1 == 0 { return -22 }
+        if t.fam == 2 && rev == 0 && one_of(name, "SNAT DNAT MASQUERADE REDIRECT NETMAP") && (le_at(t.b, x + to + 32, 4) != 1 || (name == "MASQUERADE" && le_at(t.b, x + to + 36, 4) & 1 != 0)) { return -22 }
+        if name == "TCPMSS" && (proto != 6 || not) { return -22 }
+    }
+    0
+}
+
+/// So much may all tables of all networks take together. They lie in the kernel's own memory, and whoever made a network for itself may fill them.
+const OT_MOST: u64 = 0x1000000
+fn ot_held(w: World) -> u64 { let n: u64 = 0; for x in w.sp.nets { for t in x.fw.old { n += t.b.len() } }; n }
+fn ot_set(mut w: World, n: u64, fam: u8, name: u64, va: u64, len: u64) -> i64 needs { K, std.Unsafe } {
+    if !right_in(w, w.sp.nets[n].owner, 12) { return -1 }
+    if name == 65 {
+        if len <= 40 { return -22 }
+        let .Some(h) = user_bytes(mut w, va, 40) else { return -14 }
+        let num = le_at(h, 32, 4)
+        if len != 40 + num * 16 { return -22 }
+        if num > 0x100000 { return -12 } // no table has so many entries: not read before that is known
+        let .Some(add) = user_bytes(mut w, va.wrapping_add(40), num * 16) else { return -14 }
+        let .Some(i) = ot_find(mut w, n, fam, ot_name(h, 0, 32)) else { return -2 }
+        if w.sp.nets[n].fw.old[i].num != num { return -22 }
+        let s = ot_shape(fam)
+        let at_: u64 = 0
+        for k in 0..num {
+            for q in 0..2u64 { let v = le_at(w.sp.nets[n].fw.old[i].b, at_ + s.2 + q * 8, 8).wrapping_add(le_at(add, k * 16 + q * 8, 8)); ot_put(mut w.sp.nets[n].fw.old[i].b, at_ + s.2 + q * 8, v, 8) }
+            at_ += le_at(w.sp.nets[n].fw.old[i].b, at_ + s.0 + 2, 2)
+        }
+        return 0
+    }
+    if len < 96 { return -22 }
+    let .Some(h) = user_bytes(mut w, va, 96) else { return -14 }
+    let size = le_at(h, 40, 4); let cnt = le_at(h, 84, 4)
+    if cnt >= 0x7ffffff { return -12 }
+    if cnt == 0 || len < size + 96 { return -22 }
+    if size > OT_MOST || ot_held(w) + size > OT_MOST { return -12 }
+    let .Some(b) = user_bytes(mut w, va.wrapping_add(96), size) else { return -14 }
+    let t = OldTable { fam, name: ot_name(h, 0, 31), heads: ot_nowhere(), unders: ot_nowhere(), num: le_at(h, 36, 4), b: move b }
+    let asked = le_at(h, 32, 4)
+    for i in 0..5u64 { if asked >> i & 1 != 0 { t.heads[i] = le_at(h, 44 + i * 4, 4); t.unders[i] = le_at(h, 64 + i * 4, 4) } }
+    let e = ot_check(mut t, asked)
+    if e == 0 { e = set_table(t, w.sp.nets[n].fw.ids) }
+    if e != 0 { return e }
+    let .Some(i) = ot_find(mut w, n, fam, t.name) else { return -2 }
+    if asked != ot_hooks(t.name) { return -22 }
+    if cnt != w.sp.nets[n].fw.old[i].num { return -11 }
+    // what the old entries had counted goes back to whoever asked
+    let s = ot_shape(fam)
+    let out: Vec<u8> = []
+    let at_: u64 = 0
+    while at_ < w.sp.nets[n].fw.old[i].b.len() { out.push_bytes(some_of(w.sp.nets[n].fw.old[i].b, at_ + s.2, 16)); at_ += le_at(w.sp.nets[n].fw.old[i].b, at_ + s.0 + 2, 2) }
+    w.sp.nets[n].fw.old[i] = move t
+    w.nets_on = true
+    recent_sync(mut w, n)
+    let _ = put_bytes(mut w, le_at(h, 88, 8), out)
+    0
+}
+fn ot_get(mut w: World, n: u64, fam: u8, name: u64, va: u64, len: u64, len_at: u64) -> i64 needs { K, std.Unsafe } {
+    if !right_in(w, w.sp.nets[n].owner, 12) { return -1 }
+    if name == 64 {
+        if len != 84 { return -22 }
+        let .Some(h) = user_bytes(mut w, va, 32) else { return -14 }
+        let .Some(i) = ot_find(mut w, n, fam, ot_name(h, 0, 31)) else { return -2 }
+        let o: Vec<u8> = std.bytes.of_str(w.sp.nets[n].fw.old[i].name)
+        while o.len() < 32 { o.push(0) }
+        put_le(mut o, ot_hooks(w.sp.nets[n].fw.old[i].name), 4)
+        for k in 0..5u64 { put_le(mut o, w.sp.nets[n].fw.old[i].heads[k], 4) }
+        for k in 0..5u64 { put_le(mut o, w.sp.nets[n].fw.old[i].unders[k], 4) }
+        put_le(mut o, w.sp.nets[n].fw.old[i].num, 4); put_le(mut o, w.sp.nets[n].fw.old[i].b.len(), 4)
+        return if put_bytes(mut w, va, o) && len_put(mut w, len_at, 84) { 0 } else { -14 }
+    }
+    if name == 65 {
+        if len < 40 { return -22 }
+        let .Some(h) = user_bytes(mut w, va, 40) else { return -14 }
+        let size = le_at(h, 32, 4)
+        if len != 40 + size { return -22 }
+        let .Some(i) = ot_find(mut w, n, fam, ot_name(h, 0, 31)) else { return -2 }
+        if size != w.sp.nets[n].fw.old[i].b.len() { return -11 }
+        let o = w.sp.nets[n].fw.old[i].b.clone()
+        return if put_bytes(mut w, va.wrapping_add(40), o) { 0 } else { -14 }
+    }
+    let base: u64 = if fam == 2 { 66 } else { 68 }
+    if name != base && name != base + 1 { return -22 }
+    if len != 30 { return -22 }
+    let .Some(h) = user_bytes(mut w, va, 30) else { return -14 }
+    let what = ot_name(h, 0, 29); let rev = le_at(h, 29, 1)
+    let best: i64 = -1; let have = false
+    if name == base { for y in ot_matches() { if y.0 == what && (y.4 == 0 || y.4 == fam) { best = std.num.max(best, y.1.to_i64()); if y.1 == rev { have = true } } } }
+    else { for y in ot_targets() { if y.0 == what && (y.5 == 0 || y.5 == fam) { best = std.num.max(best, y.1.to_i64()); if y.1 == rev { have = true } } } }
+    if best < 0 { -2 } else if !have { -93 } else { 0 }
+}
+
+/// Do the entry's own words fit: addresses, devices, protocol?
+fn ot_fits(b: Vec<u8>, at: u64, fam: u8, p: Pkt) -> bool {
+    let v4 = fam == 2
+    let inv = le_at(b, at + (if v4 { 83 } else { 132 }), 1)
+    let l: u64 = if v4 { 4 } else { 16 }
+    if masked(bytes_of(p.src), some_of(b, at, l), some_of(b, at + l * 2, l)) == (inv & 8 != 0) { return false }
+    if masked(bytes_of(p.dst), some_of(b, at + l, l), some_of(b, at + l * 3, l)) == (inv & 16 != 0) { return false }
+    let d = at + l * 4
+    if masked(dev16(p.iif), some_of(b, d, 16), some_of(b, d + 32, 16)) == (inv & 1 != 0) { return false }
+    if masked(dev16(p.oif), some_of(b, d + 16, 16), some_of(b, d + 48, 16)) == (inv & 2 != 0) { return false }
+    let proto = le_at(b, at + (if v4 { 80 } else { 128 }), 2); let fl = le_at(b, at + (if v4 { 82 } else { 131 }), 1)
+    if v4 { if proto != 0 && (proto == p.proto.to_u64()) == (inv & 0x40 != 0) { return false }; if fl & 1 != 0 { return inv & 0x20 != 0 } } // nothing here is a later piece of a packet
+    else if fl & 1 != 0 && proto != 0 && (proto == p.proto.to_u64()) == (inv & 0x40 != 0) { return false }
+    true
+}
+fn ot_walk(w: World, n: u64, i: u64, hook: u64, mut p: Pkt, state: u32) -> i64 {
+    let t = w.sp.nets[n].fw.old[i]
+    let s = ot_shape(t.fam)
+    let at_ = t.heads[hook]
+    let back: Vec<u64> = []
+    while at_ < t.b.len() {
+        p.steps += 30
+        if p.steps > 1000000 { return DROPPED }
+        let to = le_at(t.b, at_ + s.0, 2); let next = at_ + le_at(t.b, at_ + s.0 + 2, 2)
+        let ok = ot_fits(t.b, at_, t.fam, p)
+        let m = s.1
+        while ok && m < to { p.steps += 30; let l = le_at(t.b, at_ + m, 2); p.rule = 1 << 48 | i << 32 | at_ + m; ok = xt_match(w, n, mut p, ot_name(t.b, at_ + m + 2, 29), le_at(t.b, at_ + m + 31, 1), some_of(t.b, at_ + m + 32, l - 32), state); m += l }
+        if !ok { at_ = next; continue }
+        let name = ot_name(t.b, at_ + to + 2, 29)
+        if name == "" {
+            let v = ot_int(t.b, at_ + to + 32)
+            if v == -5 { at_ = if back.try_pop() is .Some(x) { x } else { t.unders[hook] }; continue }
+            if v < 0 { return if v == -2 { PASS } else { DROPPED } }
+            let goto_ = le_at(t.b, at_ + (if t.fam == 2 { 82 } else { 131 }), 1) & (if t.fam == 2 { 2 } else { 4 }) != 0
+            if v.to_u64() != next && !goto_ { back.push(next) }
+            at_ = v.to_u64()
+            continue
+        }
+        if name == "ERROR" { return DROPPED }
+        let r = xt_target(w, n, name, le_at(t.b, at_ + to + 31, 1), some_of(t.b, at_ + to + 32, le_at(t.b, at_ + to, 2) - 32), mut p)
+        if r != NEXT { return r }
+        at_ = next
+    }
+    DROPPED
+}

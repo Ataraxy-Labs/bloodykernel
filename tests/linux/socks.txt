@@ -1,0 +1,28 @@
+tcp4 [20, 0, 'ENOTCONN', 1, True, '127.0.0.1', True, 4, 4, 5, 5, b'he', b'llo', b'llo', 'EAGAIN', 8197, b'', 4, b'back', 4, 8213, b'', 'EPIPE', 'EISCONN']
+tcp6 [20, 0, 'ENOTCONN', 1, True, '::1', True, 4, 4, 5, 5, b'he', b'llo', b'llo', 'EAGAIN', 8197, b'', 4, b'back', 4, 8213, b'', 'EPIPE', 'EISCONN']
+closing [8221, 'ECONNRESET', b'', 'EPIPE', 8197, b'', 3, 'EPIPE', b'', 8213, 8197, b'', b'late', 'EINVAL', 'ENOTCONN']
+refused ['ECONNREFUSED', 115, 8221, 111, 0, 115, 4, 0, 0, 106]
+bind ['EADDRINUSE', 'EADDRINUSE', None, None, 'EADDRINUSE', 'EADDRINUSE', None, 'EADDRNOTAVAIL', 'EINVAL', None, None, None, 'EADDRINUSE', None, None, None, None, 'EADDRINUSE']
+dual ['::ffff:127.0.0.1', '::ffff:127.0.0.1', '127.0.0.1', '127.0.0.1', '::1', '::ffff:127.0.0.1', 'ECONNREFUSED', None, 'EINVAL']
+udp4 [4, 'EDESTADDRREQ', 3, 0, 5, 5, b'on', True, True, '0.0.0.0', b'', b't\x00\x00\x00\x00', (b'th', [], 32), 'EAGAIN', True, '127.0.0.1', 1, b'x', b'mine', 'EAGAIN', 'EMSGSIZE', 'EINVAL', 4, 12, 'ECONNREFUSED', None, b'', 8213, 'ENOTCONN']
+udp6 [4, 'EDESTADDRREQ', 3, 0, 5, 5, b'on', True, True, '::', b'', b't\x00\x00\x00\x00', (b'th', [], 32), 'EAGAIN', True, '::1', 1, b'x', b'mine', 'EAGAIN', 65508, 'EINVAL', 4, 12, 'ECONNREFUSED', None, b'', 8213, 'ENOTCONN']
+times ['EAGAIN', True, b'\x00\x00\x00\x00\x00\x00\x00\x00P\xc3\x00\x00\x00\x00\x00\x00', 'TimeoutError', 'TimeoutError']
+big 10240007
+full [True, 0, True, 4, True, 0, True, 4]
+waitall [b'abababa', b'b']
+unix ['EINVAL', 20, '', '0o140755', 'EADDRINUSE', 'ECONNREFUSED', 'ENOENT', 'EPROTOTYPE', '', 'sock', 'sock', '', (0, 0), 3, b'hey', 'ENXIO', 'ENOENT', 8213, b'', 'EPIPE', 8221, 'ECONNRESET', b'', 8197, b'', 'EPIPE', 1, b'r', 8197, 4, 'EPIPE', b'\x00hid', b'\x00hid', 'EADDRINUSE', None, 'EAGAIN', 'ECONNRESET', 'ECONNREFUSED', 6]
+unix dgram ['ENOTCONN', 4, (b'anon', None), 5, (b'na', 'me'), 5, b'reply', 1, 'dg', b'c', True, 0, 4, 'ECONNREFUSED', 'ENOTCONN', 'ECONNREFUSED', 'ENOENT', b'1', b'', b'2', 'EAGAIN', 'ECONNREFUSED']
+seqpacket [3, 3, b'ab', b'def', 5, (b'lo', [], 32), b'', 'EPIPE', 'ENOTCONN', b'p1', b'p2']
+rights [b'beforefds', 2, 0, b'through', b'after', b'cut', 4, 8, ([], 8), 1073741824, False, 'EBADF']
+creds [[(2, (0, 0), True)], [(2, (5, 6), True)], [(2, (0, 0), True), 1], b'1', b'2', 'ESRCH', (0, 65534, 65534)]
+options [[0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 'ENOTSUP', 1, 1, 0, 0, 0, 'ENOPROTOOPT', 'ENOTSUP', 6, 2, -1, 0, 'ENOPROTOOPT', 'ENOPROTOOPT'], [2, 212992, 212992, 17, 2], [1, 212992, 212992, 0, 0, 1], ['ENOTSUP', 'ENOTSUP', 'ENOTSUP'], [0, 536, 0, 7200, 75, 9, 6, 60, 0, 1, 0, 'ENOPROTOOPT'], [0, 64, 0, 1, 0, 0, 0, 0, 1, 1, 'ENOTSUP'], [64, 1, 1, 0, 0, 0, 'ENOTSUP'], 'ENOTSUP', 'ENOTSUP', [1, 1, 33, 20000, 2304, b'\x01\x00\x00\x00\x05\x00\x00\x00', 9], 'EINVAL', 'EINVAL', 'ENOPROTOOPT', 'EINVAL', 'ENOTSUP', b'cubic\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00', b'\x01', 65535]
+packet info [[(1, 29, 16), (0, 8, b'\x01\x00\x00\x00\x7f\x00\x00\x01\x7f\x00\x00\x01'), (0, 2, b'@\x00\x00\x00')], 0, [(41, 50, b'\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00'), (41, 52, b'@\x00\x00\x00')]]
+oob [7, b'!', b'ab', 'EINVAL']
+mmsg [3, 3, [b'm0', b'm1', b'm2', b'\x00\x00'], [2, 2, 2, 0], 1, 4, [b'p0', b'p1', b'p2', b'p3']]
+epoll [[], [1], [], [1], b'12', [], [8193], []]
+files [5, b' data', 7, 7, b'spliced', 3, 'socket:[', '0o140777', 'ESPIPE']
+kinds [None, None, 'ESOCKTNOSUPPORT', 'EPROTONOSUPPORT', None, 'EPROTONOSUPPORT', 'ESOCKTNOSUPPORT', 'EINVAL', None, None, 'ENOTSUP']
+processes (300, 0)
+asyncio (50, b'M7')
+http [3000, 3000, 3000, 3000, 3000]
+tools ('1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN qlen 1000\n    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n    inet6 ::1/128 scope host \n       valid_lft forever preferred_lft forever\n', '1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN qlen 1000\n    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00\n', 'lo', 1, 'OSError', 'lo        Link encap:Local Loopback  \n          inet addr:127.0.0.1  Mask:255.0.0.0\n          inet6 addr: ::1/128 Scope:Host\n          UP LOOPBACK RUNNING  MTU:65536  Metric:1\n          ', ('127.0.0.1', 80))

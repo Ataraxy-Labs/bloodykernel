@@ -1,0 +1,588 @@
+/// Calls newer programs ask first: clone3, process descriptors, openat2, the new futexes, POSIX message queues, the old disk queues, NUMA.
+/// Reached only when no common call matched.
+namespace kern
+
+/// A message queue. It is a file in the folder of its space (QHome), which has name, owner and rights.
+pub struct Post { most: u64, size: u64, list: Vec<(u32, Vec<u8>)>, gone: bool = false, tell: u32 = 0, tell_sig: u32 = 0, tell_value: u64 = 0, cookie: Vec<u8> = [], sock: u64 = 0 }
+/// Where the message queues of one space are: what an mqueue file system shows. gone: the space has ended, only a mount keeps it
+@derive(Copy) pub struct QHome { ipc: u32, dir: u32, sb: u32 = 0, gone: bool = false }
+const QMARK: u32 = 0x51000000
+pub struct Ring { id: u64, room: u64, done: Vec<(u64, u64, i64)> }
+
+/// A descriptor of a process keeps its number in `a`, which one of that number in `b`, and once it is gone how it ended in `pos`.
+fn pidfd_new(mut w: World, pid: u32, flags: u32) -> i64 needs { K, std.Unsafe } {
+    let f = file_new(mut w, F_PIDFD, 0, flags & 0x800 | 2)
+    w.files[f].a = pid.to_u64()
+    w.files[f].b = if proc_index(w, pid) is .Some(i) { w.procs[i].serial } else { 0xffffffffffffffff }
+    w.any_pidfd = true
+    fd_new(mut w, f, true, 0)
+}
+fn pidfd_index(w: World, f: u64) -> Option<u64> { let .Some(i) = proc_index(w, w.files[f].a.to_u32()) else { return .None }; if w.procs[i].serial == w.files[f].b { .Some(i) } else { .None } }
+const ENDED: u64 = 0x100000000
+/// Nobody waits for it any more.
+fn reap(mut w: World, p: u64) {
+    w.procs[p].state = 2
+    w.reaps += 1
+    if !w.any_pidfd { return }
+    let (pid, no, how) = (w.procs[p].pid.to_u64(), w.procs[p].serial, w.procs[p].status.to_u64() | ENDED)
+    for f in 0..w.files.len() { if w.files[f].refs > 0 && w.files[f].kind == F_PIDFD && w.files[f].a == pid && w.files[f].b == no { w.files[f].pos = how; w.files[f].port = w.procs[p].own.group; w.files[f].o_pid = w.procs[p].own.pid } }
+}
+/// PIDFD_GET_INFO: who the process is, or how it ended when that is asked for and it is gone.
+fn pidfd_info(mut w: World, f: u64, va: u64, size: u64) -> i64 needs { K, std.Unsafe } {
+    if size < 64 { return -25 }
+    if va == 0 { return -22 }
+    let .Some(want) = get64(mut w, va) else { return -14 }
+    let s = w.small + 512
+    let _ = K.fill(s, 0, 80)
+    let got: u64 = 0
+    let space = w.procs[me(w)].own.pid
+    if want & 8 != 0 && w.files[f].pos & ENDED != 0 { got = 12; w32(s + 60, (w.files[f].pos & 0xffffffff).to_u32()) }
+    if pidfd_index(w, f) is .Some(i) {
+        let q = w.procs[i].clone()
+        let pid = pid_in(w, space, q.pid)
+        if pid == 0 { return -3 }
+        got |= 7
+        w32(s + 16, pid); w32(s + 20, pid); w32(s + 24, if q.ppid == 1 && w.main == i { 0 } else { pid_in(w, space, q.ppid) })
+        w32(s + 28, uid_seen(w, q.uid)); w32(s + 32, gid_seen(w, q.gid)); w32(s + 36, uid_seen(w, q.euid)); w32(s + 40, gid_seen(w, q.egid))
+        w32(s + 44, uid_seen(w, q.suid)); w32(s + 48, gid_seen(w, q.sgid)); w32(s + 52, uid_seen(w, fs_user(q))); w32(s + 56, gid_seen(w, fs_group(q)))
+        w.files[f].port = q.own.group
+    } else if got == 0 || !pid_within(w, w.files[f].o_pid, space) { return -3 }
+    let dir = w.sp.groups[w.files[f].port.to_u64()].dir
+    w64(s + 8, if dir == 0 { 1 } else { node_no(mut w, dir) })
+    w64(s, got)
+    if to_user(mut w, va, s, std.num.min(size, 72)) { 0 } else { -14 }
+}
+/// The process behind a descriptor. It can have ended (state 1) but not be forgotten.
+fn pidfd_proc(w: World, fd: u64, mut out: u64) -> i64 {
+    let f = open_of(w, fd)
+    if f == 0 || w.files[f].kind != F_PIDFD { return -9 }
+    let .Some(i) = pidfd_index(w, f) else { return -3 }
+    out = i
+    0
+}
+fn sys_clone3(mut w: World, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    let t = w.cur
+    if w.tasks[t].done != 0 { return if w.tasks[t].vfork { BLOCK } else { w.tasks[t].done.to_i64() } }
+    if n < 64 { return -22 }
+    if n > PG { return -7 }
+    let x: Vec<u64> = []
+    for i in 0..11u64 { if i * 8 + 8 <= n { let .Some(v) = get64(mut w, va.wrapping_add(i * 8)) else { return -14 }; x.push(v) } else { x.push(0) } }
+    let i: u64 = 88
+    let more_ = rest_zero(mut w, va, i, n)
+    if more_ < 0 { return more_ }
+    let flags = x[0]
+    if flags & 0x7f != 0 || x[4] > 64 || (x[5] == 0) != (x[6] == 0) { return -22 }
+    if flags & 0x10800 != 0 && x[4] != 0 { return -22 }
+    if flags & 0x100000800 == 0x100000800 { return -22 }
+    if x[9] > 32 || (x[8] == 0) != (x[9] == 0) { return -22 }
+    if x[5] > LIMIT || x[6] > LIMIT || x[5] + x[6] > LIMIT { return -22 }
+    if flags & 0x1000 != 0 && user(mut w, x[1], true) == 0 { return -14 }
+    let p = me(w)
+    let home = w.procs[p].own.group
+    if flags & 0x200000000 != 0 { if x[10] > 0x7fffffff { return -22 }; let f = open_of(w, x[10]); if f == 0 { return -9 }; let .Some(g) = group_at(w, w.files[f].ino) else { return -9 }; let r = group_may(mut w, home, g); if r < 0 { return r }; w.procs[p].own.group = g; w.sp.any = true }
+    if x[9] != 0 { let rc = pick_pid(mut w, x[8], x[9]); if rc < 0 { w.procs[p].own.group = home; return rc } }
+    let rc = sys_clone(mut w, flags & ~0x300001080u64 | x[4] | (flags & 0x80) << 33, if x[5] == 0 { 0 } else { x[5] + x[6] }, x[3], x[7], x[2])
+    w.procs[p].own.group = home
+    let tid = if rc == BLOCK { w.tasks[t].done } else if rc > 0 { rc.to_u64() } else { return rc }
+    if flags & 0x200000000 != 0 && w.sp.cut { if proc_index(w, tid.to_u32()) is .Some(q) { let g = w.procs[q].own.group; cpus_anew(mut w, g) } }
+    if flags & 0x1000 != 0 { let fd = pidfd_new(mut w, tid.to_u32(), 0); if fd >= 0 { let _ = put32(mut w, x[1], fd.to_u32()) } }
+    if flags & 0x100000000 != 0 { if proc_index(w, tid.to_u32()) is .Some(q) { for s in 1..65u64 { if w.procs[q].acts[s].handler > 1 { w.procs[q].acts[s] = Act {} } } } }
+    rc
+}
+/// The older clone, which can hand out a descriptor for the new process where the other one gives its number.
+fn clone_fd(mut w: World, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64 needs { K, std.Unsafe } {
+    if flags & 0x1000 == 0 { return sys_clone(mut w, flags, stack, ptid, tls, ctid) }
+    if flags & 0x500000 != 0 { return -22 }
+    let t = w.cur
+    let rc = sys_clone(mut w, flags & ~0x1000u64, stack, ptid, tls, ctid)
+    let tid = if rc == BLOCK { w.tasks[t].done } else if rc > 0 { rc.to_u64() } else { return rc }
+    let fd = pidfd_new(mut w, tid.to_u32(), 0)
+    if fd >= 0 { let _ = put32(mut w, ptid, fd.to_u32()) }
+    rc
+}
+/// A table longer than what we know of: fine while the rest is empty.
+fn zeros_after(mut w: World, va: u64, known: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    if n <= known { return 0 }
+    for i in known..n { let h = user(mut w, va.wrapping_add(i), false); if h == 0 { return -14 }; if r8(h) != 0 { return -7 } }
+    0
+}
+fn sys_openat2(mut w: World, dir: u64, va: u64, how: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    if n < 24 { return -22 }
+    if n > PG { return -7 }
+    let .Some(flags0) = get64(mut w, how) else { return -14 }
+    let flags = flags0 >> 32 << 32 | open_flags((flags0 & 0xffffffff).to_u32()).to_u64()
+    let .Some(mode) = get64(mut w, how.wrapping_add(8)) else { return -14 }
+    let .Some(res) = get64(mut w, how.wrapping_add(16)) else { return -14 }
+    let more = zeros_after(mut w, how, 24, n)
+    if more < 0 { return more }
+    if flags >> 32 != 0 || res & ~0x3fu64 != 0 || mode & ~0xfffu64 != 0 || (mode != 0 && flags & 0x400040 == 0) || res & 0x18 == 0x18 { return -22 }
+    if res & 0x20 != 0 { return -11 } // only from what is already loaded: we never promise that
+    if flags & 0x200000 != 0 && flags & ~0x28c000u64 != 0 { return -22 }
+    let p = me(w)
+    let was = w.procs[p].top
+    let was_m = w.procs[p].own.top_m
+    let rules = (res & 0x1f).to_u32()
+    if res & 0x18 != 0 {
+        let name: Vec<u8> = []
+        let r = get_text(mut w, va, 4096, mut name)
+        if r < 0 { return r }
+        if name.len() == 0 { return -2 }
+        if res & 8 != 0 && name[0] == '/' { return -18 }
+        let start: u32 = 0
+        if dir & 0xffffffff == 0xffffff9c { start = w.procs[p].cwd } else { let f = open_of(w, dir); if f == 0 { return -9 }; start = w.files[f].ino; if start == 0 || w.node(start).kind != N_DIR { return -20 } }
+        w.procs[p].top = start
+        if w.mounted { w.procs[p].own.top_m = if dir & 0xffffffff == 0xffffff9c { w.procs[p].own.cwd_m } else { w.files[open_of(w, dir)].m } }
+    }
+    w.rules = rules
+    let rc = sys_openat(mut w, dir, va, flags.to_u32(), mode.to_u32())
+    w.rules = 0
+    w.procs[p].top = was
+    w.procs[p].own.top_m = was_m
+    rc
+}
+/// One of several words is waited for (Wine, games).
+fn sys_futex_waitv(mut w: World, va: u64, n: u64, flags: u64, time: u64, clock_: u64) -> i64 needs { K, std.Unsafe } {
+    let t = w.cur
+    if w.tasks[t].woken { let k = w.tasks[t].hit; w.tasks[t].many = []; return k.to_i64() }
+    if w.tasks[t].many.len() > 0 { if time_up(w) { w.tasks[t].many = []; return -110 }; return BLOCK }
+    if flags != 0 || n == 0 || n > 128 || va == 0 || (time != 0 && clock_ > 1) { return -22 }
+    let wait: Option<u64> = .None
+    if time != 0 { let u: u64 = 0; let rc = get_time(mut w, time, mut u); if rc < 0 { return rc }; let end = if clock_ == 0 { from_wall(w, u) } else { u.saturating_add(w.boot) }; let now = quiet_clock(w); wait = .Some(if end > now { end - now } else { 0 }) }
+    let all: Vec<(u64, u64)> = []
+    for k in 0..16u64 { w.futex_at[k] = 0xffffffffffffffff; futex_said(mut w, k) } // several words: every place counts until a look finds nobody. Before any word is looked at, as in `sys_futex`
+    for i in 0..n {
+        let .Some(v) = get64(mut w, va.wrapping_add(i * 24)) else { return -14 }
+        let .Some(at_) = get64(mut w, va.wrapping_add(i * 24 + 8)) else { return -14 }
+        let .Some(fl) = get64(mut w, va.wrapping_add(i * 24 + 16)) else { return -14 }
+        if fl >> 32 != 0 || fl & ~0x82u64 != 0 || fl & 2 == 0 || at_ & 3 != 0 { return -22 }
+        all.push(futex_key(mut w, at_, fl & 128 == 0))
+        let .Some(x) = get32(mut w, at_) else { return -14 }
+        if x.to_u64() != v & 0xffffffff { return -11 }
+    }
+    if wait == .Some(0) { return -110 }
+    w.tasks[t].many = all
+    w.tasks[t].futex_mm = 0xffffffffffffffff; w.tasks[t].futex = 0; w.tasks[t].futex_bits = 0xffffffff; w.tasks[t].woken = false
+    fut_note(mut w, t)
+    hold_on(mut w, wait, 0)
+}
+fn wake_many(mut w: World, k: (u64, u64), most: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.tasks.len() {
+        if n >= most { break }
+        if w.tasks[i].state != 1 || w.tasks[i].woken || w.tasks[i].many.len() == 0 { continue }
+        for j in 0..w.tasks[i].many.len() { if w.tasks[i].many[j].0 == k.0 && w.tasks[i].many[j].1 == k.1 { w.tasks[i].woken = true; w.stir += 1; w.tasks[i].hit = j; n += 1; break } }
+    }
+    n
+}
+
+/// The word a thread waits for: 1 a letter came, 2 nobody will tell it any more.
+fn post_word(mut w: World, q: u64, why: u8) {
+    if w.posts[q].cookie.len() != 32 { return }
+    let b = w.posts[q].cookie.clone()
+    b[31] = why
+    w.posts[q].cookie = []
+    let s = w.posts[q].sock
+    if s >> 40 != 0 { let f = s & 0xffffffff; if w.files[f].refs > 0 && w.files[f].kind == F_NLINK { w.files[f].came.push(b.len().to_u32()); w.files[f].text.push_bytes(b); w.events += 1 }; return }
+    if s < w.socks.len() && w.socks[s].live { let n = b.len(); w.socks[s].list.push(Msg { data: b, name: [], gifts: [] }); w.socks[s].have += n; sock_pays(mut w, s); so_stir(mut w, s) }
+}
+fn q_home(mut w: World, ipc: u32) -> u64 needs { K, std.Unsafe } {
+    for i in 0..w.homes.len() { if w.homes[i].ipc == ipc && !w.homes[i].gone { return i } }
+    let now = quiet_clock(w)
+    let uid = fs_user(w.procs[me(w)]); let gid = fs_group(w.procs[me(w)])
+    let dir = node_new(mut w, Node { kind: N_DIR, mode: 0x3ff, uid, gid, mtime: now, atime: now, ctime: now, size: 40 })
+    hold_ino(mut w, dir)
+    w.homes.push(QHome { ipc, dir })
+    w.homes.len() - 1
+}
+/// Whether this folder is one of queues, and which.
+fn q_at(w: World, dir: u32) -> Option<u64> { for i in 0..w.homes.len() { if w.homes[i].dir == dir { return .Some(i) } }; .None }
+/// Whether somebody is still in the space of these queues: after that no new ones can be made, even if the folder is mounted elsewhere.
+fn q_alive(w: World, h: u64) -> bool {
+    let x = w.homes[h].ipc
+    if w.homes[h].gone { return false }
+    x == 0 || w.procs.any({ p => p.state != 2 && p.own.ipc == x }) || w.files.any({ f => f.refs > 0 && f.ino & PROC != 0 && pr_what(f.ino) == P_NSFILE && pr_fd(f.ino) == 4 && pr_pid(f.ino) == x })
+}
+fn q_make(mut w: World, h: u64, name: [u8], mode: u32, most: u64, size: u64) -> u32 needs { K, std.Unsafe } {
+    let i: u64 = 0
+    while i < w.posts.len() && !w.posts[i].gone { i += 1 }
+    let x = Post { most, size, list: [] }
+    if i < w.posts.len() { w.posts[i] = move x } else { w.posts.push(move x) }
+    let dir = w.homes[h].dir
+    let ino = make_node(mut w, dir, name, N_FILE, mode)
+    let n = w.node(ino); n.pipe = QMARK | i.to_u32(); n.size = 80; w.set_node(ino, n)
+    ino
+}
+@inline fn is_queue(w: World, n: Node) -> bool { n.kind == N_FILE && n.pipe & 0xff000000 == QMARK && (n.pipe & 0xffffff).to_u64() < w.posts.len() }
+fn q_open(mut w: World, ino: u32, flags: u32, cloexec: bool) -> i64 needs { K, std.Unsafe } {
+    let i = (w.node(ino).pipe & 0xffffff).to_u64()
+    let f = file_new(mut w, F_POST, ino, flags)
+    w.files[f].a = i
+    fd_new(mut w, f, cloexec, 0)
+}
+fn padded(s: str, n: u64) -> str { let o = s.clone(); while o.len() < n { o.push(" ") }; o.clone() }
+/// What reading a queue's file says.
+fn q_text(w: World, i: u64) -> Vec<u8> {
+    let n: u64 = 0
+    for x in w.posts[i].list { n += x.1.len() }
+    let q = w.posts[i].tell
+    let how: u32 = if q == 0 || w.posts[i].tell_sig != 0 { 0 } else if w.posts[i].cookie.len() == 32 { 2 } else { 1 }
+    std.bytes.of_str("QSIZE:${padded("$n", 10)} NOTIFY:${padded("$how", 5)} SIGNO:${padded("${if q == 0 { 0 } else { w.posts[i].tell_sig }}", 5)} NOTIFY_PID:${padded("${pid_seen(w, q)}", 6)}\n")
+}
+/// Spaces that ended take their queues along, unless their folder is mounted.
+fn q_tidy(mut w: World, on: Vec<bool>) needs { K, std.Unsafe } {
+    let i = w.homes.len()
+    while i > 0 {
+        i -= 1
+        let h = w.homes[i]
+        if h.ipc == 0 || h.ipc.to_u64() < on.len() && on[h.ipc.to_u64()] && !h.gone { continue }
+        w.homes[i].gone = true
+        let s = h.sb.to_u64()
+        if s != 0 && w.sbs[s].kind == "mqueue" && w.sbs[s].root == h.dir { continue }
+        while w.node(h.dir).first != 0 { let d = w.dents.get(w.node(h.dir).first.to_u64()); let name = raw_bytes(d.name, d.len.to_u64()); leave(mut w, h.dir, name); unlink_ino(mut w, d.ino) }
+        let _ = w.homes.try_remove(i)
+        release_ino(mut w, h.dir)
+    }
+}
+fn mq_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 needs { K, std.Unsafe } {
+    let p = me(w)
+    if nr == 180 || nr == 181 {
+        let s: Vec<u8> = []
+        let rc = get_text(mut w, a, 256, mut s)
+        if rc < 0 { return rc }
+        if s.len() == 0 { return if nr == 180 { -22 } else { -2 } }
+        if s.contains('/') { return -13 }
+        let ipc = w.procs[p].own.ipc
+        let h = q_home(mut w, ipc)
+        let dir = w.homes[h].dir
+        let k = lookup(mut w, dir, s)
+        w.at_m = 0
+        if nr == 181 {
+            if k == 0 { return -2 }
+            if !may_take(mut w, 0, dir, k) { return no_take(mut w, dir) }
+            leave(mut w, dir, s)
+            unlink_ino(mut w, k)
+            touch(mut w, dir)
+            return 0
+        }
+        if k != 0 {
+            if b & 0xc0 == 0xc0 { return -17 }
+            if b & 3 == 3 { return -22 }
+            if !may(w, w.node(k), if b & 3 == 0 { 4 } else if b & 3 == 1 { 2 } else { 6 }) { return -13 }
+        } else {
+            if b & 0x40 == 0 { return -2 }
+            let most: u64 = 10; let size: u64 = 8192
+            if d != 0 { let .Some(x) = get64(mut w, d.wrapping_add(8)) else { return -14 }; let .Some(y) = get64(mut w, d.wrapping_add(16)) else { return -14 }; most = x; size = y; if most == 0 || size == 0 || most > 65536 || size > 16777216 { return -22 }; if (most > 10 || size > 8192) && !right_in(w, 0, 24) { return -22 } }
+            let mode = (c & 0x1ff).to_u32() & ~w.procs[p].umask
+            k = q_make(mut w, h, s, mode, most, size)
+        }
+        return q_open(mut w, k, (b & 0x803).to_u32(), true)
+    }
+    if nr == 184 && b != 0 {
+        // the wish is looked at before the queue
+        let .Some(s) = get32(mut w, b.wrapping_add(8)) else { return -14 }
+        let .Some(how) = get32(mut w, b.wrapping_add(12)) else { return -14 }
+        if how > 2 || how == 0 && s > 64 { return -22 }
+    }
+    let f = open_of(w, a)
+    if f == 0 || w.files[f].kind != F_POST { return -9 }
+    let q = w.files[f].a
+    let nb = w.files[f].flags & 0x800 != 0
+    if nr == 185 {
+        let old = w.files[f].flags & 0x800
+        if b != 0 { let .Some(x) = get64(mut w, b) else { return -14 }; if x & ~0x800u64 != 0 { return -22 }; w.files[f].flags = w.files[f].flags & ~0x800u32 | x.to_u32() }
+        if c != 0 { let s = w.small + 1024; let _ = K.fill(s, 0, 64); w64(s, old.to_u64()); w64(s + 8, w.posts[q].most); w64(s + 16, w.posts[q].size); w64(s + 24, w.posts[q].list.len()); if !to_user(mut w, c, s, 64) { return -14 } }
+        return 0
+    }
+    if nr == 184 {
+        if b == 0 { if w.posts[q].tell == w.procs[p].pid { w.posts[q].tell = 0; post_word(mut w, q, 2) }; return 0 }
+        let .Some(v) = get64(mut w, b) else { return -14 }
+        let .Some(s) = get32(mut w, b.wrapping_add(8)) else { return -14 }
+        let .Some(how) = get32(mut w, b.wrapping_add(12)) else { return -14 }
+        // one that ended no longer waits
+        if w.posts[q].tell != 0 { let who = w.posts[q].tell; if w.procs.any({ x => x.pid == who && x.state != 2 }) { return -16 } }
+        w.posts[q].cookie = []
+        if how == 2 {
+            // glibc listens on a netlink socket for 32 bytes of its own, the last changed to say why
+            let h = open_of(w, s.to_u64())
+            let own = h != 0 && w.files[h].kind == F_NLINK && w.files[h].b == 16
+            if h == 0 || (!own && (w.files[h].kind != F_SO || w.socks[w.files[h].a].fam != NETLINK)) { return if h == 0 { -9 } else { -22 } }
+            let b32: Vec<u8> = Vec.filled(32, 0)
+            if !from_user(mut w, w.small, v, 32) { return -14 }
+            let _ = K.copy_out(mut b32, w.small, 32)
+            w.posts[q].cookie = b32
+            w.posts[q].sock = if own { 1 << 40 | h } else { w.files[h].a }
+        }
+        w.posts[q].tell = w.procs[p].pid; w.posts[q].tell_sig = if how != 0 { 0 } else { s }; w.posts[q].tell_value = v
+        return 0
+    }
+    let wait: Option<u64> = .None
+    if e != 0 && w.tasks[w.cur].limit == 0 { let u: u64 = 0; let rc = get_time(mut w, e, mut u); if rc < 0 { return rc }; let now = quiet_clock(w); u = from_wall(w, u); wait = .Some(if u > now { u - now } else { 0 }) }
+    if nr == 182 {
+        if w.files[f].flags & 3 == 0 { return -9 }
+        if d >= 32768 { return -22 }
+        if c > w.posts[q].size { return -90 }
+        if w.posts[q].list.len() >= w.posts[q].most { if nb { return -11 }; if time_up(w) || wait == .Some(0) { return -110 }; return if w.tasks[w.cur].state == 1 { BLOCK } else { hold_on(mut w, wait, 0) } }
+        let body: Vec<u8> = Vec.filled(c, 0)
+        if c > 0 { let k: u64 = 0; while k < c { let m = std.num.min(c - k, 4096); if !from_user(mut w, w.bounce, b.wrapping_add(k), m) { return -14 }; let part = raw_bytes(w.bounce, m); for j in 0..m { body[k + j] = part[j] }; k += m } }
+        let pr = d.to_u32()
+        let i: u64 = 0
+        while i < w.posts[q].list.len() && w.posts[q].list[i].0 >= pr { i += 1 }
+        let first = w.posts[q].list.len() == 0
+        let after: Vec<(u32, Vec<u8>)> = w.posts[q].list[i..].to_vec()
+        w.posts[q].list.truncate(i)
+        w.posts[q].list.push((pr, body))
+        for x in after { w.posts[q].list.push(x.clone()) }
+        w.events += 1
+        if first && w.posts[q].tell != 0 {
+            let to = w.posts[q].tell; let s = w.posts[q].tell_sig; let v = w.posts[q].tell_value; w.posts[q].tell = 0; post_word(mut w, q, 1)
+            if s != 0 { if proc_index(w, to) is .Some(i2) { let mine = w.procs[p].pid; signal_proc(mut w, i2, Info { sig: s, code: -3, pid: mine, value: v, addr: 0 }) } }
+        }
+        return 0
+    }
+    if w.files[f].flags & 3 == 1 { return -9 }
+    if c < w.posts[q].size { return -90 }
+    if w.posts[q].list.len() == 0 { if nb { return -11 }; if time_up(w) || wait == .Some(0) { return -110 }; return if w.tasks[w.cur].state == 1 { BLOCK } else { hold_on(mut w, wait, 0) } }
+    let pr = w.posts[q].list[0].0
+    let body = w.posts[q].list[0].1.clone()
+    if !put_bytes(mut w, b, body) || (d != 0 && !put32(mut w, d, pr)) { return -14 }
+    let _ = w.posts[q].list.try_remove(0)
+    w.events += 1
+    body.len().to_i64()
+}
+
+/// An answer at or below this is a refusal of the call itself, not what the work gave.
+const AIO_BAD: i64 = -100000
+fn aio_one(mut w: World, r: u64, x: Vec<u64>) -> i64 needs { K, std.Unsafe } {
+    let op = x[2] & 0xffff
+    let fd = x[2] >> 32
+    let how = x[1] >> 32
+    if x[6] != 0 || x[4].to_i64() < 0 { return AIO_BAD - 22 }
+    if w.rings[r].1.done.len() >= w.rings[r].1.room { return AIO_BAD - 11 }
+    let f = open_of(w, fd)
+    if f == 0 { return AIO_BAD - 9 }
+    if x[7] & 1 != 0 { let g = open_of(w, x[7] >> 32); if g == 0 { return AIO_BAD - 9 }; if w.files[g].kind != F_COUNT { return AIO_BAD - 22 } }
+    let k = w.files[f].kind
+    let pipe = k == F_READ_END || k == F_WRITE_END || k == F_BOTH
+    if op == 2 || op == 3 { return if k != F_REG || x[3] | x[4] | x[5] | how != 0 { AIO_BAD - 22 } else if on_disk(w, f) { uring_sys(mut w, 82, fd, 0, 0, 0, 0, 0) } else { 0 } }
+    if op != 0 && op != 1 && op != 7 && op != 8 { return AIO_BAD - 22 }
+    let writes = op == 1 || op == 8
+    let mode = w.files[f].flags & 3
+    if if writes { mode == 0 } else { mode == 1 } { return AIO_BAD - 9 }
+    if k != F_REG && !pipe { return AIO_BAD - 22 }
+    if how & ~0x1fu64 != 0 { return AIO_BAD - 95 }
+    let was = w.files[f].flags
+    if how & 8 != 0 && pipe { w.files[f].flags = was | O_NONBLOCK }
+    let at_: Option<u64> = if pipe { .None } else if writes && how & 0x10 != 0 && !block_file(w, f) { .Some(w.node(w.files[f].ino).size) } else { .Some(x[5]) }
+    if writes { w.files[f].flags = w.files[f].flags | flags_said(how) }
+    if us_file_of(w, f) {
+        // whoever serves the file is waited for right here: Linux too may keep a program at io_submit. The caller sees to it that this is the first of its list
+        if writes && how & 0x10 != 0 { w.files[f].flags = w.files[f].flags | O_APPEND }
+        let z = uring_sys(mut w, if op == 0 { 67 } else if op == 1 { 68 } else if op == 7 { 69 } else { 70 }, fd, x[3], x[4], x[5], 0, 0)
+        w.files[f].flags = was
+        if z != BLOCK { let t = w.cur; w.tasks[t].done = 0 }
+        return z
+    }
+    // a disk is asked for room first, as at any other write
+    let rc = if writes && on_disk(w, f) { uring_sys(mut w, if op == 1 { 68 } else { 70 }, fd, x[3], x[4], at_ ?? 0, 0, 0) } else if op == 0 { sys_read(mut w, fd, x[3], x[4], at_) } else if op == 1 { sys_write(mut w, fd, x[3], x[4], at_) } else { sys_vec(mut w, fd, x[3], x[4], at_, writes) }
+    w.files[f].flags = was
+    rc
+}
+/// The old disk queues (io_submit). The work is done at once, so the answers are there when the call returns.
+fn aio_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64) -> i64 needs { K, std.Unsafe } {
+    let p = me(w)
+    if nr == 0 {
+        let .Some(old) = get64(mut w, b) else { return -14 }
+        let room = a & 0xffffffff
+        if old != 0 || room == 0 || room > 4194304 { return -22 }
+        if room > 1048576 { return -11 }
+        // programs look at the queue through its number, so it has to be a page of their own
+        let m = map_new(mut w, 0, PG, 3, 0x22, 0xffffffffffffffff, 0)
+        if m < 0 { return m }
+        w.rings.push((w.procs[p].pid, Ring { id: m.to_u64(), room, done: [] }))
+        return if put64(mut w, b, m.to_u64()) { 0 } else { -14 }
+    }
+    if nr == 3 { let .Some(key) = get32(mut w, b.wrapping_add(8)) else { return -14 }; if key != 0 { return -22 } }
+    let wait: Option<u64> = .None
+    if nr == 4 || nr == 292 { let rc = wait_of(mut w, e, mut wait); if rc < 0 { return rc } }
+    if nr == 292 && g != 0 { let .Some(m) = get64(mut w, g) else { return -14 }; let .Some(s) = get64(mut w, g.wrapping_add(8)) else { return -14 }; let rc = lend_mask(mut w, m, s); if rc < 0 { return rc } }
+    let at_: Option<u64> = .None
+    for i in 0..w.rings.len() { if w.rings[i].0 == w.procs[p].pid && w.rings[i].1.id == a { at_ = .Some(i) } }
+    let .Some(r) = at_ else { return -22 }
+    if nr == 1 { let _ = w.rings.try_remove(r); return 0 }
+    if nr == 3 { return -22 }
+    if nr == 2 {
+        if b.to_i64() < 0 { return -22 }
+        for i in 0..b {
+            let no: i64 = if i > 0 { i.to_i64() } else { -14 }
+            let .Some(cb) = get64(mut w, c.wrapping_add(i * 8)) else { return no }
+            let x: Vec<u64> = []
+            for k in 0..8u64 { let .Some(v) = get64(mut w, cb.wrapping_add(k * 8)) else { return no }; x.push(v) }
+            // one that has to be waited for comes first in its own call, or the others would be asked for again
+            if i > 0 { let g = open_of(w, x[2] >> 32); if g != 0 && us_file_of(w, g) { return i.to_i64() } }
+            let rc = aio_one(mut w, r, x)
+            if rc == BLOCK { return if i > 0 { i.to_i64() } else { BLOCK } }
+            if rc <= AIO_BAD { return if i > 0 { i.to_i64() } else { rc - AIO_BAD } }
+            w.events += 1
+            w.rings[r].1.done.push((x[0], cb, rc))
+            if x[7] & 0xffffffff & 1 != 0 { let g = open_of(w, x[7] >> 32); if g != 0 && w.files[g].kind == F_COUNT { if w.files[g].a != 0xffffffffffffffff { w.files[g].a += 1 }; count_came(mut w, g); w.events += 1 } }
+        }
+        return b.to_i64()
+    }
+    // io_getevents and io_pgetevents
+    if b.to_i64() < 0 || b.to_i64() > c.to_i64() { return -22 }
+    let n = std.num.min(c, w.rings[r].1.done.len())
+    if n < b && wait != .Some(0) && !time_up(w) { return hold_on(mut w, wait, 0) }
+    for i in 0..n { let x = w.rings[r].1.done[i]; if !put64(mut w, d.wrapping_add(i * 32), x.0) || !put64(mut w, d.wrapping_add(i * 32 + 8), x.1) || !put64(mut w, d.wrapping_add(i * 32 + 16), x.2.to_u64()) || !put64(mut w, d.wrapping_add(i * 32 + 24), 0) { return -14 } }
+    w.rings[r].1.done.drop_front(n)
+    n.to_i64()
+}
+
+fn late_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64) -> i64 needs { K, std.Unsafe } {
+    let p = me(w)
+    match nr {
+        425 => sys_uring_setup(mut w, a, b),
+        426 => sys_uring_enter(mut w, a, b, c, d, e, g),
+        427 => sys_uring_register(mut w, a, b, c, d),
+        444 | 445 | 446 => lock_call(mut w, nr, a, b, c, d),
+        217 | 218 | 219 => key_call(mut w, nr, a, b, c, d, e),
+        262 => sys_fan_init(mut w, a, b),
+        263 => sys_fan_mark(mut w, a, b, c, d, e),
+        282 => sys_userfaultfd(mut w, a),
+        447 => sys_memfd_secret(mut w, a),
+        462 => sys_mseal(mut w, a, b, c),
+        293 => sys_rseq(mut w, a, b, c, d),
+        // what belongs to the machine and not to a program in a container
+        60 | 89 | 104 | 105 | 106 | 273 | 294 | 443 => -1,
+        459 => -95,
+        460 => -22,
+        461 => {
+            if c != 0 { return -22 }
+            let .Some(room) = get32(mut w, b) else { return -14 }
+            if !put32(mut w, b, 16) { return -14 }
+            if room < 16 { return -7 }
+            // capabilities and landlock
+            if put64(mut w, a, 100) && put64(mut w, a.wrapping_add(8), 110) { 2 } else { -14 }
+        }
+        468 | 469 => marks_call(mut w, nr, a, b, c, d, e),
+        463 | 464 | 465 | 466 => {
+            // the newer names of what files here don't have
+            let n = if nr == 463 || nr == 464 { g } else { e }
+            if nr == 465 || nr == 466 { let ino: u32 = 0; if c & ~0x1100u64 != 0 { return -22 }; let rc = find_node(mut w, a, b, c & 0x100 == 0, mut ino); return if rc < 0 { rc } else if nr == 465 { 0 } else { -61 } }
+            if n > PG { return -7 }
+            if n < 16 || c & ~0x1100u64 != 0 { return -22 }
+            let ino: u32 = 0
+            let rc = find_node(mut w, a, b, c & 0x100 == 0, mut ino)
+            if rc < 0 { rc } else if nr == 463 { -95 } else { -61 }
+        }
+        0 | 1 | 2 | 3 | 4 | 292 => aio_call(mut w, nr, a, b, c, d, e, g),
+        180 | 181 | 182 | 183 | 184 | 185 => mq_call(mut w, nr, a, b, c, d, e),
+        435 => sys_clone3(mut w, a, b),
+        437 => sys_openat2(mut w, a, b, c, d),
+        434 => {
+            if b & ~0x880u64 != 0 || a.to_i32() <= 0 { return -22 }
+            let .Some(i) = proc_index(w, a.to_u32()) else { return -3 }
+            if w.procs[i].state == 2 { return -3 }
+            pidfd_new(mut w, a.to_u32(), b.to_u32())
+        }
+        424 => {
+            let i: u64 = 0
+            if d & ~7u64 != 0 { return -22 }
+            // a folder of /proc will do as well
+            let f = open_of(w, a)
+            if f != 0 && w.files[f].kind == F_DIR && w.files[f].ino & PROC != 0 && pr_what(w.files[f].ino) == P_PID {
+                let .Some(k) = proc_index(w, pid_whole(w, pr_pid(w.files[f].ino))) else { return -3 }
+                if w.procs[k].serial != w.files[f].b { return -3 }
+                i = k
+            } else { let rc = pidfd_proc(w, a, mut i); if rc < 0 { return rc } }
+            if b > 64 { return -22 }
+            if w.procs[i].state == 2 { return -3 }
+            let x = Info { sig: b.to_u32(), code: 0, pid: w.procs[p].pid, value: 0, addr: 0 }
+            if c != 0 {
+                let .Some(s) = get32(mut w, c) else { return -14 }
+                let .Some(code) = get32(mut w, c.wrapping_add(8)) else { return -14 }
+                let .Some(v) = get64(mut w, c.wrapping_add(24)) else { return -14 }
+                if s != x.sig { return -22 }
+                if i != p && (code.to_i32() >= 0 || code.to_i32() == -6) { return -1 }
+                x.code = code.to_i32(); x.value = v
+            }
+            if !may_signal(w, i, x.sig) { return -1 }
+            if b != 0 { signal_proc(mut w, i, x) }
+            0
+        }
+        438 => {
+            if c != 0 { return -22 }
+            let i: u64 = 0
+            let rc = pidfd_proc(w, a, mut i)
+            if rc < 0 { return rc }
+            if w.procs[i].state != 0 { return -3 }
+            if !may_watch(w, i, true) { return -1 }
+            opens_all(mut w)
+            if b >= w.procs[i].fds.len() || w.procs[i].fds[b].file == 0 { return -9 }
+            let f = w.procs[i].fds[b].file.to_u64()
+            w.files[f].refs += 1
+            let fd = fd_new(mut w, f, true, 0)
+            fd
+        }
+        127 => rr_time(mut w, a, b),
+        151 | 152 => set_fs(mut w, a.to_u32(), nr == 151).to_i64(),
+        162 => set_name(mut w, a, b, true),
+        240 => {
+            let .Some(code) = get32(mut w, d.wrapping_add(8)) else { return -14 }
+            let .Some(v) = get64(mut w, d.wrapping_add(24)) else { return -14 }
+            if c > 64 || a.to_i32() <= 0 || b.to_i32() <= 0 { return -22 }
+            if a.to_u32() != w.procs[p].pid && (code.to_i32() >= 0 || code.to_i32() == -6) { return -1 }
+            for i in 0..w.tasks.len() { if w.tasks[i].tid == b.to_u32() && w.tasks[i].state != 2 && w.procs[w.tasks[i].proc].pid == a.to_u32() {
+                if !may_signal(w, w.tasks[i].proc, c.to_u32()) { return -1 }
+                if c >= 32 && queue_full(w, w.tasks[i].proc) { return -11 }
+                if c != 0 { let mine = w.procs[p].pid; signal_with(mut w, i, Info { sig: c.to_u32(), code: code.to_i32(), pid: mine, value: v, addr: 0 }) }
+                return 0
+            } }
+            -3
+        }
+        288 => if d.to_i32() == -1 { call(mut w, 226) } else { -22 },
+        268 => sys_setns(mut w, a, b),
+        241 => if w.all { perf_open(mut w, a, b, c, d, e) } else { -1 }, // Docker's filter
+        280 => sys_bpf(mut w, a, b, c),
+        449 => sys_futex_waitv(mut w, a, b, c, d, e),
+        454 | 455 | 456 => {
+            let fl = if nr == 456 { 2 } else { d }
+            if fl & ~0x82u64 != 0 || fl & 3 != 2 { return -22 }
+            if nr == 454 { if a & 3 != 0 || b == 0 || b >> 32 != 0 { return -22 }; if c.to_i32() == 0 { return 0 }; return sys_futex(mut w, a, 10 | fl & 128, c.to_u32(), 0, 0, b.to_u32()) }
+            if nr == 455 { if c == 0 || c >> 32 != 0 || g > 1 { return -22 }; return sys_futex(mut w, a, 9 | fl & 128 | (if g == 0 { 256 } else { 0 }), b.to_u32(), e, 0, c.to_u32()) }
+            if b != 0 { return -22 }
+            let .Some(v) = get64(mut w, a) else { return -14 }
+            let .Some(x) = get64(mut w, a.wrapping_add(8)) else { return -14 }
+            let .Some(y) = get64(mut w, a.wrapping_add(32)) else { return -14 }
+            sys_futex(mut w, x, 4, c.to_u32(), d, y, v.to_u32())
+        }
+        235 | 236 | 237 | 238 | 239 | 450 => if w.numa { numa_call(mut w, nr, a, b, c, d, e, g) } else { -38 },
+        // hints about another program's memory
+        440 => {
+            let i: u64 = 0
+            if e != 0 { return -22 }
+            let rc = pidfd_proc(w, a, mut i)
+            if rc < 0 { return rc }
+            if d != 3 && d != 20 && d != 21 && d != 25 { return -22 }
+            if !may_watch(w, i, false) { return -13 }
+            if i != p && !right_in(w, 0, 23) { return -1 }
+            let n: u64 = 0
+            for k in 0..std.num.min(c, 1024) { let .Some(x) = get64(mut w, b.wrapping_add(k * 16 + 8)) else { return -14 }; n = n.saturating_add(x) }
+            n.to_i64()
+        }
+        448 => { let i: u64 = 0; if b != 0 { return -22 }; let rc = pidfd_proc(w, a, mut i); if rc < 0 { rc } else if w.procs[i].state == 0 { -22 } else { 0 } }
+        451 => {
+            let f = open_of(w, a)
+            if f == 0 { return -9 }
+            if d != 0 { return -22 }
+            if w.files[f].kind != F_REG { return -95 }
+            let .Some(off) = get64(mut w, b) else { return -14 }
+            let .Some(len) = get64(mut w, b.wrapping_add(8)) else { return -14 }
+            let size = w.node(w.files[f].ino).size
+            let end = if len == 0 { size } else { std.num.min(size, off.saturating_add(len)) }
+            let n = if end > off { (end.saturating_add(PG - 1)) / PG - off / PG } else { 0 }
+            for k in 0..5u64 { if !put64(mut w, c.wrapping_add(k * 8), if k == 0 { n } else { 0 }) { return -14 } }
+            0
+        }
+        _ => { w.old_calls += 1; -38 }
+    }
+}

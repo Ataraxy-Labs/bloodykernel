@@ -1,0 +1,8 @@
+Package {
+    name: "kern"
+    entry: "kern.kmain"
+    ffi: Ffi {
+        symbols: ["hv_*", "kmain*", "nic_*", "vsk_*", "blk_*", "kern_*", "malloc", "free", "mmap", "kern_thread", "kern_cpu", "pipe", "select", "OSAtomicCompareAndSwap32Barrier", "OSAtomicAdd64Barrier", "munmap", "madvise", "open", "close", "read", "write", "pread", "poll", "fstatat", "openat", "pwrite", "ftruncate", "fchmod", "fchmodat", "mkdirat", "symlinkat", "linkat", "unlinkat", "renameatx_np", "readlinkat", "utimensat", "futimens", "fsync", "sync", "freadlink", "fdopendir", "fstat", "readdir", "closedir",
+            "mach_absolute_time", "kern_clock_ns", "getentropy", "memcpy", "memset", "memcmp", "memmove", "proc_pid_rusage", "getpid", "usleep", "sys_icache_invalidate", "_exit", "__error", "realpath", "isatty", "signal", "socket", "bind", "listen", "accept", "connect", "getsockname", "getpeername", "sendto", "recvfrom", "setsockopt", "getsockopt", "shutdown", "fcntl"]
+    }
+}

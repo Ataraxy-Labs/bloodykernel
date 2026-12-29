@@ -1,0 +1,65 @@
+/// lock=say: who takes the one lock, how often, how long they hold it and how long they stood before it. Off by default; then a turn reads one word of its seat's page more.
+/// A row for each number a program calls by, and for a page fault, the timer, a call from another processor, getting up and the very first turn.
+namespace kern
+
+const S_HELD: u64 = 80136 // lock=say is on
+const S_WANT: u64 = 80144 // since when this seat stands at the gate, 0: it does not. Its own word; the others only read it
+const HELD_ROWS: u64 = 517
+const HELD_ALL: u64 = 539 // and what in a turn took how long (held_part), eight rows for the timer's turns and eight for all others
+@inline fn held_from(w: World) -> u64 needs { K } { if w.held_on_ { K.ticks() } else { 0 } }
+/// 0 alarms with 1 the housekeeping in it, 2 calls of sleepers that were asked again, 3 rouse, 4 the alarm, 5 what is opened for the program, 6 up to the answer, 7 looking for a program with 0 and 2 in it.
+/// And for all turns: 8 the call or the fault itself (it lies within 6), 9 waiting for a space's lock with the gate shut, 10 those of 2 that hear every event (narrow 0), 11 sleepers asked in place that sleep on, 12 programs that go on on another processor than before, 13 changes of program.
+fn held_part(mut w: World, p: u64, from_: u64) needs { K } { if from_ == 0 || w.held_n.len() == 0 { return }; let i = (HELD_ROWS + p + if w.by_timer && p < 8 { 0 } else { 8 }) * 7; w.held_n[i] += 1; w.held_n[i + 1] += K.ticks().saturating_sub(from_) }
+@inline fn held_row(back: u64, why: u64, f: u64) -> u64 needs { std.Unsafe } {
+    if back == 0 || f == 0 { return 516 }
+    if back == 1 { return 515 }
+    if why == 1 { return 513 }
+    if why != 0 { return 514 }
+    if r64(f + X_CALL) == 0 { 512 } else { std.num.min(r64(f + X_AX) & 0xffffffff, 511) }
+}
+/// `from_`: when it asked for the lock; `got`: when it had it. `stir0`: what `stir` was then.
+/// Bytes this processor has copied in pieces of more than 256 so far. The first question starts the count.
+@inline fn held_copied() -> u64 needs { K } { let v: u64 = 0; let _ = K.get_sys(0xfff8, 8, mut v); v }
+fn held_note(mut w: World, row: u64, from_: u64, got: u64, stir0: u64, copied0: u64, wide0: u64) needs { K, std.Unsafe } {
+    if w.held_n.len() == 0 { w.held_n = Vec.filled(HELD_ALL * 7, 0) }
+    let i = row * 7
+    w.held_n[i] += 1; w.held_n[i + 1] += K.ticks().saturating_sub(got); w.held_n[i + 2] += got.saturating_sub(from_)
+    if w.stir != stir0 { w.held_n[i + 3] += 1 }
+    if wide_of(w, true) != wide0 { w.held_n[i + 6] += 1 }
+    w.held_n[i + 5] += held_copied().saturating_sub(copied0)
+    // how long others stood there because of this very turn: each one's wait, as far as it fell into it
+    let now = K.ticks()
+    for k in 0..w.seats.len() { if k != w.who && w.seats[k].page != 0 { let a = r64(w.seats[k].page + S_WANT); if a != 0 { w.held_n[i + 4] += now.saturating_sub(std.num.max(a, got)) } } }
+}
+/// Which calls of sleepers were asked again the long way, by the shared kernel's number, and how many of those slept on.
+fn long_note(mut w: World, i: u64, nr: u64) {
+    if !w.held_on_ { return }
+    if w.long_n.len() == 0 { w.long_n = Vec.filled(1024, 0) }
+    let k = std.num.min(nr, 511) * 2
+    w.long_n[k] += 1; if w.tasks[i].state == 1 { w.long_n[k + 1] += 1 }
+}
+fn long_say(mut w: World) needs { K } {
+    let s = ""
+    for z in 0..10u64 {
+        let best: u64 = 0
+        for k in 0..w.long_n.len() / 2 { if w.long_n[k * 2] > w.long_n[best * 2] { best = k } }
+        if w.long_n.len() == 0 || w.long_n[best * 2] == 0 { break }
+        s.push(" $best ${w.long_n[best * 2]} ${w.long_n[best * 2 + 1]};"); w.long_n[best * 2] = 0
+    }
+    if s != "" { say("sleepers asked the long way: arm64's number of the call (511: x86's own), how often, how many slept on:$s") }
+}
+fn held_say(mut w: World) needs { K } {
+    long_say(mut w)
+    if w.held_n.len() == 0 { return }
+    let n: u64 = 0; let h: u64 = 0; let q: u64 = 0; let o: u64 = 0
+    for r in 0..HELD_ROWS { n += w.held_n[r * 7]; h += w.held_n[r * 7 + 1]; q += w.held_n[r * 7 + 2]; o += w.held_n[r * 7 + 4] }
+    say("lock: $n turns, ${ns(h) / 1000000} ms held, ${ns(q) / 1000000} ms waited, ${ns(o) / 1000000} ms others waited for turns that were running. Rows: what, turns, ms held, ns each, ms waited, turns that moved stir, ms others waited for it, KB copied in it (pieces over 256 bytes), turns that made every sleeper look. 512 fault, 513 timer, 514 called, 515 got up, 516 first. Parts of the timer's turns 517-524, of all others 525-532: alarms, housekeeping in them, sleepers asked, rouse, setting the alarm, opening, from the start until the call is done, looking for a program. 533 the call itself, 534 waiting for a space's lock, 535 sleepers asked that hear everything, 536 sleepers asked in place that sleep on, 537 programs that moved to another processor (count only), 538 changes of program (count only)")
+    for z in 0..83u64 {
+        let best: u64 = HELD_ALL
+        for r in 0..HELD_ALL { if w.held_n[r * 7] != 0 && (best == HELD_ALL || w.held_n[r * 7 + 1] > w.held_n[best * 7 + 1]) { best = r } }
+        if best == HELD_ALL { break }
+        let i = best * 7
+        say("lock $best ${w.held_n[i]} ${ns(w.held_n[i + 1]) / 1000000} ${ns(w.held_n[i + 1]) / w.held_n[i]} ${ns(w.held_n[i + 2]) / 1000000} ${w.held_n[i + 3]} ${ns(w.held_n[i + 4]) / 1000000} ${w.held_n[i + 5] / 1024} ${w.held_n[i + 6]}")
+        w.held_n[i] = 0
+    }
+}

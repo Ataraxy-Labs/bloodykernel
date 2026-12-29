@@ -1,0 +1,15 @@
+set-id, alone ('(1000, 0, 0)', 0)
+set-id, followed ('(1000, 1000, 1000)', 0)
+set-id, followed by root ('(0, 0, 0)', 0)
+descriptors and following: same ('got it', 'EBADF', 0)
+descriptors and following: run as root ('EPERM', 'EPERM', 'EPERM')
+descriptors and following: saved root ('EPERM', 'EPERM', 'EPERM')
+descriptors and following: other group ('EPERM', 'EPERM', 'EPERM')
+descriptors and following: other ('EPERM', 'EPERM', 'EPERM')
+descriptors and following: root ('EPERM', 'EPERM', 'EPERM')
+the root of all, from a space of its own ['open', 0, 'EPERM', 'EPERM']
+still to write True
+absurd
+ siginfo ['EFAULT', 'EFAULT', 'EFAULT', 'EFAULT']
+ clocks ["'ERANGE'", "'ERANGE'", "'ERANGE'", "'taken'", "'EINVAL'"]
+ messages ['EFAULT', 'EFAULT', 'EFAULT', 'EFAULT', 'EFAULT', 'EMSGSIZE', 'ENOBUFS', 'EFAULT']

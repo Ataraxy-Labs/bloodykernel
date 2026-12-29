@@ -1,0 +1,152 @@
+namespace kern
+
+// The book of ended programs (acct), and who listens to which group of addresses.
+
+/// A space of processes writes its book into this file.
+@derive(Copy) pub struct Book { space: u32, file: u64 }
+/// A socket belongs to a group on an interface.
+@derive(Copy) pub struct Joined { sock: u64, net: u32, link: u32, hi: u64, lo: u64 }
+
+/// 13 bits, and 3 that say how often it was divided by 8.
+fn small_float(v0: u64) -> u64 {
+    let v = v0; let e: u64 = 0; let up = false
+    while v > 0x1fff { up = v & 4 != 0; v = v >> 3; e += 1 }
+    if up { v += 1; if v > 0x1fff { v = v >> 3; e += 1 } }
+    e << 13 | v
+}
+/// A whole number as a float of 32 bits.
+fn float_bits(v0: u64) -> u64 {
+    if v0 == 0 { return 0 }
+    let v = v0; let e: u64 = 190
+    while v >> 63 == 0 { v = v << 1; e -= 1 }
+    v >> 40 & 0x7fffff | e << 23
+}
+fn sys_acct(mut w: World, va: u64) -> i64 needs { K, std.Unsafe } {
+    if !right_in(w, 0, 20) { return -1 }
+    let s = w.procs[me(w)].own.pid
+    let new: u64 = 0
+    if va != 0 {
+        let fd = sys_openat(mut w, 0xffffff9c, va, 0x401, 0)
+        if fd < 0 { return fd }
+        let f = open_of(w, fd.to_u64())
+        let p = me(w)
+        if w.files[f].kind != F_REG { let _ = fd_close(mut w, p, fd.to_u64()); return -13 }
+        w.files[f].refs += 1
+        let _ = fd_close(mut w, p, fd.to_u64())
+        new = f
+    }
+    for i in 0..w.books.len() { if w.books[i].space == s { let old = w.books[i].file; let p = me(w); let t = w.cur; let n = w.tasks[t].name.clone(); book_line(mut w, w.books[i], p, 0, n, true); let _ = w.books.try_remove(i); file_drop(mut w, old); break } }
+    if new != 0 { w.books.push(Book { space: s, file: new }) }
+    0
+}
+/// A program ended: a line of 64 bytes in the book of its space and of those around it.
+fn book_end(mut w: World, p: u64, status: u32, name: str) needs { K, std.Unsafe } {
+    let s = w.procs[p].own.pid
+    while true {
+        for b in w.books.clone() { if b.space == s { book_line(mut w, b, p, status, name, false) } }
+        // the first of a space takes the book along
+        if s != 0 && w.sp.pids[s.to_u64()].first == w.procs[p].pid { for i in 0..w.books.len() { if w.books[i].space == s { let old = w.books[i].file; let _ = w.books.try_remove(i); file_drop(mut w, old); break } } }
+        if s == 0 { return }
+        s = w.sp.pids[s.to_u64()].up
+    }
+}
+/// `closing`: the one who closes a book gets a line too, with nothing collected yet.
+fn book_line(mut w: World, b: Book, p: u64, status: u32, name: str, closing: bool) needs { K, std.Unsafe } {
+    let s = b.space
+    let q = w.procs[p]
+    let now = quiet_clock(w)
+    let lived = if now > q.since && q.since != 0 { (now - q.since) / 10000000 } else { 0 }
+    let up = if w.tasks.len() > 0 && proc_index(w, q.ppid) is .Some(k) { pid_in(w, s, w.procs[k].pid) } else { 0 }
+    let kb: u64 = 0
+    if q.has_mm && !closing { for v in w.mms[q.mm].maps { kb += (v.end - v.start) / 1024 } }
+    let o: Vec<u8> = []
+    o.push((if q.execed || closing { 0u8 } else { 1 }) | (if status & 0x80 != 0 { 8 } else { 0 }) | (if status & 0x7f != 0 { 16 } else { 0 })); o.push(3)
+    let tty: u64 = 0
+    for y in w.ttys { if y.live && y.sid == q.sid && y.sid != 0 { tty = y.dev.to_u64() } }
+    put_le(mut o, tty, 2); put_le(mut o, status.to_u64(), 4); put_le(mut o, q.uid.to_u64(), 4); put_le(mut o, q.gid.to_u64(), 4)
+    put_le(mut o, pid_in(w, s, q.pid).to_u64(), 4); put_le(mut o, up.to_u64(), 4); put_le(mut o, (now - std.num.min(lived * 10000000, now)) / 1000000000, 4); put_le(mut o, float_bits(lived), 4)
+    put_le(mut o, small_float(if closing { 0 } else { (q.cpu - q.sys) / 10000000 }), 2); put_le(mut o, small_float(if closing { 0 } else { q.sys / 10000000 }), 2); put_le(mut o, small_float(kb), 2)
+    for _ in 0..5u64 { put_le(mut o, 0, 2) }
+    let c: Vec<u8> = std.bytes.of_str(name)
+    for i in 0..16u64 { o.push(if i < 15 && i < c.len() { c[i] } else { 0 }) }
+    let ino = w.files[b.file].ino
+    let at_ = w.node(ino).size
+    write_bytes(mut w, ino, at_, o)
+    touch(mut w, ino)
+}
+
+// ---- groups of addresses
+
+fn is_group(a: Ad) -> bool { if is_v4(a) { a.lo & 0xf0000000 == 0xe0000000 } else { a.hi >> 56 == 0xff } }
+/// The interface a program means: by number, by one of its addresses, or none.
+fn group_link(w: World, s: u64, ix: u32, by: u64) -> u32 {
+    let n = w.socks[s].ns.to_u64()
+    if ix != 0 { return if ix == 1 || link_at(w, n, ix).is_some() { ix } else { 0 } }
+    if by >> 24 == 127 { 1 } else { 0 }
+}
+fn group_join(mut w: World, s: u64, a: Ad, ix: u32, by: u64, leave: bool) -> i64 {
+    if !leave && !is_group(a) { return -22 }
+    let k = group_link(w, s, ix, by)
+    let n: u64 = 0
+    for i in 0..w.joined.len() {
+        let x = w.joined[i]
+        if x.sock != s { continue }
+        n += 1
+        if x.hi != a.hi || x.lo != a.lo || (x.link != k && !(leave && ix == 0 && by == 0)) { continue }
+        if !leave { return -98 }
+        let _ = w.joined.try_remove(i)
+        return 0
+    }
+    if leave { return -99 }
+    if k == 0 { return -19 }
+    if n >= 20 { return -105 }
+    w.joined.push(Joined { sock: s, net: w.socks[s].ns, link: k, hi: a.hi, lo: a.lo })
+    0
+}
+/// The options that join and leave. None: another one.
+fn group_set(mut w: World, s: u64, level: u64, name: u64, va: u64, n: u64) -> Option<i64> needs { K, std.Unsafe } {
+    let six = level == 41
+    if name == 42 || name == 45 {
+        if n < 136 { return .Some(-22) }
+        let b: Vec<u8> = []
+        let rc = raw_in(mut w, va, 32, mut b)
+        if rc < 0 { return .Some(rc) }
+        let ix = r_le(b, 0, 4).to_u32()
+        if b[8] != (if six { 10 } else { 2 }) || b[9] != 0 { return .Some(if six { -99 } else { -22 }) }
+        let a = if six { Ad { hi: be(b, 16, 8), lo: be(b, 24, 8) } } else { Ad { lo: V4 | be(b, 12, 4) } }
+        return .Some(group_join(mut w, s, a, ix, 0, name == 45))
+    }
+    if !six && (name == 35 || name == 36) {
+        if w.socks[s].typ == 1 { return .Some(-71) }
+        if n < 8 { return .Some(-22) }
+        let b: Vec<u8> = []
+        let rc = raw_in(mut w, va, if n >= 12 { 12 } else { 8 }, mut b)
+        if rc < 0 { return .Some(rc) }
+        return .Some(group_join(mut w, s, Ad { lo: V4 | be(b, 0, 4) }, if n >= 12 { r_le(b, 8, 4).to_u32() } else { 0 }, be(b, 4, 4), name == 36))
+    }
+    if six && (name == 20 || name == 21) {
+        if w.socks[s].typ == 1 { return .Some(-71) }
+        if n < 20 { return .Some(-22) }
+        let b: Vec<u8> = []
+        let rc = raw_in(mut w, va, 20, mut b)
+        if rc < 0 { return .Some(rc) }
+        return .Some(group_join(mut w, s, Ad { hi: be(b, 0, 8), lo: be(b, 8, 8) }, r_le(b, 16, 4).to_u32(), 0, name == 21))
+    }
+    .None
+}
+fn r_le(b: Vec<u8>, i: u64, n: u64) -> u64 { let v: u64 = 0; let k = n; while k > 0 { k -= 1; v = v << 8 | b[i + k].to_u64() }; v }
+/// One datagram for everybody of a group on the way back to oneself.
+fn group_send(mut w: World, s: u64, d: Vec<u8>, to: Ad, from_: Ad, ix: u32) needs { K, std.Unsafe } {
+    let ns = w.socks[s].ns
+    if !w.joined.any({ x => x.net == ns && x.link == ix && x.hi == to.hi && x.lo == to.lo }) { return }
+    for q in 0..w.socks.len() {
+        let k = w.socks[q]
+        if !k.live || k.ns != ns || !k.bound || k.typ != 2 || (k.fam != 2 && k.fam != 10) || k.me.port != to.port || k.rd { continue }
+        if !(is_any(k.me) && (is_v4(k.me) || !k.v6only || !is_v4(to)) && (is_v4(to) || !is_v4(k.me))) && (k.me.hi != to.hi || k.me.lo != to.lo) { continue }
+        // who joined nothing hears what others joined, unless it said it won't
+        if !w.joined.any({ x => x.sock == q && x.link == ix && x.hi == to.hi && x.lo == to.lo }) && opt_get(w, q, 0, 49) is .Some(v) { if v.0 == 0 { continue } }
+        let most: u64 = if k.rcv != 0 { k.rcv } else { 229376 }
+        if k.have + k.list.len() * 768 + d.len() > most { continue }
+        so_push(mut w, q, Msg { data: d.clone(), ad: from_, dst: to, name: [], gifts: [], time: quiet_clock(w) })
+    }
+}

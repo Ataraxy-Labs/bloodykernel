@@ -1,0 +1,1353 @@
+/// io_uring: a program leaves its calls in memory it shares with us and picks the answers up there.
+/// Every entry is run through the same functions as the ordinary call; one that has to wait is kept in `w.ops` and asked again when something happened.
+namespace kern
+
+pub struct BufGroup { id: u32, ring: bool = false, va: u64 = 0, ino: u32 = 0, n: u32 = 0, head: u32 = 0, inc: bool = false, used: u64 = 0, list: Vec<(u64, u32, u32)> }
+pub struct Uring { file: u32, sq: u32, cq: u32, flags: u32, ino: u32 = 0, ino_s: u32 = 0, va: u64 = 0, va_s: u64 = 0, array: u64 = 0, live: bool = true, orphan: bool = false, no_drain: bool = false, drains: bool = false, next_drain: bool = false, fired: u64 = 0, off: bool = false, owner: u32 = 0,
+    files: Vec<u32>, file_tags: Vec<u64>, has_files: bool = false, bufs: Vec<(u64, u64)>, buf_tags: Vec<u64>, has_bufs: bool = false, hint: u64 = 0, from_: u32 = 0, span: u32 = 0,
+    event: u32 = 0, event_late: bool = false, late: Vec<(u64, i64, u32)>, posted: u64 = 0, groups: Vec<BufGroup>, who: Vec<Who>, next_who: u32 = 1,
+    ruled: bool = false, ok_reg: Vec<u32>, ok_op: Vec<u32>, ok_flags: u32 = 0, must: u32 = 0 }
+/// Whose rights an entry may borrow.
+pub struct Who { id: u32, uid: u32, euid: u32, suid: u32, gid: u32, egid: u32, sgid: u32, groups: Vec<u32>, permitted: u32, caps: u32 }
+fn who_now(w: World, id: u32) -> Who { let p = w.procs[me(w)]; Who { id, uid: p.uid, euid: p.euid, suid: p.suid, gid: p.gid, egid: p.egid, sgid: p.sgid, groups: p.groups.clone(), permitted: p.permitted, caps: p.caps } }
+fn who_set(mut w: World, x: Who) { let p = me(w); w.procs[p].uid = x.uid; w.procs[p].euid = x.euid; w.procs[p].suid = x.suid; w.procs[p].gid = x.gid; w.procs[p].egid = x.egid; w.procs[p].sgid = x.sgid; w.procs[p].groups = x.groups.clone(); w.procs[p].permitted = x.permitted; w.procs[p].caps = x.caps }
+pub struct Op { id: u64, ring: u64, t: u64, s: Vec<u64>, chain: Vec<Vec<u64>>, file: u32 = 0, begun: bool = false, asked: bool = false, done: u64 = 0, limit: u64 = 0, deadline: u64 = 0, futex: u64 = 0,
+    kill: i64 = 0, lt: u64 = 0, lt_data: u64 = 0, lt_flags: u64 = 0, has_lt: bool = false, target: u64 = 0, at: u64 = 0, every: u64 = 0, last: u32 = 0, tries: u64 = 0, keys: Vec<(u64, u64)>, bits: u32 = 0, hit: i64 = -1, tags: Vec<u64>, dead: bool = false, pipe: u64 = 0xffffffffffffffff }
+
+/// Stands for "the file of the entry that is running" where a call takes a descriptor.
+const OPFD: u64 = 0x4f504644ffffffff
+const RING_HEAD: u64 = 128
+/// Stands for "the length kept in the kernel" where an option's length is an address.
+const OPLEN: u64 = 0x4f504c454e000000
+fn len_get(mut w: World, va: u64) -> Option<u32> needs { K, std.Unsafe } { if va == OPLEN { .Some(w.op_len) } else { get32(mut w, va) } }
+fn len_put(mut w: World, va: u64, n: u32) -> bool needs { K, std.Unsafe } { if va == OPLEN { w.op_len = n; true } else { put32(mut w, va, n) } }
+const CQE_MORE: u32 = 2
+
+fn op_code(s: Vec<u64>) -> u64 { s[0] & 255 }
+fn op_bits(s: Vec<u64>) -> u64 { s[0] >> 8 & 255 }
+fn op_prio(s: Vec<u64>) -> u64 { s[0] >> 16 & 0xffff }
+fn op_len(s: Vec<u64>) -> u64 { s[3] & 0xffffffff }
+fn op_how(s: Vec<u64>) -> u64 { s[3] >> 32 }
+
+/// The host address of a word both sides see. 0 when the program took its memory away.
+fn ring_word(mut w: World, r: u64, entries: bool, off: u64) -> u64 needs { K, std.Unsafe } {
+    let va = if entries { w.urings[r].va_s } else { w.urings[r].va }
+    if va != 0 { return user(mut w, va + off, true) }
+    let ino = if entries { w.urings[r].ino_s } else { w.urings[r].ino }
+    let f = page_to_write(mut w, ino, off / PG)
+    if f == 0 { 0 } else { at(w, f) + off % PG }
+}
+fn ring_get(mut w: World, r: u64, off: u64) -> u32 needs { K, std.Unsafe } { let h = ring_word(mut w, r, false, off); if h == 0 { return 0 }; let v = r32(h); if w.many { std.sync.fence(.SeqCst) }; v }
+fn ring_put(mut w: World, r: u64, off: u64, v: u32) needs { K, std.Unsafe } { let h = ring_word(mut w, r, false, off); if h != 0 { if w.many { std.sync.fence(.SeqCst) }; w32(h, v) } }
+/// Answers the program hasn't picked up.
+fn ring_have(mut w: World, r: u64) -> u32 needs { K, std.Unsafe } { let t = ring_get(mut w, r, 12); let h = ring_get(mut w, r, 8); t.wrapping_sub(h) }
+fn ring_note(mut w: World, r: u64) needs { K, std.Unsafe } {
+    let v = (if w.urings[r].late.len() > 0 { 2 } else { 0 }) | (if w.urings[r].flags & 2 != 0 { 1u32 } else { 0 })
+    ring_put(mut w, r, 36, v)
+}
+fn cqe_put(mut w: World, r: u64, data: u64, res: i64, flags: u32) -> bool needs { K, std.Unsafe } {
+    let n = w.urings[r].cq
+    if ring_have(mut w, r) >= n { return false }
+    let t = ring_get(mut w, r, 12)
+    let wide: u64 = if w.urings[r].flags & 0x800 != 0 { 32 } else { 16 }
+    let h = ring_word(mut w, r, false, RING_HEAD + (t & (n - 1)).to_u64() * wide)
+    if h == 0 { return true }
+    w64(h, data); w32(h + 8, (res.to_u64() & 0xffffffff).to_u32()); w32(h + 12, flags)
+    if wide == 32 { w64(h + 16, 0); w64(h + 24, 0) }
+    ring_put(mut w, r, 12, t.wrapping_add(1))
+    true
+}
+fn cqe(mut w: World, r: u64, data: u64, res: i64, flags: u32) needs { K, std.Unsafe } {
+    if !w.urings[r].live { return }
+    w.urings[r].posted += 1
+    if w.urings[r].late.len() > 0 || !cqe_put(mut w, r, data, res, flags) { w.urings[r].late.push((data, res, flags)); ring_note(mut w, r) }
+    let e = w.urings[r].event.to_u64()
+    if e != 0 && w.files[e].refs > 0 && (!w.urings[r].event_late || w.moving) { if ring_get(mut w, r, 40) & 1 == 0 { w.files[e].a += 1; count_came(mut w, e); if w.named_on { count_rung(mut w, e) } } }
+    if w.named_on { rung_all(mut w, ring_bell(r)) } else { w.events += 1 }
+}
+/// Answers that found no room go in as soon as there is some.
+fn ring_flush(mut w: World, r: u64) needs { K, std.Unsafe } {
+    if w.urings[r].late.len() == 0 { return }
+    let n: u64 = 0
+    while n < w.urings[r].late.len() { let x = w.urings[r].late[n]; if !cqe_put(mut w, r, x.0, x.1, x.2) { break }; n += 1 }
+    w.urings[r].late.drop_front(n)
+    ring_note(mut w, r)
+}
+fn ring_ready(mut w: World, r: u64) -> u32 needs { K, std.Unsafe } {
+    let t = ring_get(mut w, r, 4); let h = ring_get(mut w, r, 0)
+    (if ring_have(mut w, r) > 0 || w.urings[r].late.len() > 0 { 1 } else { 0 }) | (if t.wrapping_sub(h) < w.urings[r].sq { 4 } else { 0 })
+}
+
+/// How many entries and answers a ring really gets.
+fn ring_counts(n0: u64, c0: u64, fl: u32, mut sq: u64, mut cq: u64) -> i64 {
+    let n = n0
+    if n == 0 { return -22 }
+    if n > 32768 { if fl & 16 == 0 { return -22 }; n = 32768 }
+    sq = 1
+    while sq < n { sq *= 2 }
+    cq = sq * 2
+    if fl & 8 != 0 {
+        let c = c0
+        if c == 0 { return -22 }
+        if c > 65536 { if fl & 16 == 0 { return -22 }; c = 65536 }
+        cq = 1
+        while cq < c { cq *= 2 }
+        if cq < sq { return -22 }
+    }
+    0
+}
+/// Tells the program where everything lies.
+fn ring_told(mut w: World, va: u64, sq: u64, cq: u64, fl: u32, array: u64) -> bool needs { K, std.Unsafe } {
+    let a32 = if fl & 0x10000 != 0 { 0 } else { array.to_u32() }
+    for q in [(0u64, sq.to_u32()), (4u64, cq.to_u32()), (20u64, 0x2bfffu32), (40u64, 0u32), (44u64, 4u32), (48u64, 16u32), (52u64, 24u32), (56u64, 36u32), (60u64, 32u32), (64u64, a32), (68u64, 0u32), (80u64, 8u32), (84u64, 12u32), (88u64, 20u32), (92u64, 28u32), (96u64, 44u32), (100u64, RING_HEAD.to_u32()), (104u64, 40u32), (108u64, 0u32)] { if !put32(mut w, va + q.0, q.1) { return false } }
+    true
+}
+fn sys_uring_setup(mut w: World, n0: u64, va: u64) -> i64 needs { K, std.Unsafe } {
+    let x: Vec<u32> = []
+    for i in 0..30u64 { let .Some(v) = get32(mut w, va.wrapping_add(i * 4)) else { return -14 }; x.push(v) }
+    let fl = x[2]
+    if fl & ~0x3ffffu32 != 0 || x[7] | x[8] | x[9] != 0 { return -22 }
+    let n = n0 & 0xffffffff
+    if n == 0 { return -22 }
+    if n > 32768 { if fl & 16 == 0 { return -22 }; n = 32768 }
+    if fl & 4 != 0 && (fl & 2 == 0 || x[3] != 0) { return -22 }
+    if fl & 2 != 0 && fl & 0x2300 != 0 { return -22 }
+    if fl & 0x200 != 0 && fl & 0x2100 == 0 { return -22 }
+    if fl & 0x2000 != 0 && fl & 0x1000 == 0 { return -22 }
+    if fl & 0x8000 != 0 && fl & 0x4000 == 0 { return -22 }
+    if fl & 0x20000 != 0 && fl & 1 == 0 { return -22 }
+    if fl & 32 != 0 { let f = open_of(w, x[6].to_u64()); if f == 0 { return -9 }; if w.files[f].kind != F_URING { return -22 } }
+    let sq: u64 = 0; let cq: u64 = 0
+    let bad = ring_counts(n, x[1].to_u64(), fl, mut sq, mut cq)
+    if bad < 0 { return bad }
+    let wide: u64 = if fl & 0x800 != 0 { 32 } else { 16 }
+    let array = (RING_HEAD + cq * wide + 63) / 64 * 64
+    let size = array + (if fl & 0x10000 != 0 { 0 } else { sq * 4 })
+    let size_s = sq * (if fl & 0x400 != 0 { 128 } else { 64 })
+    let r = Uring { file: 0, sq: sq.to_u32(), cq: cq.to_u32(), flags: fl, array, off: fl & 64 != 0, owner: if fl & 64 != 0 { 0 } else { w.tasks[w.cur].tid }, files: [], file_tags: [], bufs: [], buf_tags: [], late: [], groups: [], who: [], ok_reg: [], ok_op: [] }
+    if fl & 0x4000 != 0 {
+        let .Some(a) = get64(mut w, va + 112) else { return -14 }
+        let .Some(b) = get64(mut w, va + 72) else { return -14 }
+        if a == 0 || b == 0 || a % PG != 0 || b % PG != 0 { return -22 }
+        for q in 0..pages_in(size) { if user(mut w, a + q * PG, true) == 0 { return -14 } }
+        for q in 0..pages_in(size_s) { if user(mut w, b + q * PG, true) == 0 { return -14 } }
+        r.va = a; r.va_s = b
+    } else {
+        r.ino = node_new(mut w, Node { kind: N_FILE, mode: 0x180, nlink: 0, size: pages_in(size) * PG })
+        r.ino_s = node_new(mut w, Node { kind: N_FILE, mode: 0x180, nlink: 0, size: pages_in(size_s) * PG })
+        hold_ino(mut w, r.ino); hold_ino(mut w, r.ino_s)
+    }
+    let k = w.urings.len()
+    for i in 0..w.urings.len() { if !w.urings[i].live { k = i; break } }
+    if w.urings.len() == 0 { pipes_home(mut w) }
+    if k == w.urings.len() { w.urings.push(move r) } else { w.urings[k] = move r }
+    for i in 0..16u64 { futex_said(mut w, i) } // a ring may wait for words: from here on every wake is for the lock
+    for q in [(16u64, sq - 1), (20u64, cq - 1), (24u64, sq), (28u64, cq)] { ring_put(mut w, k, q.0, q.1.to_u32()) }
+    ring_note(mut w, k)
+    if !ring_told(mut w, va, sq, cq, fl, array) { return -14 }
+    let f = file_new(mut w, F_URING, 0, 2)
+    w.files[f].a = k
+    w.urings[k].file = f.to_u32()
+    if fl & 0x8000 != 0 { return slot_add(mut w, f, 0xffffffff) }
+    fd_new(mut w, f, true, 0)
+}
+fn slot_add(mut w: World, f: u64, want: u32) -> i64 {
+    let tid = w.tasks[w.cur].tid
+    let s = want
+    if s == 0xffffffff { s = 0; while s < 16 { let used = false; for x in w.ring_slots { if x.0 == tid && x.1 == s { used = true } }; if !used { break }; s += 1 } }
+    if s >= 16 { return if want == 0xffffffff { -16 } else { -22 } }
+    for x in w.ring_slots { if x.0 == tid && x.1 == s { return -16 } }
+    w.ring_slots.push((tid, s, f.to_u32()))
+    s.to_i64()
+}
+/// IORING_REGISTER_RESIZE_RINGS: new memory of another size takes over what is still under way. The program maps it again; its old mapping stays what it was.
+fn ring_resize(mut w: World, r: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    if va == 0 || n != 1 { return -22 }
+    let x: Vec<u32> = []
+    for i in 0..30u64 { let .Some(v) = get32(mut w, va.wrapping_add(i * 4)) else { return -14 }; x.push(v) }
+    if x[2] & ~0x18u32 != 0 { return -22 }
+    let had = w.urings[r].flags
+    if had & 0x4000 != 0 { return -22 } // the program gave the memory itself
+    let fl = x[2] | had & 0x10c00
+    let sq: u64 = 0; let cq: u64 = 0
+    let rc = ring_counts(x[0].to_u64(), x[1].to_u64(), fl, mut sq, mut cq)
+    if rc < 0 { return rc }
+    let wide: u64 = if fl & 0x800 != 0 { 32 } else { 16 }
+    let each: u64 = if fl & 0x400 != 0 { 128 } else { 64 }
+    let array = (RING_HEAD + cq * wide + 63) / 64 * 64
+    let size = array + (if fl & 0x10000 != 0 { 0 } else { sq * 4 })
+    let sh = ring_get(mut w, r, 0); let st = ring_get(mut w, r, 4); let ch = ring_get(mut w, r, 8); let ct = ring_get(mut w, r, 12)
+    if st.wrapping_sub(sh).to_u64() > sq || ct.wrapping_sub(ch).to_u64() > cq { return -75 }
+    let lost = ring_get(mut w, r, 32); let over_ = ring_get(mut w, r, 44); let quiet = ring_get(mut w, r, 40)
+    let entries: Vec<Vec<u64>> = []
+    let answers: Vec<Vec<u64>> = []
+    for q in 0..st.wrapping_sub(sh) { let o: Vec<u64> = []; let i = (sh.wrapping_add(q) & (w.urings[r].sq - 1)).to_u64(); for k in 0..each / 8 { let h = ring_word(mut w, r, true, i * each + k * 8); o.push(if h == 0 { 0 } else { r64(h) }) }; entries.push(o) }
+    for q in 0..ct.wrapping_sub(ch) { let o: Vec<u64> = []; let i = (ch.wrapping_add(q) & (w.urings[r].cq - 1)).to_u64(); for k in 0..wide / 8 { let h = ring_word(mut w, r, false, RING_HEAD + i * wide + k * 8); o.push(if h == 0 { 0 } else { r64(h) }) }; answers.push(o) }
+    let a = node_new(mut w, Node { kind: N_FILE, mode: 0x180, nlink: 0, size: pages_in(size) * PG })
+    hold_ino(mut w, a)
+    let b = node_new(mut w, Node { kind: N_FILE, mode: 0x180, nlink: 0, size: pages_in(sq * each) * PG })
+    hold_ino(mut w, b)
+    let old = [w.urings[r].ino, w.urings[r].ino_s]
+    w.urings[r].ino = a; w.urings[r].ino_s = b; w.urings[r].array = array
+    w.urings[r].sq = sq.to_u32(); w.urings[r].cq = cq.to_u32()
+    w.urings[r].flags = had & ~0x18u32 | x[2]
+    for o in old { release_ino(mut w, o) }
+    for q in 0..entries.len() { let i = (sh.wrapping_add(q.to_u32()) & (sq - 1).to_u32()).to_u64(); for k in 0..each / 8 { let h = ring_word(mut w, r, true, i * each + k * 8); if h != 0 { w64(h, entries[q][k]) } } }
+    for q in 0..answers.len() { let i = (ch.wrapping_add(q.to_u32()) & (cq - 1).to_u32()).to_u64(); for k in 0..wide / 8 { let h = ring_word(mut w, r, false, RING_HEAD + i * wide + k * 8); if h != 0 { w64(h, answers[q][k]) } } }
+    for q in [(0u64, sh), (4u64, st), (8u64, ch), (12u64, ct), (16u64, (sq - 1).to_u32()), (20u64, (cq - 1).to_u32()), (24u64, sq.to_u32()), (28u64, cq.to_u32()), (32u64, lost), (40u64, quiet), (44u64, over_)] { ring_put(mut w, r, q.0, q.1) }
+    ring_note(mut w, r)
+    if ring_told(mut w, va, sq, cq, fl, array) { 0 } else { -14 }
+}
+/// Which of its inodes a mapping of the ring means. 0: none.
+fn ring_map(w: World, r: u64, off: u64) -> u32 {
+    if w.urings[r].va != 0 && off & 0x80000000 == 0 { return 0 }
+    if off & 0xf8000000 == 0 || off & 0xf8000000 == 0x8000000 { return w.urings[r].ino }
+    if off & 0xf8000000 == 0x10000000 { return w.urings[r].ino_s }
+    if off & 0xf8000000 == 0x80000000 { for g in w.urings[r].groups { if g.id.to_u64() == off >> 16 & 0x7fff { return g.ino } } }
+    0
+}
+/// The descriptor is gone; the ring goes with its last mapping.
+fn ring_left(mut w: World, r: u64) needs { K, std.Unsafe } {
+    w.urings[r].orphan = true
+    if w.urings[r].ino == 0 || shm_users(w, w.urings[r].ino) + shm_users(w, w.urings[r].ino_s) == 0 { ring_closed(mut w, r) }
+}
+fn rings_sweep(mut w: World) needs { K, std.Unsafe } { for r in 0..w.urings.len() { if w.urings[r].live && w.urings[r].orphan { ring_left(mut w, r) } } }
+fn ring_closed(mut w: World, r: u64) needs { K, std.Unsafe } {
+    w.urings[r].live = false
+    let k = w.ops.len()
+    while k > 0 { k -= 1; if k < w.ops.len() && w.ops[k].ring == r { let f = w.ops[k].file.to_u64(); let _ = w.ops.try_remove(k); if f != 0 { file_drop(mut w, f) } } }
+    let fs = w.urings[r].files.clone()
+    w.urings[r].files = []
+    for f in fs { if f != 0 { file_drop(mut w, f.to_u64()) } }
+    for g in w.urings[r].groups.clone() { if g.ino != 0 { release_ino(mut w, g.ino) } }
+    w.urings[r].groups = []
+    let e = w.urings[r].event.to_u64()
+    if e != 0 { w.urings[r].event = 0; file_drop(mut w, e) }
+    if w.urings[r].ino != 0 { let a = w.urings[r].ino; let b = w.urings[r].ino_s; release_ino(mut w, a); release_ino(mut w, b) }
+}
+/// A thread ended: what it had asked for ends too.
+fn ops_task_gone(mut w: World, t: u64) needs { K, std.Unsafe } {
+    let tid = w.tasks[t].tid
+    let left: Vec<u32> = []
+    for x in w.ring_slots { if x.0 == tid { left.push(x.2) } }
+    if left.len() > 0 { w.ring_slots.retain({ x => x.0 != tid }); for f in left { file_drop(mut w, f.to_u64()) } }
+    // Entries that wait on a ring end as cancelled. Clocks and polls go on for others who share the ring; the rest passes to
+    // another thread of the program, and ends with the last one.
+    let p = w.tasks[t].proc
+    let heir = t
+    for i in 0..w.tasks.len() { if i != t && w.tasks[i].proc == p && w.tasks[i].state != 2 { heir = i; break } }
+    let more = true
+    while more {
+        more = false
+        for k in 0..w.ops.len() {
+            if w.ops[k].dead || w.ops[k].t != t { continue }
+            let c = op_code(w.ops[k].s); let f = w.ops[k].file.to_u64()
+            let on_ring = f != 0 && w.files[f].kind == F_URING
+            if !on_ring && (c == 6 || c == 11) && w.ops[k].begun && w.ops[k].chain.len() == 0 { continue }
+            if !on_ring && heir != t { w.ops[k].t = heir; continue }
+            let id = w.ops[k].id
+            let _ = op_end(mut w, id, -125, 0, -125)
+            more = true
+        }
+    }
+    rings_sweep(mut w)
+}
+
+// ---- running entries
+
+/// Numbers only grow, so the list is in order.
+fn op_at(w: World, id: u64) -> Option<u64> {
+    let a: u64 = 0; let b = w.ops.len()
+    while a < b { let m = (a + b) / 2; if w.ops[m].id < id { a = m + 1 } else { b = m } }
+    if a < w.ops.len() && w.ops[a].id == id && !w.ops[a].dead { .Some(a) } else { .None }
+}
+fn op_push(mut w: World, r: u64, t: u64, move chain: Vec<Vec<u64>>) -> u64 {
+    w.next_op += 1
+    let id = w.next_op
+    let s = chain[0].clone()
+    chain.drop_front(1)
+    let o = Op { id, ring: r, t, s, chain: [], keys: [], tags: [] }
+    if chain.len() > 0 && op_code(chain[0]) == 15 { o.has_lt = true; o.lt_data = chain[0][4]; o.lt = chain[0][2]; o.lt_flags = op_how(chain[0]) | op_bits(chain[0]) << 32; chain.drop_front(1) }
+    o.chain = move chain
+    w.ops.push(move o)
+    w.ops_plain = false
+    id
+}
+/// A multishot entry's answer, as long as there is room; without room the entry ends with this one.
+fn cqe_more(mut w: World, r: u64, data: u64, res: i64, flags: u32) -> bool needs { K, std.Unsafe } {
+    if w.urings[r].late.len() > 0 || ring_have(mut w, r) >= w.urings[r].cq { return false }
+    cqe(mut w, r, data, res, flags | CQE_MORE)
+    true
+}
+/// The program is told that something it registered is free again, once no entry uses it.
+fn tag_out(mut w: World, r: u64, tag: u64, file: u32, buf: u64) needs { K, std.Unsafe } {
+    if tag == 0 { return }
+    let k = w.ops.len()
+    while k > 0 {
+        k -= 1
+        let o = w.ops[k]
+        if o.dead || o.ring != r || !o.begun { continue }
+        let c = op_code(o.s)
+        if (file != 0 && o.file == file && op_bits(o.s) & 1 != 0) || (file == 0 && (c == 4 || c == 5 || c == 60 || c == 61) && o.s[5] & 0xffff == buf) { w.ops[k].tags.push(tag); return }
+    }
+    cqe(mut w, r, tag, 0, 0)
+}
+/// Whether an entry can be run at all. Anything else ends the whole batch, as in Linux.
+fn op_check(w: World, r: u64, s: Vec<u64>) -> i64 {
+    let c = op_code(s); let fl = op_bits(s)
+    if c > 62 || c == 58 { return -22 }
+    if w.urings[r].ruled {
+        if fl.to_u32() & w.urings[r].must != w.urings[r].must || fl.to_u32() & ~(w.urings[r].ok_flags | w.urings[r].must) != 0 || !w.urings[r].ok_op.contains(c.to_u32()) { return -13 }
+    }
+    if fl & 32 != 0 && !(c == 1 || c == 10 || c == 22 || c == 27 || c == 49) { return -95 }
+    if s[5] >> 16 & 0xffff != 0 && !w.urings[r].who.any({ x => x.id.to_u64() == s[5] >> 16 & 0xffff }) { return -22 }
+    if op_prio(s) != 0 && !(c == 1 || c == 2 || c == 4 || c == 5 || c == 13 || c == 26 || c == 27 || c == 9 || c == 10 || c == 22 || c == 23 || c == 47 || c == 48 || c == 60 || c == 61 || c == 0) { return -22 }
+    if (c == 1 || c == 2 || c == 4 || c == 5 || c == 22 || c == 23 || c == 60 || c == 61) && op_prio(s) >> 13 > 3 { return -22 }
+    if (c == 56 || c == 57) && (op_how(s) != 0 || s[5] != 0 || (c == 56 && op_len(s) != 0) || (c == 57 && (s[1] != 0 || s[2] != 0))) { return -22 }
+    if c == 33 && (s[1] != 0 || s[2] != 0) { return -22 }
+    if c == 55 && (s[2] != 0 || op_len(s) != 0 || op_how(s) != 0 || s[5] != 0) { return -22 }
+    if c == 54 && s[5] >> 16 & 0xffff != 0 { return -1 }
+    if w.urings[r].flags & 1 != 0 && !(c == 0 || c == 1 || c == 2 || c == 4 || c == 5 || c == 14 || c == 20 || c == 22 || c == 23 || c == 31 || c == 32 || c == 40) { return -22 }
+    match c {
+        6 => if op_len(s) & ~13u64 != 0 || (op_len(s) & 8 != 0 && op_len(s) & 1 == 0) { -22 } else { 0 },
+        7 => if op_len(s) & ~7u64 != 0 { -22 } else { 0 },
+        11 => if op_len(s) != 1 || op_how(s) & ~0x6du64 != 0 || op_how(s) & 12 == 12 { -22 } else { 0 },
+        12 => if s[5] != 0 || op_len(s) != 0 || op_how(s) & ~0x1fu64 != 0 || op_how(s) & 12 == 12 || (op_how(s) & 18 == 0 && op_how(s) != 0) { -22 } else { 0 },
+        14 => if s[1] != 0 && op_how(s) & 32 == 0 { -22 } else if op_how(s) & ~0x3fu64 != 0 { -22 } else { 0 },
+        13 => if op_prio(s) & ~7u64 != 0 || (op_prio(s) & 1 != 0 && s[5] >> 32 != 0 && s[5] >> 32 != 0xffffffff) || op_how(s) & ~0x80800u64 != 0 { -22 } else { 0 },
+        27 | 10 => if op_prio(s) & ~0x37u64 != 0 || op_prio(s) & 16 != 0 || (op_prio(s) & 2 != 0 && (fl & 32 == 0 || op_how(s) & 0x100 != 0 || (c == 27 && op_len(s) != 0))) { -22 } else { 0 },
+        26 | 9 => if op_prio(s) & ~0x11u64 != 0 || op_prio(s) & 16 != 0 { -22 } else { 0 },
+        47 | 48 => if op_prio(s) & ~0xdu64 != 0 { -22 } else { 0 },
+        49 => if fl & 32 == 0 || op_len(s) != 0 { -22 } else { 0 },
+        15 => -22,
+        _ => 0
+    }
+}
+fn needs_file(c: u64) -> bool { (c >= 1 && c <= 6) || (c >= 8 && c <= 10) || c == 13 || c == 16 || c == 17 || (c >= 22 && c <= 24) || c == 26 || c == 27 || c == 30 || c == 33 || c == 34 || c == 40 || c == 41 || c == 43 || (c >= 46 && c <= 49) || c == 54 || c == 55 || c == 56 || c == 57 || c == 59 || c == 60 || c == 61 }
+
+fn uring_sys(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64) -> i64 needs { K, std.Unsafe } {
+    let f = w.c.frame
+    let keep: Vec<u64> = []
+    for i in 0..6u64 { keep.push(r64(f + i * 8)) }
+    w64(f, a); w64(f + 8, b); w64(f + 16, c); w64(f + 24, d); w64(f + 32, e); w64(f + 40, g)
+    let on = w.filters_on
+    w.filters_on = false
+    let inner = w.inner_call
+    w.inner_call = true
+    let rc = front(mut w, nr)
+    w.filters_on = on
+    w.inner_call = inner
+    for i in 0..6u64 { w64(f + i * 8, keep[i]) }
+    rc
+}
+/// A file that a program serves is asked for as any read asks for it; in our memory there is nothing of it.
+fn ring_read(mut w: World, f: u64, va: u64, n: u64, pos: Option<u64>) -> i64 needs { K, std.Unsafe } { if us_file_of(w, f) { uring_sys(mut w, if pos.is_some() { 67 } else { 63 }, OPFD, va, n, pos ?? 0, 0, 0) } else { read_file(mut w, f, va, n, pos) } }
+/// What a write of a ring or of aio says for itself alone, as flags of its file: RWF_DSYNC and RWF_SYNC.
+@inline fn flags_said(how: u64) -> u32 { (if how & 2 != 0 { 0x1000u32 } else { 0 }) | (if how & 4 != 0 { 0x101000 } else { 0 }) }
+/// WRITE and WRITE_FIXED with their words: RWF_APPEND goes to the end of the file, RWF_NOAPPEND to the place that is named although the file was opened to grow only.
+fn ring_store(mut w: World, f: u64, va: u64, n: u64, pos: Option<u64>, how: u64) -> i64 needs { K, std.Unsafe } {
+    let was = w.files[f].flags
+    let plain = w.files[f].kind == F_REG && how & 0x30 != 0 && !block_file(w, f)
+    if plain && how & 0x30 == 0x30 { return -22 }
+    let at_ = pos
+    if plain {
+        // who serves a file knows its end better than we do
+        if how & 0x10 != 0 && us_file_of(w, f) { w.files[f].flags = was | O_APPEND } else { w.files[f].flags = was & ~O_APPEND; if how & 0x10 != 0 { at_ = .Some(w.node(w.files[f].ino).size) } }
+    }
+    w.files[f].flags = w.files[f].flags | flags_said(how)
+    // a disk is asked for room first, as at any other write
+    let rc = if on_disk(w, f) { if at_ is .Some(p) { uring_sys(mut w, 68, OPFD, va, n, p, 0, 0) } else { uring_sys(mut w, 64, OPFD, va, n, 0, 0, 0) } } else { write_file(mut w, f, va, n, at_) }
+    w.files[f].flags = was
+    if rc > 0 && pos.is_none() { if at_ is .Some(p) { w.pos_to(f, p + rc.to_u64()) } }
+    rc
+}
+/// The next buffer of a group: its address, length and number.
+fn buf_next(mut w: World, r: u64, id: u64) -> Option<(u64, u32, u32)> needs { K, std.Unsafe } {
+    for i in 0..w.urings[r].groups.len() {
+        if w.urings[r].groups[i].id.to_u64() != id { continue }
+        if !w.urings[r].groups[i].ring { return if w.urings[r].groups[i].list.len() == 0 { .None } else { .Some(w.urings[r].groups[i].list[0]) } }
+        let h = w.urings[r].groups[i].head; let n = w.urings[r].groups[i].n
+        let base = group_word(mut w, r, i, 0)
+        if base == 0 || (r32(base + 12) >> 16) == h & 0xffff { return .None }
+        let x = group_word(mut w, r, i, (h & (n - 1)).to_u64() * 16)
+        if x == 0 { return .None }
+        let used = w.urings[r].groups[i].used
+        let len = r32(x + 8)
+        return .Some((r64(x).wrapping_add(used), if len.to_u64() > used { len - used.to_u32() } else { len }, r32(x + 12) & 0xffff))
+    }
+    .None
+}
+fn group_word(mut w: World, r: u64, i: u64, off: u64) -> u64 needs { K, std.Unsafe } {
+    let ino = w.urings[r].groups[i].ino
+    if ino == 0 { let va = w.urings[r].groups[i].va; return user(mut w, va.wrapping_add(off), false) }
+    let f = page_to_write(mut w, ino, off / PG)
+    if f == 0 { 0 } else { at(w, f) + off % PG }
+}
+/// The buffer was used for `n` bytes. True when the program will get more in the same one.
+fn buf_used(mut w: World, r: u64, id: u64, n: u64, len: u64) -> bool {
+    for i in 0..w.urings[r].groups.len() {
+        if w.urings[r].groups[i].id.to_u64() != id { continue }
+        if !w.urings[r].groups[i].ring { let _ = w.urings[r].groups[i].list.try_remove(0); return false }
+        if w.urings[r].groups[i].inc && n < len { w.urings[r].groups[i].used += n; return true }
+        w.urings[r].groups[i].used = 0
+        w.urings[r].groups[i].head = w.urings[r].groups[i].head.wrapping_add(1) & 0xffff
+        return false
+    }
+    false
+}
+/// The next empty place in the ring's table: the search goes on where the last one ended.
+fn slot_free(w: World, r: u64) -> u64 {
+    let low = w.urings[r].from_.to_u64()
+    let end = if w.urings[r].span == 0 { w.urings[r].files.len() } else { low + w.urings[r].span.to_u64() }
+    let k = std.num.max(w.urings[r].hint, low)
+    while k < end && w.urings[r].files[k] != 0 { k += 1 }
+    if k >= end { k = low; while k < end && w.urings[r].files[k] != 0 { k += 1 } }
+    if k >= end { 0xffffffff } else { k }
+}
+/// Puts a new descriptor into the ring's own table when the entry asks for that.
+fn into_table(mut w: World, r: u64, rc: i64, slot: u64) -> i64 needs { K, std.Unsafe } {
+    if rc < 0 || slot == 0 { return rc }
+    let p = me(w)
+    let fd = rc.to_u64()
+    let f = w.procs[p].fds[fd].file
+    let k = slot - 1
+    if slot == 0xffffffff {
+        k = slot_free(w, r)
+        if k == 0xffffffff { let _ = fd_close(mut w, p, fd); return -23 }
+    } else if k >= w.urings[r].files.len() { let had = w.urings[r].has_files; let _ = fd_close(mut w, p, fd); return if had { -22 } else { -6 } }
+    let old = w.urings[r].files[k].to_u64()
+    w.urings[r].files[k] = f
+    w.urings[r].hint = k + 1
+    w.files[f.to_u64()].refs += 1
+    let _ = fd_close(mut w, p, fd)
+    if old != 0 { file_drop(mut w, old) }
+    if slot == 0xffffffff { k.to_i64() } else { 0 }
+}
+fn time_at(mut w: World, va: u64, how: u64, mut out: u64) -> i64 needs { K, std.Unsafe } {
+    let n: u64 = 0
+    let rc = get_time(mut w, va, mut n)
+    if rc < 0 { return rc }
+    out = if how & 1 == 0 { quiet_clock(w).saturating_add(n) } else if how & 8 != 0 { from_wall(w, n) } else { n.saturating_add(w.boot) }
+    if out == 0 { out = 1 }
+    0
+}
+fn op_wait(mut w: World, k: u64, until: u64) -> i64 { let t = w.cur; w.tasks[t].deadline = until; BLOCK }
+
+/// One try at an entry, with the eyes of the thread that asked. BLOCK: later.
+fn op_run(mut w: World, k: u64) -> i64 needs { K, std.Unsafe } {
+    let s = w.ops[k].s.clone()
+    let r = w.ops[k].ring
+    let id = w.ops[k].id
+    let c = op_code(s); let fl = op_bits(s); let how = op_how(s); let len = op_len(s); let prio = op_prio(s)
+    let fd = s[0] >> 32
+    let f = w.ops[k].file.to_u64()
+    let slot = s[5] >> 32
+    let group = s[5] & 0xffff
+    if w.urings[r].flags & 1 != 0 && (c == 1 || c == 2 || c == 4 || c == 5 || c == 22 || c == 23) { return -95 }
+    let reg = f != 0 && (w.files[f].kind == F_REG || w.files[f].kind == F_LOOP)
+    let pos: Option<u64> = if (reg || (f != 0 && w.files[f].kind == F_TEXT)) && s[1] != 0xffffffffffffffff { .Some(s[1]) } else { .None }
+    let pos_raw = pos ?? 0xffffffffffffffff
+    if (c == 4 || c == 5 || c == 60 || c == 61) {
+        if !w.ops[k].asked {
+        if group >= w.urings[r].bufs.len() { return -14 }
+        let b = w.urings[r].bufs[group]
+        if c <= 5 && (s[2] < b.0 || s[2] > b.0 + b.1 || len > b.0 + b.1 - s[2]) { return -14 }
+        }
+    }
+    let table = c == 13 || c == 18 || c == 28 || c == 45
+    if table && slot != 0 && !w.urings[r].has_files { return if slot == 0xffffffff { -23 } else { -6 } }
+    match c {
+        0 => if how & 1 != 0 { ((len ^ 0x80000000).to_i64()) - 0x80000000 } else { 0 },
+        1 | 22 | 27 | 10 | 49 => {
+            let multi = c == 49 || ((c == 27 || c == 10) && prio & 2 != 0)
+            if c == 49 && (reg || w.files[f].kind == F_DIR) { return -77 }
+            let nr: u64 = 0
+            while true {
+                let va = s[2]; let n = len; let bid: u32 = 0; let room: u64 = 0
+                if fl & 32 != 0 {
+                    // the buffer is taken only when there is something to put in it
+                    if !reg { if ready(mut w, f) & 0x2019 == 0 { return if how & 0x40 != 0 && c != 1 && c != 22 && c != 49 { -11 } else { let d: u64 = 0; timer_deadline(w, f, mut d); if w.net { net_want(mut w, f, 1) }; op_wait(mut w, k, d) } } }
+                    let .Some(b) = buf_next(mut w, r, group) else { return -105 }
+                    va = b.0; bid = b.2; room = b.1.to_u64()
+                    if c == 1 { let .Some(l) = get64(mut w, s[2].wrapping_add(8)) else { return -14 }; n = std.num.min(l, room) } else if c != 10 { n = if len == 0 { room } else { std.num.min(len, room) } }
+                }
+                let rc = if c == 1 && fl & 32 == 0 { uring_sys(mut w, 286, OPFD, s[2], len, pos_raw, 0, how & ~8u64) } else if c == 1 || c == 22 || c == 49 { ring_read(mut w, f, va, n, pos) } else if c == 27 { uring_sys(mut w, 207, OPFD, va, n, how, 0, 0) } else if fl & 32 == 0 { uring_sys(mut w, 212, OPFD, s[2], how, 0, 0, 0) } else {
+                    // what came is laid out in the buffer: sizes, sender, extras, data
+                    let .Some(nl0) = get32(mut w, s[2].wrapping_add(8)) else { return -14 }
+                    let nl = nl0.to_u64()
+                    let .Some(cl) = get64(mut w, s[2].wrapping_add(40)) else { return -14 }
+                    if multi && (nl > room || cl > room) { return -14 }
+                    let skip = if multi { 16 + nl + cl } else { 0 }
+                    if skip > room { return -14 }
+                    if multi { if !put32(mut w, va, nl0) || !put32(mut w, va + 4, 0) || !put32(mut w, va + 8, 0) || !put32(mut w, va + 12, 0) { return -14 } }
+                    let x = uring_sys(mut w, 207, OPFD, va + skip, room - skip, how, if multi && nl > 0 { va + 16 } else { 0 }, if multi && nl > 0 { va } else { 0 })
+                    if x > 0 && multi { let _ = put32(mut w, va + 8, x.to_u32()) }
+                    if x > 0 { x + skip.to_i64() } else { x }
+                }
+                if rc == BLOCK || (rc == -11 && multi) { return BLOCK }
+                w.op_flags = 0
+                if (c == 27 || c == 10) && rc > 0 && ((w.files[f].kind == F_PAIR && waiting(w, w.files[f].a) > 0) || (w.files[f].kind == F_SO && w.socks[w.files[f].a].list.len() > 0)) { w.op_flags = 4 }
+                if fl & 32 != 0 && (rc > 0 || (rc == 0 && c != 49 && !multi)) { let part = buf_used(mut w, r, group, rc.to_u64(), room); w.op_flags = w.op_flags | 1 | bid << 16 | (if part { 16 } else { 0 }) }
+                if !multi || rc <= 0 { return rc }
+                let was = w.op_flags
+                if !cqe_more(mut w, r, s[4], rc, was) { return rc }
+                w.op_flags = 0
+                w.tasks[w.cur].done = 0; w.tasks[w.cur].limit = 0
+                nr += 1
+                if nr > 4096 { return BLOCK }
+            }
+            0
+        }
+        4 | 23 | 5 => if c == 4 { ring_read(mut w, f, s[2], len, pos) } else { ring_store(mut w, f, s[2], len, pos, how) }, // a disk is asked for room first, as at any other write
+        2 => uring_sys(mut w, 287, OPFD, s[2], len, pos_raw, 0, how & ~8u64),
+        60 => uring_sys(mut w, 286, OPFD, s[2], len, pos_raw, 0, how & ~8u64),
+        61 => uring_sys(mut w, 287, OPFD, s[2], len, pos_raw, 0, how & ~8u64),
+        3 => if how & ~1u64 != 0 { -22 } else { uring_sys(mut w, 82, OPFD, 0, 0, 0, 0, 0) },
+        8 => uring_sys(mut w, 84, OPFD, s[1], len, how, 0, 0),
+        6 => {
+            let want = (how & 0xffff).to_u32()
+            let have = ready(mut w, f)
+            let got = have & (want | 24)
+            if have & 1 != 0 { got = got | want & 0x40 }
+            if have & 4 != 0 { got = got | want & 0x100 }
+            let d: u64 = 0
+            timer_deadline(w, f, mut d)
+            if len & 1 == 0 {
+                if got != 0 { return got.to_i64() }
+                if w.net { net_want(mut w, f, want) }
+                return op_wait(mut w, k, d)
+            }
+            let kind = w.files[f].kind
+            let mark = ready_mark(w, f, got)
+            if got != 0 && (mark != w.ops[k].last || len & 8 != 0) { w.ops[k].last = mark; if f == w.urings[r].event.to_u64() || !cqe_more(mut w, r, s[4], got.to_i64(), 0) { return got.to_i64() }; if len & 8 != 0 { w.ops[k].last = mark } }
+            if got == 0 { w.ops[k].last = 0 }
+            if w.net { net_want(mut w, f, want) }
+            op_wait(mut w, k, d)
+        }
+        7 => {
+            for i in 0..w.ops.len() { if w.ops[i].ring == r && w.ops[i].id != id && w.ops[i].kill == 0 && op_code(w.ops[i].s) == 6 && w.ops[i].s[4] == s[2] {
+                if len & 6 == 0 { w.ops[i].kill = -125; return 0 }
+                if len & 2 != 0 { w.ops[i].s[3] = w.ops[i].s[3] & 0xffffffff | how << 32; w.ops[i].s[3] = w.ops[i].s[3] & ~1u64 | len & 1; w.ops[i].last = 0 }
+                if len & 4 != 0 { w.ops[i].s[4] = s[1] }
+                return 0
+            } }
+            -2
+        }
+        9 => { let rc = uring_sys(mut w, 211, OPFD, s[2], how | 0x4000, 0, 0, 0); rc }
+        48 => zc_end(mut w, r, s[4], uring_sys(mut w, 211, OPFD, s[2], how | 0x4000, 0, 0, 0)),
+        26 => uring_sys(mut w, 206, OPFD, s[2], len, how | 0x4000, s[1], s[5] >> 32 & 0xffff),
+        47 => zc_end(mut w, r, s[4], uring_sys(mut w, 206, OPFD, s[2], len, how | 0x4000, s[1], s[5] >> 32 & 0xffff)),
+        11 => {
+            if !w.ops[k].asked {
+                let u: u64 = 0
+                let rc = time_at(mut w, s[2], how, mut u)
+                if rc < 0 { return rc }
+                w.ops[k].at = u
+                if how & 64 != 0 { let n: u64 = 0; let _ = get_time(mut w, s[2], mut n); w.ops[k].every = std.num.max(n, 1); w.ops[k].tries = s[1] } else if s[1] != 0 { w.ops[k].target = (w.urings[r].posted - w.urings[r].fired).wrapping_add(s[1]) }
+            }
+            let target = w.ops[k].target
+            if target != 0 && w.urings[r].posted - w.urings[r].fired >= target { return 0 }
+            if quiet_clock(w) >= w.ops[k].at {
+                if how & 64 == 0 { return -62 }
+                if w.ops[k].tries == 1 { return -62 }
+                if w.ops[k].tries > 1 { w.ops[k].tries -= 1 }
+                w.ops[k].at = quiet_clock(w) + w.ops[k].every // from now on, so two never come together however late this one was
+                w.urings[r].fired += 1
+                if !cqe_more(mut w, r, s[4], -62, 0) { return -62 }
+            }
+            let u = w.ops[k].at
+            op_wait(mut w, k, u)
+        }
+        12 => {
+            for i in 0..w.ops.len() { if w.ops[i].ring == r && w.ops[i].id != id && w.ops[i].kill == 0 {
+                if how & 16 != 0 { if w.ops[i].has_lt && w.ops[i].lt_data == s[2] { let u: u64 = 0; let rc = time_at(mut w, s[1], how, mut u); if rc < 0 { return rc }; w.ops[i].lt = u; return 0 }; continue }
+                if op_code(w.ops[i].s) != 11 || w.ops[i].s[4] != s[2] { continue }
+                if how & 2 == 0 { w.ops[i].kill = -125; return 0 }
+                let u: u64 = 0
+                let rc = time_at(mut w, s[1], how, mut u)
+                if rc < 0 { return rc }
+                w.ops[i].at = u; w.ops[i].deadline = u
+                if w.ops[i].every != 0 { let n: u64 = 0; let _ = get_time(mut w, s[1], mut n); w.ops[i].every = std.num.max(n, 1) }
+                return 0
+            } }
+            -2
+        }
+        13 => {
+            while true {
+                let rc = uring_sys(mut w, 242, OPFD, s[2], s[1], how, 0, 0)
+                if rc != BLOCK && rc != -11 { rc = into_table(mut w, r, rc, slot) }
+                if rc == -11 && w.op_nb { return if prio & 1 != 0 { BLOCK } else { -11 } }
+                if prio & 1 == 0 || rc < 0 { return if rc == BLOCK && prio & 2 != 0 { -11 } else { rc } }
+                if !cqe_more(mut w, r, s[4], rc, 0) { return rc }
+            }
+            0
+        }
+        14 => op_cancel(mut w, r, id, s[2], fd, how, len),
+        16 => uring_sys(mut w, 203, OPFD, s[2], s[1], 0, 0, 0),
+        17 => uring_sys(mut w, 47, OPFD, len, s[1], s[2], 0, 0),
+        18 => { if slot != 0 && how & 0x80000 != 0 { return -22 }; let rc = uring_sys(mut w, 56, fd, s[2], open_flags(how.to_u32()).to_u64(), len, 0, 0); if rc == BLOCK { rc } else { into_table(mut w, r, rc, slot) } }
+        28 => { let rc = uring_sys(mut w, 437, fd, s[2], s[1], len, 0, 0); if rc == BLOCK { rc } else { into_table(mut w, r, rc, slot) } }
+        19 => {
+            if slot != 0 {
+                if fd != 0 { return -22 }
+                if !w.urings[r].has_files { return -6 }
+                if slot - 1 >= w.urings[r].files.len() { return -22 }
+                let old = w.urings[r].files[slot - 1].to_u64()
+                if old == 0 { return -9 }
+                w.urings[r].files[slot - 1] = 0
+                w.urings[r].hint = slot - 1
+                file_drop(mut w, old)
+                return 0
+            }
+            let g = open_of(w, fd)
+            if g != 0 && w.files[g].kind == F_URING { return -9 }
+            uring_sys(mut w, 57, fd, 0, 0, 0, 0, 0)
+        }
+        20 => { if !w.urings[r].has_files { return -6 }
+            if s[1] & 0xffffffff != 0xffffffff { return files_update(mut w, r, s[1] & 0xffffffff, s[2], 0, len) }
+            // each goes where there is room, and the program is told where that was
+            let n: u64 = 0; let rc: i64 = 0
+            while n < len {
+                let at_ = s[2].wrapping_add(n * 4)
+                let .Some(fd_) = get32(mut w, at_) else { rc = -14; break }
+                let g = open_of(w, fd_.to_u64())
+                if g == 0 || w.files[g].kind == F_URING { rc = -9; break }
+                let k_ = slot_free(w, r)
+                if k_ == 0xffffffff { rc = -23; break }
+                if !put32(mut w, at_, k_.to_u32()) { rc = -14; break }
+                w.files[g].refs += 1
+                w.urings[r].files[k_] = g.to_u32(); w.urings[r].hint = k_ + 1
+                n += 1
+            }
+            if n > 0 { n.to_i64() } else { rc }
+        }
+        21 => uring_sys(mut w, 291, fd, s[2], how, len, s[1], 0),
+        24 => uring_sys(mut w, 223, OPFD, s[1], if s[2] != 0 { s[2] } else { len }, how, 0, 0),
+        25 => uring_sys(mut w, 233, s[2], if s[1] != 0 { s[1] } else { len }, how, 0, 0, 0),
+        29 => uring_sys(mut w, 21, fd, len, s[1], s[2], 0, 0),
+        30 | 33 => {
+            // the other file is a plain descriptor, or one of the ring's own
+            let x = if how & 0x80000000 != 0 { if slot < w.urings[r].files.len() { w.urings[r].files[slot].to_u64() } else { 0 } } else { open_of(w, slot) }
+            if x == 0 { return -9 }
+            w.files[x].refs += 1
+            let p = me(w)
+            let h = fd_new(mut w, x, true, 0)
+            if h < 0 { return h }
+            if len == 0 { let _ = fd_close(mut w, p, h.to_u64()); return 0 }
+            let bits = how & 0x7fffffff
+            let rc: i64 = 0
+            if c == 33 { rc = uring_sys(mut w, 77, h.to_u64(), OPFD, len, bits, 0, 0) } else {
+                // places in the files are given as numbers here, not as addresses
+                let far: u64 = 0xffffffffffffffff
+                if (s[2] != far && w.files[x].kind != F_REG && w.files[x].kind != F_LOOP) || (s[1] != far && w.files[f].kind != F_REG && w.files[f].kind != F_LOOP) { let _ = fd_close(mut w, p, h.to_u64()); return -29 }
+                let was = (w.pos_of(x), w.pos_of(f))
+                if s[2] != far { w.pos_to(x, s[2]) }
+                if s[1] != far { w.pos_to(f, s[1]) }
+                rc = uring_sys(mut w, 76, h.to_u64(), 0, OPFD, 0, len, bits) // through the front door: a disk is asked for room there
+                if s[2] != far { w.pos_to(x, was.0) }
+                if s[1] != far { w.pos_to(f, was.1) }
+            }
+            let _ = fd_close(mut w, p, h.to_u64())
+            rc
+        }
+        31 => {
+            if fd == 0 || fd > 65536 { return -7 }
+            if len == 0 { return -22 }
+            if s[1] > 65536 || s[1] + fd > 65536 { return -22 }
+            let i = group_of(mut w, r, group.to_u32())
+            if w.urings[r].groups[i].ring { return -22 }
+            for j in 0..fd { w.urings[r].groups[i].list.push((s[2].wrapping_add(j * len), len.to_u32(), ((s[1] + j) & 0xffff).to_u32())) }
+            0
+        }
+        32 => {
+            if fd == 0 || fd > 65536 { return -22 }
+            for i in 0..w.urings[r].groups.len() { if w.urings[r].groups[i].id.to_u64() == group { if w.urings[r].groups[i].ring { return -22 }; let n = std.num.min(fd, w.urings[r].groups[i].list.len()); w.urings[r].groups[i].list.drop_front(n); return n.to_i64() } }
+            -2
+        }
+        34 => uring_sys(mut w, 210, OPFD, len, 0, 0, 0, 0),
+        35 => uring_sys(mut w, 276, fd, s[2], len, s[1], how, 0),
+        36 => uring_sys(mut w, 35, fd, s[2], how, 0, 0, 0),
+        37 => uring_sys(mut w, 34, fd, s[2], len, 0, 0, 0),
+        38 => uring_sys(mut w, 36, s[2], fd, s[1], 0, 0, 0),
+        39 => uring_sys(mut w, 37, fd, s[2], len, s[1], how, 0),
+        40 => {
+            if w.files[f].kind != F_URING { return -77 }
+            ring_message(mut w, r, w.files[f].a, s)
+        }
+        41 => uring_sys(mut w, 7, OPFD, s[2], s[1], len, how, 0),
+        42 => uring_sys(mut w, 5, s[6], s[2], s[1], len, how, 0),
+        43 => uring_sys(mut w, 10, OPFD, s[2], s[1], len, 0, 0),
+        44 => uring_sys(mut w, 8, s[6], s[2], s[1], len, 0, 0),
+        45 => { if how != 0 || s[1] & ~0x8080fu64 != 0 { return -22 }; let rc = uring_sys(mut w, 198, fd, s[1], len, 0, 0, 0); into_table(mut w, r, rc, slot) }
+        46 => {
+            // calls on sockets: what waits to be read, what waits to be sent, and their options
+            let kind = w.files[f].kind; let cmd = s[1] & 0xffffffff
+            if kind != F_PAIR && kind != F_NET && kind != F_SO { return -95 }
+            if kind == F_SO && cmd <= 1 { let i = w.files[f].a; if cmd == 1 || w.socks[i].st == 1 { return if cmd == 1 { 0 } else { -22 } }; return (if w.socks[i].typ == 1 { w.socks[i].have } else if w.socks[i].list.len() > 0 { w.socks[i].list[0].data.len() } else { 0 }).to_i64() }
+            if cmd == 0 { if kind == F_PAIR { return waiting(w, w.files[f].a).to_i64() }; let n = K.recvfrom(w.files[f].a.to_i32(), w.bounce, 65536, 0x82, 0, 0); return std.num.max(n, 0) }
+            if cmd == 1 { return if kind == F_PAIR && w.files[f].fam < 2 { waiting(w, w.files[f].b).to_i64() } else { 0 } }
+            if cmd != 2 && cmd != 3 { return -95 }
+            let level = s[2] & 0xffffffff; let name = s[2] >> 32
+            if cmd == 3 { return uring_sys(mut w, 208, OPFD, level, name, s[6], slot, 0) }
+            if level != 1 { return -95 }
+            w.op_len = slot.to_u32()
+            let rc = uring_sys(mut w, 209, OPFD, level, name, s[6], OPLEN, 0)
+            if rc < 0 { rc } else { w.op_len.to_i64() }
+        }
+        50 => { if s[2] != 0 || how != 0 { return -22 }; uring_sys(mut w, 95, len, fd, s[1], slot, 0, 0) }
+        51 => {
+            if len != 0 || how != 0 || s[5] >> 32 != 0 || fd & ~0x82u64 != 0 || fd & 3 != 2 || s[6] == 0 || s[6] >> 32 != 0 || s[1] >> 32 != 0 { return -22 }
+            if w.ops[k].hit >= 0 { return 0 }
+            if !w.ops[k].asked {
+                if s[2] & 3 != 0 { return -22 }
+                let key = futex_key(mut w, s[2], fd & 128 == 0)
+                let .Some(x) = get32(mut w, s[2]) else { return -14 }
+                if x.to_u64() != s[1] { return -11 }
+                w.ops[k].keys = [key]; w.ops[k].bits = s[6].to_u32()
+            }
+            BLOCK
+        }
+        52 => { if len != 0 || how != 0 { return -22 }; uring_sys(mut w, 454, s[2], s[6], s[1], fd, 0, 0) }
+        53 => {
+            if w.ops[k].hit >= 0 { return w.ops[k].hit }
+            if fd != 0 || len == 0 || len > 128 || how != 0 { return -22 }
+            if w.ops[k].asked { return BLOCK }
+            let all: Vec<(u64, u64)> = []
+            for i in 0..len {
+                let .Some(v) = get64(mut w, s[2].wrapping_add(i * 24)) else { return -14 }
+                let .Some(at_) = get64(mut w, s[2].wrapping_add(i * 24 + 8)) else { return -14 }
+                let .Some(b) = get64(mut w, s[2].wrapping_add(i * 24 + 16)) else { return -14 }
+                if b & ~0x82u64 != 0 || b & 2 == 0 || at_ & 3 != 0 { return -22 }
+                all.push(futex_key(mut w, at_, b & 128 == 0))
+                let .Some(x) = get32(mut w, at_) else { return -14 }
+                if x.to_u64() != v & 0xffffffff { return -11 }
+            }
+            w.ops[k].keys = all; w.ops[k].bits = 0xffffffff
+            BLOCK
+        }
+        54 => { if fl & 1 == 0 { return -9 }; if how & ~1u64 != 0 { return -22 }; w.files[f].refs += 1; fd_new(mut w, f, how & 1 == 0, 0) }
+        55 => uring_sys(mut w, 46, OPFD, s[1], 0, 0, 0, 0),
+        56 => uring_sys(mut w, 200, OPFD, s[2], s[1], 0, 0, 0),
+        57 => uring_sys(mut w, 201, OPFD, len, 0, 0, 0, 0),
+        59 => { let rc = uring_sys(mut w, 22, OPFD, s[2], len, 0, 0, 0); if rc != 0 { return rc }; let d: u64 = 0; timer_deadline(w, f, mut d); if w.net { net_want(mut w, f, 0) }; op_wait(mut w, k, d) }
+        62 => { if fd != 0 || s[1] != 0 || s[6] != 0 { return -22 }; if slot == 0 { return uring_sys(mut w, 59, s[2], how, 0, 0, 0, 0) }
+            if how & 0x80000 != 0 { return -22 }
+            // the program's words change only when both ends found their place
+            let .Some(was) = get64(mut w, s[2]) else { return -14 }
+            let rc = uring_sys(mut w, 59, s[2], how, 0, 0, 0, 0)
+            if rc < 0 { return rc }
+            let .Some(both) = get64(mut w, s[2]) else { return -14 }
+            let _ = put64(mut w, s[2], was)
+            let any = slot == 0xffffffff
+            let x = into_table(mut w, r, (both & 0xffffffff).to_i64(), slot)
+            if x < 0 { let _ = fd_close(mut w, me(w), both >> 32); return x }
+            let y = into_table(mut w, r, (both >> 32).to_i64(), if any { slot } else { slot + 1 })
+            // with a place of its own choosing the program is told 0 twice, and when the second end finds none, place 0 is cleared: so does Linux
+            if y < 0 { let first = if any { x.to_u64() } else { 0 }; let old = w.urings[r].files[first].to_u64(); if old != 0 { w.urings[r].files[first] = 0; file_drop(mut w, old) }; return y }
+            put_pair(mut w, s[2], if any { x } else { 0 }, if any { y } else { 0 })
+        }
+        _ => -22
+    }
+}
+/// A send without copying has two answers: how much went, and that the memory is free again.
+fn zc_end(mut w: World, r: u64, data: u64, rc: i64) -> i64 needs { K, std.Unsafe } {
+    if rc == BLOCK || rc == -22 || rc == -95 { return rc }
+    w.op_after = true
+    w.op_flags = CQE_MORE
+    rc
+}
+fn ring_message(mut w: World, r: u64, to: u64, s: Vec<u64>) -> i64 needs { K, std.Unsafe } {
+    let how = op_how(s)
+    if w.urings[to].off { return -77 }
+    if s[2] == 0 {
+        if how & ~2u64 != 0 && how & ~3u64 != 0 { return -22 }
+        cqe(mut w, to, s[1], ((op_len(s) ^ 0x80000000).to_i64()) - 0x80000000, if how & 2 != 0 { (s[5] >> 32).to_u32() } else { 0 })
+        return 0
+    }
+    if s[2] != 1 { return -22 }
+    if r == to { return -22 }
+    if s[6] >= w.urings[r].files.len() || w.urings[r].files[s[6]] == 0 { return -9 }
+    if !w.urings[to].has_files { return -6 }
+    let slot = s[5] >> 32
+    let k = slot - std.num.min(slot, 1)
+    if slot == 0xffffffff { k = slot_free(w, to); if k == 0xffffffff { return -23 }; w.urings[to].hint = k + 1 }
+    if k >= w.urings[to].files.len() { return -22 }
+    let f = w.urings[r].files[s[6]]
+    w.files[f.to_u64()].refs += 1
+    let old = w.urings[to].files[k].to_u64()
+    w.urings[to].files[k] = f
+    if old != 0 { file_drop(mut w, old) }
+    let rc = if slot == 0xffffffff { k.to_i64() } else { 0 }
+    if how & 1 == 0 { cqe(mut w, to, s[1], rc, 0) }
+    rc
+}
+fn op_cancel(mut w: World, r: u64, mine: u64, data: u64, fd: u64, how: u64, code: u64) -> i64 {
+    let n: i64 = 0
+    let f = if how & 2 == 0 { 0 } else if how & 8 != 0 { if fd < w.urings[r].files.len() { w.urings[r].files[fd].to_u64() } else { 0 } } else { open_of(w, fd) }
+    if how & 2 != 0 && f == 0 { return -9 }
+    for i in 0..w.ops.len() {
+        if w.ops[i].ring != r || w.ops[i].id == mine || w.ops[i].kill != 0 { continue }
+        if how & 4 == 0 {
+            if how & 2 != 0 && w.ops[i].file.to_u64() != f { continue }
+            if how & 32 != 0 && op_code(w.ops[i].s) != code { continue }
+            if (how & 34 == 0 || how & 16 != 0) && w.ops[i].s[4] != data { continue }
+        }
+        w.ops[i].kill = -125
+        n += 1
+        // Linux answers with a count for these three
+        let c = op_code(w.ops[i].s)
+        if how & 5 == 0 { return if c == 50 || c == 51 || c == 53 { 1 } else { 0 } }
+    }
+    if how & 5 != 0 { n } else { -2 }
+}
+fn group_of(mut w: World, r: u64, id: u32) -> u64 {
+    for i in 0..w.urings[r].groups.len() { if w.urings[r].groups[i].id == id { return i } }
+    w.urings[r].groups.push(BufGroup { id, list: [] })
+    w.urings[r].groups.len() - 1
+}
+/// Entries sleeping on a word in memory are woken like threads.
+fn wake_ops(mut w: World, key: (u64, u64), most: u64, bits: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.ops.len() {
+        if n >= most { break }
+        if w.ops[i].hit >= 0 || w.ops[i].bits & bits == 0 || w.ops[i].kill != 0 { continue }
+        for j in 0..w.ops[i].keys.len() { if w.ops[i].keys[j].0 == key.0 && w.ops[i].keys[j].1 == key.1 { w.ops[i].hit = j.to_i64(); n += 1; w.events += 1; break } }
+    }
+    n
+}
+
+fn op_end(mut w: World, id: u64, res: i64, flags: u32, lt_res: i64) -> u64 needs { K, std.Unsafe } {
+    let .Some(k) = op_at(w, id) else { return 0 }
+    let chain: Vec<Vec<u64>> = std.mem.take(mut w.ops[k].chain)
+    let o = w.ops[k].clone()
+    w.ops[k].dead = true; w.ops[k].kill = 1; w.ops[k].ring = 0xffffffffffffffff; w.ops[k].file = 0; w.ops[k].deadline = 0; w.ops[k].has_lt = false; w.ops[k].bits = 0
+    w.ops_dead += 1
+    let c = op_code(o.s); let fl = op_bits(o.s); let r = o.ring
+    if o.file != 0 { file_drop(mut w, o.file.to_u64()) }
+    let short = (c == 1 || c == 2 || c == 4 || c == 5 || c == 22 || c == 23) && res >= 0 && res.to_u64() != (if c == 1 || c == 2 { w.op_sum } else { op_len(o.s) }) && fl & 32 == 0
+    let bad = res < 0 && !(c == 11 && res == -62 && op_how(o.s) & 32 != 0) || short || ((c == 26 || c == 27) && op_how(o.s) & 0x100 != 0 && res >= 0 && res.to_u64() < op_len(o.s))
+    let after = w.op_after
+    w.op_after = false
+    if c == 11 && (fl & 64 == 0 || bad) { w.urings[r].fired += 1 }
+    if o.has_lt && lt_res == -62 && o.lt_flags >> 32 & 64 == 0 { cqe(mut w, r, o.lt_data, if c == 50 || c == 51 || c == 53 { 1 } else { -62 }, 0) }
+    if fl & 64 == 0 || bad { cqe(mut w, r, o.s[4], res, flags) }
+    if after { cqe(mut w, r, o.s[4], 0, 8) }
+    if o.has_lt && lt_res != -62 && o.lt_flags >> 32 & 64 == 0 { cqe(mut w, r, o.lt_data, lt_res, 0) }
+    for x in o.tags { cqe(mut w, r, x, 0, 0) }
+    if chain.len() == 0 { return 0 }
+    if bad && fl & 8 == 0 {
+        for s in chain { if fl & 64 == 0 { cqe(mut w, r, s[4], -125, 0) } }
+        return 0
+    }
+    op_push(mut w, r, o.t, move chain)
+}
+/// Tries one entry, and what is linked behind it. True if something ended.
+fn op_go(mut w: World, id: u64) -> bool needs { K, std.Unsafe } {
+    disk_fits(mut w)
+    let at_ = id; let any = false
+    while true {
+        let next: u64 = 0
+        if !op_try(mut w, at_, mut next) { return any }
+        any = true
+        if next == 0 { return true }
+        at_ = next
+    }
+    any
+}
+/// Whether a waiting entry would only be told to wait again. Spares thousands of idle ones the whole way in.
+fn op_idle(mut w: World, k: u64) -> bool needs { K, std.Unsafe } {
+    if !w.ops[k].asked || w.ops[k].kill != 0 || w.ops[k].hit >= 0 { return false }
+    if w.ops[k].deadline != 0 || w.ops[k].has_lt { let now = quiet_clock(w); if (w.ops[k].deadline != 0 && now >= w.ops[k].deadline) || (w.ops[k].has_lt && now >= w.ops[k].lt) { return false } }
+    let c = op_code(w.ops[k].s)
+    if c == 51 || c == 53 { return true }
+    if c == 11 { let x = w.ops[k].target; let r = w.ops[k].ring; return x == 0 || w.urings[r].posted - w.urings[r].fired < x }
+    if c != 6 && c != 22 && c != 1 && c != 4 && c != 27 && c != 10 && c != 49 { return false }
+    let f = w.ops[k].file.to_u64()
+    let kind = w.files[f].kind
+    if kind != F_READ_END && kind != F_PAIR && kind != F_COUNT { return false }
+    if ready(mut w, f) & (if c == 6 { op_how(w.ops[k].s).to_u32() & 0xffff | 24 } else { 0x2019 }) != 0 { return false }
+    w.ops[k].last = 0
+    true
+}
+/// One try. True if it is over; `next` is what follows it.
+fn op_try(mut w: World, id: u64, mut next: u64) -> bool needs { K, std.Unsafe } {
+    let .Some(k) = op_at(w, id) else { return true }
+    let r = w.ops[k].ring
+    if w.ops[k].kill != 0 { let why = w.ops[k].kill; next = op_end(mut w, id, why, 0, -125); return true }
+    let t = w.ops[k].t
+    let back = w.cur
+    if w.many { let m = w.procs[w.tasks[t].proc].mm; space_take(mut w, m); opens_due(mut w, m) }
+    if !w.ops[k].begun {
+        let drain = op_bits(w.ops[k].s) & 2 != 0
+        if drain { w.urings[r].drains = true }
+        if w.urings[r].drains { for x in w.ops { if x.ring == r && x.id < id && ((drain && op_code(x.s) != 11) || (!x.begun && op_bits(x.s) & 2 != 0)) { return false } } }
+        w.ops[k].begun = true
+        w.cur = t
+        if w.ops[k].has_lt { let u: u64 = 0; let va = w.ops[k].lt; let how = w.ops[k].lt_flags; let _ = time_at(mut w, va, how, mut u); w.ops[k].lt = u }
+        let c = op_code(w.ops[k].s)
+        if needs_file(c) {
+            let fd = w.ops[k].s[0] >> 32
+            let f = if op_bits(w.ops[k].s) & 1 != 0 { if fd < w.urings[r].files.len() { w.urings[r].files[fd].to_u64() } else { 0 } } else { open_of(w, fd) }
+            if f != 0 && w.files[f].kind == F_PATH { f = 0 }
+            if f == 0 { w.cur = back; next = op_end(mut w, id, -9, 0, -125); return true }
+            w.files[f].refs += 1
+            w.ops[k].file = f.to_u32()
+            if w.files[f].kind == F_READ_END || w.files[f].kind == F_PAIR { w.ops[k].pipe = w.files[f].a }
+        }
+        w.cur = back
+    }
+    if w.ops[k].has_lt && w.ops[k].lt != 0 && quiet_clock(w) >= w.ops[k].lt && w.ops[k].asked { next = op_end(mut w, id, -125, 0, -62); return true }
+    // the entry borrows the thread's waiting state, and the file is told to wait even if the program said it shouldn't
+    w.cur = t
+    let k0 = (w.tasks[t].done, w.tasks[t].limit, w.tasks[t].deadline, w.tasks[t].futex)
+    let k1 = (w.tasks[t].state, w.tasks[t].woken, w.tasks[t].timed)
+    w.tasks[t].done = w.ops[k].done; w.tasks[t].limit = w.ops[k].limit; w.tasks[t].deadline = 0; w.tasks[t].futex = w.ops[k].futex; w.tasks[t].woken = false
+    w.tasks[t].state = if w.ops[k].asked { 1 } else { 0 }
+    let f = w.ops[k].file.to_u64()
+    let old_file = w.op_file
+    w.op_file = f
+    let c = op_code(w.ops[k].s); let how = op_how(w.ops[k].s)
+    let nb = f != 0 && w.files[f].flags & O_NONBLOCK != 0
+    let now_ = ((c == 9 || c == 10 || c == 26 || c == 27 || c == 47 || c == 48) && how & 0x40 != 0) || ((c == 1 || c == 2 || c == 4 || c == 5 || c == 22 || c == 23) && how & 8 != 0)
+    if f != 0 { w.files[f].flags = if now_ { w.files[f].flags | O_NONBLOCK } else { w.files[f].flags & ~O_NONBLOCK } }
+    w.op_nb = false
+    w.op_flags = 0
+    w.op_sum = 0
+    if c == 1 || c == 2 { let va = w.ops[k].s[2]; for i in 0..std.num.min(op_len(w.ops[k].s), 1024) { w.op_sum = w.op_sum.saturating_add(get64(mut w, va.wrapping_add(i * 16 + 8)) ?? 0) } }
+    let own_ = w.ops[k].s[5] >> 16 & 0xffff
+    let mine_: Option<Who> = .None
+    if own_ != 0 { mine_ = .Some(who_now(w, 0)); for x in w.urings[r].who.clone() { if x.id.to_u64() == own_ { who_set(mut w, x) } } }
+    w.by_ring = true
+    let rc = op_run(mut w, k)
+    w.by_ring = false
+    if mine_ is .Some(x) { who_set(mut w, x) }
+    if f != 0 { w.files[f].flags = if nb { w.files[f].flags | O_NONBLOCK } else { w.files[f].flags & ~O_NONBLOCK } }
+    w.op_file = old_file
+    if op_at(w, id) is .Some(j) { w.ops[j].asked = true; w.ops[j].done = w.tasks[t].done; w.ops[j].limit = w.tasks[t].limit; w.ops[j].deadline = w.tasks[t].deadline; w.ops[j].futex = w.tasks[t].futex }
+    w.tasks[t].done = k0.0; w.tasks[t].limit = k0.1; w.tasks[t].deadline = k0.2; w.tasks[t].futex = k0.3
+    w.tasks[t].state = k1.0; w.tasks[t].woken = k1.1; w.tasks[t].timed = k1.2
+    w.cur = back
+    if w.trace && rc != BLOCK { w.log("  entry $c on $f len ${op_len(w.ops[op_at(w, id) ?? 0].s)} = $rc") }
+    if rc == BLOCK { return false }
+    let flags = w.op_flags
+    next = op_end(mut w, id, rc, flags, -125)
+    true
+}
+/// Asks every waiting entry again. Answers may let others go on, so until nothing changes.
+fn ops_move(mut w: World) needs { K, std.Unsafe } {
+    if w.moving { return }
+    w.moving = true
+    if w.ops_plain && w.touch_at == w.events && w.events == w.ops_seen + 1 {
+        // one pipe got bytes and everything here waits for a pipe: only those on that pipe are asked
+        let q = w.touch
+        let ids: Vec<u64> = []
+        for k in 0..w.ops.len() { if w.ops[k].pipe == q && !w.ops[k].dead { ids.push(w.ops[k].id) } }
+        for id in ids { let _ = op_go(mut w, id) }
+        if w.ops_plain {
+            w.ops_seen = w.events
+            if w.ops_dead > w.ops.len() / 2 { w.ops.retain({ x => !x.dead }); w.ops_dead = 0 }
+            w.moving = false
+            return
+        }
+    }
+    rings_sweep(mut w)
+    let round: u64 = 0
+    while round < 4096 {
+        w.ops_seen = w.events
+        let ids: Vec<u64> = []
+        for k in 0..w.ops.len() { if !w.ops[k].dead && !op_idle(mut w, k) { ids.push(w.ops[k].id) } }
+        let again = false
+        let top_ = w.next_op
+        for id in ids { if op_go(mut w, id) { again = true } }
+        if !again && w.next_op == top_ && w.ops_seen == w.events { break }
+        round += 1
+    }
+    w.ops_seen = w.events
+    if w.ops_dead > 0 { w.ops.retain({ x => !x.dead }); w.ops_dead = 0 }
+    w.ops_soon = 0
+    w.ops_plain = w.ops.len() > 64 && w.ops.all({ x => x.asked && x.pipe != 0xffffffffffffffff && x.deadline == 0 && !x.has_lt })
+    for x in w.ops { for d in [x.deadline, if x.begun && x.has_lt { x.lt } else { 0 }] { if d != 0 && (w.ops_soon == 0 || d < w.ops_soon) { w.ops_soon = d } } }
+    w.moving = false
+}
+fn ops_due(w: World) -> bool needs { K } { w.ops_seen != w.events || (w.ops_soon != 0 && quiet_clock(w) >= w.ops_soon) }
+/// Called when nothing else runs. Returns the next moment an entry wants to be asked.
+fn ops_turn(mut w: World, next: u64) -> u64 needs { K, std.Unsafe } {
+    if ops_due(w) { ops_move(mut w) }
+    if w.ops_soon != 0 && (next == 0 || w.ops_soon < next) { w.ops_soon } else { next }
+}
+
+// ---- the three calls
+
+fn ring_file(w: World, fd: u64, slot: bool, mut f: u64) -> i64 {
+    if slot { f = 0; let tid = w.tasks[w.cur].tid; for x in w.ring_slots { if x.0 == tid && x.1.to_u64() == fd & 0xffffffff { f = x.2.to_u64() } }; if f == 0 { return if fd & 0xffffffff >= 16 { -22 } else { -9 } }; return 0 }
+    f = open_of(w, fd)
+    if f == 0 { return -9 }
+    if w.files[f].kind != F_URING { return -95 }
+    0
+}
+fn ring_submit(mut w: World, r: u64, most: u64) -> u64 needs { K, std.Unsafe } {
+    let head = ring_get(mut w, r, 0)
+    let tail = ring_get(mut w, r, 4)
+    let n = std.num.min(most, std.num.min(tail.wrapping_sub(head), w.urings[r].sq).to_u64())
+    let wide: u64 = if w.urings[r].flags & 0x400 != 0 { 128 } else { 64 }
+    let sent: u64 = 0
+    let chain: Vec<Vec<u64>> = []
+    let bad: i64 = 0; let bad_at: u64 = 0
+    let t = w.cur
+    while sent < n {
+        let i = head.wrapping_add(sent.to_u32()) & (w.urings[r].sq - 1)
+        if w.urings[r].flags & 0x10000 == 0 { let a = w.urings[r].array; i = ring_get(mut w, r, a + i.to_u64() * 4) }
+        sent += 1
+        if i >= w.urings[r].sq { let d = ring_get(mut w, r, 32); ring_put(mut w, r, 32, d.wrapping_add(1)); continue }
+        let h = ring_word(mut w, r, true, i.to_u64() * wide)
+        if h == 0 { break }
+        let s: Vec<u64> = []
+        for q in 0..8u64 { s.push(r64(h + q * 8)) }
+        let link = op_bits(s) & 12 != 0
+        if op_bits(s) & 64 != 0 { w.urings[r].no_drain = true }
+        // entries Linux turns away before it has read their flags don't carry a chain on
+        let early = op_code(s) > 62 || op_code(s) == 58 || (op_bits(s) & 2 != 0 && w.urings[r].no_drain) || op_bits(s) & 128 != 0
+        let rc = if early { if op_code(s) > 62 || op_code(s) == 58 || op_bits(s) & 128 != 0 { -22 } else { -95 } } else if op_code(s) == 15 && chain.len() > 0 { if op_len(s) != 1 || s[1] != 0 || op_prio(s) != 0 || op_code(chain[chain.len() - 1]) == 15 { -22 } else { 0 } } else { op_check(w, r, s) }
+        if w.urings[r].next_drain { w.urings[r].next_drain = false; s[0] = s[0] | 0x200 }
+        if chain.len() > 0 && op_bits(s) & 2 != 0 { chain[0][0] = chain[0][0] | 0x200; w.urings[r].next_drain = true }
+        chain.push(s)
+        if rc < 0 && bad == 0 { bad = rc; bad_at = chain.len() - 1 }
+        if link && !early && sent < n { continue }
+        if bad != 0 {
+            let alone = chain.len() == 1
+            if alone { cqe(mut w, r, chain[0][4], bad, 0) } else { for j in 0..chain.len() { let id = op_push(mut w, r, t, [chain[j].clone()]) ; if op_at(w, id) is .Some(q) { w.ops[q].kill = if j == bad_at { bad } else { -125 } } } }
+            chain = []; bad = 0
+            if alone && w.urings[r].flags & 128 == 0 { break }
+            continue
+        }
+        let id = op_push(mut w, r, t, move chain)
+        chain = []
+        let _ = op_go(mut w, id)
+    }
+    ring_put(mut w, r, 0, head.wrapping_add(sent.to_u32()))
+    sent
+}
+fn sys_uring_enter(mut w: World, fd: u64, submit: u64, least: u64, flags: u64, arg_: u64, size: u64) -> i64 needs { K, std.Unsafe } {
+    let t = w.cur
+    if flags & ~0xffu64 != 0 { return -22 }
+    if flags & 64 != 0 { return -22 }
+    let f: u64 = 0
+    let rc = ring_file(w, fd, flags & 16 != 0, mut f)
+    if rc < 0 { return rc }
+    let r = w.files[f].a
+    if w.urings[r].off { return -77 }
+    ring_flush(mut w, r)
+    let sent: u64 = 0
+    if w.tasks[t].done == 0 {
+        if submit & 0xffffffff != 0 || w.urings[r].flags & 2 != 0 {
+            if w.urings[r].flags & 0x1002 == 0x1000 && w.urings[r].owner != w.tasks[t].tid { return -17 }
+            sent = ring_submit(mut w, r, if w.urings[r].flags & 2 != 0 { 0xffffffff } else { submit & 0xffffffff })
+            if w.urings[r].flags & 2 != 0 { sent = submit & 0xffffffff }
+            if w.ops.len() > 0 { ops_move(mut w) }
+        }
+        if flags & 1 == 0 || (sent != submit & 0xffffffff && w.urings[r].flags & 2 == 0) { return sent.to_i64() }
+        if w.urings[r].flags & 0x2000 != 0 && w.urings[r].owner != w.tasks[t].tid { return -17 }
+        w.tasks[t].done = sent + 1
+        w.tasks[t].futex = 0
+        w.tasks[t].hit = w.urings[r].fired
+    } else { sent = w.tasks[t].done - 1; if w.ops.len() > 0 && ops_due(w) { ops_move(mut w) } }
+    let need = std.num.min(least & 0xffffffff, w.urings[r].cq.to_u64())
+    if flags & 8 != 0 && size != 24 { return if sent > 0 { sent.to_i64() } else { -22 } }
+    let enough = ring_have(mut w, r).to_u64() + w.urings[r].late.len() >= need || w.urings[r].fired != w.tasks[t].hit
+    if enough { ring_flush(mut w, r); return sent.to_i64() }
+    let wait: Option<u64> = .None
+    let soon: u64 = 0
+    if flags & 8 != 0 {
+        let .Some(m) = get64(mut w, arg_) else { return -14 }
+        let .Some(mn) = get32(mut w, arg_ + 8) else { return -14 }
+        let .Some(ts) = get64(mut w, arg_ + 16) else { return -14 }
+        let .Some(least_us) = get32(mut w, arg_ + 12) else { return -14 }
+        if least_us != 0 {
+            if w.tasks[t].futex == 0 { w.tasks[t].futex = quiet_clock(w) + least_us.to_u64() * 1000 }
+            if quiet_clock(w) >= w.tasks[t].futex { if ring_have(mut w, r) > 0 { return sent.to_i64() } } else { soon = w.tasks[t].futex }
+        }
+        if m != 0 { let q = lend_mask(mut w, m, mn.to_u64()); if q < 0 { return q } }
+        if ts != 0 && w.tasks[t].limit == 0 { let u: u64 = 0; let q = get_time(mut w, ts, mut u); if q < 0 { return q }; wait = .Some(if flags & 32 != 0 { let now = quiet_clock(w); let e = u.saturating_add(w.boot); if e > now { e - now } else { 0 } } else { u }) }
+    } else if arg_ != 0 { let q = lend_mask(mut w, arg_, size); if q < 0 { return q } }
+    if soon != 0 && time_up(w) { return hold_on(mut w, .None, soon) } // the shortest wait outlasts the longest
+    if time_up(w) || wait == .Some(0) { return if sent > 0 || ring_have(mut w, r) > 0 { sent.to_i64() } else { -62 } }
+    hold_on(mut w, wait, soon)
+}
+fn files_update(mut w: World, r: u64, off: u64, va: u64, tags: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    if n == 0 { return -22 }
+    if off > w.urings[r].files.len() || off + n > w.urings[r].files.len() { return -22 }
+    for i in 0..n {
+        let no: i64 = if i > 0 { i.to_i64() } else { -14 }
+        let .Some(fd) = get32(mut w, va.wrapping_add(i * 4)) else { return no }
+        let tag: u64 = 0
+        if tags != 0 { let .Some(x) = get64(mut w, tags.wrapping_add(i * 8)) else { return no }; tag = x }
+        if fd == 0xfffffffe { continue }
+        let f = if fd == 0xffffffff { 0 } else { open_of(w, fd.to_u64()) }
+        if fd != 0xffffffff && (f == 0 || w.files[f].kind == F_URING) { return if i > 0 { i.to_i64() } else { -9 } }
+        let old = w.urings[r].files[off + i].to_u64()
+        if f != 0 { w.files[f].refs += 1 }
+        w.urings[r].files[off + i] = f.to_u32()
+        if f != 0 || old != 0 { w.urings[r].hint = off + i + (if f != 0 { 1 } else { 0 }) }
+        let was = w.urings[r].file_tags[off + i]
+        w.urings[r].file_tags[off + i] = tag
+        if old != 0 { file_drop(mut w, old); tag_out(mut w, r, was, old.to_u32(), 0) }
+    }
+    n.to_i64()
+}
+fn files_set(mut w: World, r: u64, va: u64, tags: u64, n: u64, sparse: bool) -> i64 needs { K, std.Unsafe } {
+    if w.urings[r].has_files { return -16 }
+    if n == 0 { return -22 }
+    if n > 32768 { return -24 }
+    let all: Vec<u32> = []; let marks: Vec<u64> = []
+    for i in 0..n {
+        let tag: u64 = 0
+        if tags != 0 { let .Some(x) = get64(mut w, tags.wrapping_add(i * 8)) else { return -14 }; tag = x }
+        marks.push(tag)
+        if sparse || va == 0 { all.push(0); continue }
+        let .Some(fd) = get32(mut w, va.wrapping_add(i * 4)) else { return -14 }
+        if fd == 0xffffffff { if tag != 0 { return -22 }; all.push(0); continue }
+        let f = open_of(w, fd.to_u64())
+        if f == 0 || w.files[f].kind == F_URING { return -9 }
+        all.push(f.to_u32())
+    }
+    for f in all { if f != 0 { w.files[f.to_u64()].refs += 1 } }
+    w.urings[r].files = all; w.urings[r].file_tags = marks; w.urings[r].has_files = true; w.urings[r].span = 0; w.urings[r].from_ = 0; w.urings[r].hint = 0
+    0
+}
+fn buf_read(mut w: World, va: u64, tags: u64, i: u64, mut out: (u64, u64, u64)) -> i64 needs { K, std.Unsafe } {
+    let .Some(a) = get64(mut w, va.wrapping_add(i * 16)) else { return -14 }
+    let .Some(l) = get64(mut w, va.wrapping_add(i * 16 + 8)) else { return -14 }
+    let tag: u64 = 0
+    if tags != 0 { let .Some(x) = get64(mut w, tags.wrapping_add(i * 8)) else { return -14 }; tag = x }
+    if a == 0 { if l != 0 { return -14 }; if tag != 0 { return -22 } } else {
+        if l == 0 || l > 1 << 30 { return -14 }
+        if user(mut w, a, true) == 0 || user(mut w, a.wrapping_add(l - 1), true) == 0 { return -14 }
+    }
+    out = (a, l, tag)
+    0
+}
+fn bufs_set(mut w: World, r: u64, va: u64, tags: u64, n: u64, sparse: bool) -> i64 needs { K, std.Unsafe } {
+    if w.urings[r].has_bufs { return -16 }
+    if n == 0 || n > 16384 { return -22 }
+    let all: Vec<(u64, u64)> = []; let marks: Vec<u64> = []
+    for i in 0..n { let x: (u64, u64, u64) = (0, 0, 0); if !sparse && va != 0 { let rc = buf_read(mut w, va, tags, i, mut x); if rc < 0 { return rc } }; all.push((x.0, x.1)); marks.push(x.2) }
+    w.urings[r].bufs = all; w.urings[r].buf_tags = marks; w.urings[r].has_bufs = true
+    0
+}
+fn sys_uring_register(mut w: World, fd: u64, op0: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    let op = op0 & 0x7fffffff
+    if op > 34 { return -22 }
+    if fd & 0xffffffff == 0xffffffff {
+        if op != 31 || n != 1 { return -22 }
+        let s: Vec<u64> = []
+        for q in 0..8u64 { let .Some(x) = get64(mut w, va.wrapping_add(q * 8)) else { return -14 }; s.push(x) }
+        if s[0] & 0xffff != 40 || s[2] != 0 { return -22 }
+        let g: u64 = 0
+        let rc = ring_file(w, s[0] >> 32, false, mut g)
+        if rc < 0 { return if rc == -95 { -77 } else { rc } }
+        return ring_message(mut w, w.files[g].a, w.files[g].a, s)
+    }
+    let f: u64 = 0
+    let rc = ring_file(w, fd, op0 & 0x80000000 != 0, mut f)
+    if rc < 0 { return rc }
+    let r = w.files[f].a
+    if w.urings[r].flags & 0x1000 != 0 && w.urings[r].owner != 0 && w.urings[r].owner != w.tasks[w.cur].tid { return -17 }
+    if w.urings[r].ruled && !w.urings[r].off && !w.urings[r].ok_reg.contains(op.to_u32()) { return -13 }
+    let p = me(w)
+    match op {
+        0 => { if va == 0 { return -14 }; bufs_set(mut w, r, va, 0, n, false) }
+        1 => { if va != 0 || n != 0 { return -22 }; if !w.urings[r].has_bufs { return -6 }; w.urings[r].has_bufs = false; w.urings[r].bufs = []; let m = w.urings[r].buf_tags.clone(); w.urings[r].buf_tags = []; for i in 0..m.len() { tag_out(mut w, r, m[i], 0, i) }; 0 }
+        2 => { if va == 0 { return -14 }; files_set(mut w, r, va, 0, n, false) }
+        3 => {
+            if va != 0 || n != 0 { return -22 }
+            if !w.urings[r].has_files { return -6 }
+            let all = w.urings[r].files.clone(); let m = w.urings[r].file_tags.clone()
+            w.urings[r].files = []; w.urings[r].file_tags = []; w.urings[r].has_files = false
+            for x in all { if x != 0 { file_drop(mut w, x.to_u64()) } }
+            for i in 0..m.len() { tag_out(mut w, r, m[i], all[i], 0) }
+            0
+        }
+        4 | 7 => {
+            if n != 1 { return -22 }
+            let .Some(e) = get32(mut w, va) else { return -14 }
+            if w.urings[r].event != 0 { return -16 }
+            let g = open_of(w, e.to_u64())
+            if g == 0 { return -9 }
+            if w.files[g].kind != F_COUNT { return -22 }
+            w.files[g].refs += 1
+            w.urings[r].event = g.to_u32(); w.urings[r].event_late = op == 7
+            0
+        }
+        5 => { if va != 0 || n != 0 { return -22 }; let e = w.urings[r].event.to_u64(); if e == 0 { return -6 }; w.urings[r].event = 0; file_drop(mut w, e); 0 }
+        6 => {
+            if n == 0 { return -22 }
+            let .Some(off) = get32(mut w, va) else { return -14 }
+            let .Some(resv) = get32(mut w, va.wrapping_add(4)) else { return -14 }
+            let .Some(fds) = get64(mut w, va.wrapping_add(8)) else { return -14 }
+            if resv != 0 { return -22 }
+            if !w.urings[r].has_files { return -6 }
+            files_update(mut w, r, off.to_u64(), fds, 0, n)
+        }
+        8 => {
+            if va == 0 || n > 256 { return -22 }
+            for i in 0..2 + n { let .Some(x) = get64(mut w, va.wrapping_add(i * 8)) else { return -14 }; if x != 0 { return -22 } }
+            let k = std.num.min(n, 63)
+            if !put64(mut w, va, 62 | k << 8) || !put64(mut w, va + 8, 0) { return -14 }
+            for i in 0..k { if !put64(mut w, va + 16 + i * 8, i | (if i == 58 { 0 } else { 1 << 16 })) { return -14 } }
+            0
+        }
+        9 => { if va != 0 || n != 0 { return -22 }; let i = w.urings[r].next_who; w.urings[r].next_who += 1; let x = who_now(w, i); w.urings[r].who.push(x); i.to_i64() }
+        10 => { if va != 0 { return -22 }; let had = w.urings[r].who.len(); w.urings[r].who.retain({ x => x.id.to_u64() != n }); if had == w.urings[r].who.len() { -22 } else { 0 } }
+        11 => {
+            if !w.urings[r].off { return -77 }
+            if w.urings[r].ruled { return -16 }
+            if va == 0 || n > 96 { return -22 }
+            for i in 0..n {
+                let .Some(x) = get64(mut w, va.wrapping_add(i * 16)) else { return -14 }
+                let v = (x >> 16 & 255).to_u32()
+                let what = x & 0xffff
+                if (what == 0 && v > 34) || (what == 1 && v > 62) || what > 3 { return -22 }
+                if what == 0 { w.urings[r].ok_reg.push(v) } else if what == 1 { w.urings[r].ok_op.push(v) } else if what == 2 { w.urings[r].ok_flags = v } else { w.urings[r].must = v }
+            }
+            w.urings[r].ruled = true
+            0
+        }
+        12 => { if va != 0 || n != 0 { return -22 }; if !w.urings[r].off { return -77 }; w.urings[r].off = false; if w.urings[r].flags & 0x1000 != 0 { w.urings[r].owner = w.tasks[w.cur].tid }; 0 }
+        13 | 15 => {
+            if n != 32 { return -22 }
+            let .Some(x) = get64(mut w, va) else { return -14 }
+            let .Some(resv) = get64(mut w, va.wrapping_add(8)) else { return -14 }
+            let .Some(data) = get64(mut w, va.wrapping_add(16)) else { return -14 }
+            let .Some(tags) = get64(mut w, va.wrapping_add(24)) else { return -14 }
+            let sparse = x >> 32 & 1 != 0
+            if resv != 0 || x >> 33 != 0 || x & 0xffffffff == 0 || (sparse && data != 0) { return -22 }
+            if op == 13 { files_set(mut w, r, data, tags, x & 0xffffffff, sparse) } else { bufs_set(mut w, r, data, tags, x & 0xffffffff, sparse) }
+        }
+        14 | 16 => {
+            if n != 32 { return -22 }
+            let .Some(off) = get32(mut w, va) else { return -14 }
+            let .Some(data) = get64(mut w, va.wrapping_add(8)) else { return -14 }
+            let .Some(tags) = get64(mut w, va.wrapping_add(16)) else { return -14 }
+            let .Some(m0) = get32(mut w, va.wrapping_add(24)) else { return -14 }
+            let m = m0.to_u64()
+            if m == 0 { return -22 }
+            if op == 14 { if !w.urings[r].has_files { return -6 }; return files_update(mut w, r, off.to_u64(), data, tags, m) }
+            if !w.urings[r].has_bufs { return -6 }
+            if off.to_u64() + m > w.urings[r].bufs.len() { return -22 }
+            for i in 0..m {
+                let x: (u64, u64, u64) = (0, 0, 0)
+                let q = buf_read(mut w, data, tags, i, mut x)
+                if q < 0 { return if i > 0 { i.to_i64() } else { q } }
+                let j = off.to_u64() + i
+                let was = w.urings[r].buf_tags[j]
+                w.urings[r].bufs[j] = (x.0, x.1); w.urings[r].buf_tags[j] = x.2
+                tag_out(mut w, r, was, 0, j)
+            }
+            m.to_i64()
+        }
+        17 => if va == 0 || n == 0 { -22 } else { 0 },
+        18 => if va != 0 || n != 0 { -22 } else { 0 },
+        19 => {
+            if va == 0 || n != 2 { return -22 }
+            let .Some(x) = get64(mut w, va) else { return -14 }
+            let _ = x
+            if put32(mut w, va, 4) && put32(mut w, va + 4, 4096) { 0 } else { -14 }
+        }
+        20 | 21 => {
+            if n == 0 || n > 16 { return -22 }
+            let k: u64 = 0
+            while k < n {
+                let .Some(off) = get32(mut w, va.wrapping_add(k * 16)) else { return if k > 0 { k.to_i64() } else { -14 } }
+                let .Some(data) = get64(mut w, va.wrapping_add(k * 16 + 8)) else { return if k > 0 { k.to_i64() } else { -14 } }
+                if op == 21 {
+                    let tid = w.tasks[w.cur].tid
+                    if off >= 16 || data != 0 { return if k > 0 { k.to_i64() } else { -22 } }
+                    let g: u32 = 0
+                    for x in w.ring_slots { if x.0 == tid && x.1 == off { g = x.2 } }
+                    if g != 0 { w.ring_slots.retain({ x => !(x.0 == tid && x.1 == off) }); file_drop(mut w, g.to_u64()) }
+                } else {
+                    let g = open_of(w, data)
+                    if g == 0 { return if k > 0 { k.to_i64() } else { -9 } }
+                    if w.files[g].kind != F_URING { return if k > 0 { k.to_i64() } else { -95 } }
+                    let s = slot_add(mut w, g, off)
+                    if s < 0 { return if k > 0 { k.to_i64() } else { s } }
+                    w.files[g].refs += 1
+                    let _ = put32(mut w, va + k * 16, s.to_u32())
+                }
+                k += 1
+            }
+            n.to_i64()
+        }
+        22 => {
+            if va == 0 || n != 1 { return -22 }
+            let .Some(a) = get64(mut w, va) else { return -14 }
+            let .Some(m) = get32(mut w, va.wrapping_add(8)) else { return -14 }
+            let .Some(x) = get32(mut w, va.wrapping_add(12)) else { return -14 }
+            let id = x & 0xffff; let how = x >> 16
+            if how & ~3u32 != 0 || m == 0 || m & (m - 1) != 0 || m > 32768 { return -22 }
+            if how & 1 == 0 && (a == 0 || a % PG != 0) { return if a == 0 { -14 } else { -22 } }
+            if how & 1 != 0 && a != 0 { return -22 }
+            for i in 0..w.urings[r].groups.len() { if w.urings[r].groups[i].id == id { if w.urings[r].groups[i].ring || w.urings[r].groups[i].list.len() > 0 { return -17 }; let _ = w.urings[r].groups.try_remove(i); break } }
+            let g = BufGroup { id, ring: true, va: a, n: m, inc: how & 2 != 0, list: [] }
+            if how & 1 != 0 { g.ino = node_new(mut w, Node { kind: N_FILE, mode: 0x180, nlink: 0, size: pages_in(m.to_u64() * 16) * PG }); hold_ino(mut w, g.ino) } else { for q in 0..pages_in(m.to_u64() * 16) { if user(mut w, a.wrapping_add(q * PG), true) == 0 { return -14 } } }
+            w.urings[r].groups.push(move g)
+            0
+        }
+        23 => {
+            if va == 0 || n != 1 { return -22 }
+            let .Some(x) = get32(mut w, va.wrapping_add(12)) else { return -14 }
+            for i in 0..w.urings[r].groups.len() { if w.urings[r].groups[i].id == x & 0xffff { if !w.urings[r].groups[i].ring { return -22 }; let ino = w.urings[r].groups[i].ino; let _ = w.urings[r].groups.try_remove(i); if ino != 0 { release_ino(mut w, ino) }; return 0 } }
+            -2
+        }
+        24 => {
+            if va == 0 || n != 1 { return -22 }
+            let .Some(data) = get64(mut w, va) else { return -14 }
+            let .Some(y) = get64(mut w, va.wrapping_add(8)) else { return -14 }
+            let .Some(code) = get64(mut w, va.wrapping_add(32)) else { return -14 }
+            let rc = op_cancel(mut w, r, 0, data, y & 0xffffffff, y >> 32, code & 255)
+            ops_move(mut w)
+            if rc > 0 { if y >> 32 & 5 == 0 { rc } else { 0 } } else if rc == 0 && y >> 32 & 5 != 0 { -2 } else { rc }
+        }
+        25 => {
+            if n != 0 { return -22 }
+            let .Some(x) = get64(mut w, va) else { return -14 }
+            let end = (x & 0xffffffff) + (x >> 32)
+            if end > 0xffffffff { return -75 }
+            if end > w.urings[r].files.len() { return -22 }
+            // an empty range is kept as one that starts after the last place
+            w.urings[r].from_ = if x >> 32 == 0 { w.urings[r].files.len().to_u32() } else { (x & 0xffffffff).to_u32() }; w.urings[r].span = (x >> 32).to_u32(); w.urings[r].hint = x & 0xffffffff
+            0
+        }
+        26 => {
+            if n != 1 { return -22 }
+            let .Some(id) = get32(mut w, va) else { return -14 }
+            for g in w.urings[r].groups.clone() { if g.id == id { if !g.ring { return -22 }; return if put32(mut w, va + 4, g.head) { 0 } else { -14 } } }
+            -2
+        }
+        27 | 28 => if va == 0 || n != 1 { -22 } else { 0 },
+        29 => { let .Some(x) = get32(mut w, va) else { return -14 }; if n != 0 { -22 } else if x == 1 || x == 7 { 0 } else { -22 } }
+        30 => {
+            if n != 1 { return -22 }
+            let .Some(x) = get64(mut w, va) else { return -14 }
+            let .Some(y) = get64(mut w, va.wrapping_add(8)) else { return -14 }
+            let .Some(m0) = get32(mut w, va.wrapping_add(16)) else { return -14 }
+            let g: u64 = 0
+            let q = ring_file(w, x & 0xffffffff, x >> 32 & 1 != 0, mut g)
+            if q < 0 { return q }
+            let from_ = w.files[g].a
+            if w.urings[r].has_bufs && x >> 32 & 2 == 0 { return -16 }
+            if !w.urings[from_].has_bufs { return -6 }
+            let a = y & 0xffffffff; let b = y >> 32
+            let m = if m0 == 0 { w.urings[from_].bufs.len() } else { m0.to_u64() }
+            if m > w.urings[from_].bufs.len() { return -22 }
+            if a + m > w.urings[from_].bufs.len() { return -75 }
+            if b + m > 16384 { return -22 }
+            while w.urings[r].bufs.len() < b + m { w.urings[r].bufs.push((0, 0)); w.urings[r].buf_tags.push(0) }
+            for i in 0..m { let v = w.urings[from_].bufs[a + i]; w.urings[r].bufs[b + i] = v }
+            w.urings[r].has_bufs = true
+            0
+        }
+        33 => { if w.urings[r].flags & 0x2000 == 0 { return -22 }; ring_resize(mut w, r, va, n) }
+        _ => -22
+    }
+}

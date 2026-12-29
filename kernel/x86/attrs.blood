@@ -1,0 +1,239 @@
+/// Extended attributes of files on ext4: first the room behind the inode, then one block. Access lists (system.posix_acl_*, families 2 and
+/// 3) become the file's own when it is read (acl_from_disk) and go back when they changed (acl_to_disk); on the disk they are written another way.
+namespace kern
+
+/// One attribute: which family (1 user, 4 trusted, 6 security, others are only carried along), its name without that, its value.
+pub struct Attr { family: u8, name: Vec<u8>, value: Vec<u8> }
+
+fn attr_hash(name: [u8], value: [u8]) -> u32 {
+    let h: u32 = 0
+    for c in name { h = h << 5 ^ h >> 27 ^ c.to_u32() }
+    let i: u64 = 0
+    while i < value.len() {
+        let v: u32 = 0
+        for k in 0..4u64 { if i + k < value.len() { v = v | value[i + k].to_u32() << (k * 8).to_u32() } }
+        h = h << 16 ^ h >> 16 ^ v
+        i += 4
+    }
+    h
+}
+/// Reads the entries from `p` on; values are counted from `base`, and nothing lies at `end` or after it.
+fn attrs_read(p0: u64, base: u64, end: u64, mut out: Vec<Attr>) needs { K, std.Unsafe } {
+    let p = p0
+    while p + 16 <= end && r32(p) != 0 {
+        let n = r8(p).to_u64()
+        let size = r32(p + 8).to_u64()
+        let at_ = base + r16(p + 2).to_u64()
+        if p + 16 + n > end || at_ + size > end || r32(p + 4) != 0 { return }
+        out.push(Attr { family: r8(p + 1), name: raw_bytes(p + 16, n), value: raw_bytes(at_, size) })
+        p += 16 + (n + 3) / 4 * 4
+    }
+}
+fn attrs_load(mut w: World, s: u64) needs { K, std.Unsafe } {
+    if w.disks.kept[s].attrs_known { return }
+    w.disks.kept[s].attrs_known = true
+    let ino = w.disks.kept[s].ino
+    if ino == 0 { return }
+    let d = w.disks.kept[s].fs
+    if w.disks.all[d].fat != 0 { return }
+    if w.disks.all[d].sq != 0 { sq_attrs(mut w, s); return }
+    let b: u64 = 0
+    let isz = w.disks.all[d].isz
+    let p = d_inode(mut w, d, ino, mut b)
+    let out: Vec<Attr> = []
+    if isz > 128 {
+        let h = p + 128 + r16(p + 128).to_u64()
+        if h + 8 <= p + isz && r32(h) == 0xea020000 { attrs_read(h + 4, h + 4, p + isz, mut out) }
+    }
+    let x = r32(p + 0x68).to_u64() | r16(p + 0x76).to_u64() << 32
+    if x != 0 && d_may(mut w, d, x, 1) {
+        let bs = w.disks.all[d].bs
+        let q = d_blk(mut w, d, x)
+        if r32(q) == 0xea020000 { attrs_read(q + 32, q, q + bs, mut out) }
+    }
+    w.disks.kept[s].attrs = out
+}
+@inline fn attr_room(a: Attr) -> u64 { 16 + (a.name.len() + 3) / 4 * 4 + (a.value.len() + 3) / 4 * 4 }
+/// Which of them go behind the inode, in order, while there is room; None when the rest is more than a block.
+fn attrs_split(list: [Attr], inner: u64, bs: u64) -> Option<Vec<bool>> {
+    let left = less(inner, 8)
+    let rest: u64 = 0
+    let out: Vec<bool> = []
+    for a in list { let n = attr_room(a); if n <= left && inner > 8 { left -= n; out.push(true) } else { rest += n; out.push(false) } }
+    if rest > bs - 36 { .None } else { .Some(out) }
+}
+fn attr_write(e: u64, base: u64, v: u64, a: Attr, hash: u32) needs { K, std.Unsafe } {
+    let n = a.name.len()
+    let _ = K.fill(e, 0, 16 + (n + 3) / 4 * 4)
+    w8(e, n.to_u8()); w8(e + 1, a.family); w16(e + 2, (if a.value.len() == 0 { 0 } else { v - base }).to_u16()); w32(e + 8, a.value.len().to_u32()); w32(e + 12, hash)
+    let _ = K.copy_in(e + 16, a.name, n)
+    if a.value.len() > 0 { w32(v + (a.value.len() + 3) / 4 * 4 - 4, 0); let _ = K.copy_in(v, a.value, a.value.len()) }
+}
+/// Whether `a` comes before `b` in a block: family, length of the name, name.
+fn attr_first(a: Attr, b: Attr) -> bool {
+    if a.family != b.family { return a.family < b.family }
+    if a.name.len() != b.name.len() { return a.name.len() < b.name.len() }
+    for i in 0..a.name.len() { if a.name[i] != b.name[i] { return a.name[i] < b.name[i] } }
+    false
+}
+fn d_attr_seal(mut w: World, dn: u64, q: u64, x: u64) needs { K, std.Unsafe } {
+    w32(q + 16, 0)
+    if w.disks.all[dn].sums { let t = w.disks.all[dn].jsb - 8; w64(t, x); w32(q + 16, K.blk_crc(K.blk_crc(w.disks.all[dn].seed, t, 8), q, w.disks.all[dn].bs)) }
+    d_mark(mut w, dn, x)
+}
+/// The attributes of a file, as they are now, into the inode and its block. False when the disk is full.
+fn attrs_out(mut w: World, s: u64) -> bool needs { K, std.Unsafe } {
+    if !w.disks.kept[s].attrs_hot { return true }
+    w.disks.kept[s].attrs_hot = false
+    let d = w.disks.kept[s].fs
+    let isz = w.disks.all[d].isz
+    let bs = w.disks.all[d].bs
+    let b: u64 = 0
+    let p = d_inode(mut w, d, w.disks.kept[s].ino, mut b)
+    let head_ = if isz > 128 { 128 + r16(p + 128).to_u64() } else { isz }
+    let inner = less(isz, head_)
+    let list = w.disks.kept[s].attrs.clone()
+    let .Some(inside) = attrs_split(list, inner, bs) else { return true }
+    if inner > 8 {
+        let _ = K.fill(p + head_, 0, inner)
+        let e = p + head_ + 4
+        let v = p + isz
+        for i in 0..list.len() { if inside[i] { if e == p + head_ + 4 { w32(p + head_, 0xea020000) }; v -= (list[i].value.len() + 3) / 4 * 4; attr_write(e, p + head_ + 4, v, list[i], 0); e += 16 + (list[i].name.len() + 3) / 4 * 4 } }
+    }
+    let rest: Vec<u64> = []
+    for i in 0..list.len() { if !inside[i] { let k = rest.len(); rest.push(i); while k > 0 && attr_first(list[i], list[rest[k - 1]]) { rest[k] = rest[k - 1]; k -= 1 }; rest[k] = i } }
+    let x = r32(p + 0x68).to_u64() | r16(p + 0x76).to_u64() << 32
+    if x != 0 && (!d_may(mut w, d, x, 1) || r32(d_blk(mut w, d, x)) != 0xea020000) { w.disks.all[d].broken = true; return false }
+    if x != 0 {
+        // others may use the same block
+        let q = d_blk(mut w, d, x)
+        let n = r32(q + 4)
+        if r32(q) == 0xea020000 && n > 1 { w32(q + 4, n - 1); d_attr_seal(mut w, d, q, x); x = 0 }
+        else if rest.len() == 0 { d_drop_meta(mut w, d, x); x = 0 }
+    }
+    if rest.len() > 0 {
+        if x == 0 { let got: u64 = 0; let goal = w.disks.all[d].goal; x = d_take(mut w, d, goal, 1, mut got); if x == 0 { return false } }
+        let q = d_blank(mut w, d, x)
+        w32(q, 0xea020000); w32(q + 4, 1); w32(q + 8, 1)
+        let e = q + 32
+        let v = q + bs
+        let h: u32 = 0
+        for i in rest { let one = attr_hash(list[i].name, list[i].value); h = h << 16 ^ h >> 16 ^ one; v -= (list[i].value.len() + 3) / 4 * 4; attr_write(e, q, v, list[i], one); e += 16 + (list[i].name.len() + 3) / 4 * 4 }
+        w32(q + 12, h)
+        d_attr_seal(mut w, d, q, x)
+    }
+    let p = d_inode(mut w, d, w.disks.kept[s].ino, mut b)
+    w32(p + 0x68, low32(x)); w16(p + 0x76, (x >> 32).to_u16())
+    true
+}
+/// An access list as the disk has it: version 1, and a number only behind a named user or group.
+fn acl_packed(a: Vec<AclLine>) -> Vec<u8> {
+    let o: Vec<u8> = [1, 0, 0, 0]
+    for x in a { put_le(mut o, x.tag.to_u64(), 2); put_le(mut o, x.perm.to_u64(), 2); if x.tag == 2 || x.tag == 8 { put_le(mut o, x.id.to_u64(), 4) } }
+    o
+}
+/// 0 for what is no good list.
+fn acl_unpacked(mut w: World, b: Vec<u8>) -> u32 {
+    if b.len() < 4 || r_le(b, 0, 4) != 1 { return 0 }
+    let a: Vec<AclLine> = []
+    let i: u64 = 4
+    while i + 4 <= b.len() {
+        let x = AclLine { tag: r_le(b, i, 2).to_u32(), perm: r_le(b, i + 2, 2).to_u32() }
+        i += 4
+        if x.tag == 2 || x.tag == 8 { if i + 4 > b.len() { return 0 }; x.id = r_le(b, i, 4).to_u32(); i += 4 }
+        a.push(x)
+    }
+    if i != b.len() || !acl_good(a) { return 0 }
+    acl_no(mut w, a)
+}
+/// A file that was just read from a disk gets its lists. Most have no attributes at all, and that is seen without reading another block.
+fn acl_from_disk(mut w: World, s: u64, mut n: Node) needs { K, std.Unsafe } {
+    let d = w.disks.kept[s].fs
+    let b: u64 = 0
+    let isz = w.disks.all[d].isz
+    let p = d_inode(mut w, d, w.disks.kept[s].ino, mut b)
+    let some = r32(p + 0x68) != 0 || r16(p + 0x76) != 0
+    if !some && isz > 128 { let h = p + 128 + r16(p + 128).to_u64(); some = h + 8 <= p + isz && r32(h) == 0xea020000 && r32(h + 4) != 0 }
+    if !some || n.kind == N_LINK { return }
+    attrs_load(mut w, s)
+    let own: Vec<u8> = []; let next: Vec<u8> = []
+    for a in w.disks.kept[s].attrs { if a.name.len() == 0 { if a.family == 2 { own = a.value.clone() }; if a.family == 3 { next = a.value.clone() } } }
+    if own.len() > 0 { n.acl = acl_unpacked(mut w, own) }
+    if next.len() > 0 && n.kind == N_DIR { n.dacl = acl_unpacked(mut w, next) }
+}
+/// The attributes of file `s` with the lists `n` has now; None when they are there already.
+fn acl_with(mut w: World, s: u64, n: Node) -> Option<Vec<Attr>> needs { K, std.Unsafe } {
+    if n.acl == 0 && n.dacl == 0 && !w.disks.kept[s].attrs_known { return .None }
+    attrs_load(mut w, s)
+    let list: Vec<Attr> = []
+    let same_ = true
+    for f in [2u8, 3] {
+        let k = if f == 2 { n.acl } else { n.dacl }
+        let want: Vec<u8> = if k == 0 { [] } else { acl_packed(w.acls[k.to_u64() - 1].clone()) }
+        let have: Vec<u8> = []
+        for a in w.disks.kept[s].attrs { if a.name.len() == 0 && a.family == f { have = a.value.clone() } }
+        // a list we could not read stays as it is
+        if k == 0 && have.len() > 0 && acl_unpacked(mut w, have.clone()) == 0 { want = have.clone() }
+        if want != have { same_ = false }
+        if want.len() > 0 { list.push(Attr { family: f, name: [], value: want.clone() }) }
+    }
+    if same_ { return .None }
+    for a in w.disks.kept[s].attrs { if a.name.len() != 0 || a.family != 2 && a.family != 3 { list.push(a.clone()) } }
+    .Some(list)
+}
+/// Before a list is given to a file: whether its disk can keep it.
+fn acl_fits(mut w: World, ino: u32, n: Node) -> i64 needs { K, std.Unsafe } {
+    let k = disk_of(w, ino)
+    if k == 0 { return 0 }
+    let d = k - 1
+    if w.disks.all[d].fixed { return -30 }
+    if w.disks.all[d].fat != 0 { return -95 }
+    if r32(d_sb(mut w, d) + 0x5c) & 8 == 0 { return -95 }
+    let .Some(list) = acl_with(mut w, w.nodes.get(ino.to_u64()).disk.to_u64() - 1, n) else { return 0 }
+    let isz = w.disks.all[d].isz
+    if attrs_split(list, if isz > 128 { less(isz, 160) } else { 0 }, w.disks.all[d].bs) is .None { -28 } else { 0 }
+}
+/// A changed file is on its way to the disk: its lists go with it.
+fn acl_to_disk(mut w: World, s: u64) needs { K, std.Unsafe } {
+    let n = w.nodes.get(w.disks.kept[s].node.to_u64())
+    if n.kind == N_LINK { return }
+    let .Some(list) = acl_with(mut w, s, n) else { return }
+    let d = w.disks.kept[s].fs
+    let isz = w.disks.all[d].isz
+    if attrs_split(list, if isz > 128 { less(isz, 160) } else { 0 }, w.disks.all[d].bs) is .None { say_disk("no room for the access list of file ${w.disks.kept[s].ino}"); return }
+    w.disks.kept[s].attrs = list
+    w.disks.kept[s].attrs_hot = true
+}
+fn family_name(f: u8) -> str { match f { 1 => "user.", 4 => "trusted.", 6 => "security.", _ => "" } }
+
+fn no_attrs(w: World) -> bool { w.attrs.len() == 0 && w.disks.all.len() == 0 }
+/// Everything a file has, under whole names. What this kernel doesn't know the family of stays on the disk unseen.
+fn attrs_of(mut w: World, ino: u32) -> Option<Vec<(Vec<u8>, Vec<u8>)>> needs { K, std.Unsafe } {
+    if disk_of(w, ino) == 0 { return w.attrs.lookup(ino) }
+    let s = w.nodes.get(ino.to_u64()).disk.to_u64() - 1
+    attrs_load(mut w, s)
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    for a in w.disks.kept[s].attrs { let f = family_name(a.family); if f == "" { continue }; let n = std.bytes.of_str(f); n.push_bytes(a.name); out.push((move n, a.value.clone())) }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+fn attrs_set(mut w: World, ino: u32, all: Vec<(Vec<u8>, Vec<u8>)>) -> i64 needs { K, std.Unsafe } {
+    let k = disk_of(w, ino)
+    if k == 0 { let _ = w.attrs.insert(ino, all.clone()); return 0 }
+    let d = k - 1
+    if w.disks.all[d].fixed { return -30 }
+    if w.disks.all[d].fat != 0 { return -95 }
+    if r32(d_sb(mut w, d) + 0x5c) & 8 == 0 { return -95 }
+    let s = w.nodes.get(ino.to_u64()).disk.to_u64() - 1
+    attrs_load(mut w, s)
+    let list: Vec<Attr> = []
+    for a in w.disks.kept[s].attrs { if family_name(a.family) == "" { list.push(a.clone()) } }
+    for x in all { for f in [1u8, 4, 6] { let q = std.bytes.of_str(family_name(f)); if begins(x.0, q) { list.push(Attr { family: f, name: x.0[q.len()..].to_vec(), value: x.1.clone() }) } } }
+    let bs = w.disks.all[d].bs
+    let isz = w.disks.all[d].isz
+    if attrs_split(list, if isz > 128 { less(isz, 160) } else { 0 }, bs) is .None { return -28 }
+    if list.len() > w.disks.kept[s].attrs.len() && w.disks.all[d].dirties * PG / bs + w.disks.hot.len() + 64 > w.disks.all[d].free { let _ = disk_sync(mut w, d); if w.disks.all[d].free < 64 { return -28 } }
+    w.disks.kept[s].attrs = list
+    w.disks.kept[s].attrs_hot = true
+    disk_hot(mut w, s)
+    0
+}

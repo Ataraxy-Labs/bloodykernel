@@ -1,0 +1,905 @@
+/// Address spaces: which ranges a program has mapped, and the page tables the processor walks.
+namespace kern
+
+const R: u32 = 1
+const W: u32 = 2
+const X: u32 = 4
+const SHARED: u32 = 1
+const STACK: u32 = 2
+
+/// One mapped range. `ino` 0 is private zeroed memory; otherwise the file (or hidden file, for shared memory) behind it. `pol`: numa.blood.
+@derive(Copy) pub struct Range { start: u64, end: u64, prot: u32, flags: u32, ino: u32, off: u64, pol: u64 = 0 }
+pub struct Mm { root: u64, asid: u64, maps: Vec<Range>, forked_: bool = false, brk0: u64 = 0, brk: u64 = 0, users: u32 = 1, card: u64 = 0, threads: bool = false, base: u64 = 0, origin: u32 = 0, row: u64 = 0, run_: u64 = 0, later: u32 = 0, full: u64 = MMAP_TOP, barriers: u32 = 0, keys: u32 = 1, run_key: u32 = 0, top: u64 = MMAP_TOP, stack: u64 = STACK_TOP, vdso: u64 = TRAMP, tables: Vec<u32> = [] } // `tables`: every table below the root that is this program's own, so that nobody has to look for them at its end; mmap looks for room from `top` downwards; nothing is free from `full` up to it
+
+
+@inline fn frame_of(e: u64) -> u64 { ((e & 0xfffffffff000) - RAM) / PG }
+fn new_asid(mut w: World) -> u64 needs { std.Unsafe } {
+    while true {
+        w.pool_asid += 1
+        if w.pool_asid >= w.asid_end { w.pool_asid = w.asid_start; w.asid_round = true; forget_all(w) }
+        // after the first round, programs that are still running keep the numbers they have
+        let n = w.pool_asid
+        if !w.asid_round || !w.mms.any({ m => m.users > 0 && m.asid == n }) { return n }
+    }
+    0
+}
+fn mm_new(mut w: World) -> u64 needs { K, std.Unsafe } {
+    let root = root_new(mut w)
+    let asid = new_asid(mut w)
+    let m = Mm { root, asid, maps: [] }
+    for i in 0..w.mms.len() { if w.mms[i].users == 0 { m.card = space_card(w, i); w.mms[i] = m; near_wipe(mut w, i); return i } }
+    m.card = space_card(w, w.mms.len())
+    w.mms.push(m)
+    w.mms.len() - 1
+}
+
+/// Has the processor drop what it remembers about one page before the guest goes on. A second page of the same program makes it the whole program.
+fn forget(w: World, m: u64, va: u64) needs { K, std.Unsafe } { forget_what(w, w.mms[m].asid, va, DO_PAGE) }
+/// The same for every page of one program.
+fn forget_space(w: World, m: u64) needs { K, std.Unsafe } { forget_what(w, w.mms[m].asid, 0, DO_SPACE) }
+const FEW_PAGES: u64 = 32 // about where Linux on x86 stops going page by page too
+fn forget_what(w: World, asid: u64, va: u64, how: u64) needs { K, std.Unsafe } {
+    let todo = r64(w.c.frame + F_DO)
+    let v = va >> 12 & 0xfffffffffff | asid << 48
+    if todo & 14 == 0 { w64(w.c.frame + F_FORGET, v); w64(w.c.frame + F_DO, todo | how); return }
+    if todo & DO_ALL != 0 || (todo & DO_PAGE != 0 && how == DO_PAGE && r64(w.c.frame + F_FORGET) == v) { return }
+    if w.few_on && todo & DO_PAGE != 0 && how == DO_PAGE && r64(w.c.frame + F_FORGET) >> 48 == asid {
+        // Pages next to each other stay pages: bits 36 to 47 say how many follow the first (a program's page numbers have 35 bits). What lies between two of them is dropped too, which does no harm
+        let had = r64(w.c.frame + F_FORGET)
+        let a = had & 0xfffffffff; let z = a + (had >> 36 & 0xfff); let p = va >> 12 & 0xfffffffff
+        let from_ = std.num.min(a, p); let last = std.num.max(z, p)
+        if last - from_ < FEW_PAGES { w64(w.c.frame + F_FORGET, from_ | (last - from_) << 36 | asid << 48); return }
+    }
+    if r64(w.c.frame + F_FORGET) >> 48 == asid { w64(w.c.frame + F_DO, todo & ~DO_PAGE | DO_SPACE); return }
+    // Two programs in one turn (a fork, an exec, a page of a file that several show). It must not become `everybody forgets everything`: that calls processors out of programs that have nothing
+    // to do with it, and empties what they remember. A program that runs on no other processor is done here and now, and interrupts nobody (`aside_` in machine.c)
+    if w.late && w.many && w.apart_on {
+        let mine = r64(w.c.frame + F_TTBR) >> 48
+        let old = r64(w.c.frame + F_FORGET) >> 48
+        if asid != mine && !runs_elsewhere(w, asid) { let _ = K.put_sys(w.c.id, 8, asid); return }
+        if old != mine && todo & DO_TABLES == 0 && !runs_elsewhere(w, old) { let _ = K.put_sys(w.c.id, 8, old); w64(w.c.frame + F_FORGET, v); w64(w.c.frame + F_DO, todo & ~(DO_PAGE | DO_SPACE) | how); return }
+        if !runs_elsewhere(w, asid) { let _ = K.put_sys(w.c.id, 8, asid); return }
+    }
+    w64(w.c.frame + F_DO, todo & ~(DO_PAGE | DO_SPACE) | DO_ALL)
+}
+/// Whether another seat runs a program of the space with this number.
+fn runs_elsewhere(w: World, asid: u64) -> bool { for k in 0..w.seats.len() { if k != w.who && w.seats[k].loaded && w.mms[w.procs[w.tasks[w.seats[k].cur].proc].mm].asid == asid { return true } }; false }
+fn forget_all(w: World) needs { std.Unsafe } { w64(w.c.frame + F_DO, r64(w.c.frame + F_DO) & ~(DO_PAGE | DO_SPACE) | DO_ALL) }
+
+/// The address of the page table entry for `va`, or 0 when there is no table there. For looking only.
+/// Addresses of tables and what is masked out of `va` can not run over, so nobody has to look.
+@overflow(wrap) @inline fn look(w: World, m: u64, va: u64) -> u64 needs { std.Unsafe } {
+    let t = r64(at(w, w.mms[m].root) + (va >> 39 & (GIGS / 512 - 1)) * 8)
+    if t == 0 { return 0 }
+    let a = r64(at(w, frame_of(t)) + (va >> 30 & 511) * 8)
+    if a == 0 { return 0 }
+    let b = r64(at(w, frame_of(a)) + (va >> 21 & 511) * 8)
+    if b == 0 { return 0 }
+    if WIDE && is_wide(b) { return at(w, wide_table(w, at(w, frame_of(a)) + (va >> 21 & 511) * 8)) + (va >> 12 & 511) * 8 }
+    at(w, frame_of(b)) + (va >> 12 & 511) * 8
+}
+/// What `look` finds: the entry itself, or 0. Each step goes from an entry to what it points at without counting pages in between.
+@overflow(wrap) @inline fn leaf_at(w: World, m: u64, va: u64) -> u64 needs { std.Unsafe } {
+    let h = w.b.host - RAM
+    let t = r64(at(w, w.mms[m].root) + (va >> 39 & (GIGS / 512 - 1)) * 8) & 0xfffffffff000
+    if t == 0 { return 0 }
+    let a = r64(h + t + (va >> 30 & 511) * 8) & 0xfffffffff000
+    if a == 0 { return 0 }
+    let b = r64(h + a + (va >> 21 & 511) * 8)
+    if b == 0 { return 0 }
+    if WIDE && is_wide(b) { return r64(at(w, wide_table(w, h + a + (va >> 21 & 511) * 8)) + (va >> 12 & 511) * 8) }
+    r64(h + (b & 0xfffffffff000) + (va >> 12 & 511) * 8)
+}
+/// The host address of the byte that `va` names in the page of entry `e`.
+@overflow(wrap) @inline fn behind(w: World, e: u64, va: u64) -> u64 { w.b.host - RAM + (e & 0xfffffffff000) + va % PG }
+/// The address of entry `i` of the tables for 1 GB each, counted through the whole program; 0 where there is no table.
+/// 0 also past the last one: behind that lies the kernel's half on x86, and somebody else's page on arm64.
+@inline fn gig_at(w: World, root: u64, i: u64) -> u64 needs { std.Unsafe } { if i >= GIGS { return 0 }; let t = r64(at(w, root) + (i >> 9) * 8); if t == 0 { 0 } else { at(w, frame_of(t)) + (i & 511) * 8 } }
+/// The first number after `i` that lies in another table.
+@inline fn next_top(i: u64) -> u64 { (i | 511) + 1 }
+/// Where to go on looking when `look` found no table for `va`. A range may be 128 TB long with nothing in it: going through that 2 MB at a time, with the lock held, takes far too long.
+fn past_empty(w: World, m: u64, va: u64) -> u64 needs { std.Unsafe } {
+    let i = va >> 30
+    let g = gig_at(w, w.mms[m].root, i)
+    if g == 0 { next_top(i) << 30 } else if r64(g) == 0 { i + 1 << 30 } else { (va >> 21) + 1 << 21 }
+}
+/// The entry for the 1 GB around `va`, in a table this world may write.
+fn gig_slot(mut w: World, m: u64, va: u64) -> u64 needs { K, std.Unsafe } { let top_ = at(w, w.mms[m].root) + (va >> 39 & (GIGS / 512 - 1)) * 8; own_table(mut w, top_, m, va) + (va >> 30 & 511) * 8 }
+/// Makes the table a slot points at this world's own, creating it if needed. Returns its host address.
+fn own_table(mut w: World, slot: u64, m: u64, va: u64) -> u64 needs { K, std.Unsafe } {
+    let e = r64(slot)
+    if e == 0 { let f = frame(mut w); if w.many { std.sync.fence(.Release) }; w64(slot, (RAM + f * PG) | E_TABLE); w.mms[m].tables.push(f.to_u32()); return at(w, f) }
+    if WIDE && is_wide(e) { return wide_split(mut w, slot, m, va) }
+    let f = frame_of(e)
+    if own(w, f) { return at(w, f) }
+    let new = frame_dirty(mut w)
+    let _ = K.copy(at(w, new), at(w, f), PG)
+    w64(slot, (RAM + new * PG) | E_TABLE)
+    w.mms[m].tables.push(new.to_u32())
+    forget(w, m, va)
+    at(w, new)
+}
+/// The entry for `va` in tables this world may write.
+fn slot(mut w: World, m: u64, va: u64) -> u64 needs { K, std.Unsafe } {
+    space_take(mut w, m)
+    let l1 = gig_slot(mut w, m, va)
+    let l2 = own_table(mut w, l1, m, va)
+    let l3 = own_table(mut w, l2 + (va >> 21 & 511) * 8, m, va)
+    l3 + (va >> 12 & 511) * 8
+}
+
+/// The range holding `va`, or the number of ranges when none does.
+fn range_at(w: World, m: u64, va: u64) -> u64 {
+    let v = w.mms[m].maps.view_of()
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi { let mid = (lo + hi) / 2; if v[mid].end <= va { lo = mid + 1 } else { hi = mid } }
+    if lo < v.len() && v[lo].start <= va { lo } else { v.len() }
+}
+
+const BUS: i64 = 7
+const SEGV: i64 = 11
+
+/// Makes `va` usable for one kind of access (0 read, 1 write, 2 run). Returns 0, or the signal the program has earned.
+fn fault(mut w: World, m: u64, va: u64, access: u64) -> i64 needs { K, std.Unsafe } {
+    w.faults += 1
+    space_take(mut w, m)
+    w.si_code = 1
+    if va >= LIMIT { return SEGV }
+    let i = range_at(w, m, va)
+    if i == w.mms[m].maps.len() { if !grow_down(mut w, m, va) { return SEGV }; i = range_at(w, m, va) }
+    let v = w.mms[m].maps[i]
+    if v.flags & GUARDED != 0 { return SEGV }
+    w.si_code = 2
+    if v.prot & (if access == 1 { W } else if access == 2 { X } else { R | W | X }) == 0 { return SEGV }
+    if WIDE && wide_fault(mut w, m, va, access, v) { return 0 }
+    let page = va / PG * PG
+    let shared = v.flags & SHARED != 0
+    let s = slot(mut w, m, page)
+    if is_swp(r64(s)) {
+        if w.counting { let r = afford(mut w, 1, w.in_uf); if r == 1 { return if w.in_uf { 0 } else { SEGV } }; if r == 2 && w.in_uf { w.yielded = true; return 0 } }
+        if !swap_near(mut w, s, v, page) { w.si_code = 2; return BUS }
+    }
+    if w.uf_ranges.len() > 0 || r64(s) & 1 == 0 && r64(s) != 0 { let r = uf_fault(mut w, m, va, access, s, v); if r >= 0 { return r } }
+    let e = r64(s)
+    if w.counting && ((e & 1 == 0 && (v.ino == 0 || (access == 1 && !shared))) || (e & 1 != 0 && access == 1 && is_ro(e) && !shared)) {
+        let r = afford(mut w, 1, w.in_uf)
+        if r == 1 { return if w.in_uf { 0 } else { SEGV } }
+        if r == 2 && w.in_uf { w.yielded = true; return 0 }
+    }
+    if w.rec_on && e & 1 != 0 && e & E_MET == 0 { note_mem(mut w, m, page) }
+    if e & 1 == 0 {
+        if v.ino == 0 {
+            // a host page is four of ours, so a neighbour costs nothing more; a copy counts every page it owns
+            let from_ = std.num.max(page / 16384 * 16384, v.start)
+            let to = std.num.min(page / 16384 * 16384 + 16384, v.end)
+            let p = from_
+            let more: u64 = if w.in_uf { 0 } else { 1 } // the page itself is counted where the program stopped for it; here only where the kernel touched it
+            while p < to {
+                if p / PG / w.touch_n != page / PG / w.touch_n { p += PG; continue }
+                let q = s - (page - from_) / PG * 8 + (p - from_) / PG * 8
+                if p != page && r64(q) == 0 { more += 1 }
+                if r64(q) == 0 && (p == page || !(w.lean || w.uf_ranges.len() > 0)) { if p != page && w.counting && afford_quiet(w) { p += PG; continue }; let f = frame(mut w); pay(mut w, f, false); let e_ = entry(f, v.prot, true, false); if w.ahead_say && p != page { w.ahead_n += 1; e_ = e_ & ~E_USED }; w64(q, e_) }
+                p += PG
+            }
+            if w.loaded && w.cur < w.tasks.len() && w.procs[w.tasks[w.cur].proc].mm == m { let t = w.cur; had_faults(mut w, t, if w.lean || w.uf_ranges.len() > 0 { std.num.min(more, 1) } else { more }) }
+            return 0
+        }
+        let index = (page - v.start + v.off) / PG
+        if w.in_uf && to_fetch(mut w, v.ino, index) { return HELD }
+        if w.rec_on { note_read(mut w, v.ino, index * PG, PG, PG) }
+        let hole = hole_in(w, v.ino, index)
+        if access == 1 {
+            if shared {
+                let f = page_to_write(mut w, v.ino, index)
+                if f == 0 { return BUS }
+                if w.saves.len() > 0 { w.shown.push((v.ino, index)) }
+                hold(w, f)
+                w64(s, entry(f, v.prot, true, true))
+                row_on(mut w, m, v, page, s, index)
+                if w.shares_on && v.prot & X == 0 { shares_around(mut w, v, page, s) }
+            } else {
+                // The program asks again at once, finds the page read-only, and copies it without the lock (near_page); its neighbours are there by then too and need no turn of their own
+                if w.first_on && WIDE && !hole && w.many && w.in_uf && v.prot & X == 0 && !w.mms[m].threads && w.mms[m].users == 1 && w.near_tease == 0 && !w.lean && !w.counting && !w.rec_on && !w.forked && !w.fixed && w.uf_ranges.len() == 0 && w.swaps.len() == 0 && w.saves.len() == 0 && !room_near(w) {
+                    if page_of(mut w, v.ino, index) == 0 { return BUS }
+                    if w.asides.len() > 0 { aside_used(mut w, v.ino, index) }
+                    show_ready(mut w, m, i, page, s, page)
+                    w.c_ns[2] += 1
+                    return 0
+                }
+                let f = if hole { zeros_for(mut w, v.ino) } else { page_of(mut w, v.ino, index) }
+                if f == 0 { return BUS }
+                if !hole && w.asides.len() > 0 { aside_used(mut w, v.ino, index) }
+                let new = frame_dirty(mut w); pay(mut w, new, false)
+                let _ = K.copy(at(w, new), at(w, f), PG)
+                w64(s, entry(new, v.prot, true, false))
+                if v.prot & X != 0 { K.code_changed(at(w, new), PG) }
+            }
+            return 0
+        }
+        if !hole { if page_of(mut w, v.ino, index) == 0 { return BUS }; if w.asides.len() > 0 { aside_used(mut w, v.ino, index) } }
+        show_ready(mut w, m, i, page, s, page)
+        return 0
+    }
+    let f = frame_of(e)
+    if access == 1 && is_ro(e) {
+        if shared {
+            let index = (page - v.start + v.off) / PG
+            let new = page_to_write(mut w, v.ino, index)
+            if new == 0 { return BUS }
+            if w.saves.len() > 0 { w.shown.push((v.ino, index)) }
+            // making the page ours may have emptied this very slot
+            if r64(s) & 1 != 0 && frame_of(r64(s)) == new { w64(s, entry(new, v.prot, true, true)) } else {
+                if r64(s) & 1 != 0 { let old = frame_of(r64(s)); if w.many { page_away(mut w, m, page, s) }; drop_frame(mut w, old) }
+                hold(w, new)
+                w64(s, entry(new, v.prot, true, true))
+            }
+        } else if own(w, f) && users(w, f) == 1 { w64(s, entry(f, v.prot, true, false)) } else {
+            if w.many { nobody_writes(mut w) }
+            let new = frame_dirty(mut w); pay(mut w, new, false)
+            let _ = K.copy(at(w, new), at(w, f), PG)
+            if v.prot & X != 0 { K.code_changed(at(w, new), PG) }
+            if w.many { page_away(mut w, m, page, s) }
+            drop_frame(mut w, f)
+            w64(s, entry(new, v.prot, true, false))
+            w.cows += 1
+        }
+    } else {
+        if v.prot & X != 0 { show_code(w, f) }
+        w64(s, entry(f, v.prot, !is_ro(e), shared))
+    }
+    if !only_more(w, e, r64(s)) { forget(w, m, page) }
+    0
+}
+
+/// Shared memory that a program fills from one end to the other: after each page in a row twice as many come at once, 32 at the most, and never more than it has just filled itself.
+/// They come from the stock this seat has cleared without the lock. Never past the 2 MB of the table `s` lies in, nor past the end of the memory.
+fn row_on(mut w: World, m: u64, v: Range, page: u64, s: u64, index: u64) needs { K, std.Unsafe } {
+    if !w.rows_on || !w.many || w.counting || w.lean || w.rec_on || w.forked || w.fixed || w.saves.len() > 0 || w.swaps.len() > 0 || w.uf_ranges.len() > 0 || room_near(w) { return }
+    let n = w.nodes.get(v.ino.to_u64())
+    if v.ino & PROC != 0 || n.kind != N_FILE || n.disk != 0 || n.host != 0 { return }
+    // By the program's own touch only for memory that nobody can name (mmap with MAP_SHARED | MAP_ANONYMOUS, no times): of a file everybody can ask how much room it takes, and that must be what was touched
+    if w.in_uf && (!w.fills_on || n.nlink != 0 || n.mtime != 0 || n.dent != 0 || n.seals != 0 || n.sb != 0 || n.pipe != 0) { return }
+    let k: u64 = if page == w.mms[m].row { std.num.min(w.mms[m].run_ * 2, 32) } else { 1 }
+    let i: u64 = 1
+    while i < k {
+        let va = page + i * PG
+        if va >= v.end || va % 0x200000 == 0 || (index + i) * PG >= n.size || r64(s + i * 8) != 0 { break }
+        let f = page_to_write(mut w, v.ino, index + i)
+        if f == 0 { break }
+        hold(w, f)
+        w64(s + i * 8, entry(f, v.prot, true, true))
+        i += 1
+    }
+    w.mms[m].row = page + i * PG; w.mms[m].run_ = std.num.max(i, k / 2)
+    if i > 1 && w.in_uf { w.fills_n += i - 1 }
+    if i > 1 && w.loaded && w.cur < w.tasks.len() && w.procs[w.tasks[w.cur].proc].mm == m { let t = w.cur; had_faults(mut w, t, i - 1) }
+}
+
+/// Whether a page that range `v` shares, and that is there already, may be shown for writing before anybody writes. A write would change nothing but the entry: the file lies in memory alone,
+/// so nobody has to learn which page is new, and the page keeps its place. Not while anything counts, records, saves, swaps or watches pages (as in row_on).
+fn shares_fit(w: World, v: Range, n: Node) -> bool {
+    w.shares_on && w.many && v.flags & SHARED != 0 && v.prot & W != 0 && v.flags & (NO_WRITE | GUARDED) == 0 && v.ino != 0 && v.ino & PROC == 0 && n.kind == N_FILE && n.disk == 0 && n.host == 0 && n.pages != 0
+        && !w.counting && !w.rec_on && !w.forked && !w.fixed && w.saves.len() == 0 && w.swaps.len() == 0 && w.uf_ranges.len() == 0 && !w.lean
+}
+/// One such page: ours, not the page of zeros, and not room that was only set aside.
+fn shares_page(w: World, ino: u32, k: u64, f: u64) -> bool needs { std.Unsafe } { f != 0 && f != w.zeros && own(w, f) && (w.asides.len() == 0 || aside_end(w, ino, k) == 0) }
+/// After a write to shared memory: the pages around it that others have made already come into view too. Each program of a database goes through the same memory, and came here once for every page.
+/// Nothing new is made. 64 KB lie in one table; the space's lock is held.
+fn shares_around(mut w: World, v: Range, page: u64, s: u64) needs { K, std.Unsafe } {
+    let n = w.nodes.get(v.ino.to_u64())
+    if !shares_fit(w, v, n) || room_near(w) { return }
+    let last = std.num.min(n.room, pages_in(n.size))
+    let p = std.num.max(page / 65536 * 65536, v.start)
+    let to = std.num.min(page / 65536 * 65536 + 65536, v.end)
+    while p < to {
+        let q = s - (page - page / 65536 * 65536) / PG * 8 + (p - page / 65536 * 65536) / PG * 8
+        let k = (p - v.start + v.off) / PG
+        if r64(q) == 0 && k < last { let f = pg(n, k).to_u64(); if shares_page(w, v.ino, k, f) { hold(w, f); w64(q, entry(f, v.prot, true, true)); w.shares_n += 1 } }
+        p += PG
+    }
+}
+
+/// Shows what is ready of the file of range `i` around `page`, whose place is `s`, so that a program that starts does not come back for each piece of its libraries: up to
+/// `around` bytes, and in the neighbouring ranges of the same file as well, for a library is a row of them. Never past the 2 MB of this table. A page in view is harder to take
+/// back, so where memory is short it is 64 KB of this range alone, and so it is where the program may write. A page of a range it may write is shown for reading only: the
+/// first write makes its own, as ever.
+fn show_ready(mut w: World, m: u64, i: u64, page: u64, s: u64, asked: u64) needs { K, std.Unsafe } {
+    let v = w.mms[m].maps[i]
+    let alone = w.rec_on || w.uf_ranges.len() > 0
+    let wide = !alone && w.around > 65536 && !w.lean && !room_near(w)
+    show_piece(mut w, v, page, s, asked, if wide && v.prot & W == 0 && v.flags & SHARED == 0 { w.around } else { 65536 }, alone)
+    if !wide || v.flags & SHARED != 0 { return }
+    let low = page / w.around * w.around; let high = low + w.around
+    let j = i
+    while j > 0 { j -= 1; let x = w.mms[m].maps[j]; if x.end <= low || x.ino != v.ino || x.flags != v.flags || x.prot & (R | X) == 0 { break }; let a = x.end - PG; show_piece(mut w, x, a, s - (page - a) / PG * 8, 1, if x.prot & W == 0 { w.around } else { 65536 }, false) }
+    j = i + 1
+    while j < w.mms[m].maps.len() { let x = w.mms[m].maps[j]; if x.start >= high || x.ino != v.ino || x.flags != v.flags || x.prot & (R | X) == 0 { break }; let a = x.start; show_piece(mut w, x, a, s + (a - page) / PG * 8, 1, if x.prot & W == 0 { w.around } else { 65536 }, false); j += 1 }
+}
+/// Nobody watches, counts or limits single pages, and there is room: then pages may come before anybody asks for them.
+fn plain_pages(w: World) -> bool { w.many && !w.lean && !w.counting && !w.rec_on && !w.forked && !w.fixed && !w.sampling && w.uf_ranges.len() == 0 && w.swaps.len() == 0 && w.saves.len() == 0 && w.perfs.len() == 0 && w.asides.len() == 0 && !room_near(w) }
+/// Range `v` of a program's file is new: what is in memory of it comes into view here and now, not at the first touch, which would be a turn of its own. A program that starts touches all its parts
+/// anyway. A short part that it may write (32 KB) gets pages of its own at once: the loader writes to nearly every one. Of a very long part only the piece around `near_`.
+fn show_early(mut w: World, m: u64, v: Range, near_: u64) needs { K, std.Unsafe } {
+    if !w.early_on || v.ino == 0 || v.ino & PROC != 0 || v.flags != 0 || v.pol != 0 || v.prot & (R | X) == 0 || w.around <= 65536 || !plain_pages(w) { return }
+    if v.prot & W != 0 {
+        if v.end - v.start > 8 * PG { return }
+        let n = w.nodes.get(v.ino.to_u64())
+        let last = if n.pages == 0 { 0 } else { std.num.min(n.room, pages_in(n.size)) }
+        let p = v.start
+        while p < v.end {
+            let k = (p - v.start + v.off) / PG
+            let f = if k < last { pg(n, k).to_u64() } else { 0 }
+            if f != 0 {
+                let s = slot(mut w, m, p)
+                if r64(s) == 0 {
+                    let new = frame_dirty(mut w)
+                    let _ = K.copy(at(w, new), at(w, f), PG)
+                    if v.prot & X != 0 { K.code_changed(at(w, new), PG) }
+                    if w.many { std.sync.fence(.Release) }
+                    w64(s, entry(new, v.prot, true, false))
+                }
+            }
+            p += PG
+        }
+        return
+    }
+    let a = v.start; let b = v.end
+    if b - a > 2 * w.around { if near_ < a || near_ >= b { return }; a = std.num.max(a, near_ / w.around * w.around); b = std.num.min(b, near_ / w.around * w.around + w.around) }
+    while a < b { let s = slot(mut w, m, a); show_piece(mut w, v, a, s, 1, w.around, false); a = (a / w.around + 1) * w.around }
+}
+fn show_piece(mut w: World, v: Range, page: u64, s: u64, asked: u64, wide: u64, alone: bool) needs { K, std.Unsafe } {
+    let from_ = std.num.max(page / wide * wide, v.start)
+    let to = std.num.min(page / wide * wide + wide, v.end)
+    let shared = v.flags & SHARED != 0
+    let n = w.nodes.get(v.ino.to_u64())
+    let last = if n.pages == 0 { 0 } else { std.num.min(n.room, pages_in(n.size)) }
+    let free_ = shared && v.prot & X == 0 && shares_fit(w, v, n)
+    let p = from_
+    while p < to {
+        let q = s - (page - from_) / PG * 8 + (p - from_) / PG * 8
+        if r64(q) == 0 && (p == asked || !alone) {
+            let k = (p - v.start + (if w.around_tease == 1 && asked == 1 { 0 } else { v.off })) / PG
+            let f = if k < last { pg(n, k).to_u64() } else { 0 }
+            // room set aside for it is only used up by the fault for the page itself
+            if f != 0 && p != asked && w.asides.len() > 0 && aside_end(w, v.ino, k) != 0 { f = 0 }
+            let write_ = free_ && shares_page(w, v.ino, k, f)
+            // a hole shows the one page of zeros: always where it was asked for, or the program would ask for ever
+            if f == 0 && (p == asked || wide <= 65536) && hole_in(w, v.ino, k) { f = zeros_for(mut w, v.ino) }
+            if f != 0 {
+                hold(w, f)
+                if v.prot & X != 0 { show_code(w, f) }
+                if write_ { w.shares_n += 1 }
+                w64(q, entry(f, v.prot, write_ || (w.around_tease == 2 && !shared), shared)) // else never for writing: the page is the file's
+            }
+        }
+        p += PG
+    }
+}
+
+/// Code written through the data side has to be pushed out before the processor may run it.
+fn show_code(w: World, f: u64) needs { K, std.Unsafe } {
+    if own(w, f) && r8(w.side.code + f) == 0 { K.code_changed(at(w, f), PG); w8(w.side.code + f, 1) }
+}
+
+/// The address without its tag, where the program has asked for that; 0 where it has not, or where nothing can be.
+fn tagged(w: World, va: u64) -> u64 { if !TAGS || pr_get(w, w.tasks[w.cur].proc, 55, 0) & 1 == 0 { return 0 }; let v = untag(va); if v < LIMIT { v } else { 0 } }
+/// Whether a call may begin at `va` at all.
+@inline fn in_reach(w: World, va: u64) -> bool { va <= LIMIT || tagged(w, va) != 0 }
+/// The host address behind a guest address, faulted in and allowed for reading or writing; 0 if the program may not.
+@overflow(wrap) fn user(mut w: World, va: u64, write: bool) -> u64 needs { K, std.Unsafe } {
+    if va < LIMIT {
+        let e = leaf_at(w, w.procs[w.tasks[w.cur].proc].mm, va)
+        if e & 1 != 0 && e & E_MET != 0 && e & E_USER != 0 && !(write && is_ro(e)) && !pkey_shut(w, e, write) { return behind(w, e, va) }
+    }
+    user_late(mut w, va, write)
+}
+fn user_late(mut w: World, va: u64, write: bool) -> u64 needs { K, std.Unsafe } {
+    if va >= LIMIT { let v = tagged(w, va); return if v == 0 { 0 } else { user(mut w, v, write) } }
+    let m = w.procs[w.tasks[w.cur].proc].mm
+    let s = look(w, m, va)
+    if s != 0 {
+        let e = r64(s)
+        if e & 1 != 0 && e & E_MET != 0 && e & E_USER != 0 && !(write && is_ro(e)) { return if pkey_shut(w, e, write) { 0 } else { at(w, frame_of(e)) + va % PG } }
+    }
+    if call_full(mut w) { return 0 }
+    if fault(mut w, m, va, if write { 1 } else { 0 }) != 0 { return 0 }
+    let t = look(w, m, va)
+    if t == 0 || pkey_shut(w, r64(t), write) { return 0 }
+    at(w, frame_of(r64(t))) + va % PG
+}
+
+/// Copies between the program's memory and ours. False when any byte is out of the program's reach.
+fn from_user(mut w: World, to: u64, va: u64, n: u64) -> bool needs { K, std.Unsafe } {
+    let done: u64 = 0
+    if n > LIMIT || !in_reach(w, va) { return false }
+    while done < n {
+        let h = user(mut w, va + done, false)
+        if h == 0 { return false }
+        let k = std.num.min(n - done, PG - (va + done) % PG)
+        let _ = K.copy(to + done, h, k)
+        done += k
+    }
+    true
+}
+fn to_user(mut w: World, va: u64, from_: u64, n: u64) -> bool needs { K, std.Unsafe } {
+    let done: u64 = 0
+    if n > LIMIT || !in_reach(w, va) { return false }
+    while done < n {
+        let h = user(mut w, va + done, true)
+        if h == 0 { return false }
+        let k = std.num.min(n - done, PG - (va + done) % PG)
+        let _ = K.copy(h, from_ + done, k)
+        done += k
+    }
+    true
+}
+fn put_bytes(mut w: World, va: u64, b: [u8]) -> bool needs { K, std.Unsafe } {
+    let done: u64 = 0
+    if !in_reach(w, va) { return false }
+    while done < b.len() {
+        let h = user(mut w, va + done, true)
+        if h == 0 { return false }
+        let k = std.num.min(b.len() - done, PG - (va + done) % PG)
+        let _ = K.copy_in(h, b[done..done + k], k)
+        done += k
+    }
+    true
+}
+fn put64(mut w: World, va: u64, v: u64) -> bool needs { K, std.Unsafe } {
+    if va % PG > PG - 8 { w64(w.small, v); return to_user(mut w, va, w.small, 8) }
+    let h = user(mut w, va, true)
+    if h == 0 { return false }
+    w64(h, v)
+    true
+}
+fn put32(mut w: World, va: u64, v: u32) -> bool needs { K, std.Unsafe } {
+    if va % PG > PG - 4 { w32(w.small, v); return to_user(mut w, va, w.small, 4) }
+    let h = user(mut w, va, true)
+    if h == 0 { return false }
+    w32(h, v)
+    true
+}
+fn get64(mut w: World, va: u64) -> Option<u64> needs { K, std.Unsafe } {
+    if va % PG > PG - 8 { if !from_user(mut w, w.small, va, 8) { return .None }; return .Some(r64(w.small)) }
+    let h = user(mut w, va, false)
+    if h == 0 { .None } else { .Some(r64(h)) }
+}
+fn get32(mut w: World, va: u64) -> Option<u32> needs { K, std.Unsafe } {
+    if va % PG > PG - 4 { if !from_user(mut w, w.small, va, 4) { return .None }; return .Some(r32(w.small)) }
+    let h = user(mut w, va, false)
+    if h == 0 { .None } else { .Some(r32(h)) }
+}
+/// Text up to its zero byte. 0, or a negative error number.
+/// How many bytes there are at `h` before a zero, `room` at most: a word at a time, whose zero byte is found with two additions.
+@overflow(wrap) fn text_len(h: u64, room: u64) -> u64 needs { std.Unsafe } {
+    let i: u64 = 0
+    while i + 8 <= room { let v = r64(h + i); if (v - 0x0101010101010101) & ~v & 0x8080808080808080 != 0 { break }; i += 8 }
+    while i < room && r8(h + i) != 0 { i += 1 }
+    i
+}
+fn get_text(mut w: World, va: u64, most: u64, mut out: Vec<u8>) -> i64 needs { K, std.Unsafe } {
+    let p = va
+    while out.len() < most {
+        let h = user(mut w, p, false)
+        if h == 0 { return -14 }
+        let room = std.num.min(PG - p % PG, most - out.len())
+        let n = text_len(h, room)
+        if out.len() == 0 { out = raw_bytes(h, n) } else { out.push_bytes(raw_bytes(h, n)) }
+        if n < room { return 0 }
+        if out.len() >= most { return -36 }
+        p = p / PG * PG + PG
+    }
+    -36
+}
+
+/// Eight empty entries of a table in a row: most of a table is empty, and going through it one by one is most of the work.
+@inline fn blank8(p: u64) -> bool needs { std.Unsafe } { r64(p) | r64(p + 8) | r64(p + 16) | r64(p + 24) | r64(p + 32) | r64(p + 40) | r64(p + 48) | r64(p + 56) == 0 }
+/// The first entry of the table at `t` from `k0` on, before `stop_at`, that is not empty; `stop_at` if there is none.
+@overflow(wrap) fn next_used(t: u64, k0: u64, stop_at: u64) -> u64 needs { std.Unsafe } {
+    let k = k0
+    while k < stop_at {
+        if k & 7 == 0 && k + 8 <= stop_at {
+            let p: std.ffi.MutPtr<[u64; 8]> = std.ffi.MutPtr.from_raw(t + k * 8)
+            let x = p.read()
+            if x[0] | x[1] | x[2] | x[3] | x[4] | x[5] | x[6] | x[7] == 0 { k += 8; continue }
+        }
+        if r64(t + k * 8) != 0 { return k }
+        k += 1
+    }
+    stop_at
+}
+
+/// Forgets every page in [a, b): frames lose a user, tables stay.
+fn zap(mut w: World, m: u64, a: u64, b: u64) needs { K, std.Unsafe } {
+    space_take(mut w, m)
+    w.drop_late = w.late && w.many && w.mms[m].threads && elsewhere(w, m)
+    let va = a
+    while va < b {
+        let g = gig_at(w, w.mms[m].root, va >> 30)
+        if g == 0 { va = next_top(va >> 30) << 30; continue }
+        let l1 = r64(g)
+        if l1 == 0 { va = (va >> 30) + 1 << 30; continue }
+        let l2 = r64(at(w, frame_of(l1)) + (va >> 21 & 511) * 8)
+        let next = (va >> 21) + 1 << 21
+        if l2 == 0 { va = next; continue }
+        if WIDE && is_wide(l2) {
+            if va % 0x200000 == 0 && next <= b { wide_zap(mut w, m, va, at(w, frame_of(l1)) + (va >> 21 & 511) * 8); va = next; continue }
+            let _ = slot(mut w, m, va)
+            l2 = r64(at(w, frame_of(l1)) + (va >> 21 & 511) * 8)
+        }
+        if !own(w, frame_of(l2)) && va % 0x200000 == 0 && next <= b {
+            let g1 = gig_slot(mut w, m, va); let t = own_table(mut w, g1, m, va)
+            w64(t + (va >> 21 & 511) * 8, 0)
+            forget_space(w, m)
+            va = next
+            continue
+        }
+        let stop_at = std.num.min(next, b)
+        let f3 = frame_of(l2)
+        let q = at(w, f3) + (va >> 12 & 511) * 8
+        while va < stop_at {
+            if q & 63 == 0 && va + 8 * PG <= stop_at && blank8(q) { va += 8 * PG; q += 64; continue }
+            let e = r64(q)
+            if e & 1 != 0 {
+                if !own(w, f3) { let mine = slot(mut w, m, va); f3 = frame_of(r64(at(w, frame_of(r64(gig_at(w, w.mms[m].root, va >> 30)))) + (va >> 21 & 511) * 8)); q = mine }
+                w64(q, 0)
+                if w.ahead_say { ahead_gone(mut w, e) }
+                drop_frame(mut w, frame_of(e))
+                forget(w, m, va)
+            } else if is_swp(e) { w64(q, 0); swp_free(mut w, e) }
+            va += PG
+            q += 8
+        }
+    }
+    w.drop_late = false
+}
+
+fn hold_ino(mut w: World, ino: u32) needs { K, std.Unsafe } { if ino & PROC != 0 { proc_named(mut w, ino) }; if ino != 0 { let n = w.node(ino); n.opens += 1; w.set_opens(ino, n) } }
+
+/// Cuts [a, b) out of the list of ranges. Pages are not touched.
+fn cut(mut w: World, m: u64, a: u64, b: u64) needs { K, std.Unsafe } {
+    w.shown_now = true
+    if a >= b { return }
+    near_cut(mut w, m, a, b)
+    let i = range_from(w, m, a)
+    let n = w.mms[m].maps.len()
+    if i == n || w.mms[m].maps[i].start >= b { return }
+    if b > w.mms[m].full { w.mms[m].full = std.num.min(b, w.mms[m].top) }
+    let v = w.mms[m].maps[i]
+    if v.start < a && v.end > b {
+        w.mms[m].maps[i].end = a
+        w.mms[m].maps.insert_copy(i + 1, Range { start: b, off: v.off + (b - v.start), ..v }) ?? ()
+        hold_ino(mut w, v.ino)
+        return
+    }
+    if v.start < a { w.mms[m].maps[i].end = a; i += 1 }
+    let j = i
+    let gone: Vec<u32> = []
+    while j < n && w.mms[m].maps[j].end <= b { let o = w.mms[m].maps[j].ino; if o != 0 { gone.push(o) }; j += 1 }
+    if j < n && w.mms[m].maps[j].start < b { let x = w.mms[m].maps[j]; w.mms[m].maps[j] = Range { start: b, off: x.off + (b - x.start), ..x } }
+    if j == i + 1 { w.mms[m].maps.remove_copy(i) ?? v } else if j > i {
+        if j < n { w.mms[m].maps.copy_within(i, j, n - j) }
+        w.mms[m].maps.truncate(n - (j - i))
+    }
+    for x in gone { release_ino(mut w, x) }
+}
+/// The first range that ends above `a`, or how many there are. They lie in order and never over each other.
+fn range_from(w: World, m: u64, a: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = w.mms[m].maps.len()
+    while lo < hi { let k = (lo + hi) / 2; if w.mms[m].maps[k].end > a { hi = k } else { lo = k + 1 } }
+    lo
+}
+/// Adds a range, joined to its neighbours when they are the same thing. The caller has made room.
+fn add(mut w: World, m: u64, v: Range) needs { K, std.Unsafe } {
+    near_cut(mut w, m, v.start, v.end)
+    let i = range_from(w, m, v.start)
+    let r = v
+    if i > 0 {
+        let p = w.mms[m].maps[i - 1]
+        if p.end == r.start && p.prot == r.prot && p.flags == r.flags && p.pol == r.pol && p.ino == r.ino && (r.ino == 0 || p.off + (p.end - p.start) == r.off) {
+            r = Range { start: p.start, off: p.off, ..r }
+            w.mms[m].maps.remove_copy(i - 1) ?? v
+            i -= 1
+            if r.ino != 0 { release_ino(mut w, r.ino) }
+        }
+    }
+    if i < w.mms[m].maps.len() {
+        let q = w.mms[m].maps[i]
+        if r.end == q.start && q.prot == r.prot && q.flags == r.flags && q.pol == r.pol && q.ino == r.ino && (r.ino == 0 || r.off + (r.end - r.start) == q.off) {
+            r.end = q.end
+            w.mms[m].maps.remove_copy(i) ?? v
+            if r.ino != 0 { release_ino(mut w, r.ino) }
+        }
+    }
+    w.mms[m].maps.insert_copy(i, r) ?? ()
+    near_add(mut w, m, r)
+}
+
+/// The highest free gap of `n` bytes, or 0.
+fn gap(mut w: World, m: u64, n: u64) -> u64 {
+    let top = w.mms[m].full
+    let i = range_from(w, m, top - 1)
+    if i < w.mms[m].maps.len() && w.mms[m].maps[i].start < top { i += 1 }
+    while i > 0 && w.mms[m].maps[i - 1].end == top { i -= 1; top = w.mms[m].maps[i].start }
+    w.mms[m].full = top
+    while i > 0 {
+        let v = w.mms[m].maps[i - 1]
+        if v.start < w.mms[m].top {
+            if v.end <= top && top - v.end >= n { return top - n }
+            top = std.num.min(top, v.start)
+        }
+        i -= 1
+    }
+    if top >= n + 0x10000 { top - n } else { 0 }
+}
+fn unmap(mut w: World, m: u64, a: u64, b: u64) needs { K, std.Unsafe } { if w.uf_ranges.len() > 0 { uf_cut(mut w, m, a, b) }; let was_ = w.giving; w.giving = 2; zap(mut w, m, a, b); w.giving = was_; if WIDE && b > a && b - a >= TRIM { tables_back(mut w, m, a, b) }; cut(mut w, m, a, b) }
+/// From this much on, an unmapping gives back the tables too: 16 of them and more, next to the 8192 places that were just gone through.
+const TRIM: u64 = 32 << 20
+/// The tables of whole 2 MB in [a, b), of which `zap` has just emptied every entry and where nothing is mapped any more. (The space's lock is held since `zap`.)
+/// First the way to them is gone, then every processor has forgotten it, and only then their pages are free: a processor also goes through tables by guessing.
+fn tables_back(mut w: World, m: u64, a: u64, b: u64) needs { K, std.Unsafe } {
+    if !w.trim_on || w.uf_ranges.len() > 0 || w.rec_on || w.fixed || w.forked { return }
+    let gone: Vec<u64> = []
+    let va = (a + 0x1fffff) / 0x200000 * 0x200000
+    while va + 0x200000 <= b {
+        let g = gig_at(w, w.mms[m].root, va >> 30)
+        if g == 0 { va = next_top(va >> 30) << 30; continue }
+        let l1 = r64(g)
+        if l1 == 0 || !own(w, frame_of(l1)) { va = (va >> 30) + 1 << 30; continue }
+        let q = at(w, frame_of(l1)) + (va >> 21 & 511) * 8
+        let e = r64(q)
+        if e != 0 && !is_wide(e) && own(w, frame_of(e)) && users(w, frame_of(e)) == 1 { w64(q, 0); gone.push(frame_of(e)) }
+        va += 0x200000
+    }
+    if gone.len() == 0 { return }
+    // with `late` the way to them is gone now, and their pages rest until every processor has left it
+    if w.mem_tease != 1 { forget_space(w, m); if w.late && w.many { if !w.apart_on || r64(w.c.frame + F_DO) & DO_ALL != 0 || (r64(w.c.frame + F_DO) & 14 != 0 && r64(w.c.frame + F_FORGET) >> 48 == w.mms[m].asid) { w64(w.c.frame + F_DO, r64(w.c.frame + F_DO) | DO_TABLES) } else { space_gone(w, m) } } else { forget_now(mut w) } }
+    for f in gone { drop_frame(mut w, f) }
+    w.tables_n += gone.len()
+    let all = std.mem.take(mut w.mms[m].tables)
+    let left: Vec<u32> = Vec.with_capacity(all.len())
+    for f in all { if users(w, f.to_u64()) != 0 { left.push(f) } }
+    w.mms[m].tables = move left
+}
+
+/// Changes what a program may do with [a, b), which must be mapped in full. 0 or a negative error number.
+fn protect(mut w: World, m: u64, a: u64, b: u64, prot: u32) -> i64 needs { K, std.Unsafe } {
+    let p = a
+    let parts: Vec<Range> = []
+    while p < b {
+        let i = range_at(w, m, p)
+        if i == w.mms[m].maps.len() { return -12 }
+        let v = w.mms[m].maps[i]
+        if v.flags & SHARED != 0 && prot & W != 0 && v.ino != 0 && v.flags & NO_WRITE != 0 { return -13 }
+        parts.push(Range { start: p, end: std.num.min(b, v.end), off: v.off + (p - v.start), prot: keyed(w, m, v.prot, prot), ..v })
+        p = v.end
+    }
+    for v in parts {
+        if v.ino != 0 { hold_ino(mut w, v.ino) }
+        cut(mut w, m, v.start, v.end)
+        add(mut w, m, v)
+        let va = v.start
+        while va < v.end {
+            if WIDE && va % 0x200000 == 0 && v.end - va >= 0x200000 && wide_protect(mut w, m, va, v.prot) { va += 0x200000; continue }
+            let q = look(w, m, va)
+            if q == 0 { va = past_empty(w, m, va); continue }
+            let e = r64(q)
+            if e & 1 != 0 {
+                let new = entry(frame_of(e), v.prot, !is_ro(e), e & E_SHARED != 0) & ~E_MET | e & (E_MET | E_GUARD)
+                if new != e {
+                    if prot & X != 0 { show_code(w, frame_of(e)); if !is_ro(e) { K.code_changed(at(w, frame_of(e)), PG) } }
+                    let mine = slot(mut w, m, va)
+                    w64(mine, new)
+                    if !only_more(w, e, new) { forget(w, m, va) }
+                }
+            }
+            va += PG
+        }
+    }
+    0
+}
+/// Set on a shared range of a file that was opened for reading only.
+const NO_WRITE: u32 = 4
+
+/// Moves the pages of [a, a+n) to `to`, where nothing is mapped.
+fn move_pages(mut w: World, m: u64, a: u64, n: u64, to: u64) needs { K, std.Unsafe } {
+    let p: u64 = 0
+    while p < n {
+        let q = look(w, m, a + p)
+        if q == 0 { p = past_empty(w, m, a + p) - a; continue }
+        let i = p
+        p += PG
+        let e = r64(q)
+        if e & 1 == 0 && !is_swp(e) { continue }
+        if w.rec_on && e & 1 != 0 && e & E_MET == 0 { note_mem(mut w, m, a + i); e = e | E_MET }
+        let s = slot(mut w, m, a + i)
+        w64(s, 0)
+        let t = slot(mut w, m, to + i)
+        w64(t, e)
+    }
+    forget_space(w, m)
+}
+
+/// A second address space with the same contents, as fork wants: private pages are shared until either side writes.
+const NOT_FOR_CHILDREN: u32 = 0x40000000
+fn mm_fork(mut w: World, m: u64) -> u64 needs { K, std.Unsafe } {
+    space_take(mut w, m)
+    let n = mm_new(mut w)
+    w.mms[n].maps = w.mms[m].maps.clone()
+    w.mms[n].brk0 = w.mms[m].brk0
+    w.mms[n].brk = w.mms[m].brk
+    w.mms[n].base = w.mms[m].base
+    w.mms[n].origin = w.mms[m].origin
+    pkeys_fork(mut w, m, n)
+    w.mms[n].top = w.mms[m].top; w.mms[n].full = w.mms[m].top; w.mms[n].stack = w.mms[m].stack; w.mms[n].vdso = w.mms[m].vdso
+    w.mms[n].barriers = w.mms[m].barriers
+    for i in 0..w.mms[n].maps.len() { let ino = w.mms[n].maps[i].ino; hold_ino(mut w, ino); w.mms[n].maps[i].flags = w.mms[n].maps[i].flags & ~(LOCKED | LOCK_LATER) }
+    if w.child_on { near_child(mut w, m, n) }
+    // The second fork of a program and later ones: what it has written to since the last one, both will most likely write to again, and each would stop at it, one of them to copy it. So the child
+    // gets its copy here, and the parent goes on writing to its own. Not with several threads: another one could write while the page is copied
+    let hot: u64 = if w.hot_on && E_DIRTY != 0 && w.mms[m].forked_ && !w.mms[m].threads && w.mms[m].users == 1 && plain_pages(w) { 24 } else { 0 }
+    w.mms[m].forked_ = true; w.mms[n].forked_ = true
+    let i1: u64 = GIGS
+    let b1: u64 = 0
+    // only where something is mapped: the tables are nearly empty, and all of them are 512 entries long
+    let i2: u64 = GIGS
+    let b2: u64 = 0
+    let i3: u64 = 0xffffffffffffffff
+    let b3: u64 = 0
+    for x in 0..w.mms[m].maps.len() {
+        // The child gets no page of these (MADV_DONTFORK, MADV_WIPEONFORK). Node marks its whole heap so. They were copied, made read-only for the parent and taken from the child again, one by one,
+        // and the parent then stopped at each of its own pages. Now nothing of them changes, for the parent neither: so there is nothing that anybody has to forget
+        if w.kids_on && w.mms[m].maps[x].flags & (NOT_FOR_CHILDREN | WIPE) != 0 { continue }
+        let va = w.mms[m].maps[x].start
+        let end = w.mms[m].maps[x].end
+        while va < end {
+            let i = va >> 30
+            let g = gig_at(w, w.mms[m].root, i)
+            if g == 0 { va = next_top(i) << 30; continue }
+            let e1 = r64(g)
+            if e1 == 0 { va = (va >> 30) + 1 << 30; continue }
+            if i >> 9 != i1 { let f1 = frame(mut w); w64(at(w, w.mms[n].root) + (i >> 9) * 8, (RAM + f1 * PG) | E_TABLE); w.mms[n].tables.push(f1.to_u32()); b1 = at(w, f1); i1 = i >> 9 }
+            if i != i2 { let f2 = frame(mut w); w64(b1 + (i & 511) * 8, (RAM + f2 * PG) | E_TABLE); w.mms[n].tables.push(f2.to_u32()); b2 = at(w, f2); i2 = i }
+            let j = va >> 21 & 511
+            let next = (va >> 21) + 1 << 21
+            let e2 = r64(at(w, frame_of(e1)) + j * 8)
+            if e2 == 0 { va = next; continue }
+            if WIDE && is_wide(e2) {
+                let p = at(w, frame_of(e1)) + j * 8
+                if va % 0x200000 == 0 && next <= end { wide_fork(mut w, n, p, b2 + j * 8); va = next; continue }
+                let _ = slot(mut w, m, va)
+                e2 = r64(p)
+            }
+            if !own(w, frame_of(e2)) { w64(b2 + j * 8, e2); va = next; continue } // nothing in there can be written by anyone
+            // a table only where there is something to put in: a program that has given back a lot keeps many that are empty
+            let here = va >> 21
+            if here != i3 && !w.trim_on { let f3 = frame(mut w); w64(b2 + j * 8, (RAM + f3 * PG) | E_TABLE); w.mms[n].tables.push(f3.to_u32()); b3 = at(w, f3); i3 = here }
+            let a3 = at(w, frame_of(e2))
+            let k = va >> 12 & 511
+            let stop_at = k + ((if next < end { next } else { end }) - va) / PG
+            va += (stop_at - k) * PG
+            while k < stop_at {
+                k = next_used(a3, k, stop_at)
+                if k == stop_at { break }
+                if here != i3 { let f3 = frame(mut w); w64(b2 + j * 8, (RAM + f3 * PG) | E_TABLE); w.mms[n].tables.push(f3.to_u32()); b3 = at(w, f3); i3 = here }
+                let e = r64(a3 + k * 8)
+                if hot != 0 && e & 1 != 0 && !is_ro(e) && e & E_DIRTY != 0 && e & E_SHARED == 0 && own(w, frame_of(e)) && users(w, frame_of(e)) == 1 {
+                    hot -= 1
+                    let new = frame_dirty(mut w)
+                    let _ = K.copy(at(w, new), at(w, frame_of(e)), PG)
+                    // without the mark: whoever does not write to it until the next fork shares it then, like any other
+                    w64(a3 + k * 8, e & ~E_DIRTY)
+                    w64(b3 + k * 8, (e & ~E_DIRTY) - frame_of(e) * PG + new * PG)
+                } else if e & 1 != 0 {
+                    let shown = if e & E_SHARED != 0 { e } else { make_ro(e) }
+                    if shown != e { w64(a3 + k * 8, shown) }
+                    w64(b3 + k * 8, shown)
+                    hold(w, frame_of(e))
+                } else if is_swp(e) { w64(b3 + k * 8, e); swp_hold(mut w, e) }
+                k += 1
+            }
+        }
+    }
+    forget_space(w, m)
+    // with kids_on this only finds what came with a table that a neighbour shares
+    for v in w.mms[m].maps.clone() { if v.flags & WIPE != 0 { zap(mut w, n, v.start, v.end) }; if v.flags & NOT_FOR_CHILDREN != 0 { zap(mut w, n, v.start, v.end); cut(mut w, n, v.start, v.end) } }
+    if w.late && w.many && elsewhere(w, m) { forget_now(mut w) } // another thread may still write to what both have now, and the child may start before this turn's forgetting is over
+    n
+}
+/// A page goes that came with its neighbour: was it ever used? What only the kernel touched, for a call, counts as not used.
+fn ahead_gone(mut w: World, e: u64) needs { std.Unsafe } { if E_USED != 0 && e & E_USED == 0 && e & E_SHARED == 0 && users(w, frame_of(e)) == 1 { w.ahead_idle += 1 } }
+fn mm_drop(mut w: World, m: u64) needs { K, std.Unsafe } {
+    w.mms[m].users -= 1
+    if w.mms[m].users > 0 { return }
+    space_take(mut w, m)
+    let was_ = w.giving; w.giving = 1
+    near_wipe(mut w, m)
+    // its number may come up again before the next time everything is forgotten
+    if w.asid_round && w.mms[m].asid > w.pool_asid { forget_space(w, m) }
+    if w.uf_ranges.len() > 0 { uf_cut(mut w, m, 0, LIMIT) }
+    space_gone(w, m)
+    let l1 = at(w, w.mms[m].root)
+    for x in 0..w.mms[m].maps.len() {
+        let va = w.mms[m].maps[x].start
+        let end = w.mms[m].maps[x].end
+        while va < end {
+            let g = gig_at(w, w.mms[m].root, va >> 30)
+            if g == 0 || !own(w, frame_of(r64(l1 + (va >> 39) * 8))) { va = next_top(va >> 30) << 30; continue }
+            let e1 = r64(g)
+            if e1 == 0 || !own(w, frame_of(e1)) { va = (va >> 30) + 1 << 30; continue }
+            let next = (va >> 21) + 1 << 21
+            let e2 = r64(at(w, frame_of(e1)) + (va >> 21 & 511) * 8)
+            if WIDE && is_wide(e2) {
+                if va % 0x200000 == 0 && next <= end { wide_drop(mut w, frame_of(e2)); w.wides -= 1; va = next; continue }
+                let _ = slot(mut w, m, va)
+                e2 = r64(at(w, frame_of(e1)) + (va >> 21 & 511) * 8)
+            }
+            if e2 == 0 || !own(w, frame_of(e2)) { va = next; continue }
+            let l3 = at(w, frame_of(e2))
+            let k = va >> 12 & 511
+            let stop_at = k + ((if next < end { next } else { end }) - va) / PG
+            va += (stop_at - k) * PG
+            while true { k = next_used(l3, k, stop_at); if k == stop_at { break }; let e = r64(l3 + k * 8); if e & 1 != 0 { if w.ahead_say { ahead_gone(mut w, e) }; drop_frame(mut w, frame_of(e)) } else if is_swp(e) { swp_free(mut w, e) }; k += 1 }
+        }
+    }
+    // the tables themselves, with those left behind by what was unmapped
+    let tables = std.mem.take(mut w.mms[m].tables)
+    if WIDE { for f in tables { wide_over(w, f.to_u64()) } }
+    for f in tables { drop_frame(mut w, f.to_u64()) }
+    drop_frame(mut w, w.mms[m].root)
+    let old = w.mms[m].maps.clone()
+    w.mms[m].full = MMAP_TOP
+    w.mms[m].maps = []
+    w.shown_now = true
+    for v in old { if v.ino != 0 { release_ino(mut w, v.ino) } }
+    w.giving = was_
+}
+/// Makes everything read-only so that copies can share it. Pages of shared memory are found again through their file.
+fn mm_freeze(w: World, m: u64) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < GIGS {
+        let g = gig_at(w, w.mms[m].root, i)
+        if g == 0 || !own(w, frame_of(r64(at(w, w.mms[m].root) + (i >> 9) * 8))) { i = next_top(i); continue }
+        let e1 = r64(g)
+        i += 1
+        if e1 == 0 || !own(w, frame_of(e1)) { continue }
+        let l2 = at(w, frame_of(e1))
+        for j in 0..512u64 {
+            let e2 = r64(l2 + j * 8)
+            if e2 == 0 || !own(w, frame_of(e2)) { continue }
+            let l3 = at(w, frame_of(e2))
+            for k in 0..512u64 {
+                let e = r64(l3 + k * 8)
+                if e & 1 == 0 { continue }
+                if e & E_SHARED != 0 { w64(l3 + k * 8, 0) } else if !is_ro(e) { w64(l3 + k * 8, make_ro(e)) }
+            }
+        }
+    }
+}
+/// A file's page got a new frame: every place that shows the old one must fault again.
+fn unshow(mut w: World, ino: u32, index: u64, f: u64) needs { K, std.Unsafe } {
+    // every place that shows a page counts as a user of it, and one more is the file: nobody but the file has it, so there is nothing to look for
+    // nobody comes to this page by itself any more, and who did so far is counted
+    loan_shut(mut w, ino)
+    if w.unshow_on && own(w, f) && users(w, f) <= 1 { return }
+    for m in 0..w.mms.len() {
+        if w.mms[m].users == 0 { continue }
+        for i in 0..w.mms[m].maps.len() {
+            let v = w.mms[m].maps[i]
+            if v.ino != ino || index * PG < v.off || index * PG - v.off >= v.end - v.start { continue }
+            space_take(mut w, m)
+            let va = v.start + index * PG - v.off
+            let q = look(w, m, va)
+            if q == 0 { continue }
+            let e = r64(q)
+            if e & 1 == 0 || frame_of(e) != f { continue }
+            let mine = slot(mut w, m, va)
+            w64(mine, 0)
+            drop_frame(mut w, f)
+            forget(w, m, va)
+            if w.unshow_on && own(w, f) && users(w, f) <= 1 { return } // that was the last one
+        }
+    }
+}

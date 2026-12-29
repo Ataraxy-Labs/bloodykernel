@@ -1,0 +1,8 @@
+given up 0
+clock_settime [(0, 'EPERM'), (1, 'EINVAL'), (2, 'EINVAL'), (3, 'EINVAL'), (4, 'EINVAL'), (5, 'EINVAL'), (6, 'EINVAL'), (7, 'EINVAL'), (8, 'EINVAL'), (9, 'EINVAL'), (10, 'EINVAL'), (11, 'EINVAL'), (12, 'EINVAL'), (99, 'EINVAL'), (-6, 'EPERM'), (-2, 'EPERM'), (-1, 'EINVAL')]
+values ['EFAULT', 'EFAULT', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EPERM'] EINVAL EFAULT
+settimeofday ['EPERM', 'EPERM', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EFAULT', 'EFAULT', 'EPERM', 'EPERM', 'EINVAL', 'EINVAL']
+adjtimex (True, 1, 32768000, 10000, True, 0) (True, 1, 32768000, 10000, True, 0) EFAULT EFAULT EFAULT
+may not [('0x1', 'EPERM'), ('0x2', 'EPERM'), ('0x4', 'EPERM'), ('0x8', 'EPERM'), ('0x10', 'EPERM'), ('0x20', 'EPERM'), ('0x80', 'EPERM'), ('0x100', 'EPERM'), ('0x1000', 'EPERM'), ('0x2000', 'EPERM'), ('0x4000', 'EPERM'), ('0x8000', 'EINVAL'), ('0x8001', 'EPERM'), ('0xa000', 'EINVAL'), ('0xa001', (True, 1, 32768000, 10000, True, 40961)), ('0x10000', 'EPERM'), ('0x200', 'EPERM')]
+order EPERM EPERM EPERM (True, 1, 32768000, 10000, True, 40961) EPERM
+others [(1, 'ENOTSUP'), (2, 'ENOTSUP'), (3, 'ENOTSUP'), (4, 'ENOTSUP'), (5, 'ENOTSUP'), (6, 'ENOTSUP'), (7, 'ENOTSUP'), (8, 'ENOTSUP'), (9, 'ENOTSUP'), (10, 'EINVAL'), (11, 'ENOTSUP'), (12, 'EINVAL'), (99, 'EINVAL'), (-6, 'ENOTSUP')] EFAULT EFAULT

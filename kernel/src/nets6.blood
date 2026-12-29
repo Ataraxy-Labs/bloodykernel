@@ -1,0 +1,76 @@
+/// Setting up a network with ioctl where `ip` is not at hand: the loopback's own address, and addresses and ways of IPv6. Sandboxes do it so in a network space of their own.
+namespace kern
+
+fn six_sock(w: World, f: u64) -> bool { if w.files[f].kind == F_SO { w.socks[w.files[f].a].fam == 10 } else { w.files[f].kind == F_NLINK && w.files[f].b == 10 } }
+fn six_net(w: World, f: u64) -> u64 { if w.files[f].kind == F_SO { w.socks[w.files[f].a].ns.to_u64() } else { w.files[f].netns.to_u64() } }
+/// None: nothing for this place.
+fn six_ioctl(mut w: World, f: u64, c: u64, v: u64) -> Option<i64> needs { K, std.Unsafe } {
+    if c != 0x8916 && c != 0x8936 && c != 0x890b && c != 0x890c && c != 0x891c { return .None }
+    let n = six_net(w, f)
+    if !six_sock(w, f) { return if c == 0x8916 || c == 0x891c { lo_address(mut w, n, c, v) } else { .None } }
+    if c == 0x891c { return .Some(-22) }
+    if !right_in(w, w.sp.nets[n].owner, 12) { return .Some(-1) }
+    let b: Vec<u8> = []
+    let way = c == 0x890b || c == 0x890c
+    let rc = raw_in(mut w, v, if way { 80 } else { 24 }, mut b)
+    if rc < 0 { return .Some(rc) }
+    let m: Vec<u8> = zeros(16)
+    if !way {
+        // struct in6_ifreq: the address, how much of it is the network, the device
+        let len = nl_get(b, 16); let ix = nl_get(b, 20)
+        if len > 128 { return .Some(-22) }
+        if ix == 1 { return .Some(lo_six(mut w, n, b[..16].to_vec(), len, c == 0x8916)) }
+        m.push_bytes([10, len.to_u8(), 0x80, 0]); m.push_bytes(le32(ix)); nl_attr(mut m, 2, b[..16].to_vec())
+        let r = ip_set(mut w, n, m, if c == 0x8916 { 20 } else { 21 }, 0x600)
+        w.events += 1; w.nets_on = true
+        card_told(mut w, n)
+        return .Some(r.to_i64())
+    }
+    // struct in6_rtmsg: where to (0), from where (16), over whom (32), a kind, how much of the first two is the network (52, 54), the weight (56), flags (72), the device (76)
+    let len = rt_le(b, 52, 2).to_u32(); let fl = nl_get(b, 72); let ix = nl_get(b, 76); let prio = nl_get(b, 56)
+    if len > 128 || rt_le(b, 54, 2) > 128 { return .Some(-22) }
+    if rt_le(b, 54, 2) != 0 { return .Some(-22) } // ways that go by the sender as well are not here, nor in a Linux without them
+    let over = fl & 2 != 0
+    m.push_bytes([10, len.to_u8(), 0, 0, 254, 3, 0, if fl & 0x200 != 0 { 7 } else { 1 }]); m.push_bytes(le32(0))
+    nl_attr(mut m, 1, cut_to(b[..16].to_vec(), len))
+    if over { nl_attr(mut m, 5, b[32..48].to_vec()) }
+    if ix != 0 { nl_attr(mut m, 4, le32(ix)) }
+    if prio != 0 || c == 0x890b { nl_attr(mut m, 6, le32(if prio == 0 { 1024 } else { prio })) }
+    let r = way_set(mut w, n, m, if c == 0x890b { 24 } else { 25 }, 0x600)
+    w.nets_on = true
+    card_told(mut w, n)
+    .Some(r.to_i64())
+}
+/// The loopback's address by the old call. The devices that were made are looked after elsewhere.
+fn lo_address(mut w: World, n: u64, c: u64, v: u64) -> Option<i64> needs { K, std.Unsafe } {
+    let b: Vec<u8> = []
+    let rc = raw_in(mut w, v, 32, mut b)
+    if rc < 0 { return .Some(rc) }
+    if c_word(b[..16]) != "lo" { return .None }
+    if !right_in(w, w.sp.nets[n].owner, 12) { return .Some(-1) }
+    if b[16] != 2 || b[17] != 0 { return .Some(-22) }
+    let new: Vec<u8> = b[20..24].to_vec()
+    let at_ = ALL
+    for i in 0..w.sp.nets[n].addrs.len() { if at_ == ALL && w.sp.nets[n].addrs[i].0 == 2 { at_ = i } }
+    if c == 0x891c {
+        if at_ == ALL { return .Some(-99) }
+        let len: u32 = 0
+        while len < 32 && new[(len / 8).to_u64()] >> (7 - len % 8).to_u8() & 1 != 0 { len += 1 }
+        if cut_to([255, 255, 255, 255], len) != new { return .Some(-22) }
+        w.sp.nets[n].addrs[at_].2 = len
+        return .Some(0)
+    }
+    if new[0] >= 224 { return .Some(-22) }
+    if at_ != ALL && w.sp.nets[n].addrs[at_].1 == new { return .Some(0) }
+    if at_ != ALL { let _ = w.sp.nets[n].addrs.try_remove(at_) }
+    if be(new, 0, 4) != 0 { let len: u32 = if new[0] < 128 { 8 } else if new[0] < 192 { 16 } else { 24 }; w.sp.nets[n].addrs.push((2, new, len)) }
+    w.events += 1
+    .Some(0)
+}
+fn lo_six(mut w: World, n: u64, b: Vec<u8>, len: u32, add: bool) -> i64 {
+    let had = w.sp.nets[n].addrs.any({ x => x.1 == b })
+    if add { if had { return -17 }; w.sp.nets[n].addrs.push((10, b.clone(), len)); w.events += 1; return 0 }
+    if !had { return -99 }
+    w.sp.nets[n].addrs.retain({ x => x.1 != b }); w.events += 1
+    0
+}

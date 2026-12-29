@@ -1,0 +1,617 @@
+/// Our own network, below the calls net.blood makes: on the Mac macOS answers them, here this does. Ethernet, ARP, IPv4, the
+/// inside half of IPv6 (::1), ICMP and UDP are in this file, TCP is in tcp.blood, the names of the calls in sockets.blood.
+/// Everything lives in plain memory that outlives a call. Nothing a packet says is added, used as a length or followed before it was checked.
+namespace kern
+
+shareable extern service Nic {
+    fn start(line: u64, mac: u64) -> i32 = "nic_start";
+    fn heard() = "nic_heard";
+    fn take(len_at: u64) -> u64 = "nic_take";
+    fn done() = "nic_done";
+    fn sum() -> u64 = "nic_sum";
+    fn idle() = "nic_idle";
+    fn room() -> u64 = "nic_room";
+    fn send(n: u64) = "nic_send";
+    fn big(mss: u64) -> u64 = "nic_big";
+    fn big_on() -> i32 = "nic_big_on";
+    fn kick() = "nic_kick";
+    fn moved() = "kern_moved";
+    fn told(what: u64) -> u64 = "nic_told";
+    fn slots() -> u64 = "kern_slots";
+    fn since() -> u64 = "kern_since";
+    fn get(n: u64) -> u64 = "malloc";
+    fn give(p: u64) = "free";
+    fn memory() -> u64 = "kern_heap";
+    fn line() -> u64 = "kern_line";
+}
+
+// The words of the network's own page.
+const N_ON: u64 = 0
+const N_CARD: u64 = 1
+const N_IP: u64 = 2
+const N_MASK: u64 = 3
+const N_GATE: u64 = 4
+const N_ID: u64 = 5
+const N_PORT: u64 = 6
+const N_TAB: u64 = 7      // where each socket is, 8 bytes each
+const N_TOP: u64 = 8      // sockets are below this number
+const N_FREE: u64 = 9     // a chain of numbers that can be used again
+const N_PORTS: u64 = 10   // chains by our own port
+const N_PAIRS: u64 = 11   // chains by both ends
+const N_LOOP: u64 = 12    // frames for ourselves: first and last
+const N_LOOP2: u64 = 13
+const N_HELD: u64 = 14    // bytes in buffers, and the most there may be
+const N_MOST: u64 = 15
+const N_ARP: u64 = 16
+const N_DUE: u64 = 17     // when some socket's clock next runs out
+const N_FRAG: u64 = 18
+const N_SEED: u64 = 19
+const N_MTU: u64 = 20
+const N_LIVE: u64 = 21    // connections that still owe somebody something
+const N_LOOPS: u64 = 22
+const N_ERRS: u64 = 23    // unreachables sent in this second
+const N_ERR_AT: u64 = 24
+const N_OVER: u64 = 26    // over.blood: its tables, one more than the machine's own rows, ways, who is where, neighbours
+const N_OVHOST: u64 = 27
+const N_OVWAYS: u64 = 28
+const N_OVFDB: u64 = 29
+const N_OVNEI: u64 = 30
+const N_REALM: u64 = 31   // the row a packet from a tunnel is for, while it is looked at
+const N_MAC: u64 = 32     // the card's address, 6 bytes
+const N_LOG: u64 = 33     // sockets that changed since somebody last asked, how many (more than LOGS: too many to say which), and whether one was full because all were
+const N_LOGN: u64 = 34
+const N_LOGT: u64 = 35
+const N_VOUCH: u64 = 36    // the packet whose sum the host vouches for: it was never on a wire, or was looked at there
+const LOGS: u64 = 1024
+const N_ALSO: u64 = 200   // how many more addresses the machine has, on bridges and the like; after it up to 40 of them
+const N_COUNT: u64 = 40   // counters: see COUNTS
+const SOCKS: u64 = 16384
+const ROWS: u64 = 4096
+const NEVER: u64 = 0xffffffffffffffff
+const MAP4: u64 = 0xffff00000000
+
+@inline fn nw(k: u64) -> u64 needs { Nic, std.Unsafe } { r64(r64(Nic.slots()) + k * 8) }
+@inline fn nset(k: u64, v: u64) needs { Nic, std.Unsafe } { w64(r64(Nic.slots()) + k * 8, v) }
+@inline fn count(k: u64) needs { Nic, std.Unsafe } { nset(N_COUNT + k, nw(N_COUNT + k) + 1) }
+@inline fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+@inline fn swap16(v: u64) -> u64 { (v >> 8 & 255) | (v & 255) << 8 }
+@inline fn nb16(p: u64) -> u64 needs { std.Unsafe } { r8(p).to_u64() << 8 | r8(p + 1).to_u64() }
+@inline fn nb32(p: u64) -> u64 needs { std.Unsafe } { nb16(p) << 16 | nb16(p + 2) }
+@inline fn nb64(p: u64) -> u64 needs { std.Unsafe } { nb32(p) << 32 | nb32(p + 4) }
+@inline fn p16(p: u64, v: u64) needs { std.Unsafe } { w16(p, swap16(v & 0xffff).to_u16()) }
+@inline fn p32(p: u64, v: u64) needs { std.Unsafe } { p16(p, v >> 16 & 0xffff); p16(p + 2, v & 0xffff) }
+@inline fn p64(p: u64, v: u64) needs { std.Unsafe } { p32(p, v >> 32); p32(p + 4, v & 0xffffffff) }
+@overflow(wrap) fn ip_mix(a: u64) -> u64 { let x = (a ^ a >> 31) * 0x9e3779b97f4a7c15; let y = (x ^ x >> 29) * 0xbf58476d1ce4e5b9; y ^ y >> 32 }
+fn chance() -> u64 needs { K, Nic, std.Unsafe } { let s = r64(Nic.slots()) + 256 * 8; let _ = K.entropy(s, 8); r64(s) }
+
+/// The internet's checksum of `n` bytes, added to what `sum` already has, not yet folded.
+fn add_up(at_: u64, n: u64, sum: u64) -> u64 needs { std.Unsafe } {
+    let p = at_
+    let end4 = at_ + n / 4 * 4
+    let t = sum
+    while p < end4 { t += r32(p).to_u64(); p += 4 }
+    let left = n % 4
+    if left >= 2 { t += r16(p).to_u64(); p += 2; left -= 2 }
+    if left == 1 { t += r8(p).to_u64() }
+    t
+}
+fn ip_fold(sum: u64) -> u64 { let t = sum; while t >> 16 != 0 { t = (t & 0xffff) + (t >> 16) }; t }
+@inline fn is4(hi: u64, lo: u64) -> bool { hi == 0 && lo >> 32 & 0xffff == 0xffff }
+@inline fn v4(ip: u64) -> u64 { MAP4 | ip }
+fn loop4(ip: u64) -> bool { ip >> 24 == 127 }
+/// Whether this address is this machine.
+fn own_ip(hi: u64, lo: u64) -> bool needs { Nic, std.Unsafe } {
+    if is4(hi, lo) { let ip = lo & 0xffffffff; if lo >> 48 != 0 { return over_on() && u4_(ov_row(lo >> 48)) == ip }; if loop4(ip) || (ip != 0 && ip == nw(N_IP)) { return true }; for k in 0..nw(N_ALSO) { if nw(N_ALSO + 1 + k) == ip { return true } }; return false }
+    hi == 0 && lo == 1
+}
+fn everybody(ip: u64) -> bool needs { Nic, std.Unsafe } { ip == 0xffffffff || (nw(N_IP) != 0 && nw(N_MASK) != 0xffffffff && ip == (nw(N_IP) | ~nw(N_MASK) & 0xffffffff)) }
+/// The address we would send from, as the low half; the high half is always 0. An error of macOS's when there is no way there.
+fn way(hi: u64, lo: u64, mut bad: u64) -> u64 needs { Nic, std.Unsafe } {
+    if own_ip(hi, lo) { return lo }
+    if !is4(hi, lo) { bad = 51; return 0 }
+    let ip = lo & 0xffffffff
+    if lo >> 48 != 0 { return rv4(u4_(ov_row(lo >> 48)), lo >> 48) }
+    if nw(N_CARD) == 0 || nw(N_IP) == 0 { bad = 51; return 0 }
+    if ip & nw(N_MASK) == nw(N_IP) & nw(N_MASK) || nw(N_GATE) != 0 || ip == 0xffffffff { return v4(nw(N_IP)) }
+    bad = 51
+    0
+}
+
+// ---- sending
+/// Room for a packet to that address: where its inside goes. 0 when there is none now. `inside`: it is for ourselves.
+fn ip_room(to: u64, inside: bool, six: bool, most: u64) -> u64 needs { Nic, std.Unsafe } {
+    let head: u64 = if six { 40 } else { 20 }
+    if inside {
+        if nw(N_LOOPS) > 64 << 20 { return 0 }
+        let p = Nic.get(16 + head + most)
+        return p + 16 + head
+    }
+    if 64 + head + most > 2036 { return 0 } // a buffer of the card is 2048 bytes, 12 of them before the frame
+    let p = Nic.room()
+    if p == 0 { return 0 }
+    // a packet for a tunnel leaves room for what goes around it
+    if !six && to >> 48 != 0 { p + 64 + head } else { p + 14 + head }
+}
+/// Puts the head before what lies at `p` and sends it.
+fn ip_send(p: u64, inside: bool, sh: u64, sl: u64, dh: u64, dl: u64, proto: u64, n: u64, ttl: u64, frag: u64, id: u64) needs { K, Nic, std.Unsafe } {
+    let six = !is4(dh, dl)
+    let q = p - (if six { 40 } else { 20 })
+    if six {
+        p32(q, 0x60000000); p16(q + 4, n); w8(q + 6, proto.to_u8()); w8(q + 7, ttl.to_u8())
+        p64(q + 8, sh); p64(q + 16, sl); p64(q + 24, dh); p64(q + 32, dl)
+    } else {
+        p16(q, 0x4500); p16(q + 2, n + 20); p16(q + 4, id); p16(q + 6, frag)
+        w8(q + 8, ttl.to_u8()); w8(q + 9, proto.to_u8()); w16(q + 10, 0); p32(q + 12, sl & 0xffffffff); p32(q + 16, dl & 0xffffffff)
+        w16(q + 10, (~ip_fold(add_up(q, 20, 0)) & 0xffff).to_u16())
+    }
+    let all = n + p - q
+    if inside {
+        let b = q - 16
+        w64(b, 0); w64(b + 8, all)
+        if nw(N_LOOP2) == 0 { nset(N_LOOP, b) } else { w64(nw(N_LOOP2), b) }
+        nset(N_LOOP2, b)
+        nset(N_LOOPS, nw(N_LOOPS) + all + 64)
+        return
+    }
+    let ip = dl & 0xffffffff
+    if !six && dl >> 48 != 0 { over_send(q, all, dl >> 48, ip); return }
+    let f = q - 14
+    let _ = K.copy(f + 6, r64(Nic.slots()) + N_MAC * 8, 6)
+    p16(f + 12, 0x800)
+    if everybody(ip) { w32(f, 0xffffffff); w16(f + 4, 0xffff); Nic.send(all + 14); return }
+    if ip >> 28 == 14 { p16(f, 0x0100); p32(f + 2, 0x5e000000 | ip & 0x7fffff); Nic.send(all + 14); return }
+    let hop = if ip & nw(N_MASK) == nw(N_IP) & nw(N_MASK) || nw(N_GATE) == 0 { ip } else { nw(N_GATE) }
+    let e = arp_row(hop)
+    let now = Nic.since()
+    if r32(e + 4) == 2 {
+        let _ = K.copy(f, e + 8, 6)
+        Nic.send(all + 14)
+        // asked again now and then, while the old answer still serves
+        if now > r64(e + 16) + 60000000000 && now > r64(e + 24) + 1000000000 { w64(e + 24, now); arp_say(1, hop, e + 8) }
+        return
+    }
+    // nobody has told us yet where that is: the frame waits
+    if r64(e + 48) < 2048 {
+        let b = Nic.get(16 + all + 14)
+        w64(b, 0); w64(b + 8, all + 14)
+        let _ = K.copy(b + 16, f, all + 14)
+        if r64(e + 40) == 0 { w64(e + 32, b) } else { w64(r64(e + 40), b) }
+        w64(e + 40, b); w64(e + 48, r64(e + 48) + 1)
+    }
+    if r32(e + 4) == 0 { w32(e + 4, 1); w64(e + 24, now); w32(e + 56, 1); arp_say(1, hop, 0); soon(now + 1000000000) }
+}
+/// How much of a stream may go to that address in one piece, for the host to cut into packets of `mss`: whole packets only, and only where the wire's address is known, for a frame that waits is a small one.
+fn big_most(dh: u64, dl: u64, mss: u64) -> u64 needs { Nic, std.Unsafe } {
+    if Nic.big_on() == 0 || !is4(dh, dl) || dl >> 48 != 0 || nw(N_IP) == 0 || own_ip(dh, dl) { return mss }
+    let ip = dl & 0xffffffff
+    if everybody(ip) || ip >> 28 == 14 { return mss }
+    let e = arp_find(if ip & nw(N_MASK) == nw(N_IP) & nw(N_MASK) || nw(N_GATE) == 0 { ip } else { nw(N_GATE) })
+    if e == 0 || r32(e + 4) != 2 { return mss }
+    std.num.max(65400 / mss * mss, mss)
+}
+fn soon(when: u64) needs { Nic, std.Unsafe } { if when < nw(N_DUE) { nset(N_DUE, when) } }
+
+// ---- who is where on the wire: 256 rows of ip, state (1 asked, 2 known), address, when, asked, waiting frames, how many, tries
+const ARPS: u64 = 256
+fn arp_find(ip: u64) -> u64 needs { Nic, std.Unsafe } { for k in 0..ARPS { let e = nw(N_ARP) + k * 64; if r32(e + 4) != 0 && r32(e).to_u64() == ip { return e } }; 0 }
+fn arp_drop(e: u64) needs { Nic, std.Unsafe } { let b = r64(e + 32); while b != 0 { let n = r64(b); Nic.give(b); b = n }; w64(e + 32, 0); w64(e + 40, 0); w64(e + 48, 0); w32(e + 4, 0) }
+fn arp_row(ip: u64) -> u64 needs { Nic, std.Unsafe } {
+    let e = arp_find(ip)
+    if e != 0 { return e }
+    let old: u64 = 0
+    for k in 0..ARPS { let x = nw(N_ARP) + k * 64; if r32(x + 4) == 0 { old = x; break }; if r32(x).to_u64() != nw(N_GATE) && (old == 0 || r64(x + 24) < r64(old + 24)) { old = x } }
+    if r32(old + 4) != 0 { arp_drop(old) }
+    w32(old, ip.to_u32()); w32(old + 4, 0); w64(old + 24, 0)
+    old
+}
+fn arp_say(what: u64, ip: u64, to: u64) needs { K, Nic, std.Unsafe } {
+    let f = Nic.room()
+    if f == 0 { return }
+    let me_ = r64(Nic.slots()) + N_MAC * 8
+    if to == 0 { w32(f, 0xffffffff); w16(f + 4, 0xffff) } else { let _ = K.copy(f, to, 6) }
+    let _ = K.copy(f + 6, me_, 6)
+    p16(f + 12, 0x806); p16(f + 14, 1); p16(f + 16, 0x800); p16(f + 18, 0x604); p16(f + 20, what)
+    let _ = K.copy(f + 22, me_, 6)
+    p32(f + 28, nw(N_IP))
+    if to == 0 { w32(f + 32, 0); w16(f + 36, 0) } else { let _ = K.copy(f + 32, to, 6) }
+    p32(f + 38, ip)
+    let _ = K.fill(f + 42, 0, 18)
+    Nic.send(60)
+}
+fn arp_in(p: u64, n: u64) needs { K, Nic, std.Unsafe } {
+    if n < 28 || nb16(p) != 1 || nb16(p + 2) != 0x800 || nb16(p + 4) != 0x604 || nw(N_IP) == 0 { return }
+    let from_ = nb32(p + 14)
+    let for_me = nb32(p + 24) == nw(N_IP)
+    let what = nb16(p + 6)
+    if r8(p + 8) & 1 != 0 || from_ == nw(N_IP) { return }
+    if from_ != 0 && from_ & nw(N_MASK) == nw(N_IP) & nw(N_MASK) {
+        let e = arp_find(from_)
+        if e == 0 && for_me && what == 1 { e = arp_row(from_) }
+        // only an answer to something we asked, or somebody asking for us, is believed
+        if e != 0 && (for_me || r32(e + 4) == 2 && r64(e + 8) & 0xffffffffffff == r64(p + 8) & 0xffffffffffff) {
+            let _ = K.copy(e + 8, p + 8, 6)
+            w64(e + 16, Nic.since()); w32(e + 4, 2); w64(e + 24, Nic.since())
+            let b = r64(e + 32)
+            w64(e + 32, 0); w64(e + 40, 0); w64(e + 48, 0)
+            while b != 0 { let next = r64(b); let f = Nic.room(); if f != 0 { let _ = K.copy(f, b + 16, r64(b + 8)); let _ = K.copy(f, e + 8, 6); Nic.send(r64(b + 8)) }; Nic.give(b); b = next }
+        }
+    }
+    if what == 1 && for_me { arp_say(2, from_, p + 8) }
+}
+/// Asks again, and gives up after three times: whoever waits hears that there is nobody.
+fn arp_clock(now: u64) needs { K, Nic, std.Unsafe } {
+    for k in 0..ARPS {
+        let e = nw(N_ARP) + k * 64
+        if r32(e + 4) != 1 { continue }
+        if now >= r64(e + 24) + 1000000000 {
+            if r32(e + 56) >= 3 {
+                let b = r64(e + 32)
+                while b != 0 { nobody_there(b + 30, r64(b + 8) - 14); b = r64(b) }
+                arp_drop(e)
+                continue
+            }
+            w32(e + 56, r32(e + 56) + 1); w64(e + 24, now); arp_say(1, r32(e).to_u64(), 0)
+        }
+        soon(r64(e + 24) + 1000000000)
+    }
+}
+fn nobody_there(q: u64, n: u64) needs { K, Nic, std.Unsafe } { if n >= 28 { trouble(q, n, 65) } }
+
+// ---- coming in
+fn frame_in(f: u64, n: u64) needs { K, Nic, std.Unsafe } {
+    if n < 14 { return }
+    let kind = nb16(f + 12)
+    if kind == 0x806 { arp_in(f + 14, n - 14) } else if kind == 0x800 { ip_in(f + 14, n - 14, false) }
+}
+fn ip_in(q: u64, n: u64, inside: bool) needs { K, Nic, std.Unsafe } {
+    if n < 20 { count(1); return }
+    if r8(q) >> 4 == 6 {
+        if !inside || n < 40 { return }
+        let k = nb16(q + 4)
+        if k + 40 > n { return }
+        inner_in(q, q + 40, k, r8(q + 6).to_u64(), nb64(q + 8), nb64(q + 16), nb64(q + 24), nb64(q + 32), inside)
+        return
+    }
+    let head = (r8(q) & 15).to_u64() * 4
+    let all = nb16(q + 2)
+    if r8(q) >> 4 != 4 || head < 20 || all < head || all > n || ip_fold(add_up(q, head, 0)) != 0xffff { count(1); return }
+    let s = nb32(q + 12)
+    let d = nb32(q + 16)
+    if !inside && (loop4(s) || loop4(d) || s >> 28 >= 14 || (if nw(N_REALM) != 0 { s == u4_(ov_row(nw(N_REALM))) } else { s == nw(N_IP) }) || s == 0) { count(1); return }
+    if !own_ip(0, said(d)) && !(if nw(N_REALM) != 0 { ov_all(nw(N_REALM), d) } else { everybody(d) }) && d >> 28 != 14 { return }
+    let part = nb16(q + 6)
+    if part & 0x3fff != 0 { part_in(q, head, all, part, inside); return }
+    inner_in(q, q + head, all - head, r8(q + 9).to_u64(), 0, said(s), 0, said(d), inside)
+}
+fn inner_in(q: u64, p: u64, n: u64, proto: u64, sh: u64, sl: u64, dh: u64, dl: u64, inside: bool) needs { K, Nic, std.Unsafe } {
+    if proto == 6 { if own_ip(dh, dl) { tcp_in(p, n, sh, sl, dh, dl) } }
+    else if proto == 17 && !inside && sl >> 48 == 0 && over_in(p, n, sl, dl) { }
+    else if proto == 17 { udp_in(q, p, n, sh, sl, dh, dl, inside) }
+    else if proto == 1 && is4(dh, dl) { icmp_in(q, p, n, sl, dl, inside) }
+    else if is4(dh, dl) && own_ip(dh, dl) { complain(q, 2, sl, inside) }
+}
+/// Pieces of a packet that was too big for the way: 16 rows of who, number, when, total length, bytes here, buffer, then which 8-byte steps came.
+const PARTS: u64 = 16
+const PART_ROW: u64 = 1088
+fn part_in(q: u64, head: u64, all: u64, part: u64, inside: bool) needs { K, Nic, std.Unsafe } {
+    let from_ = (part & 0x1fff) * 8
+    let more = part & 0x2000 != 0
+    let n = if more { (all - head) / 8 * 8 } else { all - head } // only the last piece may end between two steps
+    if n == 0 || from_ + n > 65515 { count(1); return }
+    let now = Nic.since()
+    let who = nb32(q + 12) << 32 | nb32(q + 16)
+    let id = nb16(q + 4) << 8 | r8(q + 9).to_u64() | nw(N_REALM) << 32
+    if nw(N_FRAG) == 0 { nset(N_FRAG, fresh(PARTS * PART_ROW)) }
+    let row: u64 = 0
+    let old = nw(N_FRAG)
+    for k in 0..PARTS {
+        let e = nw(N_FRAG) + k * PART_ROW
+        if r64(e + 40) != 0 && now > r64(e + 16) + 30000000000 { Nic.give(r64(e + 40)); w64(e + 40, 0) }
+        if r64(e + 40) != 0 && r64(e) == who && r64(e + 8) == id { row = e }
+        if r64(e + 40) == 0 || (r64(old + 40) != 0 && r64(e + 16) < r64(old + 16)) { old = e }
+    }
+    if row == 0 {
+        row = old
+        if r64(row + 40) != 0 { Nic.give(r64(row + 40)) }
+        let _ = K.fill(row, 0, PART_ROW)
+        w64(row, who); w64(row + 8, id); w64(row + 16, now); w64(row + 40, Nic.get(65536 + 20))
+    }
+    // the last piece says where the packet ends, and nothing may lie behind that, whichever comes first
+    let end_ = r64(row + 24)
+    if (more && end_ != 0 && from_ + n > end_) || (!more && (end_ != 0 && end_ != from_ + n || r64(row + 48) > from_ + n)) { count(1); Nic.give(r64(row + 40)); w64(row + 40, 0); return }
+    let step = from_ / 8
+    let known: u64 = 0
+    while step * 8 < from_ + n { if r8(row + 64 + step / 8).to_u64() & 1u64 << step % 8 != 0 { known += 1 }; step += 1 }
+    if known == step - from_ / 8 { return } // the network sent it twice
+    step = from_ / 8
+    while step * 8 < from_ + n {
+        let b = row + 64 + step / 8
+        let bit_ = 1u64 << step % 8
+        // pieces that overlap are a trick, not a network: the whole packet goes
+        if r8(b).to_u64() & bit_ != 0 { Nic.give(r64(row + 40)); w64(row + 40, 0); return }
+        w8(b, (r8(b).to_u64() | bit_).to_u8())
+        step += 1
+    }
+    let _ = K.copy(r64(row + 40) + 20 + from_, q + head, n)
+    if from_ == 0 { let _ = K.copy(r64(row + 40), q, 20) }
+    w64(row + 32, r64(row + 32) + n)
+    if !more { w64(row + 24, from_ + n) }
+    if from_ + n > r64(row + 48) { w64(row + 48, from_ + n) }
+    let total = r64(row + 24)
+    if total == 0 || r64(row + 32) < total { return }
+    let b = r64(row + 40)
+    w64(row + 40, 0)
+    // its head is the first piece's, but as long as the whole and without further words, which are not kept
+    w8(b, 0x45); p16(b + 2, total + 20); p16(b + 6, 0); w16(b + 10, 0); w16(b + 10, (~ip_fold(add_up(b, 20, 0)) & 0xffff).to_u16())
+    if r64(row + 32) == total { inner_in(b, b + 20, total, id & 255, 0, said(who >> 32), 0, said(who & 0xffffffff), inside) }
+    Nic.give(b)
+}
+
+/// Tells the sender that what it sent (at `q`) has nobody to go to. At most a hundred a second.
+fn complain(q: u64, code: u64, to: u64, inside: bool) needs { K, Nic, std.Unsafe } {
+    let d = nb32(q + 16)
+    if everybody(d) || d >> 28 == 14 || r8(q) >> 4 != 4 { return }
+    let now = Nic.since()
+    if !inside { if now > nw(N_ERR_AT) + 1000000000 { nset(N_ERR_AT, now); nset(N_ERRS, 0) }; if nw(N_ERRS) >= 100 { return }; nset(N_ERRS, nw(N_ERRS) + 1) }
+    let k = std.num.min(nb16(q + 2), 548)
+    let p = ip_room(to, inside, false, k + 8)
+    if p == 0 { return }
+    w32(p, 0); w32(p + 4, 0); w8(p, 3); w8(p + 1, code.to_u8())
+    let _ = K.copy(p + 8, q, k)
+    w16(p + 2, (~ip_fold(add_up(p, k + 8, 0)) & 0xffff).to_u16())
+    ip_send(p, inside, 0, if inside || to >> 48 != 0 { said(d) } else { v4(nw(N_IP)) }, 0, to, 1, k + 8, 64, 0, 0)
+}
+fn icmp_in(q0: u64, p: u64, n: u64, from_: u64, to: u64, inside: bool) needs { K, Nic, std.Unsafe } {
+    if n < 8 || ip_fold(add_up(p, n, 0)) != 0xffff || !own_ip(0, to) { return }
+    let kind = r8(p)
+    if kind == 8 {
+        if !inside && n > mtu_of(from_) - 20 { return }
+        let r = ip_room(from_, inside, false, n)
+        if r == 0 { return }
+        let _ = K.copy(r, p, n)
+        w8(r, 0); w16(r + 2, 0)
+        w16(r + 2, (~ip_fold(add_up(r, n, 0)) & 0xffff).to_u16())
+        ip_send(r, inside, 0, to, 0, from_, 1, n, 64, 0, 0)
+        return
+    }
+    if kind == 0 || kind == 3 || kind == 11 { echo_heard(q0, p, n, from_) }
+    if kind != 3 || n < 36 { return }
+    let code = r8(p + 1)
+    let q = p + 8
+    if r8(q) >> 4 != 4 || (r8(q) & 15).to_u64() * 4 + 8 > n - 8 { return }
+    if code == 4 { too_big(q, n - 8, nb16(p + 6)) } else { trouble(q, n - 8, if code == 3 || code == 2 { 61 } else { 65 }) }
+}
+/// An answer to an echo, or word of one that got lost: the packet as it came, head and all, for whoever has a socket for echoes.
+fn echo_heard(q: u64, p: u64, n: u64, from_: u64) needs { K, Nic, std.Unsafe } {
+    let head = (r8(q) & 15).to_u64() * 4
+    for i in 1..nw(N_TOP) {
+        if !tc_there(i) { continue }
+        let s = so(i)
+        if s.kind != 3 { continue }
+        let k = head + n
+        if s.held + k + 72 > s.rlim || nw(N_HELD) > nw(N_MOST) { count(3); return }
+        let b = Nic.get(40 + k)
+        w64(b, 0); w64(b + 8, k); w64(b + 16, 0); w64(b + 24, from_); w64(b + 32, 0)
+        let _ = K.copy(b + 40, q, head); let _ = K.copy(b + 40 + head, p, n)
+        if s.last == 0 { s.first = b } else { w64(s.last, b) }
+        s.last = b
+        s.held += k + 72
+        nset(N_HELD, nw(N_HELD) + k + 72)
+        tc_put(i, s)
+        return
+    }
+}
+/// Sends an echo request that has its sum already, in pieces when it is too big for the wire. 0, or an error of macOS's.
+fn echo_out(s: Plug, dl: u64, from_: u64, n: u64) -> u64 needs { K, Nic, std.Unsafe } {
+    let bad: u64 = 0
+    let sl = way(0, dl, mut bad)
+    if bad != 0 { return bad }
+    if everybody(dl & 0xffffffff) { return 13 }
+    let inside = own_ip(0, dl)
+    let step = if inside { 65512u64 } else { (mtu_of(dl) - 20) / 8 * 8 }
+    let id = nw(N_ID) & 0xffff
+    nset(N_ID, nw(N_ID) + 1)
+    let done: u64 = 0
+    while done < n {
+        let k = std.num.min(step, n - done)
+        let p = ip_room(dl, inside, false, k)
+        if p == 0 { return 55 }
+        let _ = K.copy(p, from_ + done, k)
+        ip_send(p, inside, 0, sl, 0, dl, 1, k, s.ttl, if done + k < n { 0x2000 | done / 8 } else { done / 8 }, id)
+        done += k
+    }
+    0
+}
+/// A packet of ours (its first bytes are at `q`) did not arrive: the socket that sent it hears of it.
+fn trouble(q: u64, n: u64, err: u64) needs { K, Nic, std.Unsafe } {
+    let six = r8(q) >> 4 == 6
+    let head: u64 = if six { 40 } else { (r8(q) & 15).to_u64() * 4 }
+    if six || head < 20 || head + 8 > n { return }
+    let proto = r8(q + 9)
+    let p = q + head
+    let sl = said(nb32(q + 12))
+    let dl = said(nb32(q + 16))
+    let i = if proto == 6 { pair_find(sl, nb16(p), 0, dl, nb16(p + 2)) } else if proto == 17 { udp_find(0, sl, nb16(p), 0, dl, nb16(p + 2), true) } else { 0 }
+    if i == 0 { return }
+    let s = so(i)
+    if proto == 17 { s.err = err; tc_put(i, s); return }
+    // only a connection that is still being made is given up; a running one tries on
+    if s.state == T_SYN_SENT && nb32(p + 4) == s.una & 0xffffffff { s.err = err; tcp_end(i, mut s); tc_put(i, s) }
+}
+
+// ---- UDP: every message waits whole in a chain: next, length, sender's address, port
+fn udp_find(dh: u64, dl: u64, dport: u64, sh: u64, sl: u64, sport: u64, exact: bool) -> u64 needs { Nic, std.Unsafe } {
+    let best: u64 = 0
+    let good: u64 = 0
+    let i = r32(nw(N_PORTS) + port_row(dport) * 4).to_u64()
+    while i != 0 {
+        let s = so(i)
+        if s.kind == 2 && s.lport == dport && (s.pport == 0 && !exact || s.pport == sport && s.ph == sh && s.pl == sl) && fits(s, dh, dl) {
+            let k: u64 = 1 + (if s.pport != 0 { 4u64 } else { 0 }) + (if s.lh | s.ll != 0 { 2u64 } else { 0 })
+            if k > good { good = k; best = i }
+        }
+        i = s.pnext.to_u64()
+    }
+    best
+}
+/// Whether a socket takes what comes to this address of ours.
+fn fits(s: Plug, dh: u64, dl: u64) -> bool {
+    let four = is4(dh, dl)
+    if s.fam == 2 { if !four { return false } } else if four && s.only6 { return false }
+    if s.lh | s.ll == 0 || (s.lh == 0 && s.ll == MAP4) { return (s.lh | s.ll == 0 || four) && !(four && dl >> 55 != 0) }
+    s.lh == dh && s.ll == dl
+}
+fn udp_in(q: u64, p: u64, n: u64, sh: u64, sl: u64, dh: u64, dl: u64, inside: bool) needs { K, Nic, std.Unsafe } {
+    if n < 8 { count(2); return }
+    let k = nb16(p + 4)
+    if k < 8 || k > n || (r16(p + 6) != 0 && nw(N_VOUCH) != p && ip_fold(add_up(p, k, ends_sum_of(sh, sl, dh, dl, 17, k))) != 0xffff) { count(2); return }
+    if r16(p + 6) == 0 && !is4(dh, dl) { return }
+    let i = udp_find(dh, dl, nb16(p + 2), sh, sl, nb16(p), false)
+    if i == 0 { if is4(dh, dl) { complain(q, 3, sl, inside) } else { udp_six_refused(sh, sl, nb16(p), nb16(p + 2)) }; return }
+    let s = so(i)
+    if s.held + k + 64 > s.rlim || s.shut & 1 != 0 || nw(N_HELD) > nw(N_MOST) { count(3); return }
+    let b = Nic.get(40 + k)
+    w64(b, 0); w64(b + 8, k - 8); w64(b + 16, sh); w64(b + 24, sl); w64(b + 32, nb16(p))
+    let _ = K.copy(b + 40, p + 8, k - 8)
+    if s.last == 0 { s.first = b } else { w64(s.last, b) }
+    s.last = b
+    s.held += k + 64
+    nset(N_HELD, nw(N_HELD) + k + 64)
+    tc_put(i, s)
+}
+/// Inside, over IPv6, the sender is told directly.
+fn udp_six_refused(h: u64, l: u64, port: u64, from_: u64) needs { K, Nic, std.Unsafe } { let i = udp_find(h, l, port, h, l, from_, true); if i != 0 { let s = so(i); s.err = 61; tc_put(i, s) } }
+/// The part of a checksum that stands for who sends to whom.
+fn ends_sum_of(sh: u64, sl: u64, dh: u64, dl: u64, proto: u64, n: u64) -> u64 {
+    let t = swap16(proto) + swap16(n)
+    if is4(dh, dl) { for v in [sl, dl] { t += swap16(v >> 16 & 0xffff) + swap16(v & 0xffff) }; return t }
+    for v in [sh, sl, dh, dl] { t += swap16(v >> 48) + swap16(v >> 32 & 0xffff) + swap16(v >> 16 & 0xffff) + swap16(v & 0xffff) }
+    t
+}
+/// Sends one message, in pieces when it is too big for the wire. 0, or an error of macOS's.
+fn udp_wire(s: Plug, dh: u64, dl0: u64, dport: u64, from_: u64, n: u64) -> u64 needs { K, Nic, std.Unsafe } {
+    let bad: u64 = 0
+    let dl = ov_to(s.via, dh, dl0)
+    let sl = way(dh, dl, mut bad)
+    if bad != 0 { return bad }
+    if is4(dh, dl) && everybody(dl & 0xffffffff) && !s.wide { return 13 }
+    let sh: u64 = 0
+    if s.lh | s.ll != 0 && s.ll != MAP4 { sh = s.lh; sl = s.ll }
+    let inside = own_ip(dh, dl)
+    let six = !is4(dh, dl)
+    let all = n + 8
+    let mtu = if inside { 65535u64 } else { mtu_of(dl) }
+    let step = if six { mtu - 40 } else { (mtu - 20) / 8 * 8 }
+    let whole = Nic.get(all + 8)
+    p16(whole, s.lport); p16(whole + 2, dport); p16(whole + 4, all); w16(whole + 6, 0)
+    let _ = K.copy(whole + 8, from_, n)
+    let sum = ~ip_fold(add_up(whole, all, ends_sum_of(sh, sl, dh, dl, 17, all))) & 0xffff
+    w16(whole + 6, (if sum == 0 { 0xffffu64 } else { sum }).to_u16())
+    let id = nw(N_ID) & 0xffff
+    nset(N_ID, nw(N_ID) + 1)
+    let done: u64 = 0
+    let err: u64 = 0
+    while done < all {
+        let k = std.num.min(step, all - done)
+        let p = ip_room(dl, inside, six, k)
+        if p == 0 { err = 55; break }
+        let _ = K.copy(p, whole + done, k)
+        ip_send(p, inside, sh, sl, dh, dl, 17, k, s.ttl, if done + k < all { 0x2000 | done / 8 } else { done / 8 }, id)
+        done += k
+    }
+    Nic.give(whole)
+    err
+}
+
+// ---- turns
+/// Everything that came, everything whose time is up. Called whenever a program asks something of a socket, and while all sleep.
+fn ip_turn() needs { K, Nic, std.Unsafe } {
+    if r64(Nic.slots()) == 0 { return }
+    Nic.heard()
+    let len_at = r64(Nic.slots()) + 255 * 8
+    let more = true
+    let rounds: u64 = 0
+    while more && rounds < 64 {
+        more = false
+        rounds += 1
+        for k in 0..64u64 { let f = Nic.take(len_at); if f == 0 { break }; more = true; nset(N_VOUCH, Nic.sum()); frame_in(f, r64(len_at)); nset(N_VOUCH, 0); Nic.done() }
+        for k in 0..64u64 {
+            let b = nw(N_LOOP)
+            if b == 0 { break }
+            more = true
+            nset(N_LOOP, r64(b))
+            if r64(b) == 0 { nset(N_LOOP2, 0) }
+            nset(N_LOOPS, less(nw(N_LOOPS), r64(b + 8) + 64))
+            Nic.moved()
+            ip_in(b + 16, r64(b + 8), true)
+            Nic.give(b)
+        }
+    }
+    Nic.idle()
+    let now = Nic.since()
+    if now >= nw(N_DUE) {
+        nset(N_DUE, NEVER)
+        Nic.moved()
+        arp_clock(now)
+        over_clock(now)
+        for i in 1..nw(N_TOP) { if tc_there(i) { tcp_clock(i, now) } }
+    }
+    Nic.kick()
+}
+
+/// Brings the network up: what the machine's command line says after `ip=` (own:server:gateway:mask:name:card:how:dns), as Linux reads it.
+fn ip_start(line: u64) -> bool needs { K, Nic, std.Unsafe } {
+    let page = fresh(4096)
+    w64(Nic.slots(), page)
+    nset(N_TAB, fresh(SOCKS * 8)); nset(N_PORTS, fresh(ROWS * 4)); nset(N_PAIRS, fresh(ROWS * 4)); nset(N_ARP, fresh(ARPS * 64)); nset(N_LOG, fresh(LOGS * 4))
+    nset(N_TOP, 1); nset(N_DUE, NEVER); nset(N_MTU, 1500); nset(N_MOST, Nic.memory() / 3)
+    nset(N_SEED, chance()); nset(N_ID, chance() & 0xffff); nset(N_PORT, 32768 + chance() % 28232)
+    if Nic.start(line, page + N_MAC * 8) != 0 { nset(N_CARD, 1) }
+    let words = std.text.from_utf8_lossy(c_bytes(line))
+    for x in words.split(" ") {
+        if x == "--" { break }
+        if !x.starts_with("ip=") { continue }
+        let part: Vec<str> = []
+        let rest: str = x[3..].clone()
+        for y in std.text.split(rest, ":") { part.push(y.clone()) }
+        let bad = false
+        let own_ = dotted(if part.len() > 0 { part[0] } else { "" }, mut bad)
+        if bad { continue }
+        nset(N_IP, own_)
+        if part.len() > 2 { nset(N_GATE, dotted(part[2], mut bad)) }
+        let m: u64 = 0
+        if part.len() > 3 { m = dotted(part[3], mut bad) }
+        if m == 0 { m = if own_ >> 31 == 0 { 0xff000000 } else if own_ >> 30 == 2 { 0xffff0000 } else { 0xffffff00 } }
+        nset(N_MASK, m)
+        if part.len() > 7 { nset(N_COUNT + 20, dotted(part[7], mut bad)) }
+        if part.len() > 8 { nset(N_COUNT + 21, dotted(part[8], mut bad)) }
+        nset(N_ON, 1)
+    }
+    if nw(N_CARD) != 0 && nw(N_IP) != 0 { arp_say(1, nw(N_IP), 0); Nic.kick() }
+    nw(N_CARD) != 0 || nw(N_ON) != 0
+}
+fn dotted(s: str, mut bad: bool) -> u64 {
+    let v: u64 = 0
+    let part: u64 = 0
+    let n: u64 = 0
+    if s.len == 0 { return 0 }
+    for i in 0..s.len { let c = s.byte(i); if c == '.' { v = v << 8 | part; part = 0; n += 1 } else if c >= '0' && c <= '9' { part = part * 10 + (c - '0').to_u64(); if part > 255 { bad = true; return 0 } } else { bad = true; return 0 } }
+    if n != 3 { bad = true; return 0 }
+    v << 8 | part
+}
+/// What a guest finds in /etc once the network is up; files it brought itself stay.
+fn ip_furnish(mut w: World) needs { K, Nic, std.Unsafe } {
+    w.net = true
+    w.polls = fresh(65536)
+    let etc = lookup(mut w, w.root, b"etc")
+    if etc == 0 { etc = make_node(mut w, w.root, b"etc", N_DIR, 0x1ed) }
+    let dns = ""
+    for k in 20..22u64 { let d = nw(N_COUNT + k); if d != 0 { dns.push("nameserver ${d >> 24}.${d >> 16 & 255}.${d >> 8 & 255}.${d & 255}\n") } }
+    let had = lookup(mut w, etc, b"resolv.conf")
+    if dns.len > 0 && (had == 0 || w.node(had).size == 0) {
+        // an empty one is filled where it is: on a disk it is a file like any other
+        let i = if had != 0 { had } else { make_node(mut w, etc, b"resolv.conf", N_FILE, 0x1a4) }
+        write_bytes(mut w, i, 0, std.bytes.of_str(dns))
+    }
+    if lookup(mut w, etc, b"hosts") == 0 { let i = make_node(mut w, etc, b"hosts", N_FILE, 0x1a4); write_bytes(mut w, i, 0, b"127.0.0.1 localhost\n::1 localhost\n") }
+}

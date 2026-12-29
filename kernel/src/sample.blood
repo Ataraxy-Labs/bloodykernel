@@ -1,0 +1,271 @@
+/// Samples (perf record): a counter with a period writes where the program was into a ring of memory that the watching program maps, together with
+/// what is needed to read it later: names, mapped files, tasks that came and went. The clocks and the other software counters can be sampled.
+/// What a program costs inside the kernel is told at the place it called from; a processor without a program gives no samples.
+namespace kern
+
+/// What a counter with a period, or one that tells of other things, was asked for, and its ring: page 0 says how far it is written and read.
+pub struct Sampler { period: u64 = 0, freq: bool = false, kinds: u64 = 0, bits: u64 = 0, wake: u64 = 0, regs: u64 = 0, stack: u64 = 0, clock: i64 = -1, chain: u64 = 127, space: u32 = 0
+    ino: u32 = 0, pages: u64 = 0, head: u64 = 0, woke: u64 = 0, came: u64 = 0, lost: u64 = 0, lost_all: u64 = 0, over_: bool = false, out: u64 = 0, news: bool = false, paused: bool = false, most: u64 = 0 }
+const SAMPLE_KINDS: u64 = 0x73fff // of what a sample can hold: all but the call stack of the hardware, the kernel's registers and places in physical memory
+const T_SAMPLE: u32 = 9
+
+/// Looks at a request's part about samples. Below 0 when it can't be had.
+fn ring_asked(b: Vec<u8>, kind: u64, what: u64) -> (i64, Sampler) {
+    let f = r_le(b, 40, 8); let n = r_le(b, 16, 8); let kinds = r_le(b, 24, 8)
+    let r = Sampler { kinds, bits: f, freq: f >> 10 & 1 != 0, wake: r_le(b, 48, 4), regs: r_le(b, 80, 8), stack: r_le(b, 88, 4) }
+    if f >> 25 & 1 != 0 { r.clock = r_le(b, 92, 4).to_i64(); if !(r.clock == 0 || r.clock == 1 || r.clock == 4 || r.clock == 7 || r.clock == 11) { return (-22, r) } }
+    if r_le(b, 108, 2) != 0 { r.chain = r_le(b, 108, 2); if r.chain > 127 { return (-75, r) } }
+    if kinds & 1 << 12 != 0 && (r.regs == 0 || r.regs & ~SAMPLE_REGS != 0) { return (-22, r) }
+    if kinds & 1 << 13 != 0 && (r.stack % 8 != 0 || r.stack >= 65528) { return (-22, r) }
+    if f >> 27 & 1 != 0 { return (-22, r) } // a ring written backwards
+    if n != 0 {
+        if n >> 63 != 0 { return (-22, r) }
+        if kinds & ~SAMPLE_KINDS != 0 || kinds & (1 << 11 | 1 << 15) != 0 { return (-95, r) }
+        r.period = if what < 2 { std.num.max(if r.freq { 1000000000 / n } else { n }, 10000) } else if r.freq { 1 } else { n }
+    }
+    let _ = kind
+    (0, r)
+}
+
+fn seat_vec(mut v: Vec<u64>, k: u64) { while v.len() <= k { v.push(0) } }
+/// From here on the time of whoever runs now belongs to the samples.
+fn sample_from(mut w: World, t: u64) { let k = w.who; seat_vec(mut w.perf_seen, k); w.perf_seen[k] = w.tasks[t].cpu }
+fn sampling_look(mut w: World) needs { K } {
+    let any = w.perfs.any({ x => x.live && x.ring.period != 0 && x.what < 2 })
+    if any && !w.sampling { charge_all(mut w); for k in 0..w.seats.len() { seat_vec(mut w.perf_seen, k); if w.seats[k].cur < w.tasks.len() { w.perf_seen[k] = w.tasks[w.seats[k].cur].cpu } }; let t = w.cur; sample_from(mut w, t) }
+    if w.sampling != any { w.stir += 1 } // nobody answers without a look from now on (rare_things)
+    w.sampling = any
+}
+/// Whether counter `i` looks at task `t` on this processor now, and with which of its looks.
+fn perf_fits(w: World, i: u64, t: u64) -> Option<u64> {
+    if !w.perfs[i].live || (w.perfs[i].cpu != -1 && w.perfs[i].cpu != w.who.to_i64()) || !perf_runs(w, i) { return .None }
+    if w.perfs[i].whole { return .Some(0) }
+    let tid = w.tasks[t].tid
+    for k in 0..w.perfs[i].looks.len() { if w.perfs[i].looks[k].tid == tid { return .Some(k) } }
+    .None
+}
+/// How long the running program may go on before the next sample is due. 0: nobody samples it.
+fn sample_next(w: World) -> u64 needs { K } {
+    if !w.sampling || w.cur >= w.tasks.len() || w.who >= w.perf_seen.len() { return 0 }
+    let best: u64 = 0
+    let n = if w.turn_at == 0 { 0 } else { cpu_now(w).saturating_sub(w.turn_at) }
+    let ran = w.tasks[w.cur].cpu.saturating_sub(w.perf_seen[w.who]) + n
+    for i in 0..w.perfs.len() { if w.perfs[i].ring.period != 0 && w.perfs[i].what < 2 { if perf_fits(w, i, w.cur) is .Some(k) {
+        let l = w.perfs[i].looks[k].left; let l = std.num.max(if l > ran { l - ran } else { 1 }, 10000)
+        if best == 0 || l < best { best = l }
+    } } }
+    best
+}
+/// The program stopped: the samples that fell due while it ran.
+fn sample_time(mut w: World) needs { K, std.Unsafe } {
+    let t = w.cur
+    if !w.loaded || t >= w.tasks.len() || w.tasks[t].state == 2 { return }
+    charge(mut w)
+    let k = w.who; seat_vec(mut w.perf_seen, k)
+    let d = w.tasks[t].cpu.saturating_sub(w.perf_seen[k])
+    w.perf_seen[k] = w.tasks[t].cpu
+    if d == 0 { return }
+    for i in 0..w.perfs.len() { if w.perfs[i].ring.period != 0 && w.perfs[i].what < 2 { perf_passed(mut w, i, t, d, 0) } }
+}
+/// Something a counter counts happened to task `t`: `what` as in perf_had.
+fn perf_count(mut w: World, t: u64, what: u64, va: u64) needs { K, std.Unsafe } {
+    let k = w.who
+    if what == 2 { seat_vec(mut w.seat_faults, k); w.seat_faults[k] += 1 } else { seat_vec(mut w.seat_turns, k); w.seat_turns[k] += 1 }
+    for i in 0..w.perfs.len() { if w.perfs[i].live && w.perfs[i].ring.period != 0 && (w.perfs[i].what == what || what == 2 && w.perfs[i].what == 5) { perf_passed(mut w, i, t, 1, va) } }
+}
+fn perf_passed(mut w: World, i: u64, t: u64, d: u64, va: u64) needs { K, std.Unsafe } {
+    let .Some(k) = perf_fits(w, i, t) else { return }
+    let l = w.perfs[i].looks[k].left; let p = w.perfs[i].ring.period
+    let l = if l == 0 { p } else { l }
+    if d < l { w.perfs[i].looks[k].left = l - d; return }
+    // several periods at once are one sample, as when Linux's timer comes late
+    w.perfs[i].looks[k].left = p - (d - l) % p
+    if w.perfs[i].ring.bits & 0x10 != 0 { return } // nothing about the program itself
+    sample_put(mut w, i, t, va)
+    if w.perfs[i].ring.most > 0 {
+        w.perfs[i].ring.most -= 1
+        if w.perfs[i].ring.most == 0 { perf_turn(mut w, i, false); let o = perf_out(w, i); w.perfs[o].ring.news = true; w.events += 1 }
+    }
+}
+
+fn perf_time(w: World, i: u64) -> u64 needs { K } {
+    let c = w.perfs[i].ring.clock; let n = quiet_clock(w)
+    if c == 0 { n.wrapping_add(w.shift.to_u64()) } else if c == 11 { n.wrapping_add((w.shift + w.ntp.tai * 1000000000).to_u64()) } else { n - std.num.min(n, w.boot) }
+}
+fn perf_pids(w: World, i: u64, t: u64) -> (u32, u32) { let s = w.perfs[i].ring.space; (pid_in(w, s, w.procs[w.tasks[t].proc].pid), pid_in(w, s, w.tasks[t].tid)) }
+fn sample_put(mut w: World, i: u64, t: u64, va: u64) needs { K, std.Unsafe } {
+    let o: Vec<u8> = []; let q = w.perfs[i].ring.kinds; let id = w.perfs[i].id; let f = w.c.frame; let pc = r64(f + F_PC)
+    let (pid, tid) = perf_pids(w, i, t)
+    if q & 1 << 16 != 0 { put_le(mut o, id, 8) }
+    if q & 1 != 0 { put_le(mut o, pc, 8) }
+    if q & 2 != 0 { put_le(mut o, pid.to_u64(), 4); put_le(mut o, tid.to_u64(), 4) }
+    if q & 4 != 0 { put_le(mut o, perf_time(w, i), 8) }
+    if q & 8 != 0 { put_le(mut o, va, 8) }
+    if q & 0x40 != 0 { put_le(mut o, id, 8) }
+    if q & 0x200 != 0 { put_le(mut o, id, 8) }
+    if q & 0x80 != 0 { put_le(mut o, w.who, 8) }
+    if q & 0x100 != 0 { put_le(mut o, w.perfs[i].ring.period, 8) }
+    if q & 0x10 != 0 { let v = perf_value(mut w, i); for x in v { o.push(x) } }
+    if q & 0x20 != 0 {
+        // the program's own chain of frames: each says where the one before it is, and where it was called from
+        let l: Vec<u64> = [0xfffffffffffffe00, pc]; let at_ = sample_frame(w); let n: u64 = 1
+        while at_ != 0 && at_ % 16 == 0 && n < w.perfs[i].ring.chain {
+            let .Some(next) = get64(mut w, at_) else { break }
+            let .Some(from_) = get64(mut w, at_ + 8) else { break }
+            l.push(from_ & 0x7fffffffffff); n += 1
+            if next <= at_ { break }
+            at_ = next
+        }
+        put_le(mut o, l.len(), 8); for x in l { put_le(mut o, x, 8) }
+    }
+    if q & 0x400 != 0 { put_le(mut o, 4, 4); put_le(mut o, 0, 4) }
+    if q & 0x1000 != 0 { put_le(mut o, 2, 8); for k in 0..33u64 { if w.perfs[i].ring.regs >> k & 1 != 0 { put_le(mut o, sample_reg(w, k), 8) } } }
+    if q & 0x2000 != 0 {
+        let sp = r64(f + F_SP); let n = std.num.min(w.perfs[i].ring.stack, 60000 / 8 * 8 - std.num.min(o.len(), 30000)); let had: u64 = 0
+        put_le(mut o, n, 8)
+        while had < n { let part = std.num.min(n - had, PG - (sp + had) % PG); let .Some(b) = user_bytes(mut w, sp + had, part) else { break }; for x in b { o.push(x) }; had += part }
+        for k in had..n { o.push(0) }
+        if n > 0 { put_le(mut o, had, 8) }
+    }
+    if q & 0x4000 != 0 { put_le(mut o, 0, 8) }
+    if q & 0x20000 != 0 { put_le(mut o, 0, 8) }
+    ring_write(mut w, i, T_SAMPLE, 2, o)
+}
+/// Who, when and where, at the end of everything that is not a sample.
+fn perf_tail(w: World, i: u64, t: u64, mut o: Vec<u8>) needs { K } {
+    let q = w.perfs[i].ring.kinds; let id = w.perfs[i].id
+    if w.perfs[i].ring.bits >> 18 & 1 == 0 { return }
+    let (pid, tid) = perf_pids(w, i, t)
+    if q & 2 != 0 { put_le(mut o, pid.to_u64(), 4); put_le(mut o, tid.to_u64(), 4) }
+    if q & 4 != 0 { put_le(mut o, perf_time(w, i), 8) }
+    if q & 0x40 != 0 { put_le(mut o, id, 8) }
+    if q & 0x200 != 0 { put_le(mut o, id, 8) }
+    if q & 0x80 != 0 { put_le(mut o, w.who, 8) }
+    if q & 1 << 16 != 0 { put_le(mut o, id, 8) }
+}
+fn perf_out(w: World, i: u64) -> u64 { let o = w.perfs[i].ring.out; if o != 0 && o <= w.perfs.len() && w.perfs[o - 1].live { o - 1 } else { i } }
+fn ring_u64(mut w: World, i: u64, off: u64, v: u64) needs { K, std.Unsafe } { let ino = w.perfs[i].ring.ino; let p = page_to_write(mut w, ino, off / PG); if p != 0 { w64(at(w, p) + off % PG, v) } }
+/// Writes one record. What finds no room is counted and told with the next that does.
+fn ring_write(mut w: World, i: u64, kind: u32, misc: u64, body: Vec<u8>) needs { K, std.Unsafe } {
+    let r = perf_out(w, i)
+    if w.perfs[r].ring.ino == 0 || w.perfs[r].ring.pages == 0 { return }
+    if w.perfs[r].ring.paused { w.perfs[r].ring.lost += 1; w.perfs[i].ring.lost_all += 1; return }
+    let o: Vec<u8> = []
+    if w.perfs[r].ring.lost > 0 {
+        let x: Vec<u8> = []; put_le(mut x, w.perfs[i].id, 8); put_le(mut x, w.perfs[r].ring.lost, 8)
+        let t = w.cur; perf_tail(w, i, t, mut x)
+        put_le(mut o, 2, 4); put_le(mut o, 0, 2); put_le(mut o, x.len() + 8, 2); for y in x { o.push(y) }
+    }
+    put_le(mut o, kind.to_u64(), 4); put_le(mut o, misc, 2); put_le(mut o, body.len() + 8, 2); for y in body { o.push(y) }
+    let ino = w.perfs[r].ring.ino; let size = w.perfs[r].ring.pages * PG; let head = w.perfs[r].ring.head
+    if !w.perfs[r].ring.over_ {
+        let first = page_to_write(mut w, ino, 0)
+        let tail = if first == 0 { 0 } else { r64(at(w, first) + 1032) }
+        if w.many { std.sync.fence(.SeqCst) }
+        if head.wrapping_sub(tail) + o.len() > size { w.perfs[r].ring.lost += 1; w.perfs[i].ring.lost_all += 1; return }
+    }
+    w.perfs[r].ring.lost = 0
+    let k: u64 = 0
+    while k < o.len() { ring_u64(mut w, r, PG + (head + k) % size, r_le(o, k, 8)); k += 8 }
+    if w.many { std.sync.fence(.SeqCst) }
+    head += o.len(); w.perfs[r].ring.head = head
+    ring_u64(mut w, r, 1024, head)
+    // whoever waits for the ring is told when half of it, or as much as was asked for, is new
+    let by_bytes = w.perfs[i].ring.bits >> 14 & 1 != 0
+    let mark = std.num.min(if by_bytes && w.perfs[i].ring.wake != 0 { w.perfs[i].ring.wake } else { size / 2 }, size)
+    let tell = head - w.perfs[r].ring.woke > mark
+    if tell { w.perfs[r].ring.woke += mark }
+    if kind == T_SAMPLE && !by_bytes && w.perfs[i].ring.wake != 0 { w.perfs[r].ring.came += 1; if w.perfs[r].ring.came >= w.perfs[i].ring.wake { w.perfs[r].ring.came = 0; tell = true } }
+    if tell { w.perfs[r].ring.news = true; w.events += 1 }
+}
+fn perf_ready(mut w: World, i: u64) -> u32 {
+    let r = perf_out(w, i)
+    if w.perfs[r].ring.ino == 0 || (w.perfs[i].over && w.perfs[i].looks.len() == 0) { return 16 }
+    if w.perfs[r].ring.news { w.perfs[r].ring.news = false; 1 } else { 0 }
+}
+/// The ring is made when it is mapped: one page about it, then none or a power of two for what is told. Its node, or an error.
+fn ring_mapped(mut w: World, i: u64, len: u64, writes: bool) -> i64 needs { K, std.Unsafe } {
+    let n = len / PG - 1
+    if len % PG != 0 || n & (n.wrapping_sub(1)) != 0 && n != 0 || w.perfs[i].cpu == -1 && w.perfs[i].inherit { return -22 }
+    let r = perf_out(w, i)
+    if w.perfs[r].ring.ino != 0 { return if w.perfs[r].ring.pages == n { w.perfs[r].ring.ino.to_i64() } else { -22 } }
+    if r != i { return -22 }
+    let all: u64 = n + 1
+    for x in w.perfs { if x.live && x.ring.ino != 0 { all += x.ring.pages + 1 } }
+    let own = limit_of(w, me(w), 8).0
+    if all > 129 * cpus(w) && all - 129 * cpus(w) > own / PG && !right_in(w, 0, 14) { return -1 }
+    let ino = node_new(mut w, Node { kind: N_FILE, mode: 0x180, nlink: 0, size: len })
+    hold_ino(mut w, ino)
+    w.perfs[i].ring.ino = ino; w.perfs[i].ring.pages = n; w.perfs[i].ring.over_ = !writes
+    ring_u64(mut w, i, 40, 2) // nothing here is read without the kernel
+    ring_u64(mut w, i, 72, 96); ring_u64(mut w, i, 1040, PG); ring_u64(mut w, i, 1048, n * PG)
+    ino.to_i64()
+}
+fn ring_output(mut w: World, i: u64, v: u64) -> i64 {
+    if v & 0xffffffff == 0xffffffff { w.perfs[i].ring.out = 0; return 0 }
+    let g = open_of(w, v & 0xffffffff)
+    if g == 0 || w.files[g].kind != F_PERF { return -9 }
+    let o = w.files[g].a
+    if o == i || w.perfs[i].cpu != w.perfs[o].cpu || (w.perfs[i].cpu == -1 && w.perfs[i].by != w.perfs[o].by) || w.perfs[i].ring.clock != w.perfs[o].ring.clock || w.perfs[i].ring.ino != 0 { return -22 }
+    w.perfs[i].ring.out = perf_out(w, o) + 1
+    0
+}
+
+// ---- what is told beside the samples
+
+fn perf_tells(w: World, i: u64, t: u64, bits: u64) -> bool { w.perfs[i].live && w.perfs[i].ring.bits & bits != 0 && perf_fits(w, i, t).is_some() }
+/// A task came (7) or went (4). `t` is told about, `up` is who made it.
+fn perf_task_told(mut w: World, kind: u32, t: u64, up_pid: u32, up_tid: u32, by: u64) needs { K, std.Unsafe } {
+    for i in 0..w.perfs.len() { if perf_tells(w, i, by, 1 << 8 | 1 << 9 | 1 << 13 | 1 << 17 | 1 << 23) {
+        let o: Vec<u8> = []; let (pid, tid) = perf_pids(w, i, t); let s = w.perfs[i].ring.space
+        put_le(mut o, pid.to_u64(), 4); put_le(mut o, pid_in(w, s, up_pid).to_u64(), 4); put_le(mut o, tid.to_u64(), 4); put_le(mut o, pid_in(w, s, up_tid).to_u64(), 4); put_le(mut o, perf_time(w, i), 8)
+        perf_tail(w, i, by, mut o)
+        ring_write(mut w, i, kind, 0, o)
+    } }
+}
+fn perf_name(mut w: World, t: u64, exec: bool) needs { K, std.Unsafe } {
+    for i in 0..w.perfs.len() { if perf_tells(w, i, t, 1 << 9) {
+        let o: Vec<u8> = []; let (pid, tid) = perf_pids(w, i, t)
+        put_le(mut o, pid.to_u64(), 4); put_le(mut o, tid.to_u64(), 4)
+        for x in std.bytes.of_str(w.tasks[t].name) { o.push(x) }
+        o.push(0); while o.len() % 8 != 0 { o.push(0) }
+        perf_tail(w, i, t, mut o)
+        ring_write(mut w, i, 3, if exec { 0x2000 } else { 0 }, o)
+    } }
+}
+/// The running program has something new in its memory from `a` to `z`.
+fn perf_mapped(mut w: World, a: u64, z: u64) needs { K, std.Unsafe } {
+    let t = w.cur; let m = w.procs[w.tasks[t].proc].mm
+    if !w.perfs.any({ x => x.live && x.ring.bits & (1 << 8 | 1 << 17 | 1 << 23) != 0 }) { return }
+    for v in w.mms[m].maps.clone() {
+        if v.end <= a || v.start >= z { continue }
+        let runs = v.prot & X != 0
+        let name = map_name(mut w, m, v)
+        for i in 0..w.perfs.len() { if perf_tells(w, i, t, if runs { 1 << 8 | 1 << 23 } else { 1 << 17 }) {
+            let o: Vec<u8> = []; let (pid, tid) = perf_pids(w, i, t); let long = w.perfs[i].ring.bits >> 23 & 1 != 0
+            put_le(mut o, pid.to_u64(), 4); put_le(mut o, tid.to_u64(), 4); put_le(mut o, v.start, 8); put_le(mut o, v.end - v.start, 8); put_le(mut o, if v.ino != 0 { v.off } else { 0 }, 8)
+            if long { put_le(mut o, 0, 8); put_le(mut o, v.ino.to_u64(), 8); put_le(mut o, 0, 8); put_le(mut o, (v.prot & 7).to_u64(), 4); put_le(mut o, if v.flags & SHARED != 0 { 1 } else { 2 }, 4) }
+            for x in std.bytes.of_str(if name.len() > 0 { name.clone() } else { "//anon" }) { o.push(x) }
+            o.push(0); while o.len() % 8 != 0 { o.push(0) }
+            perf_tail(w, i, t, mut o)
+            ring_write(mut w, i, if long { 10 } else { 1 }, if runs { 2 } else { 0x2002 }, o)
+        } }
+    }
+}
+
+/// /sys/bus/event_source: which kinds of counters there are, for programs that look there first.
+const PERF_KINDS: [(str, str); 3] = [("software", "1\n"), ("tracepoint", "2\n"), ("breakpoint", "5\n")]
+fn bus_place(p: [str]) -> (u8, str) {
+    if p.len() == 3 || (p.len() == 4 && p[3] == "event_source") || (p.len() == 5 && p[3] == "event_source" && p[4] == "devices") { return ('d', "") }
+    if p.len() < 6 || p.len() > 7 || p[3] != "event_source" || p[4] != "devices" { return (0, "") }
+    for x in PERF_KINDS { if x.0 == p[5] { return if p.len() == 6 { ('d', "") } else if p[6] == "type" { ('f', x.1.clone()) } else if p[6] == "uevent" { ('f', "") } else { (0, "") } } }
+    (0, "")
+}
+fn bus_names(p: [str]) -> Vec<str> {
+    if p.len() == 3 { return ["event_source"] }
+    if p.len() == 4 { return ["devices"] }
+    if p.len() == 6 { return ["type", "uevent"] }
+    let o: Vec<str> = []
+    if p.len() == 5 { for x in PERF_KINDS { o.push(x.0.clone()) } }
+    o
+}

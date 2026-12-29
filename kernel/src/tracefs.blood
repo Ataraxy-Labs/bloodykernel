@@ -1,0 +1,234 @@
+/// tracefs: what happens in the kernel, one line each. The events here are those that really happen in this kernel, and a probe can be put on the functions of
+/// Linux that have an exact counterpart; every other name is refused, as Linux refuses a name it doesn't know. The one tracer is "nop".
+namespace kern
+
+const TMARK: u32 = 0x48000000
+const TF_CLOCK: str = "[local] global counter uptime perf mono mono_raw boot tai\n"
+/// Functions a probe can be put on: the end of a task, the kill when memory is out, and the making of a task.
+const TF_SPOTS: [str; 3] = ["do_exit", "oom_kill_process", "kernel_clone"]
+const TF_HEAD: str = "    field:unsigned short common_type;    offset:0;    size:2;    signed:0;\n    field:unsigned char common_flags;    offset:2;    size:1;    signed:0;\n    field:unsigned char common_preempt_count;    offset:3;    size:1;    signed:0;\n    field:int common_pid;    offset:4;    size:4;    signed:1;\n\n"
+const TF_EVENTS: [(str, str, u64, str); 5] = [
+    ("raw_syscalls", "sys_enter", 24, "    field:long id;    offset:8;    size:8;    signed:1;\n    field:unsigned long args[6];    offset:16;    size:48;    signed:0;\n\nprint fmt: \"NR %ld (%lx, %lx, %lx, %lx, %lx, %lx)\", REC->id, REC->args[0], REC->args[1], REC->args[2], REC->args[3], REC->args[4], REC->args[5]\n"),
+    ("raw_syscalls", "sys_exit", 25, "    field:long id;    offset:8;    size:8;    signed:1;\n    field:long ret;    offset:16;    size:8;    signed:1;\n\nprint fmt: \"NR %ld = %ld\", REC->id, REC->ret\n"),
+    ("sched", "sched_process_exec", 239, "    field:__data_loc char[] filename;    offset:8;    size:4;    signed:0;\n    field:pid_t pid;    offset:12;    size:4;    signed:1;\n    field:pid_t old_pid;    offset:16;    size:4;    signed:1;\n\nprint fmt: \"filename=%s pid=%d old_pid=%d\", __get_str(filename), REC->pid, REC->old_pid\n"),
+    ("sched", "sched_process_exit", 235, "    field:char comm[16];    offset:8;    size:16;    signed:0;\n    field:pid_t pid;    offset:24;    size:4;    signed:1;\n    field:int prio;    offset:28;    size:4;    signed:1;\n    field:bool group_dead;    offset:32;    size:1;    signed:0;\n\nprint fmt: \"comm=%s pid=%d prio=%d group_dead=%s\", REC->comm, REC->pid, REC->prio, REC->group_dead ? \"true\" : \"false\"\n"),
+    ("sched", "sched_process_fork", 238, "    field:__data_loc char[] parent_comm;    offset:8;    size:4;    signed:0;\n    field:pid_t parent_pid;    offset:12;    size:4;    signed:1;\n    field:__data_loc char[] child_comm;    offset:16;    size:4;    signed:0;\n    field:pid_t child_pid;    offset:20;    size:4;    signed:1;\n\nprint fmt: \"comm=%s pid=%d child_comm=%s child_pid=%d\", __get_str(parent_comm), REC->parent_pid, __get_str(child_comm), REC->child_pid\n")]
+/// An event: `spot` is the function when it is a probe.
+pub struct TEv { set: str, name: str, id: u64, on: bool = false, spot: str = "", hits: u64 = 0 }
+pub struct Tf { root: u32 = 0, sb: u32 = 0, on: bool = true, any: bool = false, evs: Vec<TEv> = [], files: Vec<str> = [], lines: Vec<str> = [], from_: u64 = 0, held: u64 = 0, wrote: u64 = 0, most: u64 = 1410, ids: u64 = 1917 }
+
+fn tf_file(mut w: World, dir: u32, path: str, mode: u32) needs { K, std.Unsafe } {
+    let own_ = w.node(dir); let now = quiet_clock(w)
+    let k = w.tf.files.len()
+    for i in 0..w.tf.files.len() { if w.tf.files[i] == "" { k = i; break } }
+    if k == w.tf.files.len() { w.tf.files.push(path.clone()) } else { w.tf.files[k] = path.clone() }
+    let n = node_new(mut w, Node { kind: N_FILE, mode, pipe: TMARK | k.to_u32(), uid: own_.uid, gid: own_.gid, mtime: now, atime: now, ctime: now })
+    enter(mut w, dir, std.bytes.of_str(last_part(path)), n)
+}
+fn tf_dir(mut w: World, dir: u32, name: str) -> u32 needs { K, std.Unsafe } {
+    let there = lookup(mut w, dir, std.bytes.of_str(name))
+    if there != 0 { return there }
+    let own_ = w.node(dir); let now = quiet_clock(w)
+    let n = node_new(mut w, Node { kind: N_DIR, mode: 0x1ed, pipe: TMARK, uid: own_.uid, gid: own_.gid, mtime: now, atime: now, ctime: now })
+    enter(mut w, dir, std.bytes.of_str(name), n)
+    n
+}
+fn tf_event(mut w: World, set: str, name: str) needs { K, std.Unsafe } {
+    let r = w.tf.root; let e = tf_dir(mut w, r, "events"); let s = tf_dir(mut w, e, set)
+    if lookup(mut w, s, b"enable") == 0 { tf_file(mut w, s, "events/$set/enable", 0x1a0) }
+    let d = tf_dir(mut w, s, name)
+    tf_file(mut w, d, "events/$set/$name/enable", 0x1a0); tf_file(mut w, d, "events/$set/$name/format", 0x120); tf_file(mut w, d, "events/$set/$name/id", 0x120)
+}
+fn tf_mount(mut w: World, src: str, opts: str) -> i64 needs { K, std.Unsafe } {
+    if !right_in(w, 0, 21) { return -1 }
+    let mode: Option<u32> = .None; let uid: Option<u32> = .None; let gid: Option<u32> = .None
+    for o in opts.split(",") {
+        if o == "" { continue }
+        let kv = o.split("=")
+        if kv.len() != 2 || !one_of(kv[0], "mode uid gid") { return -22 }
+        let .Some(v) = whole32(kv[1], kv[0] == "mode") else { return -22 }
+        if kv[0] == "mode" { mode = .Some(v & 0xfff) } else if kv[0] == "uid" { uid = .Some(v) } else { gid = .Some(v) }
+    }
+    if w.tf.root == 0 {
+        let now = quiet_clock(w)
+        let r = node_new(mut w, Node { kind: N_DIR, mode: 0x1c0, pipe: TMARK, mtime: now, atime: now, ctime: now })
+        w.tf.root = r
+        for x in [("available_events", 0x120u32), ("available_filter_functions", 0x120), ("available_tracers", 0x120), ("buffer_size_kb", 0x1a0), ("current_tracer", 0x1a0), ("kprobe_events", 0x1a0), ("kprobe_profile", 0x120), ("set_event", 0x1a0), ("trace", 0x1a0), ("trace_clock", 0x1a0), ("trace_marker", 0x90), ("tracing_on", 0x1a0)] { tf_file(mut w, r, x.0, x.1) }
+        let e = tf_dir(mut w, r, "events")
+        tf_file(mut w, e, "events/enable", 0x1a0)
+        for i in 0..TF_EVENTS.len() { let x = TF_EVENTS[i]; w.tf.evs.push(TEv { set: x.0.clone(), name: x.1.clone(), id: x.2 }); tf_event(mut w, x.0, x.1) }
+    }
+    let r = w.tf.root
+    let n = w.node(r); let was = n
+    if mode is .Some(v) { n.mode = v }; if uid is .Some(v) { n.uid = v }; if gid is .Some(v) { n.gid = v }
+    if n.mode != was.mode || n.uid != was.uid || n.gid != was.gid { w.set_node(r, n) }
+    let s = w.tf.sb.to_u64()
+    if s != 0 && s < w.sbs.len() && w.sbs[s].kind == "tracefs" && w.sbs[s].root == r { return s.to_i64() }
+    let q = sb_new(mut w, "tracefs", src, "", r)
+    w.tf.sb = q
+    q.to_i64()
+}
+fn tf_is(n: Node) -> bool { n.pipe & 0xfe000000 == TMARK && (n.kind == N_FILE || n.kind == N_DIR) }
+fn tf_path(w: World, ino: u32) -> str needs { std.Unsafe } { let k = (w.nodes.get(ino.to_u64()).pipe & 0xffff).to_u64(); if k < w.tf.files.len() { w.tf.files[k].clone() } else { "" } }
+/// Whether all, none or some of a set are on.
+fn tf_state(w: World, set: str) -> str {
+    let on = false; let off = false
+    for x in w.tf.evs { if set == "" || x.set == set { if x.on { on = true } else { off = true } } }
+    if on && off { "X\n" } else if on { "1\n" } else { "0\n" }
+}
+fn tf_any(mut w: World) { let was = w.tf.any; w.tf.any = w.tf.on && w.tf.evs.any({ x => x.on }); if w.tf.any != was { w.stir += 1; w.poke = true } } // the card with quick answers has to go
+fn tf_pad(s: str, n: u64, left: bool) -> str { let o = s.clone(); while o.len() < n { o = if left { " $o" } else { "$o " } }; o }
+fn tf_zeros(v: u64, n: u64) -> str { let o = "$v"; while o.len() < n { o = "0$o" }; o }
+/// One line about task `t`.
+fn tf_say(mut w: World, t: u64, what: str) needs { K } {
+    if !w.tf.on { return }
+    let us = quiet_clock(w).wrapping_sub(w.boot) / 1000
+    let line = "${tf_pad(w.tasks[t].name, 16, true)}-${tf_pad("${w.tasks[t].tid}", 7, false)} [${tf_zeros(w.who, 3)}] ..... ${tf_pad("${us / 1000000}", 5, true)}.${tf_zeros(us % 1000000, 6)}: $what\n"
+    w.tf.held += line.len(); w.tf.wrote += 1
+    w.tf.lines.push(line)
+    let most = w.tf.most * 1024 * cpus(w)
+    while w.tf.held > most && w.tf.from_ < w.tf.lines.len() { w.tf.held -= w.tf.lines[w.tf.from_].len(); w.tf.lines[w.tf.from_] = ""; w.tf.from_ += 1 }
+    if w.tf.from_ > 4096 && w.tf.from_ * 2 > w.tf.lines.len() { let k = w.tf.from_; w.tf.lines = w.tf.lines[k..].to_vec(); w.tf.from_ = 0 }
+}
+fn tf_hit(mut w: World, t: u64, k: u64, what: str) needs { K } { if w.tf.evs[k].on { tf_say(mut w, t, "${w.tf.evs[k].name}: $what") } }
+/// A function with a counterpart here was reached.
+fn tf_spot(mut w: World, t: u64, spot: str) needs { K } {
+    for k in 5..w.tf.evs.len() { if w.tf.evs[k].on && w.tf.evs[k].spot == spot { w.tf.evs[k].hits += 1; let name = w.tf.evs[k].name.clone(); tf_say(mut w, t, "$name: ($spot+0x0/0x4)") } }
+}
+fn tf_enter(mut w: World, t: u64, nr: u64) needs { K, std.Unsafe } { if w.tf.evs[0].on { let f = w.c.frame; tf_hit(mut w, t, 0, "NR $nr (${hex_small(r64(f))}, ${hex_small(r64(f + 8))}, ${hex_small(r64(f + 16))}, ${hex_small(r64(f + 24))}, ${hex_small(r64(f + 32))}, ${hex_small(r64(f + 40))})") } }
+fn tf_leave(mut w: World, t: u64, nr: u64, rc: i64) needs { K } { if w.tf.evs[1].on { tf_hit(mut w, t, 1, "NR $nr = $rc") } }
+fn tf_forked(mut w: World, t: u64, i: u64) needs { K } { tf_spot(mut w, t, "kernel_clone"); let (a, b, c, d) = (w.tasks[t].name.clone(), w.tasks[t].tid, w.tasks[i].name.clone(), w.tasks[i].tid); tf_hit(mut w, t, 4, "comm=$a pid=$b child_comm=$c child_pid=$d") }
+fn tf_ended(mut w: World, t: u64) needs { K } {
+    tf_spot(mut w, t, "do_exit")
+    let p = w.tasks[t].proc; let last = true
+    for i in 0..w.tasks.len() { if i != t && w.tasks[i].proc == p && w.tasks[i].state != 2 { last = false } }
+    let (a, b, c) = (w.tasks[t].name.clone(), w.tasks[t].tid, w.procs[p].nice.to_i64() + 120)
+    tf_hit(mut w, t, 3, "comm=$a pid=$b prio=$c group_dead=$last")
+}
+
+fn tf_text(mut w: World, ino: u32) -> str needs { K, std.Unsafe } {
+    if ms_is(w.node(ino)) { return ms_text(w, ino) }
+    let p = tf_path(w, ino); let q = p.split("/")
+    if q.len() == 4 {
+        for x in w.tf.evs { if x.set == q[1] && x.name == q[2] {
+            if q[3] == "id" { return "${x.id}\n" }
+            if q[3] == "enable" { return if x.on { "1\n" } else { "0\n" } }
+            let rest = "    field:unsigned long __probe_ip;    offset:8;    size:8;    signed:0;\n\nprint fmt: \"(%lx)\", REC->__probe_ip\n"
+            for i in 0..TF_EVENTS.len() { if TF_EVENTS[i].1 == x.name && x.spot == "" { rest = TF_EVENTS[i].3.clone() } }
+            return "name: ${x.name}\nID: ${x.id}\nformat:\n${"$TF_HEAD$rest".replace("    ", "\t")}"
+        } }
+        return ""
+    }
+    if q.len() == 3 { return tf_state(w, q[1]) }
+    let o = ""
+    match p {
+        "events/enable" => tf_state(w, ""),
+        "tracing_on" => if w.tf.on { "1\n" } else { "0\n" },
+        "current_tracer" | "available_tracers" => "nop\n",
+        "trace_clock" => TF_CLOCK.clone(),
+        "buffer_size_kb" => "${w.tf.most}\n",
+        "available_events" => { for x in w.tf.evs { o.push("${x.set}:${x.name}\n") }; o }
+        "available_filter_functions" => { for x in TF_SPOTS { o.push("$x\n") }; o }
+        "set_event" => { for x in w.tf.evs { if x.on { o.push("${x.set}:${x.name}\n") } }; o }
+        "kprobe_events" => { for x in w.tf.evs { if x.spot != "" { o.push("p:${x.set}/${x.name} ${x.spot}\n") } }; o }
+        "kprobe_profile" => { for x in w.tf.evs { if x.spot != "" { o.push("  ${tf_pad(x.name, 44, false)} ${tf_pad("${x.hits}", 15, true)} ${tf_pad("0", 15, true)}\n") } }; o }
+        "trace" => {
+            o.push("# tracer: nop\n#\n# entries-in-buffer/entries-written: ${w.tf.lines.len() - w.tf.from_}/${w.tf.wrote}   #P:${cpus(w)}\n#\n#                                _-----=> irqs-off/BH-disabled\n#                               / _----=> need-resched\n#                              | / _---=> hardirq/softirq\n#                              || / _--=> preempt-depth\n#                              ||| / _-=> migrate-disable\n#                              |||| /     delay\n#           TASK-PID     CPU#  |||||  TIMESTAMP  FUNCTION\n#              | |         |   |||||     |         |\n")
+            for i in w.tf.from_..w.tf.lines.len() { o.push(w.tf.lines[i]) }
+            o
+        }
+        _ => ""
+    }
+}
+fn tf_clear(mut w: World) { w.tf.lines = []; w.tf.from_ = 0; w.tf.held = 0; w.tf.wrote = 0 }
+/// Opened to be written from the start: the old content goes at once.
+fn tf_fresh(mut w: World, ino: u32) -> i64 needs { K, std.Unsafe } {
+    if ms_is(w.node(ino)) { return 0 }
+    let p = tf_path(w, ino)
+    if p == "trace" { tf_clear(mut w) }
+    if p == "set_event" { for i in 0..w.tf.evs.len() { w.tf.evs[i].on = false }; tf_any(mut w) }
+    if p == "kprobe_events" {
+        if w.tf.evs.any({ x => x.spot != "" && x.on }) { return -16 }
+        while w.tf.evs.len() > 5 { tf_unprobe(mut w, 5) }
+    }
+    0
+}
+fn tf_unprobe(mut w: World, k: u64) needs { K, std.Unsafe } {
+    let (set, name) = (w.tf.evs[k].set.clone(), w.tf.evs[k].name.clone())
+    w.tf.evs.retain({ x => !(x.name == name && x.set == set) })
+    let r = w.tf.root; let e = tf_dir(mut w, r, "events"); let s = tf_dir(mut w, e, set); let d = tf_dir(mut w, s, name)
+    for x in ["enable", "format", "id"] { tf_gone(mut w, d, x, "events/$set/$name/$x") }
+    leave(mut w, s, std.bytes.of_str(name)); unlink_ino(mut w, d)
+    if !w.tf.evs.any({ x => x.set == set }) { tf_gone(mut w, s, "enable", "events/$set/enable"); leave(mut w, e, std.bytes.of_str(set)); unlink_ino(mut w, s) }
+}
+fn tf_gone(mut w: World, dir: u32, name: str, path: str) needs { K, std.Unsafe } {
+    let n = lookup(mut w, dir, std.bytes.of_str(name))
+    if n != 0 { leave(mut w, dir, std.bytes.of_str(name)); unlink_ino(mut w, n) }
+    for i in 0..w.tf.files.len() { if w.tf.files[i] == path { w.tf.files[i] = "" } }
+}
+/// Turns events on or off by name: "set:name", "set", "name", with * for all. False when nothing has that name.
+fn tf_choose(mut w: World, s: str, on: bool) -> bool {
+    let q = s.split(":"); let hit = false
+    for i in 0..w.tf.evs.len() {
+        let (a, b) = (w.tf.evs[i].set.clone(), w.tf.evs[i].name.clone())
+        if if q.len() == 2 { (q[0] == a || q[0] == "*" || q[0] == "") && (q[1] == b || q[1] == "*" || q[1] == "") } else { s == a || s == b || s == "*" } { w.tf.evs[i].on = on; hit = true }
+    }
+    tf_any(mut w)
+    hit
+}
+fn tf_named(s: str) -> bool { if s == "" { return false }; let first = true; for c in std.bytes.of_str(s) { if !(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (!first && c >= '0' && c <= '9')) { return false }; first = false }; true }
+fn tf_probe(mut w: World, s: str) -> i64 needs { K, std.Unsafe } {
+    let q: Vec<str> = []
+    for x in s.split(" ") { if x != "" { q.push(x.clone()) } }
+    let h = q[0].split(":")
+    if h.len() > 2 || (h[0] != "p" && h[0] != "-") { return -22 }
+    let set = "kprobes"; let name = ""
+    if h.len() == 2 { let g = h[1].split("/"); if g.len() == 2 { set = g[0].clone(); name = g[1].clone() } else { name = h[1].clone() }; if !tf_named(name) || !tf_named(set) { return -22 } }
+    if h[0] == "-" {
+        if name == "" { return -22 }
+        for k in 5..w.tf.evs.len() { if w.tf.evs[k].name == name && w.tf.evs[k].set == set { if w.tf.evs[k].on { return -16 }; tf_unprobe(mut w, k); return 0 } }
+        return -2
+    }
+    if q.len() != 2 || !one_of(q[1], "do_exit oom_kill_process kernel_clone") { return -22 } // what it could show besides, registers and memory of ours, is refused
+    if name == "" { name = "p_${q[1]}_0" }
+    for x in w.tf.evs { if x.name == name && x.set == set { return -17 } }
+    if one_of(set, "raw_syscalls sched enable") || name == "enable" { return -22 }
+    w.tf.ids += 1
+    let id = w.tf.ids
+    w.tf.evs.push(TEv { set: set.clone(), name: name.clone(), id, spot: q[1].clone() })
+    tf_event(mut w, set, name)
+    0
+}
+fn tf_write(mut w: World, ino: u32, b: Vec<u8>) -> i64 needs { K, std.Unsafe } {
+    if ms_is(w.node(ino)) { return ms_write(mut w, ino, b) }
+    let p = tf_path(w, ino); let q = p.split("/"); let done = b.len().to_i64()
+    let raw = std.text.from_utf8_lossy(b); let v = std.text.trim(raw)
+    if q[q.len() - 1] == "enable" {
+        if v != "0" && v != "1" { return -22 }
+        for i in 0..w.tf.evs.len() { if (q.len() < 3 || w.tf.evs[i].set == q[1]) && (q.len() < 4 || w.tf.evs[i].name == q[2]) { w.tf.evs[i].on = v == "1" } }
+        tf_any(mut w)
+        return done
+    }
+    match p {
+        "tracing_on" => { if !digits(v) { return -22 }; w.tf.on = plain_number(v) != 0; tf_any(mut w); done }
+        "trace" => done,
+        "trace_marker" => { if !w.tf.on { return -9 }; let s = if raw.ends_with("\n") { std.text.from_utf8_lossy(std.bytes.of_str(raw)[..raw.len() - 1]) } else { raw.clone() }; let t = w.cur; tf_say(mut w, t, "tracing_mark_write: $s"); done }
+        "current_tracer" => if v == "nop" { done } else { -22 },
+        "trace_clock" => if v == "local" { done } else { -22 }, // the others are named, and not made
+        "buffer_size_kb" => { if !digits(v) || plain_number(v) == 0 || plain_number(v) > 65536 { return -22 }; w.tf.most = plain_number(v); done }
+        "set_event" => {
+            // one name for each write: the rest is the next write's
+            let i: u64 = 0
+            while i < b.len() && b[i] <= ' ' { i += 1 }
+            let from_ = i
+            while i < b.len() && b[i] > ' ' { i += 1 }
+            if i == from_ { return done }
+            let off = b[from_] == '!'
+            let y = std.text.from_utf8_lossy(b[from_ + (if off { 1 } else { 0 })..i])
+            if !tf_choose(mut w, y, !off) { return -22 }
+            std.num.min(i + 1, b.len()).to_i64()
+        }
+        "kprobe_events" => { for s in v.split("\n") { let y = std.text.trim(s); if y == "" || y.starts_with("#") { continue }; let r = tf_probe(mut w, y); if r < 0 { return r } }; done }
+        _ => -22
+    }
+}

@@ -1,0 +1,18 @@
+a pipe into the table [0, ([(1, 0)], [0, 1]), ([(255, 0)], [2, 3]), ([(8, 'EINVAL')], [0, 0]), ([(20, 'EINVAL')], [0, 0]), ([(3, 'EINVAL')], [0, 0]), ([(0, 0)], [True, True]), [(5, 5)]]
+a ring that grows ['EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 3, (3, 4, 0, 3), 0, 16, 64, (3, 4, 0, 3), 15, 63, 16, 64, 1, [(0, 0), (1, 0), (2, 0), (3, 0)], 16, 'EOVERFLOW', 'EOVERFLOW', 16, 0, 2, 2, 1, [(7, 0)], 'EINVAL', 0, 32768, 65536]
+names of devices [0, 40, 'ENODEV', 'EEXIST', 'EINVAL', 'EINVAL', 'EINVAL', 40, ['two0'], 0, 40, ['six0'], 0]
+clone that shares its queue 1792
+list of timers Timer List Version: v0.10
+a mount below another [['old x', 'new new'], 'EINVAL', 'EINVAL', 0, ['old'], ['old x', 'new x'], 0, ['new'], ['new x'], 'EINVAL', 0, [], 0]
+ended while a pipe opens [[9, 'ENXIO'], [1024, 'ENXIO'], [1280, 'ENXIO'], [9, b''], [1024, b''], [1280, b'']]
+a top folder that is removed [[], 0, '0o40755', 'ENOENT', 'ENOENT', 0, True]
+overlay [0, [',uuid=on'], 'EXDEV', [('o', ['d', 'e'], []), ('o/d', ['in'], ['f', 's']), ('o/d/in', [], ['g']), ('o/e', [], [])], 'ENOENT', 'ENOENT', 'ENOENT', 'EEXIST', ['f', 'in', 's'], 'ENOENT', 'EXDEV', [('o', ['d', 'e'], []), ('o/d', ['in'], ['f', 's']), ('o/d/in', [], ['g']), ('o/e', [], [])], 'ENOENT', True, ['f', 'gone', 'in', 's'], 0, 0, [('o', ['d', 'e'], []), ('o/d', ['in'], ['f', 's']), ('o/d/in', [], ['g']), ('o/e', [], [])], 0, 0]
+overlay,redirect_dir=on [0, [',redirect_dir=on,uuid=on'], None, [('o', ['e', 'n'], []), ('o/e', [], []), ('o/n', ['in'], ['f', 's']), ('o/n/in', [], ['g'])], 'below', 'deep', 'f', None, [], None, None, [('o', ['d', 'n'], []), ('o/d', ['e'], []), ('o/d/e', ['in'], []), ('o/d/e/in', [], ['g']), ('o/n', [], ['f', 's'])], None, True, ['f', 'gone', 'in', 's'], 0, 0, [('o', ['d', 'n'], []), ('o/d', ['e'], []), ('o/d/e', ['in'], []), ('o/d/e/in', [], ['g']), ('o/n', [], ['f', 's'])], 0, 0]
+overlay,index=on [0, [',index=on,uuid=on'], 'EXDEV', [('o', ['d', 'e'], []), ('o/d', ['in'], ['f', 's']), ('o/d/in', [], ['g']), ('o/e', [], [])], 'ENOENT', 'ENOENT', 'ENOENT', 'EEXIST', ['f', 'in', 's'], 'ENOENT', 'EXDEV', [('o', ['d', 'e'], []), ('o/d', ['in'], ['f', 's']), ('o/d/in', [], ['g']), ('o/e', [], [])], 'ENOENT', True, ['f', 'gone', 'in', 's'], 0, 0, [('o', ['d', 'e'], []), ('o/d', ['in'], ['f', 's']), ('o/d/in', [], ['g']), ('o/e', [], [])], 0, 0]
+overlay,metacopy=on [0, [',redirect_dir=on,uuid=on,metacopy=on'], None, [('o', ['e', 'n'], []), ('o/e', [], []), ('o/n', ['in'], ['f', 's']), ('o/n/in', [], ['g'])], 'below', 'deep', 'f', None, [], None, None, [('o', ['d', 'n'], []), ('o/d', ['e'], []), ('o/d/e', ['in'], []), ('o/d/e/in', [], ['g']), ('o/n', [], ['f', 's'])], None, True, ['f', 'gone', 'in', 's'], 0, 0, [('o', ['d', 'n'], []), ('o/d', ['e'], []), ('o/d/e', ['in'], []), ('o/d/e/in', [], ['g']), ('o/n', [], ['f', 's'])], 0, 0]
+overlay,nfs_export=on [0, [',index=on,uuid=on,nfs_export=on'], 'EXDEV', [('o', ['d', 'e'], []), ('o/d', ['in'], ['f', 's']), ('o/d/in', [], ['g']), ('o/e', [], [])], 'ENOENT', 'ENOENT', 'ENOENT', 'EEXIST', ['f', 'in', 's'], 'ENOENT', 'EXDEV', [('o', ['d', 'e'], []), ('o/d', ['in'], ['f', 's']), ('o/d/in', [], ['g']), ('o/e', [], [])], 'ENOENT', True, ['f', 'gone', 'in', 's'], 0, 0, [('o', ['d', 'e'], []), ('o/d', ['in'], ['f', 's']), ('o/d/in', [], ['g']), ('o/e', [], [])], 0, 0]
+overlay,redirect_dir=off,metacopy=on ([255], 0)
+overlay,metacopy=on,nfs_export=on ([255], 0)
+overlay,index=off,nfs_export=on ([255], 0)
+overlay,userxattr,redirect_dir=on ([255], 0)
+overlay,userxattr,metacopy=on ([255], 0)

@@ -1,0 +1,108 @@
+/// Writes that must be on the disk before their call is over: O_SYNC, O_DSYNC and their like. Only the file itself goes there, with what its own inode needs, not everything that waits.
+/// Whoever has written while others stand at the gate lies down first: they may write too, and one update with one flush then does for all of them. The last one, at whose back
+/// nobody stands, or whoever comes by after LAND_WAIT, does the work and calls the others. The answer is given only after the flush.
+///
+/// Why nobody is forgotten: one lies down only while somebody waits for the lock. That one gets it, and before it lets go it passes `disk_turn` (no short road is taken while
+/// somebody lies here, see short_one), where the work is done unless yet another one waits.
+namespace kern
+
+pub struct Land { tid: u32, d: u64, s: u64, light: bool, rc: i64, f: u64, ino: u32, at: u64, over: bool }
+/// In place of a file, for a program that waits here (TABLES is the other one).
+const LANDS: u32 = 0xfffffffe
+const LAND_WAIT: u64 = 200000
+
+/// Where the bytes of an open file end up: the disk and its word for the file, through loop devices. False: in memory.
+fn land_place(w: World, f: u64, mut d: u64, mut s: u64) -> bool needs { std.Unsafe } {
+    let ino = w.files[f].ino
+    for _ in 0..8u64 {
+        let k = disk_of(w, ino)
+        if k == 0 { return false }
+        d = k - 1
+        s = w.nodes.get(ino.to_u64()).disk.to_u64() - 1
+        if !w.disks.all[d].raw || w.disks.all[d].k < 64 { return true }
+        let z = loop_of(w, w.disks.all[d].k)
+        if z == SQ_NONE { return false }
+        ino = w.disks.loops[z].ino
+    }
+    false
+}
+fn land_of(w: World, tid: u32) -> u64 { for i in 0..w.disks.lands.len() { if w.disks.lands[i].tid == tid { return i } }; SQ_NONE }
+/// The answer for the program that runs now. An error of the disk takes the place of the count, and the file stands where it stood.
+fn land_take(mut w: World, i: u64) -> i64 needs { K, std.Unsafe } {
+    let got = w.disks.lands.try_remove(i)
+    let .Some(x) = got else { return -5 }
+    if x.rc < 0 && w.files[x.f].refs > 0 && w.files[x.f].ino == x.ino { w.pos_to(x.f, x.at) }
+    x.rc
+}
+fn land_lies(mut w: World) -> i64 {
+    let t = w.cur
+    w.tasks[t].away = true
+    w.tasks[t].away_ino = LANDS
+    BLOCK
+}
+/// `f` was written, and the call would answer `rc`.
+fn put_down(mut w: World, f: u64, how: u64, rc: i64, at_: u64) -> i64 needs { K, std.Unsafe } {
+    let d: u64 = 0; let s: u64 = 0
+    if !land_place(w, f, mut d, mut s) { return rc }
+    let t = w.cur
+    let tid = w.tasks[t].tid
+    let ino = w.files[f].ino
+    let light = how & 4 == 0 && w.files[f].flags & 0x100000 == 0 && !w.disks.all[d].prompt && w.nodes.get(ino.to_u64()).marks & 8 == 0
+    // whoever ended while it waited asks for nothing any more
+    if w.disks.lands.len() > 0 { let live: Vec<u32> = []; for x in w.tasks { if x.state != 2 && x.tid != tid { live.push(x.tid) } }; w.disks.lands.retain({ x => live.contains(x.tid) }) }
+    w.disks.lands.push(Land { tid, d, s, light, rc, f, ino, at: at_, over: false })
+    if w.disks.landing == 0 { w.disks.lands_at = K.blk_since() }
+    w.disks.landing += 1
+    let odd = w.inner_call || !w.many || w.rec_on || w.fixed || w.forked || w.saves.len() > 0 || w.uf_ranges.len() > 0 || w.tf.any || w.tasks[t].tr || w.tasks[t].trap || due(w, t) != 0
+    if !odd && w.disks.landing < 64 && K.kern_queue() > 0 { return land_lies(mut w) }
+    lands_do(mut w)
+    let i = land_of(w, tid)
+    if i == SQ_NONE { -5 } else { land_take(mut w, i) }
+}
+/// Everybody's writes go to their disks, each disk with one update.
+fn lands_do(mut w: World) needs { K, std.Unsafe } {
+    w.disks.landing = 0
+    while true {
+        let d = SQ_NONE
+        let list: Vec<u64> = []
+        let light = true
+        for x in w.disks.lands { if x.over { continue }; if d == SQ_NONE { d = x.d }; if x.d == d { if !list.contains(x.s) { list.push(x.s) }; if !x.light { light = false } } }
+        if d == SQ_NONE { break }
+        let r = disk_sync_of(mut w, d, list, light)
+        for i in 0..w.disks.lands.len() {
+            if w.disks.lands[i].over || w.disks.lands[i].d != d { continue }
+            w.disks.lands[i].over = true
+            if r < 0 { w.disks.lands[i].rc = r }
+            let tid = w.disks.lands[i].tid
+            for j in 0..w.tasks.len() { if w.tasks[j].tid == tid && w.tasks[j].away && w.tasks[j].away_ino == LANDS { w.tasks[j].away = false; if !w.tasks[j].paged { w.tasks[j].woken = true }; w.stir += 1 } }
+        }
+    }
+}
+@inline fn lands_turn(mut w: World) needs { K, std.Unsafe } { if w.disks.landing > 0 && (K.kern_queue() == 0 || K.blk_since() - w.disks.lands_at > LAND_WAIT) { lands_do(mut w) } }
+/// Whether file `s` can go to disk `d` alone: it is there already, under as many names as it has now. Everything else needs its folder too, and goes with the whole.
+fn goes_alone(mut w: World, d: u64, s: u64) -> bool needs { K, std.Unsafe } {
+    if w.disks.all[d].fat != 0 || w.disks.all[d].raw || w.disks.all[d].us != 0 || w.disks.all[d].sq != 0 || w.disks.leaving != 0 || w.disks.kept[s].fs != d || w.disks.kept[s].ino == 0 { return false }
+    let n = w.nodes.get(w.disks.kept[s].node.to_u64())
+    if n.kind != N_FILE || n.nlink == 0 { return false }
+    let b: u64 = 0
+    let p = d_inode(mut w, d, w.disks.kept[s].ino, mut b)
+    r16(p + 0x1a).to_u32() == n.nlink && !w.disks.all[d].broken
+}
+/// Those of `only` that changed, off the list of what waits.
+fn hot_some(mut w: World, d: u64, only: Vec<u64>) -> Vec<u64> {
+    let list: Vec<u64> = []; let rest: Vec<u32> = []; let seen: u64 = 0
+    for i in 0..w.disks.hot.len() {
+        let s = w.disks.hot[i]
+        if !only.contains(s.to_u64()) { rest.push(s); if i < w.disks.weighed { seen += 1 }; continue }
+        list.push(s.to_u64())
+        if i < w.disks.weighed { let k = s.to_u64(); w.disks.all[d].nhot = less(w.disks.all[d].nhot, 2 + w.disks.kept[k].tree.len() + 2 * w.disks.kept[k].holes.len()) }
+    }
+    if list.len() > 0 { w.disks.hot = rest; w.disks.weighed = seen }
+    list
+}
+/// Whether the inode on the disk has the length the file has.
+fn same_size(mut w: World, d: u64, s: u64) -> bool needs { K, std.Unsafe } {
+    let b: u64 = 0
+    let p = d_inode(mut w, d, w.disks.kept[s].ino, mut b)
+    r32(p + 4).to_u64() | r32(p + 0x6c).to_u64() << 32 == w.nodes.get(w.disks.kept[s].node.to_u64()).size
+}

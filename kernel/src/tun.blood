@@ -1,0 +1,331 @@
+/// TUN and TAP: network devices whose other end is a program that has /dev/net/tun open. A TUN carries IP packets, a TAP whole frames, for which
+/// it has to be known who has which address (ARP). VPNs, and virtual machines with their bridge, live from this.
+namespace kern
+
+const F_TUN: u8 = 91
+const TUN: u8 = 8
+const TAP: u8 = 9
+/// A way that ends in a device, not in another network of this machine: INTO + network << 24 + device.
+const INTO: i64 = 0x10000000000
+/// flags: as TUNSETIFF was given them, 0x800 when it stays without a program. `list` is what goes out, waiting to be read.
+pub struct Tun { net: u32, ix: u32, flags: u32, owner: u32 = NOBODY_SET, group: u32 = NOBODY_SET, files: u32 = 0, live: bool = true, list: Vec<Vec<u8>>, offload: u32 = 0 }
+const NOBODY_SET: u32 = 0xffffffff
+/// `st` and `fl`: state and flags as `ip neigh` gave them, 0 when it was found out here.
+/// Who has an address on a device; without `mac` it was asked for at `since`, and `wait` goes out with the answer.
+pub struct Near { net: u32, ix: u32, ip: Ad, mac: Vec<u8>, since: u64, wait: Vec<Vec<u8>>, st: u32 = 0, fl: u8 = 0 }
+
+fn tun_open(mut w: World, ino: u32, flags: u32, keep: u32) -> i64 needs { K, std.Unsafe } { let f = file_new(mut w, F_TUN, ino, keep); w.files[f].a = 0; w.files[f].b = 10; fd_new(mut w, f, flags & O_CLOEXEC != 0, 0) }
+/// Which device an open file belongs to. None: to none, or it is gone.
+fn tun_of(w: World, f: u64) -> Option<u64> { let a = w.files[f].a; if a == 0 || !w.tuns[a - 1].live { .None } else { .Some(a - 1) } }
+fn tun_closed(mut w: World, f: u64) needs { K, std.Unsafe } {
+    let .Some(t) = tun_of(w, f) else { return }
+    w.files[f].a = 0
+    w.tuns[t].files -= 1
+    if w.tuns[t].files > 0 { return }
+    w.tuns[t].list = []
+    if w.tuns[t].flags & 0x800 == 0 { let n = w.tuns[t].net.to_u64(); let ix = w.tuns[t].ix; pk_down(mut w, n, ix); link_drop(mut w, n, ix) }
+    w.events += 1
+}
+/// The device is gone, whatever took it away.
+fn tun_gone(mut w: World, t: u64) { w.tuns[t].live = false; w.tuns[t].list = []; w.events += 1; while w.tuns.len() > 0 && !w.tuns[w.tuns.len() - 1].live && !w.files.any({ f => f.refs > 0 && f.kind == F_TUN && f.a == w.tuns.len() }) { let _ = w.tuns.try_pop() } }
+fn tun_ready(w: World, f: u64) -> u32 { let .Some(t) = tun_of(w, f) else { return 8 }; (if w.tuns[t].list.len() > 0 { 1 } else { 0 }) | (if link_at(w, w.tuns[t].net.to_u64(), w.tuns[t].ix) is .Some(i) { if w.sp.nets[w.tuns[t].net.to_u64()].links[i].up { 4 } else { 0 } } else { 0 }) }
+
+fn tun_ioctl(mut w: World, f: u64, c: u64, v: u64) -> i64 needs { K, std.Unsafe } {
+    if c == 0x800454cf { return if put32(mut w, v, 0x7173) { 0 } else { -14 } }
+    if c == 0x400454ca { return tun_set(mut w, f, v) }
+    let .Some(t) = tun_of(w, f) else { return -77 }
+    let n = w.tuns[t].net.to_u64()
+    let .Some(i) = link_at(w, n, w.tuns[t].ix) else { return -77 }
+    match c {
+        0x800454d2 => {
+            let b = std.bytes.of_str(w.sp.nets[n].links[i].name); while b.len() < 16 { b.push(0) }
+            put_le(mut b, (w.tuns[t].flags & 0xffff).to_u64(), 2); while b.len() < 40 { b.push(0) }
+            if put_bytes(mut w, v, b) { 0 } else { -14 }
+        }
+        0x400454cb => { w.tuns[t].flags = w.tuns[t].flags & ~0x800 | (if v != 0 { 0x800 } else { 0 }); 0 }
+        0x400454cc => { w.tuns[t].owner = v.to_u32(); 0 }
+        0x400454ce => { w.tuns[t].group = v.to_u32(); 0 }
+        0x400454cd => if w.sp.nets[n].links[i].up { -16 } else { 0 },
+        0x400454d0 => if v & ~0x1fu64 != 0 || (v & 0x1e != 0 && v & 1 == 0) { -22 } else { w.tuns[t].offload = v.to_u32(); 0 }, // what goes out is always whole and summed
+        0x800454d7 => { let k = w.files[f].b.to_u32(); if put32(mut w, v, k) { 0 } else { -14 } }
+        0x400454d8 => { let .Some(k) = get32(mut w, v) else { return -14 }; if k < 10 || k > 0x7fffffff { return -22 }; w.files[f].b = k.to_u64(); 0 }
+        0x400454dc => { let .Some(_) = get32(mut w, v) else { return -14 }; 0 }
+        0x800454dd => if put32(mut w, v, 1) { 0 } else { -14 },
+        0x800454d3 => { let k = w.files[f].port; if put32(mut w, v, if k == 0 { 0x7fffffff } else { k }) { 0 } else { -14 } }
+        0x400454d4 => { let .Some(k) = get32(mut w, v) else { return -14 }; if k == 0 || k > 0x7fffffff { return -22 }; w.files[f].port = k; 0 }
+        0x8927 => { let b: Vec<u8> = []; let tap = w.sp.nets[n].links[i].kind == TAP; put_le(mut b, if tap { 1 } else { 65534 }, 2); if tap { b.push_bytes(link_mac(w, n, i)) } else { b.push_bytes(zeros(6)) }; if put_bytes(mut w, v.wrapping_add(16), b) { 0 } else { -14 } }
+        0x8924 => { let b: Vec<u8> = []; let rc = raw_in(mut w, v.wrapping_add(16), 8, mut b); if rc < 0 { return rc }; if w.sp.nets[n].links[i].kind != TAP || b[0] != 1 || b[2] & 1 != 0 { return -22 }; w.sp.nets[n].links[i].mac = b[2..8].to_vec(); w.sp.nets[n].links[i].set_mac = true; 0 }
+        _ => -25
+    }
+}
+fn tun_set(mut w: World, f: u64, v: u64) -> i64 needs { K, std.Unsafe } {
+    if tun_of(w, f).is_some() { return -17 }
+    let b: Vec<u8> = []
+    let rc = raw_in(mut w, v, 40, mut b)
+    if rc < 0 { return rc }
+    let k: u64 = 0
+    while k < 15 && b[k] != 0 { k += 1 }
+    let name = std.text.from_utf8_lossy(b[..k])
+    let fl = rt_le(b, 16, 2).to_u32()
+    let n = my_net(w).to_u64()
+    let boss = right_in(w, w.sp.nets[n].owner, 12)
+    let t: u64 = 0
+    if name == "lo" { return if fl & 0x8000 != 0 { -16 } else { -22 } }
+    if name != "" && link_named(w, n, name) is .Some(i) {
+        if fl & 0x8000 != 0 { return -16 }
+        let kind = w.sp.nets[n].links[i].kind
+        if !(fl & 1 != 0 && kind == TUN) && !(fl & 2 != 0 && kind == TAP) { return -22 }
+        t = (w.sp.nets[n].links[i].far - 1).to_u64()
+        if (fl ^ w.tuns[t].flags) & 0x100 != 0 { return -22 }
+        let p = w.procs[me(w)]
+        let g = w.tuns[t].group
+        if !boss && ((w.tuns[t].owner != NOBODY_SET && w.tuns[t].owner != p.euid) || (g != NOBODY_SET && p.egid != g && !p.groups.contains(g))) { return -1 }
+        if w.tuns[t].files > 0 && fl & 0x100 == 0 { return -16 }
+        if w.tuns[t].files >= 256 { return -7 }
+        w.tuns[t].flags = w.tuns[t].flags & 0x803 | fl & 0x7170
+    } else {
+        if !boss { return -1 }
+        if fl & 3 == 0 { return -22 }
+        let tap = fl & 1 == 0
+        if name == "" { name = if tap { "tap%d" } else { "tun%d" } }
+        let parts = name.split("%")
+        if parts.len() > 2 || (parts.len() == 2 && !name.contains("%d")) || name.contains("/") || name.contains(":") || name.contains(" ") || name == "." || name == ".." { return -22 }
+        name = link_name(w, n, name)
+        let ix = link_new(mut w, n, name, if tap { TAP } else { TUN }, [])
+        let .Some(i) = link_at(w, n, ix) else { return -12 }
+        t = w.tuns.len()
+        for q in 0..w.tuns.len() { if !w.tuns[q].live && !w.files.any({ x => x.refs > 0 && x.kind == F_TUN && x.a == q + 1 }) { t = q; break } }
+        let x = Tun { net: n.to_u32(), ix, flags: fl & 0x7170 | (if tap { 2 } else { 1 }), list: [] }
+        if t == w.tuns.len() { w.tuns.push(move x) } else { w.tuns[t] = move x }
+        w.sp.nets[n].links[i].far = t.to_u32() + 1
+        if !tap { w.sp.nets[n].links[i].txq = 500; w.sp.nets[n].links[i].mac = [] }
+    }
+    w.files[f].a = t + 1
+    w.tuns[t].files += 1
+    w.events += 1; w.stir += 1
+    let i = link_at(w, n, w.tuns[t].ix) ?? 0
+    let o = std.bytes.of_str(w.sp.nets[n].links[i].name); while o.len() < 16 { o.push(0) }
+    if put_bytes(mut w, v, o) { 0 } else { -14 }
+}
+
+// ---- the program's side
+
+fn tun_read(mut w: World, f: u64, parts: [(u64, u64)]) -> i64 needs { K, std.Unsafe } {
+    let .Some(t) = tun_of(w, f) else { return -77 }
+    let room: u64 = 0
+    for x in parts { room += x.1 }
+    if room == 0 { return 0 }
+    if w.tuns[t].list.len() == 0 { return if w.files[f].flags & O_NONBLOCK != 0 { -11 } else { BLOCK } }
+    let d = w.tuns[t].list.try_remove(0) ?? []
+    let fl = w.tuns[t].flags
+    let o: Vec<u8> = []
+    let v = if fl & 0x4000 != 0 { w.files[f].b } else { 0 }
+    if fl & 0x1000 == 0 {
+        if room < 4 { return -22 }
+        put_le(mut o, if room < 4 + v + d.len() { 1 } else { 0 }, 2)
+        put_be(mut o, if fl & 2 != 0 { be(d, 12, 2) } else if d[0] >> 4 == 6 { 0x86dd } else { 0x800 }, 2)
+    }
+    if v != 0 { if room < o.len() + v { return -22 }; o.push_bytes(zeros(v)) }
+    o.push_bytes(d)
+    let n = std.num.min(room, o.len())
+    let at_: u64 = 0
+    for x in parts { let k = std.num.min(x.1, n - at_); if k > 0 { let part: Vec<u8> = o[at_..at_ + k].to_vec(); if !put_bytes(mut w, x.0, part) { return -14 } }; at_ += k }
+    n.to_i64()
+}
+fn tun_write(mut w: World, f: u64, parts: [(u64, u64)]) -> i64 needs { K, std.Unsafe } {
+    let .Some(t) = tun_of(w, f) else { return -77 }
+    let sum: u64 = 0
+    for x in parts { sum += x.1 }
+    if sum > 65536 + 64 { return -22 }
+    let .Some(d) = so_bytes(mut w, parts, .None, 0, sum) else { return -14 }
+    let fl = w.tuns[t].flags; let n = w.tuns[t].net.to_u64(); let ix = w.tuns[t].ix
+    if fl & 0x1000 == 0 { if d.len() < 4 { return -22 }; d = d[4..].to_vec() }
+    if fl & 0x4000 != 0 {
+        let v = w.files[f].b
+        if d.len() < v { return -22 }
+        let h: Vec<u8> = d[..v].to_vec()
+        d = d[v..].to_vec()
+        if rt_le(h, 2, 2) > d.len() { return -22 }
+        if h[0] & 1 != 0 {
+            // the sum over the packet's inside is left to us
+            let from_ = rt_le(h, 6, 2); let at_ = from_ + rt_le(h, 8, 2)
+            if at_ + 2 > d.len() { return -22 }
+            let s = ~net_sum(d[from_..], 0) & 0xffff
+            if s == 0 { s = 0xffff }
+            d[at_] = (s >> 8).to_u8(); d[at_ + 1] = (s & 255).to_u8()
+        }
+    }
+    let .Some(i) = link_at(w, n, ix) else { return -77 }
+    if fl & 2 != 0 { if d.len() < 14 { return -22 } } else if d.len() == 0 || (d[0] >> 4 != 4 && d[0] >> 4 != 6) { return -22 }
+    if !w.sp.nets[n].links[i].up { return -5 }
+    if fl & 2 != 0 { w.pk_left = 4096; pk_come(mut w, n, ix, d, 0) } else { packet_in(mut w, n, ix, d) }
+    sum.to_i64()
+}
+/// Something leaves through the device: the program can read it. More than fits in the queue is lost.
+fn tun_push(mut w: World, n: u64, ix: u32, d: Vec<u8>) {
+    let .Some(i) = link_at(w, n, ix) else { return }
+    let far = w.sp.nets[n].links[i].far
+    if far == 0 || !w.sp.nets[n].links[i].up { return }
+    let t = (far - 1).to_u64()
+    if w.tuns[t].files == 0 || w.tuns[t].list.len() >= std.num.max(w.sp.nets[n].links[i].txq, 1).to_u64() { return }
+    w.tuns[t].list.push(d.clone())
+    w.events += 1
+}
+
+// ---- packets into a device, and out of one
+
+/// Whether packets can really leave through this device: a TUN, a TAP, or a bridge with a TAP in it.
+fn leads_out(w: World, n: u64, ix: u32) -> bool {
+    if w.tuns.len() == 0 { return false }
+    let .Some(i) = link_at(w, n, ix) else { return false }
+    let k = w.sp.nets[n].links[i].kind
+    k == TUN || k == TAP || (k == BRIDGE && w.sp.nets[n].links.any({ x => x.master == ix && x.kind == TAP }))
+}
+fn into(n: u64, ix: u32) -> i64 { INTO + (n << 24).to_i64() + ix.to_i64() }
+/// A whole IP packet leaves by `there`; in pieces when it is larger than the device takes.
+fn dev_out(mut w: World, there: i64, dst: Ad, move p: Vec<u8>) needs { K, std.Unsafe } {
+    let c = (there - INTO).to_u64()
+    let n = c >> 24; let ix = (c & 0xffffff).to_u32()
+    let .Some(i) = link_at(w, n, ix) else { return }
+    let most = w.sp.nets[n].links[i].mtu.to_u64()
+    if p.len() > most && p[0] >> 4 == 4 {
+        let h = (p[0] & 15).to_u64() * 4
+        let id = random_word(mut w) & 0xffff
+        let step_ = (most - h) / 8 * 8
+        let at_ = h
+        while at_ < p.len() {
+            let e = std.num.min(at_ + step_, p.len())
+            let q: Vec<u8> = p[..h].to_vec()
+            let v = (at_ - h) / 8 | (if e < p.len() { 0x2000 } else { 0 })
+            q[2] = (h + e - at_ >> 8).to_u8(); q[3] = (h + e - at_ & 255).to_u8(); q[4] = (id >> 8).to_u8(); q[5] = (id & 255).to_u8(); q[6] = (v >> 8).to_u8(); q[7] = (v & 255).to_u8()
+            sum_in(mut q, 10, 0)
+            q.push_bytes(p[at_..e])
+            one_out(mut w, n, ix, i, dst, q)
+            at_ = e
+        }
+        return
+    }
+    one_out(mut w, n, ix, i, dst, p)
+}
+fn one_out(mut w: World, n: u64, ix: u32, i: u64, dst: Ad, p: Vec<u8>) needs { K, std.Unsafe } {
+    if w.sp.nets[n].links[i].kind == TUN { tun_push(mut w, n, ix, p); return }
+    if !is_v4(dst) { return } // who has which IPv6 address isn't asked here
+    let hop = dst
+    if way_to(w, n, bytes_of(dst)) is .Some(y) { if y.gw.len() > 0 { hop = ad_of(y.gw) } }
+    let all = hop.lo & 0xffffffff == 0xffffffff
+    for x in w.sp.nets[n].ips { if x.link == ix && x.cast.len() == 4 && ad_of(x.cast).lo == hop.lo { all = true } }
+    if all { frame_out(mut w, n, ix, [255, 255, 255, 255, 255, 255], 0x800, p); return }
+    if hop.lo >> 28 & 15 == 14 { frame_out(mut w, n, ix, [1, 0, 0x5e, (hop.lo >> 16 & 127).to_u8(), (hop.lo >> 8 & 255).to_u8(), (hop.lo & 255).to_u8()], 0x800, p); return }
+    let now = quiet_clock(w)
+    for k in 0..w.nears.len() { let x = w.nears[k]; if x.net.to_u64() == n && x.ix == ix && x.ip.lo == hop.lo {
+        let since = x.since
+        if x.mac.len() == 6 { let m = x.mac.clone(); frame_out(mut w, n, ix, m, 0x800, p); return }
+        if w.nears[k].wait.len() >= 101 { let _ = w.nears[k].wait.try_remove(0) }
+        w.nears[k].wait.push(p.clone())
+        if now >= since + 1000000000 { w.nears[k].since = now; who_has(mut w, n, ix, hop) }
+        return
+    } }
+    if w.nears.len() >= 1024 { let _ = w.nears.try_remove(0) }
+    w.nears.push(Near { net: n.to_u32(), ix, ip: Ad { hi: hop.hi, lo: hop.lo }, mac: [], since: now, wait: [p.clone()] })
+    who_has(mut w, n, ix, hop)
+}
+fn frame_out(mut w: World, n: u64, ix: u32, to: Vec<u8>, proto: u64, d: Vec<u8>) needs { K, std.Unsafe } {
+    let .Some(i) = link_at(w, n, ix) else { return }
+    let b = to.clone(); b.push_bytes(link_mac(w, n, i)); put_be(mut b, proto, 2); b.push_bytes(d)
+    pk_leave(mut w, n, ix, b, proto, .None, 0)
+}
+fn arp(op: u64, mac: Vec<u8>, ip: Vec<u8>, to: Vec<u8>, about: Vec<u8>) -> Vec<u8> { let b: Vec<u8> = [0, 1, 8, 0, 6, 4]; put_be(mut b, op, 2); b.push_bytes(mac); b.push_bytes(ip); b.push_bytes(to); b.push_bytes(about); b }
+fn who_has(mut w: World, n: u64, ix: u32, a: Ad) needs { K, std.Unsafe } {
+    let .Some(i) = link_at(w, n, ix) else { return }
+    let .Some(own_) = first_ip(w, n, ix, a) else { return }
+    let q = arp(1, link_mac(w, n, i), bytes_of(own_), zeros(6), bytes_of(a))
+    frame_out(mut w, n, ix, [255, 255, 255, 255, 255, 255], 0x806, q)
+}
+/// A frame came up to where this network itself listens: questions about addresses, answers to ours, and packets.
+fn frame_up(mut w: World, n: u64, ix: u32, frame: Vec<u8>) needs { K, std.Unsafe } {
+    let .Some(i) = link_at(w, n, ix) else { return }
+    if frame[0] & 1 == 0 && frame[..6].to_vec() != link_mac(w, n, i) { return }
+    let kind = be(frame, 12, 2)
+    if kind == 0x800 { let d: Vec<u8> = frame[14..].to_vec(); packet_in(mut w, n, ix, d); return }
+    if kind != 0x806 || frame.len() < 42 { return }
+    let a: Vec<u8> = frame[14..42].to_vec()
+    if be(a, 0, 6) != 0x000108000604 { return }
+    let theirs = Ad { lo: V4 | be(a, 14, 4) }; let mac: Vec<u8> = a[8..14].to_vec()
+    let asked = Ad { lo: V4 | be(a, 24, 4) }
+    let mine = is_here(w, n.to_u32(), asked) && asked.lo >> 24 & 255 != 127
+    let known = false
+    for k in 0..w.nears.len() { if w.nears[k].net.to_u64() == n && w.nears[k].ix == ix && w.nears[k].ip.lo == theirs.lo {
+        known = true
+        if w.nears[k].st & 0xc0 != 0 { break } // said by hand, for good
+        w.nears[k].mac = mac.clone()
+        let out = w.nears[k].wait.clone(); w.nears[k].wait = []
+        for p in out { let m = mac.clone(); frame_out(mut w, n, ix, m, 0x800, p) }
+        break
+    } }
+    if be(a, 6, 2) != 1 || !mine { return }
+    if !known && be(a, 14, 4) != 0 { if w.nears.len() >= 1024 { let _ = w.nears.try_remove(0) }; w.nears.push(Near { net: n.to_u32(), ix, ip: theirs, mac: mac.clone(), since: quiet_clock(w), wait: [] }) }
+    let r = arp(2, link_mac(w, n, i), a[24..28].to_vec(), mac.clone(), a[14..18].to_vec())
+    frame_out(mut w, n, ix, mac, 0x806, r)
+}
+fn near_text(w: World, n: u64, first: str) -> str { let s = first.clone(); for x in w.nears { if x.net.to_u64() == n { if link_at(w, n, x.ix) is .Some(i) { s.push("${left_of(ip_text(x.ip), 16)} 0x1         ${if x.mac.len() == 6 { "0x2" } else { "0x0" }}         ${if x.mac.len() == 6 { mac_text(x.mac) } else { "00:00:00:00:00:00" }}     *        ${w.sp.nets[n].links[i].name}\n") } } }; s }
+fn ip_text(a: Ad) -> str { let b = bytes_of(a); "${b[0]}.${b[1]}.${b[2]}.${b[3]}" }
+/// An IP packet came in by device `ix`: for this network, or on its way to another.
+fn packet_in(mut w: World, n: u64, ix: u32, p: Vec<u8>) needs { K, std.Unsafe } {
+    let four = p[0] >> 4 == 4
+    let h: u64 = if four { (p[0] & 15).to_u64() * 4 } else { 40 }
+    if p.len() < std.num.max(h, 20) || (four && (h < 20 || net_sum(p[..h], 0) != 0xffff)) { return }
+    let whole = if four { be(p, 2, 2) } else { 40 + be(p, 4, 2) }
+    if whole > p.len() || whole < h || (four && be(p, 6, 2) & 0x3fff != 0) { return } // pieces are not put together here
+    let src = if four { Ad { lo: V4 | be(p, 12, 4) } } else { Ad { hi: be(p, 8, 8), lo: be(p, 16, 8) } }
+    let dst = if four { Ad { lo: V4 | be(p, 16, 4) } } else { Ad { hi: be(p, 24, 8), lo: be(p, 32, 8) } }
+    let proto: u32 = (if four { p[9] } else { p[6] }).to_u32()
+    let head: Vec<u8> = if four { p[..h].to_vec() } else { [] }
+    let d: Vec<u8> = p[h..whole].to_vec()
+    let ports = (proto == 6 || proto == 17) && d.len() >= 8
+    if proto == 17 && ports {
+        // an answer to something that went out with another address
+        if flow_back(w, n.to_u32(), Ad { port: be(d, 2, 2).to_u32(), ..dst }, Ad { port: be(d, 0, 2).to_u32(), ..src }) is .Some(x) {
+            if !same_ad(x.from_, Ad { port: be(d, 2, 2).to_u32(), ..dst }) { if who_hears(w, x.net, 2, x.from_, x.to) is .Some(q) { let m = be(d, 4, 2); if m >= 8 && m <= d.len() { give_packet(mut w, q, x.to, x.from_, d[8..m].to_vec()) } }; return }
+        }
+    }
+    let q = Pkt { proto, src: Ad { port: if ports { be(d, 0, 2).to_u32() } else { 0 }, ..src }, dst: Ad { port: if ports { be(d, 2, 2).to_u32() } else { 0 }, ..dst } }
+    let all = four && (dst.lo & 0xffffffff == 0xffffffff || w.sp.nets[n].ips.any({ x => x.link == ix && x.cast.len() == 4 && be(x.cast, 0, 4) == dst.lo & 0xffffffff }))
+    q.dice = quiet_clock(w)
+    let there = if all { n.to_i64() } else { net_from(w, n.to_u32(), ix, mut q) }
+    nth_keep(mut w, q)
+    if there < 0 || there == OUTSIDE { return }
+    let same_ = same_ad(Ad { hi: q.src.hi, lo: q.src.lo }, src) && same_ad(Ad { hi: q.dst.hi, lo: q.dst.lo }, dst)
+    if ports && proto == 17 { d[0] = (q.src.port >> 8).to_u8(); d[1] = (q.src.port & 255).to_u8(); d[2] = (q.dst.port >> 8).to_u8(); d[3] = (q.dst.port & 255).to_u8() }
+    let from_ = Ad { hi: q.src.hi, lo: q.src.lo }; let to = Ad { hi: q.dst.hi, lo: q.dst.lo }
+    if there >= INTO {
+        // it goes on through another device
+        let o: Vec<u8> = p[..whole].to_vec()
+        let life: u64 = if four { 8 } else { 7 }
+        if o[life] <= 1 { return }
+        o[life] -= 1
+        if four { let a = bytes_of(from_); let b = bytes_of(to); for i in 0..4u64 { o[12 + i] = a[i]; o[16 + i] = b[i] }; sum_in(mut o, 10, 0) }
+        if !same_ && proto == 17 { return }
+        dev_out(mut w, there, to, o)
+        return
+    }
+    if proto == 6 { return }
+    ip_here(mut w, there.to_u32(), from_, to, proto, head, d)
+}
+/// A datagram of ours as a packet, for a device.
+fn udp_out(mut w: World, s: u64, there: i64, from_: Ad, to: Ad, d: Vec<u8>) needs { K, std.Unsafe } {
+    let u: Vec<u8> = []; put_be(mut u, from_.port.to_u64(), 2); put_be(mut u, to.port.to_u64(), 2); put_be(mut u, d.len() + 8, 2); put_be(mut u, 0, 2); u.push_bytes(d)
+    let a = Ad { hi: from_.hi, lo: from_.lo }; let b = Ad { hi: to.hi, lo: to.lo }
+    let h = bytes_of(a); h.push_bytes(bytes_of(b)); put_be(mut h, u.len(), 4); put_be(mut h, 17, 4)
+    sum_in(mut u, 6, net_sum(h, 0))
+    if u[6] == 0 && u[7] == 0 { u[6] = 255; u[7] = 255 }
+    let four = is_v4(to)
+    let ttl = (opt_get(w, s, if four { 0 } else { 41 }, if four { 2 } else { 16 }) ?? (64u64, 0u64)).0
+    let c = (there - INTO).to_u64()
+    let fits = if link_at(w, c >> 24, (c & 0xffffff).to_u32()) is .Some(i) { u.len() + 20 <= w.sp.nets[c >> 24].links[i].mtu.to_u64() } else { true }
+    let p = if four { ip_head(a, b, 17, ttl, (opt_get(w, s, 0, 1) ?? (0u64, 0u64)).0, random_word(mut w) & 0xffff, fits, u.len()) } else { six_head(a, b, 17, ttl, u.len()) }
+    p.push_bytes(u)
+    dev_out(mut w, there, b, p)
+}
+fn six_head(a: Ad, b: Ad, proto: u32, ttl: u64, n: u64) -> Vec<u8> { let h: Vec<u8> = [0x60, 0, 0, 0]; put_be(mut h, n, 2); h.push(proto.to_u8()); h.push(ttl.to_u8()); h.push_bytes(bytes_of(a)); h.push_bytes(bytes_of(b)); h }
+fn copy_tuns(w: World) -> Vec<Tun> { let o: Vec<Tun> = []; for x in w.tuns { o.push(Tun { net: x.net, ix: x.ix, flags: x.flags, owner: x.owner, group: x.group, files: x.files, live: x.live, list: x.list.clone(), offload: x.offload }) }; o }
+fn copy_nears(w: World) -> Vec<Near> { let o: Vec<Near> = []; for x in w.nears { o.push(Near { net: x.net, ix: x.ix, ip: x.ip, mac: x.mac.clone(), since: x.since, wait: x.wait.clone(), st: x.st, fl: x.fl }) }; o }

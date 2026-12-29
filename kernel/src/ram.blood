@@ -1,0 +1,212 @@
+/// Memory that is handed out in 4 KB frames, and arrays that copies of a world share until one of them writes.
+namespace kern
+
+const CHUNK: u64 = 16
+
+/// One worker's part of the machine's memory. Chunks that come back are dirty; fresh ones are zero.
+pub struct Pool { next: u64, end: u64, back: Vec<u32>, wide: Vec<u32> = [] } // `wide`: used pieces of 2 MB in a row, by their first page
+
+/// Side tables for every frame: who owns its chunk, how many users it has, and whether its code is visible to the processor.
+@derive(Copy) pub struct Side { owner: u64, refs: u64, code: u64, grp: u64, twin: u64 = 0 } // `twin`: huge.blood
+
+fn make_side() -> Side needs { K } {
+    let n = RAM_BYTES / PG
+    Side { owner: fresh(n / CHUNK * 4), refs: fresh(n * 4), code: fresh(n), grp: fresh(n * 4) }
+}
+
+/// The host address of a frame.
+@overflow(wrap) @inline fn at(w: World, f: u64) -> u64 { w.b.host + f * PG }
+
+/// Whether this world may change the frame. Frames of the world it was copied from are never written, counted or freed.
+@overflow(wrap) @inline fn own(w: World, f: u64) -> bool needs { std.Unsafe } { r32(w.side.owner + f / CHUNK * 4) & 0x7fffffff == w.id }
+/// Pages of files outlive a copy's programs, so they come from chunks of their own, marked by the top bit of the owner.
+@inline fn lasting(w: World, f: u64) -> bool needs { std.Unsafe } { r32(w.side.owner + f / CHUNK * 4) >> 31 == 1 }
+
+@inline fn frame(mut w: World) -> u64 needs { K, std.Unsafe } {
+    let c = washed(mut w, 0)
+    if c != 0 { return c }
+    let f = frame_dirty(mut w)
+    if w.was_dirty { let _ = K.fill(at(w, f), 0, PG) }
+    f
+}
+
+/// A frame whose bytes may be anything: the caller fills all of it.
+fn frame_dirty(mut w: World) -> u64 needs { K, std.Unsafe } { cold_in(mut w); let c = tidy_take(mut w); if c != 0 { return c }; let f = take(mut w.free, mut w.next, mut w.end, w.side, w.id, mut w.pool, mut w.chunks, mut w.was_dirty, mut w.chunk_dirty); if f == 0 && w.many && w.limbo.len() + w.resting.len() > 0 { forgotten(mut w, true); f = take(mut w.free, mut w.next, mut w.end, w.side, w.id, mut w.pool, mut w.chunks, mut w.was_dirty, mut w.chunk_dirty) }; w.frames_made += 1; if f == 0 { f = none_left(mut w) }; f }
+// file_frame is in arm.blood and x86.blood
+
+fn take(mut free: Vec<u32>, mut next: u64, mut end: u64, side: Side, id: u32, mut pool: Pool, mut chunks: Vec<u32>, mut was_dirty: bool, mut chunk_dirty: bool) -> u64 needs { std.Unsafe } {
+    if free.try_pop() is .Some(f) {
+        w32(side.refs + f.to_u64() * 4, 1)
+        w8(side.code + f.to_u64(), 0)
+        was_dirty = true
+        return f.to_u64()
+    }
+    if next == end {
+        if WIDE && pool.back.len() == 0 { wide_cut(mut pool) }
+        if pool.back.try_pop() is .Some(c) { next = c.to_u64() * CHUNK; chunk_dirty = true } else {
+            // with nothing left `next` stays at the end of its row: from 0 on the next call would hand out page after page of what isn't ours, the kernel itself among them
+            let row = pool_next(mut pool)
+            if row == 0 { return 0 }
+            next = row
+            chunk_dirty = false
+        }
+        end = next + CHUNK
+        w32(side.owner + next / CHUNK * 4, id)
+        if !WIDE { chunks.push((next / CHUNK).to_u32()) }
+    }
+    let f = next
+    next += 1
+    w32(side.refs + f * 4, 1)
+    w8(side.code + f, 0)
+    was_dirty = chunk_dirty
+    f
+}
+
+@overflow(wrap) fn hold(w: World, f: u64) needs { std.Unsafe } { if own(w, f) { let p = w.side.refs + f * 4; w32(p, r32(p) + 1) } }
+/// In `limbo`: not a free page, only one user less. Whoever is left alone with a page writes to it without asking, so the one that goes counts until its other threads have forgotten the page.
+const SHARE_GONE: u32 = 0x40000000
+@overflow(wrap) fn drop_frame(mut w: World, f: u64) needs { std.Unsafe } {
+    let q = w.side.refs + f * 4
+    if own(w, f) { let n = r32(q); if n > 1 { if w.drop_late { w.limbo.push(f.to_u32() | SHARE_GONE); return }; w32(q, n - 1); return } }
+    drop_last(mut w, f)
+}
+fn drop_last(mut w: World, f: u64) needs { std.Unsafe } {
+    if !own(w, f) { if w.counting && r32(w.side.refs + f * 4) == 1 { unpay(mut w, f, false) }; return }
+    let p = w.side.refs + f * 4
+    let n = r32(p)
+    if n <= 1 { w.given[if lasting(w, f) { 4 } else { w.giving }] += 1; if w.counting { unpay(mut w, f, true) }; w32(p, 0); if w.many { w.limbo.push(f.to_u32()) } else if lasting(w, f) { w.free2.push(f.to_u32()) } else { w.free.push(f.to_u32()) } } else { w32(p, n - 1) }
+}
+@inline fn users(w: World, f: u64) -> u32 needs { std.Unsafe } { r32(w.side.refs + f * 4) }
+
+/// Gives a world's program pages back to its worker; with `all`, its file pages too.
+fn give_back(mut w: World, all: bool) needs { K, std.Unsafe } {
+    if w.counting { for c in w.chunks { let _ = K.fill(grp_at(w, c.to_u64() * CHUNK), 0, CHUNK * 4) }; if all { for c in w.chunks2 { let _ = K.fill(grp_at(w, c.to_u64() * CHUNK), 0, CHUNK * 4) } } }
+    for c in w.chunks { w.pool.back.push(c) }
+    w.chunks.clear(); w.free.clear(); w.next = 0; w.end = 0
+    if !all { return }
+    for c in w.chunks2 { w.pool.back.push(c) }
+    w.chunks2.clear(); w.free2.clear(); w.next2 = 0; w.end2 = 0
+}
+
+/// The kernel's own small memory: handed out in order and freed all at once with the world.
+///
+/// Names and page tables of files that are gone come back, in rows by size, and are handed out again. What is given up in the middle of a call waits in
+/// `wait` until the next call begins, because somebody may still be reading it.
+pub struct Heap { at: u64 = 0, end: u64 = 0, used: u64 = 0, all: Vec<(u64, u64)>, wait: Vec<(u64, u64)>, rows: Vec<Vec<u64>> }
+/// Sizes go up by 8 to 256, then in four steps to each doubling.
+/// The numbers below n in order, `after` saying that one belongs behind another; equal ones stay as they were. Everything the kernel sorts goes through here:
+/// the library's sorter is far quicker for millions, and comes as 9 KB of code for every kind of thing it sorts.
+fn in_order(n: u64, after: |u64, u64| -> bool) -> Vec<u64> {
+    let a: Vec<u64> = []
+    let b: Vec<u64> = []
+    for i in 0..n { a.push(i); b.push(i) }
+    let run: u64 = 1
+    while run < n {
+        let lo: u64 = 0
+        while lo < n {
+            let mid = std.num.min(lo + run, n)
+            let hi = std.num.min(mid + run, n)
+            let i = lo; let j = mid; let k = lo
+            // two runs that already follow each other, as the names of most folders do, are only copied
+            if j < hi && !after(a[mid - 1], a[mid]) { while k < hi { b[k] = a[k]; k += 1 } }
+            while k < hi {
+                if j >= hi || (i < mid && !after(a[i], a[j])) { b[k] = a[i]; i += 1 } else { b[k] = a[j]; j += 1 }
+                k += 1
+            }
+            lo = hi
+        }
+        let c = a; a = b; b = c
+        run *= 2
+    }
+    a
+}
+fn row_of(bytes: u64) -> (u64, u64) {
+    let n = (bytes + 7) / 8
+    if n <= 32 { return (n, n * 8) }
+    let k: u64 = 32
+    let r: u64 = 32
+    while k * 2 < n { k *= 2; r += 4 }
+    let q = (n - k + k / 4 - 1) / (k / 4)
+    (r + q, (k + q * (k / 4)) * 8)
+}
+fn down_by(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+fn Heap.later(mut h: Heap, at_: u64, bytes: u64) { if bytes > 0 { h.wait.push((at_, bytes)) } }
+/// Nobody reads what was given up before this.
+fn Heap.settle(mut h: Heap) needs { K } {
+    for x in h.wait {
+        if x.1 > HEAP / 4 {
+            let whole = (x.1 + 16383) / 16384 * 16384
+            for i in 0..h.all.len() { if h.all[i].0 == x.0 { h.all[i] = h.all[h.all.len() - 1]; h.all.truncate(h.all.len() - 1); h.used = down_by(h.used, whole); let _ = K.munmap(x.0, whole); break } }
+            continue
+        }
+        let r = row_of(x.1)
+        while h.rows.len() <= r.0 { h.rows.push([]) }
+        h.rows[r.0].push(x.0)
+        h.used = down_by(h.used, r.1)
+    }
+    h.wait.clear()
+}
+const HEAP: u64 = 4 << 20
+
+fn Heap.alloc(mut h: Heap, bytes: u64) -> u64 needs { K } {
+    if bytes > HEAP / 4 {
+        let whole = (bytes + 16383) / 16384 * 16384
+        h.used += whole
+        let big = fresh(whole)
+        h.all.push((big, whole))
+        return big
+    }
+    let r = row_of(bytes)
+    let n = r.1
+    h.used += n
+    if r.0 < h.rows.len() { if h.rows[r.0].try_pop() is .Some(p) { let _ = K.fill(p, 0, n); return p } }
+    if h.at + n > h.end {
+        h.at = fresh(HEAP)
+        h.end = h.at + HEAP
+        h.all.push((h.at, HEAP))
+    }
+    let a = h.at
+    h.at += n
+    a
+}
+/// A copy of `b` with a zero after it.
+fn Heap.bytes(mut h: Heap, b: [u8]) -> u64 needs { K } {
+    let a = h.alloc(b.len() + 1)
+    let _ = K.copy_in(a, b, b.len())
+    a
+}
+
+/// A long array of plain records in pages of 32. A copied world shares every page and gets its own when it first writes there.
+/// Each entry of `pages` is an address, with bit 0 set when the page is this world's own.
+pub struct Table<T> { pages: Vec<u64>, len: u64 }
+
+const PER: u64 = 32
+
+fn Table.make<T>() -> Table<T> { Table<T> { pages: Vec.new<u64>(), len: 0 } }
+@inline fn Table.get<T: std.Copy>(t: Table<T>, i: u64) -> T needs { std.Unsafe } {
+    let p: std.ffi.MutPtr<T> = std.ffi.MutPtr.from_raw((t.pages[i / PER] & 0xfffffffffffffffe) + i % PER * std.mem.size_of<T>())
+    p.read()
+}
+/// The address of entry `i`, ready to be written.
+fn Table.spot<T: std.Copy>(mut t: Table<T>, mut h: Heap, i: u64) -> u64 needs { K, std.Unsafe } {
+    let size = std.mem.size_of<T>()
+    while t.pages.len() <= i / PER { t.pages.push(0) }
+    let p = t.pages[i / PER]
+    if p & 1 == 0 {
+        let new = h.alloc(PER * size)
+        if p != 0 { let _ = K.copy(new, p, PER * size) }
+        t.pages[i / PER] = new | 1
+        return new + i % PER * size
+    }
+    p - 1 + i % PER * size
+}
+fn Table.put<T: std.Copy>(mut t: Table<T>, mut h: Heap, i: u64, move v: T) needs { K, std.Unsafe } {
+    let p: std.ffi.MutPtr<T> = std.ffi.MutPtr.from_raw(t.spot(mut h, i))
+    p.write(move v)
+    if i >= t.len { t.len = i + 1 }
+}
+fn Table.share<T>(t: Table<T>) -> Table<T> {
+    let pages: Vec<u64> = Vec.with_capacity(t.pages.len())
+    for p in t.pages { pages.push(p & 0xfffffffffffffffe) }
+    Table<T> { pages, len: t.len }
+}

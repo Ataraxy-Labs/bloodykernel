@@ -1,0 +1,1155 @@
+/// Programs: who runs next, how they start, split, wait for each other and end, and how signals reach them.
+namespace kern
+
+/// Moves the running task's registers out of, and another's into, the processor's frame page.
+fn put_away(mut w: World) needs { K, std.Unsafe } {
+    vectors_home(mut w)
+    let t = w.cur
+    if t >= w.tasks.len() || w.tasks[t].state == 2 || !w.loaded { return }
+    let b: Vec<u64> = std.mem.take(mut w.tasks[t].regs)
+    let _ = K.copy_words(mut b, w.c.frame, frame_used(w))
+    w.tasks[t].regs = move b
+}
+/// Its first half alone: everything but the vector registers.
+fn low_away(mut w: World) needs { K, std.Unsafe } {
+    let t = w.cur
+    if t >= w.tasks.len() || w.tasks[t].state == 2 || !w.loaded { return }
+    let b: Vec<u64> = std.mem.take(mut w.tasks[t].regs)
+    let _ = K.copy_words(mut b, w.c.frame, LOW_HALF)
+    w.tasks[t].regs = move b
+}
+/// Like put_away, for a seat that has nobody afterwards: what is in the frame then is nobody's.
+fn all_away(mut w: World) needs { K, std.Unsafe } {
+    if w.wide_with == 0 { put_away(mut w); return }
+    low_away(mut w)
+    vectors_out(mut w)
+    w.wide_with = 0
+}
+fn switch_to(mut w: World, i: u64) needs { K, std.Unsafe } {
+    if i == w.cur && w.loaded { vectors_home(mut w); return }
+    switch_half(mut w, i, false)
+}
+/// The same for somebody who sleeps and is only asked whether its call has its answer by now. Nearly all of them sleep on, and hardly a call looks at the vector registers:
+/// those stay where they are, in the frame, and `wide_with` says whose they are. Whoever wants the right ones there says vectors_home first; choose_seat's caller does so for the program that runs next.
+fn switch_ask(mut w: World, i: u64) needs { K, std.Unsafe } {
+    if i == w.cur && w.loaded { return }
+    let late = w.wide_late
+    switch_half(mut w, i, late)
+}
+fn switch_half(mut w: World, i: u64, late: bool) needs { K, std.Unsafe } {
+    if w.tasks[i].lent != 0 { let _ = owf_in(mut w, i) }
+    // whoever still wants to run and is sent away counts as changed for, like who waits
+    if w.perfs.len() > 0 && w.loaded && w.cur < w.tasks.len() && w.tasks[w.cur].state == 0 && !w.tasks[w.cur].frozen { let o = w.cur; w.tasks[o].naps += 1; perf_count(mut w, o, 3, 0) }
+    if w.loaded && w.cur < w.tasks.len() && w.tasks[w.cur].state == 0 && !w.tasks[w.cur].frozen { let o = w.cur; w.tasks[o].sent += 1; let q = w.tasks[o].proc; w.procs[q].had[2] += 1 }
+    if late || w.wide_with != 0 {
+        low_away(mut w)
+        if w.wide_with == 0 { w.wide_with = if w.loaded && w.cur < w.tasks.len() && w.tasks[w.cur].state != 2 { w.cur + 1 } else { ALL } }
+        if !late { vectors_out(mut w); w.wide_with = 0 }
+    } else { put_away(mut w) }
+    if w.many { if w.loaded { let o = w.cur; w.tasks[o].on = 0 }; w.tasks[i].on = w.who.to_u32() + 1; w.tasks[i].seat = w.who.to_u32() }
+    w.cur = i
+    w.loaded = true
+    w.tasks[i].held = 0
+    if w.many { let m = w.procs[w.tasks[i].proc].mm; space_take(mut w, m); opens_due(mut w, m) }
+    w.switches += 1
+    if w.sampling { sample_from(mut w, i) }
+    if w.strains { let now = quiet_clock(w); if strain_due(w, now) { strain_look(mut w, now) } }
+    let f = w.c.frame
+    let forget_ = r64(f + F_FORGET)
+    let todo = r64(f + F_DO)
+    let done = r64(f + F_DONE)
+    let b: Vec<u64> = std.mem.take(mut w.tasks[i].regs)
+    let _ = K.words_in(f, b, if late { LOW_HALF } else { regs_used(w, b) })
+    w.tasks[i].regs = move b
+    if late && w.wide_with == i + 1 { w.wide_with = 0 }
+    w64(f + F_FORGET, forget_)
+    w64(f + F_DO, todo | DO_SWITCH)
+    w64(f + F_DONE, done)
+    let m = w.procs[w.tasks[i].proc].mm
+    w64(f + F_TTBR, RAM + w.mms[m].root * PG | w.mms[m].asid << 48)
+}
+
+const IGNORED: u64 = 0x8430000 // CHLD, CONT, URG, WINCH: ignored unless asked for
+/// Bit for a signal in a mask.
+@inline fn bit(s: u32) -> u64 { 1u64 << (s - 1).to_u64() }
+
+fn ignored(w: World, p: u64, s: u32) -> bool { let h = w.procs[p].acts[s.to_u64()].handler; h == 1 || (h == 0 && IGNORED & bit(s) != 0) }
+
+fn signal_task(mut w: World, t: u64, s: u32, code: i32) { signal_with(mut w, t, Info { sig: s, code, pid: w.procs[w.tasks[t].proc].pid, value: 0, addr: 0 }) }
+fn signal_with(mut w: World, t: u64, x: Info) {
+    if w.tasks[t].proc == 0 { return }
+    let p = w.tasks[t].proc
+    if x.sig == 9 || (x.sig >= 18 && x.sig <= 22) { stop_and_go(mut w, p, x.sig) }
+    if w.tasks[t].by == 0 && ignored(w, p, x.sig) && w.tasks[t].mask & bit(x.sig) == 0 { return }
+    not_here(mut w)
+    if x.sig >= 32 || w.tasks[t].pending & bit(x.sig) == 0 { w.tasks[t].infos.push(x); w.procs[p].sigs = w.procs[p].sigs.wrapping_add(1) }
+    w.signs = true
+    w.tasks[t].pending = w.tasks[t].pending | bit(x.sig)
+    w.poke = true
+}
+fn signal_proc(mut w: World, p: u64, x: Info) {
+    if w.procs[p].state != 0 || p == 0 { return }
+    if x.sig == 9 || (x.sig >= 18 && x.sig <= 22) { stop_and_go(mut w, p, x.sig) }
+    let all_block = true
+    for t in w.tasks { if t.proc == p && t.state != 2 && t.mask & bit(x.sig) == 0 { all_block = false } }
+    if w.tracing { for t in w.tasks { if t.proc == p && t.state != 2 && t.by != 0 { all_block = true } } }
+    if ignored(w, p, x.sig) && !all_block { return }
+    not_here(mut w)
+    if x.sig >= 32 || w.procs[p].pending & bit(x.sig) == 0 { w.procs[p].infos.push(x); w.procs[p].sigs = w.procs[p].sigs.wrapping_add(1) }
+    w.signs = true
+    w.procs[p].pending = w.procs[p].pending | bit(x.sig)
+    w.poke = true
+}
+/// Signals this task may take, ignored ones too. What the whole program was sent is for its first thread as long as that one can take it: another
+/// may be quicker on another processor, and has to leave it alone.
+fn for_task(w: World, t: u64) -> u64 {
+    if !w.signs && w.tasks[t].state != 2 { return 0 }
+    let p = w.tasks[t].proc
+    let all = (w.tasks[t].pending | w.procs[p].pending) & ~w.tasks[t].mask
+    if all & ~w.tasks[t].pending & ~bit(9) != 0 && w.tasks[t].tid != w.procs[p].pid { for x in w.tasks { if x.proc == p && x.tid == w.procs[p].pid && x.state != 2 && !x.frozen { all = all & (w.tasks[t].pending | x.mask | bit(9)) } } }
+    all
+}
+/// Whether anybody alive has a signal pending.
+fn signs_any(w: World) -> bool {
+    for i in 0..w.tasks.len() { if w.tasks[i].state != 2 && w.tasks[i].pending != 0 { return true } }
+    for i in 0..w.procs.len() { if w.procs[i].state != 2 && w.procs[i].pending != 0 { return true } }
+    false
+}
+/// Signals this task would act on now.
+fn due(w: World, t: u64) -> u64 {
+    let p = w.tasks[t].proc
+    let all = for_task(w, t)
+    if all == 0 { return 0 }
+    let out: u64 = 0
+    let left = all
+    while left != 0 { let s = left.trailing_zeros().to_u32() + 1; left = left & (left - 1); if w.tasks[t].by != 0 || !ignored(w, p, s) { out = out | bit(s) } }
+    out
+}
+fn take_signal(mut w: World, t: u64, s: u32) -> Info {
+    let b = bit(s)
+    let p = w.tasks[t].proc
+    let none = Info { sig: s, code: 0, pid: 0, value: 0, addr: 0 }
+    // the only one there is: nothing to sort out
+    if w.tasks[t].pending == b && w.tasks[t].infos.len() == 1 && w.tasks[t].infos[0].sig == s { let got = w.tasks[t].infos[0]; let _ = w.tasks[t].infos.try_pop(); w.tasks[t].pending = 0; if got.code == -2 { timer_taken(mut w, p, got) }; return got }
+    if w.tasks[t].pending & b == 0 && w.procs[p].pending == b && w.procs[p].infos.len() == 1 && w.procs[p].infos[0].sig == s { let got = w.procs[p].infos[0]; let _ = w.procs[p].infos.try_pop(); w.procs[p].pending = 0; if got.code == -2 { timer_taken(mut w, p, got) }; return got }
+    if w.tasks[t].pending & b != 0 {
+        let more = false
+        let got = none
+        let hit = false
+        let keep: Vec<Info> = []
+        for x in w.tasks[t].infos { if x.sig == s && !hit { got = x; hit = true } else { if x.sig == s { more = true }; keep.push(x) } }
+        w.tasks[t].infos = keep
+        if !more { w.tasks[t].pending = w.tasks[t].pending & ~b }
+        if got.code == -2 { timer_taken(mut w, p, got) }
+        return got
+    }
+    let more = false
+    let got = none
+    let hit = false
+    let keep: Vec<Info> = []
+    for x in w.procs[p].infos { if x.sig == s && !hit { got = x; hit = true } else { if x.sig == s { more = true }; keep.push(x) } }
+    w.procs[p].infos = keep
+    if !more { w.procs[p].pending = w.procs[p].pending & ~b }
+    if got.code == -2 { timer_taken(mut w, p, got) }
+    got
+}
+
+/// Before the current task goes on: hands it one signal, or ends it.
+/// Every signal that is due gets its handler's frame, one on top of the other, so that the last one runs first, as in Linux.
+fn deliver(mut w: World) needs { K, std.Unsafe } { while deliver_one(mut w) {} }
+/// True if a handler was set up, and there may be another signal to deliver on top of it.
+fn deliver_one(mut w: World) -> bool needs { K, std.Unsafe } {
+    let t = w.cur
+    let p = w.tasks[t].proc
+    let went = w.tasks[t].phase == PH_SIGNAL
+    if w.tasks[t].pending | w.procs[p].pending == 0 && !w.tasks[t].has_old_mask && !went { return false }
+    let f = w.c.frame
+    let now = due(w, t)
+    if now == 0 && !went {
+        // ignored ones are used up without anyone noticing
+        let drop_ = for_task(w, t)
+        for s in 1..65u32 { if drop_ & bit(s) != 0 { let _ = take_signal(mut w, t, s) } }
+        if w.tasks[t].has_old_mask { mask_back(mut w, t) }
+        return false
+    }
+    regs_ready(w)
+    let s: u32 = 1
+    // a fault of the program's own goes first
+    if now & 0x5d8 != 0 { for k in [11u32, 7u32, 4u32, 5u32, 8u32, 9u32] { if now & bit(k) != 0 { s = k; break } } }
+    let x = Info { sig: 0, code: 0, pid: 0, value: 0, addr: 0 }
+    if went {
+        // the debugger has had its look and says which signal it is to be
+        w.tasks[t].phase = 0
+        s = w.tasks[t].inject
+        w.tasks[t].inject = 0
+        if s == 0 { return true }
+        x = w.tasks[t].said_was
+        if x.sig != s { let by = w.tasks[t].by; x = Info { sig: s, code: 0, pid: by, value: 0, addr: 0 } }
+        if w.tasks[t].mask & bit(s) != 0 { signal_with(mut w, t, x); return true }
+        if ignored(w, p, s) { return true }
+    } else {
+        if now & bit(s) == 0 { s = now.trailing_zeros().to_u32() + 1 }
+        if w.tasks[t].by != 0 && now & bit(9) != 0 { s = 9 }
+        x = take_signal(mut w, t, s)
+        if w.tasks[t].by != 0 && s != 9 { unwind(mut w, t); w.tasks[t].nr = left_nr(w, t); let _ = park(mut w, t, s, PH_SIGNAL, .Some(x)); return false }
+    }
+    let a = w.procs[p].acts[s.to_u64()]
+    if a.handler == 0 {
+        if x.code <= 0 && s != 9 && s != 19 && w.sp.any && first_in(w, p) { return true }
+        if stops(s) { if stops_now(w, t, s) { hold_proc(mut w, p, s); if w.tasks[t].by != 0 { let _ = trace_trap(mut w) }; return false }; return true }
+        if w.trace { w.log("signal $s ends process ${w.procs[p].pid} at pc ${hex8(r64(f + F_PC))} address ${hex8(x.addr)}") }
+        if wants(w, t, 6) { w.tasks[t].ret = s.to_u64(); let _ = event(mut w, t, 6, s.to_u64(), PH_DIE); return false }
+        let how = s | (if core_dump(mut w, x) { 128 } else { 0 })
+        exit_proc(mut w, p, how)
+        return false
+    }
+    uncut_late(mut w, t)
+    if w.tasks[t].back != 0 { settle_call(mut w, t, a.flags) }
+    if w.tasks[t].restart {
+        w.tasks[t].restart = false
+        if a.flags & 0x10000000 != 0 { call_again(w, t) }
+    }
+    if w.tasks[t].rs != 0 { rseq_break(mut w) }
+    let sp = r64(f + F_SP)
+    let alt = w.tasks[t].alt
+    let on_alt = w.tasks[t].alt_flags & 0x80000002 == 0 && sp > alt && sp - alt <= w.tasks[t].alt_size
+    if a.flags & 0x8000000 != 0 && w.tasks[t].alt_flags & 2 == 0 && !on_alt { sp = alt.wrapping_add(w.tasks[t].alt_size) }
+    if sp < SIG_FRAME + 64 || sp > LIMIT { exit_proc(mut w, p, 11); return false }
+    let b = w.bounce
+    let _ = K.fill(b, 0, 128)
+    w32(b, s); w32(b + 8, x.code.to_u32())
+    if x.addr != 0 || s == 11 || s == 7 { if x.code > 0 { w64(b + 16, x.addr) } } 
+    if s == 31 && x.code > 0 { trap_told(b, x.value) }
+    if x.code > 0 && s != 17 && s != 11 && s != 7 && x.addr == 0x41 || x.addr == 0x104 { w32(b + 24, x.value.to_u32()) }
+    if x.code <= 0 || s == 17 { w32(b + 16, info_pid(w, x)); w32(b + 20, 0); w64(b + 24, x.value) }
+    let keep = if w.tasks[t].has_old_mask { w.tasks[t].old_mask } else { w.tasks[t].mask }
+    w.tasks[t].has_old_mask = false
+    if !enter_handler(mut w, t, s, a, x, sp, on_alt, keep) { exit_proc(mut w, p, 11); return false }
+    let shut = (w.tasks[t].mask | a.mask | (if a.flags & 0x40000000 == 0 { bit(s) } else { 0 })) & ~(bit(9) | bit(19))
+    new_mask(mut w, t, shut)
+    if a.flags & 0x80000000 != 0 { w.procs[p].acts_n += 1; w.procs[p].acts[s.to_u64()].handler = 0 }
+    if w.tasks[t].by != 0 && w.tasks[t].how == 2 { let pid = w.tasks[t].tid; let _ = park(mut w, t, 5, PH_PLAIN, .Some(Info { sig: 5, code: 5, pid, value: 0, addr: 0 })); return false }
+    true
+}
+fn task_new(mut w: World, move t: Task) -> u64 {
+    for i in 0..w.tasks.len() { if w.tasks[i].state == 2 && i != w.cur { w.tasks[i] = move t; return i } }
+    w.tasks.push(move t)
+    w.tasks.len() - 1
+}
+fn proc_slot(mut w: World, move p: Proc) -> u64 {
+    for i in 1..w.procs.len() {
+        if w.procs[i].state != 2 { continue }
+        let used = false
+        for t in w.tasks { if t.proc == i && t.state != 2 { used = true } }
+        if !used && w.tasks[w.cur].proc != i { w.procs[i] = move p; return i }
+    }
+    w.procs.push(move p)
+    w.procs.len() - 1
+}
+
+fn sys_clone(mut w: World, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64 needs { K, std.Unsafe } {
+    let t = w.cur
+    let p = w.tasks[t].proc
+    let f = w.c.frame
+    let sig = (flags & 0xff).to_u32()
+    let rest = flags & ~0xffu64
+    let thread = rest & 0x10000 != 0
+    let known: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x2000 | 0x800000 | 0x4000 | 0x10000 | 0x40000 | 0x80000 | 0x100000 | 0x200000 | 0x400000 | 0x1000000 | 0x8000 | NEW_ANY & ~0x80u64 | 1u64 << 40 | 0x80000000
+    if (thread && rest & 0x800 == 0) || (rest & 0x800 != 0 && rest & 0x100 == 0) || rest & 0x20200 == 0x20200 || rest & 0x10000200 == 0x10000200 || rest & 0x8040000 == 0x8040000 || (thread && rest & NEW_ANY != 0) { return -22 }
+    if rest & 0x8000 != 0 && w.procs[p].own.pid != 0 && w.sp.pids[w.procs[p].own.pid.to_u64()].first == w.procs[p].pid { return -22 }
+    if rest & ~known != 0 { return stop(mut w, "clone with flags ${hex8(flags)} is not made") }
+    if too_many(w) || w.tasks[t].plan == 6 && !w.tasks[t].forks_plain { return -11 }
+    if w.live_tasks() >= 4000 || nos_full(w) { return -11 }
+    if rest & 0x400 == 0 && fds_many(w, p) { return -24 }
+    if thread && w.procs[p].own.kids != w.procs[p].own.pid { return -22 }
+    if w.sp.any && !group_room(mut w, w.procs[p].own.group) { return -11 }
+    // a program whose pages lie far from each other has a table for nearly every one, and all of them are copied in this one call
+    if !thread && rest & 0x100 == 0 { let n = w.mms[w.procs[p].mm].tables.len(); if n > 256 && !room_for(mut w, n) { return -12 } }
+    let new = w.procs[p].clone()
+    let more = rest & NEW_ANY | rest >> 33 & 0x80
+    if rest & 0x80000 != 0 && !tls_fits(tls) { return -1 }
+    if !thread && (more != 0 || w.sp.any) { let rc = born(mut w, mut new, p, more); if rc < 0 { return rc } }
+    let tid = new_pid(mut w)
+    let no = w.new_no
+    pid_join(mut w, tid, if thread { w.procs[p].own.pid } else { new.own.pid })
+    put_away(mut w)
+    let regs: Vec<u64> = w.tasks[t].regs.clone()
+    child_regs(mut regs, stack, rest & 0x80000 != 0, tls)
+    let q = p
+    if thread { w.mms[w.procs[p].mm].threads = true }
+    if !thread {
+        let m = if rest & 0x100 != 0 { w.mms[w.procs[p].mm].users += 1; w.procs[p].mm } else { let m0 = w.procs[p].mm; mm_fork(mut w, m0) }
+        if rest & 0xe00 != 0 {
+            // tables in common: each process keeps a copy, and every change goes to all of them
+            w.group_on = true
+            if !w.tasks[t].own_files && rest & 0x400 != 0 && w.procs[p].files_with == 0 { let n = share_name(mut w); w.procs[p].files_with = n }
+            if !w.tasks[t].own_fs && rest & 0x200 != 0 && w.procs[p].fs_with == 0 { let n = share_name(mut w); w.procs[p].fs_with = n }
+            if rest & 0x800 != 0 && w.procs[p].acts_with == 0 { let n = share_name(mut w); w.procs[p].acts_with = n }
+        }
+        let own1 = w.tasks[t].own_files; let own2 = w.tasks[t].own_fs
+        let copy1 = rest & 0x400 == 0
+        let copy2 = rest & 0x200 == 0
+        if own1 && !copy1 && !has_pal(w, t, true) { let n = share_name(mut w); w.tasks[t].fds_pal = n | PAL }
+        if own2 && !copy2 && !has_pal(w, t, false) { let n = share_name(mut w); w.tasks[t].fs_pal = n | PAL }
+        if copy1 { for x in w.procs[p].fds { if x.file != 0 { w.files[x.file.to_u64()].refs += 1 } } }
+        let cwd = w.procs[p].cwd
+        if copy2 { hold_ino(mut w, cwd) }
+        w.serials += 1; new.serial = w.serials; new.life = w.serials; new.who = 0; new.since = quiet_clock(w)
+        if new.prs.len() > 0 && pr_get(w, p, 29, 0) != 0 { let v = pr_get(w, p, 29, 0); new.prs.retain({ x => x.0 != 1029 }); new.prs.push((1029, v)) } // what it goes back to
+        new.pid = tid; new.no = no; new.ppid = if rest & 0x8000 != 0 { w.procs[p].ppid } else { w.procs[p].pid }; new.mm = m; new.pending = 0; new.infos = []; new.alarm = 0; new.timers = []; new.alarm_every = 0; new.execed = false; new.exit_sig = sig; new.orphan_sig = 0; new.subreaper = false; new.halted = 0; new.news = 0; new.by = 0; new.held = false; new.vfork_by = 0; new.status = 0; new.subreaper = false
+        new.files_with = if copy1 { 0 } else if own1 { w.tasks[t].fds_pal } else { w.procs[p].files_with }
+        new.fs_with = if copy2 { 0 } else if own2 { w.tasks[t].fs_pal } else { w.procs[p].fs_with }
+        new.acts_with = if rest & 0x800 == 0 { 0 } else { w.procs[p].acts_with }
+        if rest & 0x40000 != 0 && w.procs[p].undo_with == 0 { let n = share_name(mut w); let old = w.procs[p].pid; for k in 0..w.undos.len() { if w.undos[k].pid == old { w.undos[k].pid = n } }; w.procs[p].undo_with = n }
+        if rest & 0x80000000 != 0 && w.procs[p].io_with == 0 { let n = share_name(mut w); w.procs[p].io_with = n }
+        new.undo_with = if rest & 0x40000 != 0 { w.procs[p].undo_with } else { 0 }
+        new.io_with = if rest & 0x80000000 != 0 { w.procs[p].io_with } else { 0 }
+        new.cpu = 0; new.cpu_kids = 0; new.had = [0, 0, 0]; new.had_kids = [0, 0, 0]; new.sys = 0; new.sys_kids = 0; new.cpu_told = 0; new.cpu_alarm = [0; 4]; new.rchar = 0; new.wchar = 0; new.syscr = 0; new.syscw = 0
+        let exe = new.exe
+        hold_ino(mut w, exe)
+        if rest & 0x4000 != 0 { new.vfork_by = w.tasks[t].tid; w.tasks[t].vfork = true }
+        let times = new.own.time
+        let owner = new.own.user
+        if w.knobs.len() > 0 { let from_ = w.procs[p].no; knobs_copy(mut w, from_, no) }
+        q = proc_slot(mut w, move new)
+        if rest & 0x20000 != 0 { new_view(mut w, q, owner) }
+        if times != w.procs[p].own.time { time_page(mut w, m, times) }
+    }
+    let name = w.tasks[t].name.clone()
+    // it belongs to the processor its parent is on, which has what both share in its caches: a parent that waits for it at once makes room for it there. Whoever is free first may still take it
+    let task = Task { tid, no, proc: q, regs, seat: if w.born_on && w.many { w.who.to_u32() } else { 0 }, cpus: w.tasks[t].cpus, asked: w.tasks[t].asked, pol: w.tasks[t].pol, mask: w.tasks[t].mask, clear_tid: if rest & 0x200000 != 0 { ctid } else { 0 }, many: [], infos: [], name, seen: w.events, rs: if rest & 0x100 == 0 { w.tasks[t].rs } else { 0 }, rs_len: w.tasks[t].rs_len, rs_sig: w.tasks[t].rs_sig }
+    if !thread || rest & 0x100 == 0 { if rest & 0x100 == 0 { task.alt = w.tasks[t].alt; task.alt_size = w.tasks[t].alt_size; task.alt_flags = w.tasks[t].alt_flags } }
+    if w.tasks[t].plan | w.tasks[t].io != 0 || w.tasks[t].forks_plain { born_policy(mut w, t, mut task); if w.tasks[t].forks_plain && !thread && w.procs[q].nice < 0 { w.procs[q].nice = 0 } }
+    if rest & 0x100000 != 0 && !put32(mut w, ptid, pid_seen(w, tid)) { return -14 }
+    let i = task_new(mut w, move task)
+    if thread { keys_thread(mut w, i) }
+    if w.thread_rules { apart_born(mut w, t, i) }
+    if w.mine_n > 0 { mine_born(mut w, t, i) }
+    if w.perfs.len() > 0 { perf_born(mut w, t, i) }
+    if w.tf.any { tf_forked(mut w, t, i) }
+    let own1 = w.tasks[t].own_files; let own2 = w.tasks[t].own_fs
+    if thread && (rest & 0x600 != 0x600 || w.tasks[t].own_ns || own1 || own2) { thread_apart(mut w, i, rest & 0x400 == 0, rest & 0x200 == 0); if own1 || own2 { pal_up(mut w, i, own1 && rest & 0x400 != 0, own2 && rest & 0x200 != 0) } }
+    if w.group_on || w.mine_n > 0 { split_see(mut w, p); if q != p { split_see(mut w, q) } }
+    if rest & 0x1000000 != 0 {
+        // written in the child's memory: look at the world through its eyes for a moment
+        let back = w.cur
+        w.cur = i
+        if w.many { space_take(mut w, w.procs[w.tasks[i].proc].mm) }
+        let _ = put32(mut w, ctid, pid_seen(w, tid))
+        w.cur = back
+    }
+    w64(f + F_TTBR, RAM + w.mms[w.procs[p].mm].root * PG | w.mms[w.procs[p].mm].asid << 48)
+    not_here(mut w)
+    if rest & 0x4000 != 0 { w.tasks[t].done = tid.to_u64(); return BLOCK }
+    tid.to_i64()
+}
+fn World.live_tasks(w: World) -> u64 { let n: u64 = 0; for t in w.tasks { if t.state != 2 { n += 1 } }; n }
+
+/// Tells the parent of a vfork child that it may go on.
+fn vfork_done(mut w: World, p: u64) {
+    let by = w.procs[p].vfork_by
+    if by == 0 { return }
+    w.procs[p].vfork_by = 0
+    for i in 0..w.tasks.len() { if w.tasks[i].tid == by && w.tasks[i].state != 2 { w.tasks[i].vfork = false } }
+    not_here(mut w)
+}
+/// The end of one thread: its word is cleared for whoever joins it.
+fn exit_task(mut w: World, t: u64) needs { K, std.Unsafe } {
+    if w.tasks[t].state == 2 { return }
+    if w.many { evict(mut w, t) }
+    if w.cpu_on { cpu_left(mut w, t, true) }
+    if w.tasks[t].opening != 0 { let f = w.tasks[t].opening; w.tasks[t].opening = 0; file_drop(mut w, f) }
+    let back = w.cur
+    w.cur = t
+    let c = w.tasks[t].clear_tid
+    let p = w.tasks[t].proc
+    let head_ = w.tasks[t].robust
+    if w.many && w.procs[p].state == 0 && c | head_ != 0 && w.mms[w.procs[p].mm].users > 0 { space_take(mut w, w.procs[p].mm) }
+    if head_ != 0 && w.procs[p].state == 0 {
+        // locks this thread still holds are marked as left behind
+        let e = get64(mut w, head_) ?? head_
+        let off = get64(mut w, head_.wrapping_add(8)) ?? 0
+        let n: u64 = 0
+        while e & ~1u64 != head_ && n < 2048 {
+            let next = get64(mut w, e & ~1u64) ?? head_ // the lowest bit marks a lock that knows its owner
+            let a = (e & ~1u64).wrapping_add(off)
+            let v = get32(mut w, a) ?? 0
+            if v & 0x3fffffff == pid_seen(w, w.tasks[t].tid) && !(e & 1 != 0 && v & 0x80000000 != 0) { left_behind(mut w, a, v); if e & 1 == 0 { let _ = futex_wake(mut w, a, 1, 0xffffffff) } }
+            e = next
+            n += 1
+        }
+    }
+    if c != 0 && w.procs[p].state == 0 && w.mms[w.procs[p].mm].users > 0 { if put32(mut w, c, 0) { let _ = futex_wake(mut w, c, 1, 0xffffffff) } }
+    w.cur = back
+    if w.perfs.len() > 0 { perf_died(mut w, t) }
+    if w.tf.any { tf_ended(mut w, t) }
+    pi_died(mut w, t)
+    own_end(mut w, t)
+    w.tasks[t].state = 2
+    if w.tasks[t].tid == w.procs[p].pid { w.procs[p].last_mask = w.tasks[t].mask }
+    let by = w.tasks[t].by
+    if by != 0 {
+        let tid = w.tasks[t].tid
+        if tid == w.procs[p].pid { w.procs[p].by = by } else { let status = if w.tasks[t].phase == PH_EXIT { w.tasks[t].msg.to_u32() } else { w.bye }; w.leftovers.push(Note { by, tid, pgid: w.procs[p].pgid, status, first: false }); watcher_told(mut w, by, if status & 127 == 0 { 1 } else { 2 }, tid, if status & 127 == 0 { status >> 8 } else { status & 127 }) }
+        w.tasks[t].by = 0; w.tasks[t].stop = 0; w.tasks[t].frozen = false
+    }
+    w.tasks[t].infos = []
+    not_here(mut w)
+    if w.urings.len() > 0 { ops_task_gone(mut w, t) }
+    if w.uf_waits.len() > 0 { w.uf_waits.retain({ x => x.task != t }) }
+    if w.fan_asks.len() > 0 { fan_done(mut w, t) }
+}
+/// The end of a process. `status` is what wait will report.
+fn exit_proc(mut w: World, p: u64, status: u32) needs { K, std.Unsafe } {
+    if w.procs[p].state != 0 { return }
+    w.bye = status
+    if w.books.len() > 0 { let n = ""; for t in w.tasks { if t.proc == p && t.state != 2 && (n == "" || t.tid == w.procs[p].pid) { n = t.name.clone() } }; book_end(mut w, p, status, n) }
+    if w.procs[p].own.pid != 0 { space_over(mut w, p) }
+    for t in 0..w.tasks.len() { if w.tasks[t].proc == p { exit_task(mut w, t) } }
+    w.procs[p].state = 1
+    w.procs[p].halted = 0; w.procs[p].news = 0
+    w.procs[p].status = status
+    opens_all(mut w)
+    if w.cpu_on { cpu_left(mut w, p, false) }
+    if others_with(w, p, true) { locks_heir(mut w, p); w.procs[p].fds = []; board_wipe(w, p) }
+    for i in 0..w.procs[p].fds.len() { let _ = fd_close(mut w, p, i) }
+    w.procs[p].fds = []
+    let m = w.procs[p].mm
+    mm_drop(mut w, m)
+    let cwd = w.procs[p].cwd
+    if !others_with(w, p, false) { release_ino(mut w, cwd) }
+    let exe = w.procs[p].exe
+    release_ino(mut w, exe)
+    let pid = w.procs[p].pid
+    sems_give_back(mut w, pid)
+    if w.tracing { trace_over(mut w, pid) }
+    if w.knobs.len() > 0 { let no = w.procs[p].no; knobs_drop(mut w, no) }
+    if w.ttys.len() > 0 && w.procs[p].sid == pid {
+        let line: Option<u64> = .None
+        for y in 0..w.ttys.len() { if w.ttys[y].live && w.ttys[y].line && w.ttys[y].sid == pid { line = .Some(y) } }
+        tty_session_over(mut w, pid)
+        if line is .Some(y) { tty_hang(mut w, y) } // a real line is hung up as well
+    }
+    // children go to the nearest elder that asked for them, or to the first program
+    w.stir += 1 // they are told of another parent from now on
+    let heir: u32 = 1
+    let mine = w.procs[p].own.pid
+    if mine != 0 { let q = w.sp.pids[mine.to_u64()].first; if q != pid { heir = q } }
+    let up = w.procs[p].ppid
+    while up > 1 { let .Some(k) = proc_index(w, up) else { break }; if w.procs[k].own.pid != mine { break }; if w.procs[k].subreaper && w.procs[k].state == 0 { heir = up; break }; if w.procs[k].ppid == up { break }; up = w.procs[k].ppid }
+    for i in 1..w.procs.len() { if w.procs[i].ppid == pid && w.procs[i].state != 2 { w.procs[i].ppid = heir; let s = w.procs[i].orphan_sig; if s != 0 { signal_proc(mut w, i, Info { sig: s, code: 0, pid, value: 0, addr: 0 }) }; if heir != 1 { w.events += 1 } else if w.procs[i].state == 1 { w.procs[i].state = 2 } } }
+    vfork_done(mut w, p)
+    not_here(mut w)
+    if w.sp.any { let s = w.procs[p].space; drop_view(mut w, s) }
+    if p == w.main { w.ended = true; return }
+    let by = w.procs[p].by
+    if by != 0 && by != w.procs[p].ppid && proc_index(w, by).is_some() {
+        // the debugger hears first, the parent when the debugger has asked
+        w.procs[p].held = true
+        w.leftovers.push(Note { by, tid: pid, pgid: w.procs[p].pgid, status, first: true })
+        watcher_told(mut w, by, if status & 127 == 0 { 1 } else { 2 }, pid, if status & 127 == 0 { status >> 8 } else { status & 127 })
+        return
+    }
+    tell_end(mut w, p)
+}
+/// The parent hears that its child ended.
+fn tell_end(mut w: World, p: u64) {
+    let pid = w.procs[p].pid
+    let status = w.procs[p].status
+    let q = w.procs[p].ppid
+    if q == 1 && w.procs[w.main].pid != 1 { reap(mut w, p); return }
+    if proc_index(w, q) is .Some(i) {
+        let a = w.procs[i].acts[17]
+        let s = w.procs[p].exit_sig
+        if s != 0 && !(s == 17 && a.handler == 1) { signal_proc(mut w, i, Info { sig: s, code: if status & 127 == 0 { 1 } else { 2 }, pid, value: (if status & 127 == 0 { status >> 8 } else { status & 127 }).to_u64(), addr: 0 }) }
+        if s == 17 && (a.handler == 1 || a.flags & 2 != 0) { reap(mut w, p) }
+    }
+}
+/// wait4 and waitid. `out(status, pid)` is written by the caller.
+fn find_child(w: World, which: i64, mut any: bool) -> Option<u64> {
+    let me_ = w.procs[me(w)].pid
+    let g = w.procs[me(w)].pgid
+    any = false
+    for i in 1..w.procs.len() {
+        let c = w.procs[i]
+        if c.ppid != me_ || c.state == 2 { continue }
+        if which > 0 && c.pid.to_i64() != which { continue }
+        if which == 0 && c.pgid != g { continue }
+        if which < -1 && c.pgid.to_i64() != -which { continue }
+        any = true
+        if c.state == 1 && !c.held { return .Some(i) }
+    }
+    .None
+}
+fn sys_wait4(mut w: World, which: i64, va: u64, options: u64, usage: u64) -> i64 needs { K, std.Unsafe } {
+    if options & ~0xe000000bu64 != 0 { return -22 }
+    if which == -2147483648 { return -3 } // it has no opposite
+    let any = false
+    let more = false
+    if w.tracing { if trace_wait(mut w, which, false, true, mut more) is .Some(x) { if va != 0 && !put32(mut w, va, x.1) { return -14 }; if usage != 0 { let _ = K.fill(w.small, 0, 144); if !to_user(mut w, usage, w.small, 144) { return -14 } }; return x.0.to_i64() } }
+    if find_child(w, which, mut any) is .Some(i) {
+        let pid = w.procs[i].pid
+        reap(mut w, i) // gone, even if the answer has nowhere to go
+        let used = w.procs[i].cpu + w.procs[i].cpu_kids
+        let sys = w.procs[i].sys + w.procs[i].sys_kids
+        reaped_time(mut w, i)
+        if va != 0 && !put32(mut w, va, w.procs[i].status) { return -14 }
+        if usage != 0 && !put_usage(mut w, usage, used, sys, 0, [w.procs[i].had[0] + w.procs[i].had_kids[0], w.procs[i].had[1] + w.procs[i].had_kids[1], w.procs[i].had[2] + w.procs[i].had_kids[2]]) { return -14 }
+        return pid.to_i64()
+    }
+    if options & 10 != 0 { if find_news(w, which, options & 2 != 0, options & 8 != 0) is .Some(i) { let v = w.procs[i].news; w.procs[i].news = 0; if va != 0 && !put32(mut w, va, v) { return -14 }; return w.procs[i].pid.to_i64() } }
+    if !any && !more { return -10 }
+    if options & 1 != 0 { 0 } else { BLOCK }
+}
+fn sys_waitid(mut w: World, kind: u64, id: u64, va: u64, options: u64) -> i64 needs { K, std.Unsafe } {
+    let easy = false // it was opened not to wait
+    let which: i64 = if kind == 0 { -1 } else if kind == 1 { id.to_i64() } else if kind == 2 { if id == 0 { 0 } else { -(id.to_i64()) } } else if kind == 3 { let f = open_of(w, id); if f == 0 || w.files[f].kind != F_PIDFD { return -9 }; if pidfd_index(w, f).is_none() { return -10 }; easy = w.files[f].flags & O_NONBLOCK != 0; w.files[f].a.to_i64() } else { return -22 }
+    if options & ~0xe100000fu64 != 0 || options & 14 == 0 { return -22 }
+    let any = false
+    let more = false
+    if w.tracing { if trace_wait(mut w, which, options & 0x1000000 != 0, options & 4 != 0, mut more) is .Some(x) {
+        if va != 0 { let s = w.small + 512; let _ = K.fill(s, 0, 128); let st = x.1; w32(s, 17); w32(s + 8, if x.2 { 4 } else if st & 127 == 0 { 1 } else if st & 128 != 0 { 3 } else { 2 }); w32(s + 16, x.0); w32(s + 24, if x.2 || st & 127 == 0 { st >> 8 } else { st & 127 }); if !to_user(mut w, va, s, 128) { return -14 } }
+        return 0
+    } }
+    let ended_ = find_child(w, which, mut any)
+    if options & 10 != 0 { if find_news(w, which, options & 2 != 0, options & 8 != 0) is .Some(i) {
+        let v = w.procs[i].news
+        if options & 0x1000000 == 0 { w.procs[i].news = 0 }
+        if va != 0 { let s = w.small + 512; let _ = K.fill(s, 0, 128); w32(s, 17); w32(s + 8, if v == 0xffff { 6 } else { 5 }); w32(s + 16, pid_seen(w, w.procs[i].pid)); w32(s + 24, if v == 0xffff { 18 } else { v >> 8 }); if !to_user(mut w, va, s, 128) { return -14 } }
+        return 0
+    } }
+    if options & 4 == 0 { ended_ = .None }
+    if ended_ is .Some(i) {
+        if va != 0 {
+            let s = w.small + 512
+            let _ = K.fill(s, 0, 128)
+            let st = w.procs[i].status
+            w32(s, 17); w32(s + 8, if st & 127 == 0 { 1 } else if st & 128 != 0 { 3 } else { 2 }); w32(s + 16, pid_seen(w, w.procs[i].pid)); w32(s + 24, if st & 127 == 0 { st >> 8 } else { st & 127 })
+            if !to_user(mut w, va, s, 128) { return -14 }
+        }
+        if options & 0x1000000 == 0 { reap(mut w, i); reaped_time(mut w, i) }
+        return 0
+    }
+    if !any && !more { return -10 }
+    if options & 1 != 0 { if va != 0 { let _ = K.fill(w.small, 0, 128); if !to_user(mut w, va, w.small, 128) { return -14 } }; return 0 }
+    if easy { return -11 }
+    BLOCK
+}
+/// Whether the caller may send signal `s` to process `i`: the same user, a right over its user space, or "go on" within one session.
+fn may_signal(w: World, i: u64, s: u32) -> bool {
+    let p = me(w)
+    if i == p { return true }
+    let (r, e) = (w.procs[p].uid, w.procs[p].euid)
+    let same = e == w.procs[i].uid || e == w.procs[i].suid || r == w.procs[i].uid || r == w.procs[i].suid
+    if !same && !right_in(w, w.procs[i].own.user, 5) && !(s == 18 && w.procs[i].sid == w.procs[p].sid) { return false }
+    !walled_in(w) || wall_reach(w, i, 2)
+}
+/// A signal was sent: a program that slept and now has a handler to run goes first, unless another processor is free for it. A sender that never
+/// stops would otherwise keep it waiting until its turn is over.
+fn give_way(mut w: World) {
+    for i in 0..w.tasks.len() {
+        if w.tasks[i].state != 1 || i == w.cur || w.tasks[i].frozen || w.tasks[i].on != 0 { continue }
+        let d = due(w, i)
+        if d == 0 { continue }
+        let handled = false
+        for k in 1..65u32 { if d & bit(k) != 0 && w.procs[w.tasks[i].proc].acts[k.to_u64()].handler > 1 { handled = true } }
+        if !handled { continue }
+        if w.many {
+            if !may_run(w, i, w.who) { continue }
+            let free = false
+            for k in 0..w.seats.len() { if k != w.who && w.seats[k].idle && may_run(w, i, k) { free = true } }
+            if free { continue }
+        }
+        w.yielded = true
+        return
+    }
+}
+fn sys_kill(mut w: World, pid0: i64, s: u32, code: i32) -> i64 {
+    let pid = pid0
+    if s > 64 { return -22 }
+    let p = me(w)
+    let mine = w.procs[p].pid
+    let hit = false
+    let barred = false
+    // the number of a thread stands for its program
+    if pid > 0 && proc_index(w, pid.to_u32()).is_none() { if proc_with(w, pid.to_u32()) is .Some(i) { pid = w.procs[i].pid.to_i64() } }
+    for i in 0..w.procs.len() {
+        let c = w.procs[i].pid.to_i64()
+        if w.procs[i].state == 2 { continue }
+        let want = if pid > 0 { c == pid } else if pid == 0 { w.procs[i].pgid == w.procs[p].pgid } else if pid == -1 { c > 1 && c != mine.to_i64() && (w.procs[p].own.pid == 0 || (pid_within(w, w.procs[i].own.pid, w.procs[p].own.pid) && w.sp.pids[w.procs[p].own.pid.to_u64()].first != w.procs[i].pid)) } else { w.procs[i].pgid.to_i64() == -pid }
+        if !want { continue }
+        if !may_signal(w, i, s) { barred = true; continue }
+        hit = true
+        if s != 0 && !shielded(w, i, s) { signal_proc(mut w, i, Info { sig: s, code, pid: mine, value: 0, addr: 0 }) }
+    }
+    if hit { 0 } else if barred { -1 } else { -3 }
+}
+
+// waiting on a word of memory
+
+fn futex_key(mut w: World, va: u64, shared: bool) -> (u64, u64) {
+    // a private wait in shared memory has to meet the wake that doesn't say which it is
+    let m = w.procs[me(w)].mm
+    if shared || !shared {
+        let i = range_at(w, m, va)
+        if i < w.mms[m].maps.len() { let v = w.mms[m].maps[i]; if v.flags & SHARED != 0 { return (1 << 63 | v.ino.to_u64(), va - v.start + v.off) } }
+    }
+    (m, va)
+}
+/// A place for every word of a page: whether anybody may wait on a word there, in whatever program. Two mappings of a file differ only above that.
+fn futex_mark(mut w: World, va: u64) needs { std.Unsafe } { let k = va >> 2 & 1023; let was = w.futex_at[k / 64]; w.futex_at[k / 64] = was | 1 << k % 64; if w.futex_at[k / 64] != was { futex_said(mut w, k / 64) } }
+/// Wakes one who waits at `va`... or finds out quickly that nobody does. A private word is only a number here: nobody looks whether there is memory, as in Linux.
+fn futex_plain(mut w: World, va: u64, most: u64, private: bool) -> i64 needs { K, std.Unsafe } {
+    if va & 3 != 0 { return -22 }
+    if private { if va >= LIMIT { return -14 } } else if get32(mut w, va).is_none() { return -14 }
+    futex_wake(mut w, va, most & 0xffffffff, 0xffffffff)
+}
+fn futex_wake(mut w: World, va: u64, most: u64, bits: u32) -> i64 needs { K, std.Unsafe } {
+    let place = va >> 2 & 1023
+    if w.futex_at[place / 64] >> place % 64 & 1 == 0 && w.ops.len() == 0 { return 0 }
+    let n = futex_find(mut w, va, most, bits)
+    // nobody at all: if no word at this place has anybody waiting, the next one who wakes need not look
+    if n == 0 && w.futs_on { if !fut_any(mut w, va) { w.futex_at[place / 64] = w.futex_at[place / 64] & ~(1 << place % 64); futex_said(mut w, place / 64) }; return n }
+    if n == 0 && !w.tasks.any({ t => t.state != 2 && (t.many.len() > 0 || (t.futex_bits != 0 && (t.futex ^ va) >> 2 & 1023 == 0)) }) { w.futex_at[place / 64] = w.futex_at[place / 64] & ~(1 << place % 64); futex_said(mut w, place / 64) }
+    n
+}
+fn futex_find(mut w: World, va: u64, most: u64, bits: u32) -> i64 needs { K, std.Unsafe } {
+    let k = futex_key(mut w, va, true)
+    let n: u64 = 0
+    let lists = false // whether anybody waits for several words at once
+    // the one that has waited longest goes first, a higher rank before that
+    while n < most {
+        let best = w.tasks.len()
+        let next_ = if w.futs_on { fut_next(mut w, 0) } else { 0 }
+        while next_ < w.tasks.len() {
+            let i = next_
+            next_ = if w.futs_on { fut_next(mut w, i + 1) } else { i + 1 }
+            if w.tasks[i].state != 1 { continue }
+            if w.tasks[i].many.len() > 0 { lists = true }
+            let t = w.tasks[i]
+            if t.state == 1 && t.futex_bits & bits != 0 && !t.woken && t.futex_mm == k.0 && t.futex == k.1 && (best == w.tasks.len() || (if w.ranks && level(w, i) != level(w, best) { level(w, i) > level(w, best) } else { t.since < w.tasks[best].since })) { best = i }
+        }
+        if best == w.tasks.len() { break }
+        if w.tasks[best].lent != 0 && owf_in(mut w, best) { continue } // somebody else's wake was his already
+        w.tasks[best].woken = true; woke_one(mut w, best)
+        if most == 1 { owf_note(mut w, best) }
+        n += 1
+    }
+    if n < most && lists { n += wake_many(mut w, k, most - n) }
+    if n < most && w.ops.len() > 0 { n += wake_ops(mut w, k, most - n, bits) }
+    n.to_i64()
+}
+fn sys_futex(mut w: World, va: u64, op: u64, val: u32, time: u64, va2: u64, val3: u32) -> i64 needs { K, std.Unsafe } {
+    let what = op & 127
+    let t = w.cur
+    if va & 3 != 0 { return -22 }
+    if what == 0 || what == 9 {
+        if w.tasks[t].woken { w.tasks[t].woken = false; w.tasks[t].futex_bits = 0; return 0 }
+        if w.tasks[t].futex_bits != 0 { if time_up(w) { w.tasks[t].futex_bits = 0; return -110 }; return BLOCK }
+        let wait: Option<u64> = .None
+        if time != 0 {
+            let .Some(s) = get64(mut w, time) else { return -14 }
+            let .Some(n) = get64(mut w, time + 8) else { return -14 }
+            if n >= 1000000000 || s > 0x7fffffffffffffff { return -22 }
+            let all = std.num.min(s, 9000000000) * 1000000000 + n
+            if what == 9 { if op & 256 != 0 { all = from_wall(w, all) }; let base = if op & 256 != 0 { 0 } else { boot_of(w, 1) }; let now = quiet_clock(w); wait = .Some(if base + all > now { base + all - now } else { 0 }) } else { wait = .Some(all) }
+        }
+        let bits = if what == 9 { val3 } else { 0xffffffff }
+        if bits == 0 { return -22 }
+        // first the mark, then the look at the word: whoever changes the word and then finds no mark goes on without the lock (small.blood)
+        futex_mark(mut w, va)
+        let .Some(v) = get32(mut w, va) else { return -14 }
+        if v != val { return -11 }
+        if wait == .Some(0) { return -110 }
+        let k = futex_key(mut w, va, op & 128 == 0)
+        w.tasks[t].futex_mm = k.0; w.tasks[t].futex = k.1; w.tasks[t].futex_bits = bits; w.tasks[t].woken = false
+        fut_note(mut w, t)
+        w.stamp += 1
+        w.tasks[t].since = w.stamp
+        return hold_on(mut w, wait, 0)
+    }
+    if what == 1 { return futex_plain(mut w, va, std.num.max(val, 0).to_u64(), op & 128 != 0) }
+    if what == 10 { if get32(mut w, va).is_none() { return -14 }; return futex_wake(mut w, va, std.num.max(val, 0).to_u64(), if what == 10 { val3 } else { 0xffffffff }) }
+    if what == 3 || what == 4 {
+        if val >> 31 != 0 || time.to_u32() >> 31 != 0 || va2 & 3 != 0 { return -22 }
+        let .Some(v) = get32(mut w, va) else { return -14 }
+        if get32(mut w, va2).is_none() { return -14 }
+        if what == 4 && v != val3 { return -11 }
+        owf_all(mut w)
+        let n = futex_wake(mut w, va, val.to_u64(), 0xffffffff)
+        let a = futex_key(mut w, va, true)
+        let b = futex_key(mut w, va2, true)
+        let moved: u64 = 0
+        futex_mark(mut w, va2)
+        for i in 0..w.tasks.len() { if moved < time & 0xffffffff && w.tasks[i].state == 1 && w.tasks[i].futex_bits != 0 && !w.tasks[i].woken && w.tasks[i].futex_mm == a.0 && w.tasks[i].futex == a.1 { w.tasks[i].futex_mm = b.0; w.tasks[i].futex = b.1; moved += 1 } }
+        return n + moved.to_i64()
+    }
+    if what == 5 {
+        let arg_ = val3 >> 12 & 0xfff
+        let cmp = val3 & 0xfff
+        let o = val3 >> 28 & 7
+        if val3 >> 31 != 0 { arg_ = 1u32 << (arg_ & 31).to_u8() }
+        let old: u32 = 0
+        let tries: u64 = 0
+        while true {
+            let .Some(x) = get32(mut w, va2) else { return -14 }
+            old = x
+            let new = if o == 0 { arg_ } else if o == 1 { old.wrapping_add(arg_) } else if o == 2 { old | arg_ } else if o == 3 { old & ~arg_ } else { old ^ arg_ }
+            let ok = put_if(mut w, va2, old, new)
+            if ok < 0 { return -14 }
+            if ok > 0 { break }
+            stand_back(mut w, mut tries)
+        }
+        let n = futex_wake(mut w, va, val.to_u64(), 0xffffffff)
+        let c = val3 >> 24 & 15
+        let yes = if c == 0 { old == cmp } else if c == 1 { old != cmp } else if c == 2 { old.to_i32() < cmp.to_i32() } else if c == 3 { old.to_i32() <= cmp.to_i32() } else if c == 4 { old.to_i32() > cmp.to_i32() } else { old.to_i32() >= cmp.to_i32() }
+        return if yes { n + futex_wake(mut w, va2, time, 0xffffffff) } else { n }
+    }
+    if what > 13 || what == 2 { return -38 } // no Linux has it
+    pi_futex(mut w, what, va, op, val, time, va2, val3)
+}
+
+// starting a program
+
+const TRAMP: u64 = TOP
+const STACK_TOP: u64 = TOP - 0x10000
+const STACK_SIZE: u64 = 8 << 20
+
+fn g16(b: [u8], i: u64) -> u64 { b[i].to_u64() | b[i + 1].to_u64() << 8 }
+fn g32(b: [u8], i: u64) -> u64 { g16(b, i) | g16(b, i + 2) << 16 }
+fn g64(b: [u8], i: u64) -> u64 { g32(b, i) | g32(b, i + 4) << 32 }
+
+@derive(Copy) struct Seg { va: u64, off: u64, file: u64, mem: u64, prot: u32 }
+struct Elf { align: u64, pie: bool, entry: u64, segs: Vec<Seg>, phdr: u64, phnum: u64, interp: Vec<u8>, exec_stack: bool }
+
+fn read_elf(mut w: World, ino: u32) -> Option<Elf> needs { K, std.Unsafe } {
+    let h = read_bytes(mut w, ino, 0, if w.rec_on { 4096 } else { 64 }) // what is written down stays the whole page
+    if h.len() < 64 || h[0] != 127 || h[1] != 'E' || h[2] != 'L' || h[3] != 'F' || h[4] != 2 || h[5] != 1 || g16(h, 18) != MACHINE_ELF { return .None }
+    let kind = g16(h, 16)
+    let at_ = g64(h, 32)
+    let n = g16(h, 56)
+    if (kind != 2 && kind != 3) || g16(h, 54) != 56 || n == 0 || n > 64 || at_ > 1 << 40 { return .None }
+    let p = read_bytes(mut w, ino, at_, n * 56)
+    if p.len() != n * 56 { return .None }
+    let e = Elf { align: PG, pie: kind == 3, entry: g64(h, 24), segs: [], phdr: 0, phnum: n, interp: [], exec_stack: false }
+    let last: u64 = 0
+    for i in 0..n {
+        let b = p[i * 56..i * 56 + 56]
+        let t = g32(b, 0)
+        let off = g64(b, 8)
+        let va = g64(b, 16)
+        let file = g64(b, 32)
+        let mem = g64(b, 40)
+        if t == 1 {
+            if va >= LIMIT / 2 || mem >= LIMIT / 2 || file > mem || off >= 1 << 40 || off % PG != va % PG || va < last { return .None }
+            last = va + mem
+            let al = g64(b, 48); if al > e.align && al & (al - 1) == 0 && al < 1 << 40 { e.align = al }
+            let f = g32(b, 4).to_u32()
+            e.segs.push(Seg { va, off, file, mem, prot: f >> 2 & 1 | f & 2 | (f & 1) << 2 })
+            if at_ >= off && at_ < off + file { e.phdr = va + (at_ - off) }
+        }
+        if t == 3 {
+            if file < 2 || file > 4096 || off >= 1 << 40 { return .None }
+            e.interp = read_bytes(mut w, ino, off, file)
+            if e.interp.len() != file || e.interp[file - 1] != 0 { return .None }
+            let k: u64 = 0
+            while e.interp[k] != 0 { k += 1 }
+            // no name at all is a name nobody has
+            e.interp.truncate(std.num.max(k, 1))
+        }
+    }
+    if e.segs.len() == 0 { .None } else { .Some(move e) }
+}
+/// Maps a program's parts at `base`. Returns the address after its last byte, or 0.
+fn map_elf(mut w: World, m: u64, ino: u32, e: Elf, base: u64) -> u64 needs { K, std.Unsafe } {
+    let top: u64 = 0
+    for s in e.segs {
+        let a = base + s.va / PG * PG
+        let end = base + s.va + s.file
+        let b = (end + PG - 1) / PG * PG
+        let z = (base + s.va + s.mem + PG - 1) / PG * PG
+        // nor over the stack
+        if z > w.mms[m].stack - STACK_SIZE { return 0 }
+        cut(mut w, m, a, std.num.max(b, z))
+        if s.file > 0 { hold_ino(mut w, ino); let v = Range { start: a, end: b, prot: s.prot, flags: 0, ino, off: s.off / PG * PG }; add(mut w, m, v); show_early(mut w, m, v, base.wrapping_add(e.entry)) }
+        if s.mem > s.file {
+            if end % PG != 0 && s.file > 0 && s.prot & W != 0 { let h = user(mut w, end, true); if h == 0 { return 0 }; let _ = K.fill(h, 0, PG - end % PG) }
+            let from_ = if s.file > 0 { b } else { a }
+            if z > from_ { add(mut w, m, Range { start: from_, end: z, prot: s.prot, flags: 0, ino: 0, off: 0 }) }
+        }
+        top = std.num.max(top, std.num.max(b, z))
+    }
+    top
+}
+
+fn sys_exec(mut w: World, dir: u64, va: u64, argv: u64, envp: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    let path: Vec<u8> = []
+    let rc = get_text(mut w, va, 4096, mut path)
+    if rc < 0 { return rc }
+    let lists: Vec<Vec<Vec<u8>>> = []
+    let total: u64 = 0
+    for v in [argv, envp] {
+        let out: Vec<Vec<u8>> = []
+        let i: u64 = 0
+        while v != 0 {
+            let .Some(p) = get64(mut w, v + i * 8) else { return -14 }
+            if p == 0 { break }
+            let s: Vec<u8> = []
+            let r = get_text(mut w, p, 131072, mut s)
+            if r == -36 { return -7 }
+            if r < 0 { return r }
+            total += s.len() + 9
+            if total > 2 << 20 { return -7 }
+            out.push(move s)
+            i += 1
+        }
+        lists.push(move out)
+    }
+    let ino: u32 = 0
+    if path.len() == 0 && flags & 0x1000 != 0 { let f = open_of(w, dir); if f == 0 { return -9 }; w.at_m = w.files[f].m; ino = w.files[f].ino } else {
+        rc = find_node(mut w, dir, va, flags & 0x100 == 0, mut ino)
+        if rc < 0 { return rc }
+    }
+    let env = lists[1].clone()
+    let args = lists[0].clone()
+    if args.len() == 0 { args.push([]) }
+    exec(mut w, ino, path, args, env)
+}
+
+/// Replaces the current program. On an error before the point of no return the old one goes on.
+fn exec(mut w: World, first: u32, path: Vec<u8>, args0: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i64 needs { K, std.Unsafe } {
+    let args = args0.clone()
+    let ino = first
+    let depth: u64 = 0
+    let set_ids = true
+    let exe_m: u32 = 0
+    let elf: Option<Elf> = .None
+    let name_from = path.clone()
+    // what the last interpreter was asked for as; and from binfmt_misc: the file to hand over open, the one whose rights count, and that the first argument was kept
+    let now_ = path.clone(); let give: (u32, u32) = (0, 0); let whose: (u32, u32) = (0, 0); let kept0 = false
+    while true {
+        if ino == 0 || ino & PROC != 0 { return -13 }
+        let n = w.node(ino)
+        exe_m = w.at_m
+        if n.kind != N_FILE || mnt_has(w, w.at_m, M_NOEXEC) || !may(w, seen(w, w.at_m, ino, n), 1) { return -13 }
+        if walled_in(w) && !wall_ok(w, ino, w.at_m, LL_EXEC) { return -13 }
+        if depth == 0 { set_ids = !mnt_has(w, w.at_m, M_NOSUID) && (!w.mounted || user_within(w, w.sbs[w.mnts[w.at_m.to_u64()].sb.to_u64()].user)) }
+        if w.fans.len() > 0 { let r = fan_ask(mut w, ino, 0x10000); if r == 0 { r = fan_ask(mut w, ino, 0x40000) }; if r != 0 { return r }; tell(mut w, ino, 0x1020) }
+        if written_now(w, ino) { return -26 }
+        if w.may_hold && file_waits(mut w, ino) { return -11 }
+        let h = read_bytes(mut w, ino, 0, 256)
+        let g = if w.runs_by.len() > 0 { ms_home(w) } else { ALL }
+        if g != ALL && w.runs_by[g].on && w.runs_by[g].list.len() > 0 { if ms_for(w, g, h, now_) is .Some(k) {
+            depth += 1
+            if depth > 5 { return -40 }
+            let x = w.runs_by[g].list[k].clone()
+            let new: Vec<Vec<u8>> = [x.interp.clone(), now_.clone()]
+            if x.keep0 { new.push(args[0].clone()); kept0 = true }
+            for i in 1..args.len() { new.push(args[i].clone()) }
+            args = new
+            if x.opens { give = (ino, exe_m) }
+            if x.creds { whose = (ino, exe_m) }
+            now_ = x.interp.clone()
+            if x.ino != 0 { ino = x.ino; w.at_m = x.m; continue }
+            let t = nowhere(); let start = w.procs[me(w)].cwd
+            let rc = walk(mut w, start, x.interp, true, mut t)
+            if rc < 0 { return rc }
+            if t.ino == 0 { return -2 }
+            ino = t.ino
+            continue
+        } }
+        if h.len() >= 2 && h[0] == '#' && h[1] == '!' {
+            depth += 1
+            if depth > 5 { return -40 }
+            let end: u64 = 2
+            while end < h.len() && h[end] != 10 { end += 1 }
+            if end == 256 {
+                // too long: the arguments are cut off, but a name that is cut off is no name
+                end = 255
+                let k: u64 = 2
+                while k < end && (h[k] == ' ' || h[k] == 9) { k += 1 }
+                while k < end && h[k] != ' ' && h[k] != 9 && h[k] != 0 { k += 1 }
+                if k == end { return -8 }
+            }
+            let a: u64 = 2
+            while a < end && (h[a] == ' ' || h[a] == 9) { a += 1 }
+            let b = a
+            while b < end && h[b] != ' ' && h[b] != 9 { b += 1 }
+            if a == b { return -8 }
+            let c = b
+            while c < end && (h[c] == ' ' || h[c] == 9) { c += 1 }
+            let d = end
+            while d > c && (h[d - 1] == ' ' || h[d - 1] == 9) { d -= 1 }
+            let interp: Vec<u8> = h[a..b].to_vec()
+            let new: Vec<Vec<u8>> = [interp.clone()]
+            if d > c { new.push(h[c..d].to_vec()) }
+            new.push(if depth == 1 { path.clone() } else { args[0].clone() })
+            for i in 1..args.len() { new.push(args[i].clone()) }
+            args = new
+            now_ = interp.clone()
+            let t = nowhere()
+            let start = w.procs[me(w)].cwd
+            let rc = walk(mut w, start, interp, true, mut t)
+            if rc < 0 { return rc }
+            if t.ino == 0 { return -2 }
+            ino = t.ino
+            continue
+        }
+        elf = read_elf(mut w, ino)
+        break
+    }
+    let .Some(e) = elf else { return -8 }
+    let ld: Option<Elf> = .None
+    let ld_ino: u32 = 0
+    if e.interp.len() > 0 {
+        let t = nowhere()
+        let start = w.procs[me(w)].cwd
+        let rc = walk(mut w, start, e.interp, true, mut t)
+        if rc < 0 { return rc }
+        if t.ino == 0 { return -2 }
+        ld_ino = t.ino
+        if ld_ino & PROC != 0 { return -13 }
+        let q = w.node(ld_ino)
+        if q.kind != N_FILE || mnt_has(w, t.m, M_NOEXEC) || !may(w, q, 1) { return -13 }
+        if written_now(w, ld_ino) { return -26 }
+        if w.may_hold && file_waits(mut w, ld_ino) { return -11 }
+        ld = read_elf(mut w, ld_ino)
+        if ld.is_none() { return -80 }
+    }
+    let gives: Option<(u64, u64, bool)> = if set_ids { cap_file(mut w, if whose.0 != 0 { whose.0 } else { ino }) } else { .None }
+    // a file that counts on a right nobody here can have is not started at all
+    if gives is .Some(x) { let i = me(w); if x.2 && x.0 & ~(cap_bound(w, i) | (w.procs[i].own.inh & x.1)) != 0 { return -1 } }
+    if w.tracing && exec_waits(mut w) { return BLOCK }
+    // from here on the old program is gone
+    if give.0 != 0 { hold_ino(mut w, give.0) }
+    let t = w.cur
+    let p = w.tasks[t].proc
+    w.bye = 0
+    for i in 0..w.tasks.len() { if i != t && w.tasks[i].proc == p { exit_task(mut w, i) } }
+    if w.thread_rules { apart_over(mut w, t) }
+    if w.tasks[t].clear_tid != 0 && w.mms[w.procs[p].mm].users > 1 { let c = w.tasks[t].clear_tid; if put32(mut w, c, 0) { let _ = futex_wake(mut w, c, 1, 0xffffffff) } }
+    let m = mm_new(mut w)
+    hold_ino(mut w, ino)
+    if w.procs[p].has_mm { let old = w.procs[p].mm; mm_drop(mut w, old); let x = w.procs[p].exe; release_ino(mut w, x) }
+    w.procs[p].has_mm = true
+    w.procs[p].mm = m
+    w.procs[p].exe = ino
+    w.procs[p].own.exe_m = if w.mounted { exe_m } else { 0 }
+    w.procs[p].execed = true
+    w.serials += 1; w.procs[p].life = w.serials
+    keys_exec(mut w, p)
+    w.procs[p].dumpable = 1
+    let old_tid = w.tasks[t].tid
+    w.tasks[t].tid = w.procs[p].pid
+    w.tasks[t].no = w.procs[p].no
+    vfork_done(mut w, p)
+    // where everything goes. Who starts a set-user-id program can't have asked for known places before, not even its owner
+    let nd0 = w.node(if whose.0 != 0 { whose.0 } else { ino })
+    // nor who gets rights from the file
+    if w.procs[p].persona & 0x740000 != 0 && !w.procs[p].no_new_privs && set_ids && (nd0.mode & 0x800 != 0 || nd0.mode & 0x408 == 0x408 || gives.is_some()) { w.procs[p].persona = w.procs[p].persona & ~0x740000 }
+    if pr_get(w, p, 55, 0) != 0 { pr_put(mut w, p, 55, 0) }
+    let chance = if w.procs[p].persona & 0x40000 != 0 { 0 } else { setting(w, "/proc/sys/kernel/randomize_va_space", 2) }
+    let base = if e.pie { PIE } else { 0 }
+    if chance != 0 {
+        let bits = setting(w, "/proc/sys/vm/mmap_rnd_bits", MMAP_BITS)
+        w.mms[m].stack = STACK_TOP - (random_word(mut w) & STACK_RND) * PG
+        // below the lowest place a stack can have, with the room it may grow into
+        let room = std.num.min(std.num.max(limit_of(w, p, 3).0, 128 << 20), LIMIT / 6 * 5) / PG * PG + STACK_RND * PG + 256 * PG
+        w.mms[m].top = std.num.max(STACK_TOP.saturating_sub(room + (random_word(mut w) & (1 << bits) - 1) * PG), 1 << 32)
+        w.mms[m].full = w.mms[m].top
+        if e.pie { base = PIE + (random_word(mut w) & (1 << bits) - 1) * PG }
+    }
+    if e.pie { base = base & ~(e.align - 1) }
+    let stack = w.mms[m].stack
+    add(mut w, m, Range { start: stack - STACK_SIZE, end: stack, prot: R | W, flags: STACK, ino: 0, off: 0 })
+    let tramp = time_node(mut w, w.procs[p].own.time)
+    let end = map_elf(mut w, m, ino, e, base)
+    let entry_ = base.wrapping_add(e.entry)
+    let ld_base: u64 = 0
+    if ld is .Some(l) {
+        let size: u64 = 0
+        for s in l.segs { size = std.num.max(size, (s.va + s.mem + PG - 1) / PG * PG) }
+        ld_base = gap(mut w, m, size)
+        if ld_base == 0 || map_elf(mut w, m, ld_ino, l, ld_base) == 0 { end = 0 }
+        entry_ = ld_base.wrapping_add(l.entry)
+    }
+    let vdso = if chance == 0 { TRAMP } else { let n = if w.quick { 2 * PG } else { PG }; vdso_at(mut w, m, n) }
+    if end == 0 || vdso == 0 { exit_proc(mut w, p, 9); return 0 }
+    w.mms[m].vdso = vdso
+    code_pages(mut w, m, vdso, tramp)
+    let heap = end + 0x1000 + (if chance == 2 { random_word(mut w) % HEAP_RND * PG } else { 0 })
+    w.mms[m].brk0 = heap
+    w.mms[m].brk = heap
+    let nd = if whose.0 != 0 { seen(w, whose.1, whose.0, w.node(whose.0)) } else { seen(w, exe_m, ino, w.node(ino)) }
+    let had = if holds(w.procs[p]) { w.procs[p].permitted.to_u64() | w.procs[p].own.hip.to_u64() << 32 } else { 0 }
+    if !w.procs[p].no_new_privs && set_ids && !followed(w, p) && nd.uid != 0xffffffff && nd.gid != 0xffffffff && (w.procs[p].own.user == 0 || power(w, nd) || w.procs[p].euid == nd.uid) {
+        if nd.mode & 0x800 != 0 { w.procs[p].euid = nd.uid }
+        if nd.mode & 0x408 == 0x408 { w.procs[p].egid = nd.gid }
+    }
+    w.procs[p].suid = w.procs[p].euid; w.procs[p].sgid = w.procs[p].egid; w.procs[p].own.fsu = 0xffffffff; w.procs[p].own.fsg = 0xffffffff
+    let other = w.procs[p].euid != w.procs[p].uid || w.procs[p].egid != w.procs[p].gid
+    if gives.is_some() || other { w.procs[p].own.ambient = 0 }
+    if w.procs[p].own.user != 0 { let z = map_out(w.sp.users[w.procs[p].own.user.to_u64()].umap, w.procs[p].euid) == .Some(0); w.procs[p].own.full = z || w.procs[p].own.ambient != 0; let c = if z { w.procs[p].own.bound } else { w.procs[p].own.ambient }; w.procs[p].caps = (c & 0xffffffff).to_u32(); w.procs[p].permitted = w.procs[p].caps; w.procs[p].own.hi = (c >> 32 & 0x1ff).to_u32(); w.procs[p].own.hip = w.procs[p].own.hi } else {
+        // root starts a program with all that is left to it; anybody else only with what was passed on by name
+        let c = w.procs[p].own.bound & (if w.all { 0x1ffffffffff } else { 0xa82425fb })
+        w.procs[p].own.full = w.procs[p].euid != 0 && w.procs[p].own.ambient != 0
+        if w.procs[p].own.full { c = w.procs[p].own.ambient }
+        w.procs[p].caps = (c & 0xffffffff).to_u32(); w.procs[p].permitted = w.procs[p].caps
+        if w.all { w.procs[p].own.hi = (c >> 32 & 0x1ff).to_u32(); w.procs[p].own.hip = w.procs[p].own.hi }
+    }
+    w.procs[p].own.keep = false
+    let secure = other
+    if gives is .Some(x) { if !is_zero(w, w.procs[p].own.user, w.procs[p].uid) {
+        let c = (x.0 & cap_bound(w, p)) | (x.1 & w.procs[p].own.inh)
+        if w.procs[p].no_new_privs || followed(w, p) { c = c & had }
+        let on = if x.2 { c } else { 0 }
+        w.procs[p].own.full = c != 0 && (w.procs[p].own.user != 0 || w.procs[p].euid != 0)
+        w.procs[p].caps = (on & 0xffffffff).to_u32(); w.procs[p].own.hi = (on >> 32).to_u32()
+        w.procs[p].permitted = (c & 0xffffffff).to_u32(); w.procs[p].own.hip = (c >> 32).to_u32()
+        if (x.2 || c != 0) { secure = true }
+    } }
+    if secure { w.procs[p].dumpable = 0 }
+    w.procs[p].timers = []
+    if w.group_on || w.mine_n > 0 { exec_apart(mut w) }
+    for i in 0..w.procs[p].fds.len() { if w.procs[p].fds[i].file != 0 && w.procs[p].fds[i].cloexec { let _ = fd_close(mut w, p, i) } }
+    let handed: i64 = -1
+    if give.0 != 0 { w.at_m = give.1; let f = file_new(mut w, F_REG, give.0, 0); handed = fd_new(mut w, f, false, 0); release_ino(mut w, give.0) }
+    w.procs[p].acts_n += 1
+    for i in 1..65u64 { if w.procs[p].acts[i].handler != 1 { w.procs[p].acts[i] = Act {} } else { w.procs[p].acts[i] = Act { handler: 1 } } }
+    let slash: u64 = 0
+    for i in 0..name_from.len() { if name_from[i] == '/' { slash = i + 1 } }
+    w.tasks[t].name = std.text.from_utf8_lossy(name_from[slash..std.num.min(name_from.len(), slash + 15)])
+    w.tasks[t].alt = 0; w.tasks[t].alt_size = 0; w.tasks[t].alt_flags = 2; w.tasks[t].clear_tid = 0; w.tasks[t].robust = 0
+    // the stack: texts at the top, then the tables that point at them
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let argp: Vec<u64> = []
+    let envp: Vec<u64> = []
+    for x in args { argp.push(b.len()); b.push_bytes(x); b.push_byte(0) }
+    w.procs[p].line = b.view_of().to_vec()
+    let mid = b.len()
+    for x in env { envp.push(b.len()); b.push_bytes(x); b.push_byte(0) }
+    w.procs[p].env = b.view_range(mid, b.len()).to_vec()
+    let fn_at = b.len(); b.push_bytes(path); b.push_byte(0)
+    let plat = b.len(); b.push_str(MACHINE); b.push_byte(0)
+    let r1 = random_word(mut w)
+    let r2 = random_word(mut w)
+    while b.len() % 16 != 0 { b.push_byte(0) }
+    let rnd = b.len(); b.push_u64_le(r1); b.push_u64_le(r2)
+    let texts = stack - 16 - (b.len() + 15) / 16 * 16 - (if chance == 0 { 0 } else { random_word(mut w) % PG / 16 * 16 })
+    let q = w.procs[p].clone()
+    let me_t = w.cur
+    if me_t < w.tasks.len() { w.tasks[me_t].rs = 0 }
+    let aux0: [(u64, u64); 23] = [(27, 28), (28, 32), (3, base + e.phdr), (4, 56), (5, e.phnum), (6, PG), (7, ld_base), (8, if kept0 { 1 } else { 0 }), (9, base.wrapping_add(e.entry)), (11, uid_seen(w, q.uid).to_u64()), (12, uid_seen(w, q.euid).to_u64()), (13, gid_seen(w, q.gid).to_u64()), (14, gid_seen(w, q.egid).to_u64()),
+        (16, hwcap(w)), (26, hwcap2(w)), (17, 100), (25, texts + rnd), (31, texts + fn_at), (23, if secure { 1 } else { 0 }), (15, texts + plat), (51, sig_room(w)), (if w.quick { 33 } else { 0 }, if w.quick { vdso } else { 0 }), (0, 0)]
+    let aux: Vec<(u64, u64)> = if handed >= 0 { [(2, handed.to_u64())] } else { [] }
+    for x in aux0 { aux.push(x) }
+    let words = 1 + args.len() + 1 + env.len() + 1 + aux.len() * 2
+    let sp = (texts - words * 8) / 16 * 16
+    let s: std.bytes.Bytes = std.bytes.Bytes.with_capacity(words * 8)
+    s.push_u64_le(args.len())
+    for x in argp { s.push_u64_le(texts + x) }
+    s.push_u64_le(0)
+    for x in envp { s.push_u64_le(texts + x) }
+    s.push_u64_le(0)
+    let av: Vec<u8> = []
+    for x in aux { s.push_u64_le(x.0); s.push_u64_le(x.1); av.push_u64_le(x.0); av.push_u64_le(x.1) }
+    w.procs[p].aux = av
+    w.procs[p].own.arg_at = texts; w.procs[p].own.env_at = texts + mid; w.procs[p].own.env_end = texts + fn_at
+    if !put_bytes(mut w, texts, b.view_of()) || !put_bytes(mut w, sp, s.view_of()) { exit_proc(mut w, p, 9); return 0 }
+    if w.perfs.len() > 0 { perf_exec(mut w, t) }
+    if w.tf.any { let id = w.tasks[t].tid; tf_hit(mut w, t, 2, "filename=${std.text.from_utf8_lossy(path)} pid=$id old_pid=$old_tid") }
+    let f = w.c.frame
+    let todo = r64(f + F_DO)
+    first_regs(mut w, entry_, sp)
+    w64(f + F_TTBR, RAM + w.mms[m].root * PG | w.mms[m].asid << 48)
+    w64(f + F_DO, todo | DO_SWITCH)
+    0
+}
+
+/// The groups /etc/group puts root in, as a container gives them to its first program.
+fn root_groups(mut w: World) -> Vec<u32> needs { K, std.Unsafe } {
+    let out: Vec<u32> = [0]
+    let t = nowhere()
+    let root = w.root
+    if walk(mut w, root, b"/etc/group", true, mut t) < 0 || t.ino == 0 { return out }
+    let text = std.text.from_utf8_lossy(read_bytes(mut w, t.ino, 0, 65536))
+    for l in text.lines() {
+        let p = l.split(":")
+        if p.len() < 4 { continue }
+        let who = p[3].split(",")
+        let g = number(p[2]) ?? 0
+        if who.contains("root") && !out.contains(g) { out.push(g) }
+    }
+    out
+}
+/// A standard stream of ours as the program's: the null device stays itself, anything else looks like a pipe.
+fn host_file(mut w: World, k: u64) -> u64 needs { K, std.Unsafe } {
+    let s = w.small + 1024
+    if !w.keep && K.fstat(k.to_i32(), s) == 0 && r16(s + 4) & 0xf000 == 0x2000 && r32(s + 24) == 0x3000002 {
+        let t = nowhere()
+        let root = w.root
+        if walk(mut w, root, b"/dev/null", true, mut t) == 0 { return file_new(mut w, F_NULL, t.ino, if k == 0 { 0 } else { 1 }) }
+    }
+    let f = file_new(mut w, F_HOST, 0, if k == 0 { 0 } else { 1 })
+    w.files[f].a = k
+    f
+}
+/// Starts the world's first program.
+fn launch(mut w: World, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>, cwd: [u8]) -> i64 needs { K, std.Unsafe } {
+    if w.procs.len() == 0 {
+        w.procs.push(Proc { pid: 1, no: 1, ppid: 0, pgid: 1, sid: 1, mm: 0, fds: [], cwd: 0, acts: Vec.filled(65, Act {}), infos: [], timers: [], filters: [], walls: [], line: [], env: [], aux: [], groups: [] })
+        w.tramp = node_new(mut w, Node { kind: N_FILE, mode: 0x16d, nlink: 1 })
+        furnish_code(mut w)
+    }
+    let t = nowhere()
+    let root = w.root
+    let pid = new_pid(mut w)
+    let p = Proc { pid, no: w.new_no, ppid: 1, pgid: pid, sid: pid, mm: 0, fds: [], cwd: root, acts: Vec.filled(65, Act {}), infos: [], timers: [], filters: [], walls: [], line: [], env: [], aux: [], groups: first_groups(mut w) }
+    w.procs.push(move p)
+    let q = w.procs.len() - 1
+    w.procs[q].since = quiet_clock(w)
+    w.main = q
+    put_away(mut w)
+    let i = task_new(mut w, Task { tid: pid, no: w.new_no, proc: q, regs: Vec.filled(frame_room(w) / 8, 0), many: [], infos: [], name: "" })
+    w.cur = i
+    // process 1 is there and sleeps for ever: orphans go to it, and others may ask about it
+    if !w.tasks.any({ x => x.proc == 0 }) {
+        w.procs[0].cwd = root; w.procs[0].line = b"init\0".to_vec()
+        w.tasks.push(Task { tid: 1, no: 1, proc: 0, regs: Vec.filled(frame_room(w) / 8, 0), many: [], infos: [], name: "init", state: 1, frozen: true, narrow: 1 })
+        let m = mm_new(mut w)
+        w.procs[0].mm = m; w.procs[0].has_mm = true
+    }
+    if w.sp.init {
+        lay_out(mut w)
+        w.sp.pids.push(Pids { up: 0, owner: 0, nums: [] })
+        let s = (w.sp.pids.len() - 1).to_u32()
+        w.procs[q].own.pid = s; w.procs[q].own.kids = s
+        w.sp.any = true
+        pid_join(mut w, pid, s)
+        for k in 0..w.sbs.len() { if w.sbs[k].kind == "proc" { w.sbs[k].view = s } }
+    }
+    w.loaded = true
+    w64(w.c.frame + F_DO, r64(w.c.frame + F_DO) | DO_SWITCH | DO_ALL)
+    let rc = walk(mut w, root, cwd, true, mut t)
+    if rc < 0 || t.ino == 0 { return if rc < 0 { rc } else { -2 } }
+    w.procs[q].cwd = t.ino
+    let start = t.ino
+    hold_ino(mut w, start)
+    for k in 0..3u64 { let f = host_file(mut w, k); let _ = fd_new(mut w, f, false, 0) }
+    // the way a shell finds a program
+    let path = args[0].clone()
+    let ino: u32 = 0
+    if std.bytes.find_byte(path, 0, path.len(), '/') < path.len() { let u = nowhere(); let e = walk(mut w, start, path, true, mut u); if e < 0 { return e }; ino = u.ino } else {
+        for d in ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"] {
+            let full = std.bytes.of_str("$d/")
+            for c in args[0] { full.push(c) }
+            let u = nowhere()
+            if walk(mut w, start, full, true, mut u) == 0 && u.ino != 0 { ino = u.ino; path = full; break }
+        }
+    }
+    if ino == 0 { return -2 }
+    exec(mut w, ino, path, args, env)
+}
+/// What the whole program was sent and this task shuts out from now on is for another thread, which may sleep outside `near`.
+fn new_mask(mut w: World, t: u64, m: u64) { if w.procs[w.tasks[t].proc].pending & m & ~w.tasks[t].mask != 0 { w.stir += 1 }; w.tasks[t].mask = m }
+fn mask_back(mut w: World, t: u64) { let m = w.tasks[t].old_mask; new_mask(mut w, t, m); w.tasks[t].has_old_mask = false }

@@ -1,0 +1,11 @@
+locks [['(0, 0, 1, 5, True)', '(1, 0, 10, 5, True)', '(1, 0, 10, 5, True)', '(1, 0, 10, 5, True)'], ['(1, 0, 5, 10, True)', '(1, 0, 5, 10, True)', '(1, 0, 5, 10, True)', '(1, 0, 5, 10, True)'], ['(1, 0, 10, 10, True)', '(1, 0, 10, 10, True)', '(1, 0, 10, 10, True)', '(1, 0, 10, 10, True)'], ['(0, 0, 10, 2, True)', '(0, 0, 10, 2, True)', '(0, 0, 10, 2, True)', '(0, 0, 13, 2, True)'], ['(1, 0, 1, 4, True)', '(1, 0, 10, 11, True)', '(1, 0, 10, 11, True)', '(1, 0, 10, 11, True)'], ['(0, 0, 5, 10, True)', '(0, 0, 5, 10, True)', '(0, 0, 5, 10, True)', '(0, 0, 5, 10, True)'], ['(1, 0, 5, 5, True)', '(1, 0, 5, 5, True)', '(2, 0, 11, 0, False)', '(2, 0, 13, 0, False)'], ['(1, 0, 3, 6, True)', '(1, 0, 3, 6, True)', '(2, 0, 11, 0, False)', '(2, 0, 13, 0, False)']]
+odd questions ['EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EOVERFLOW', 'EINVAL', 'EOVERFLOW', 'EBADF', 'EINVAL', 'EINVAL', (2, 0, 0, 0)]
+a ring of locks ('EDEADLOCK', b'(1, 0, 0, 1)')
+epolls inside [None, None, None, None, None, 'ELOOP', 'ELOOP', 'EINVAL', 'EBADF', 'EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM', None, None]
+turns [[0, 1, 2, 3], [4, 5, 0, 1], [2, 3, 4, 5], [0, 1, 2, 3], [4, 5, 0, 1], [2, 3, 4, 5]]
+one of many [[None, None, None, None], 1, 2, ['EINVAL', 'EINVAL', 'EINVAL']]
+inotify [['2', '0'], [(1, '0x2', 'g')], [(1, '0x2', 'g')], ['80000002', '0'], [(1, '0x2', 'g'), (1, '0x8000', '')], 'EAGAIN', ['4000002', '0'], [(1, '0x2', 'g')], 'EAGAIN', [(1, '0x40000004', 'd'), (2, '0x40000004', ''), (1, '0x40000040', 'd'), (1, '0x40000080', 'h'), (2, '0x800', '')], [(2, '0x400', ''), (2, '0x8000', ''), (1, '0x40000200', 'h')], (1800, [(1, '0x2', ''), (1, '0x1', '')]), [(1, '0x1', '')]]
+dnotify raised OSError(22, 'Invalid argument')
+mounts [[1], 0, 0, ([10], 0), 0, [11], [1]]
+threads [(True, ['(second)', 'S']), ['second', 'S (sleeping)'], (True, True), 'second\n', ('third\n', 'python3\n'), True, True]
+rest (['EINVAL', 'EINVAL', 'EINVAL', 'EINVAL'], 'EPERM', 3, -1)

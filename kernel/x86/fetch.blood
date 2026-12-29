@@ -1,0 +1,344 @@
+/// Reading files of a disk without anybody waiting under the lock. A program that needs a page which is not in memory is put aside, the pages are asked for
+/// (a trip), and its processor goes on with somebody else. The device writes straight into frames that nobody else knows of. Whoever has the lock after that
+/// enters them in the file's table.
+///
+/// Entering late is the same as reading now, because only what is still true is entered: the file has the same blocks at the same places, no page has come to
+/// stand there in the meantime, and nothing was written to that part of the disk since it was asked for (`trips_hit`).
+///
+/// Only the two places nearly everything comes through wait like this, a program's own page fault and a plain read, because nothing has happened yet when they
+/// find out. Everybody else waits for the device with the lock (`trip_now`), and who has waited once and finds nothing again reads as before.
+namespace kern
+
+/// A piece of a trip: bytes of the disk, and where they go.
+@derive(Copy) pub struct Leg { at: u64, mem: u64, n: u64, id: i32 }
+/// Pages `p` to `p + frames.len()` of a file on their way.
+pub struct Trip { node: u32, s: u64, ino: u32, k: i32, p: u64, frames: Vec<u32>, legs: Vec<Leg>, bad: bool }
+/// How many pages are asked for at once: 128 KB, as Linux has it.
+const TRIP: u64 = 32
+/// How often one call may wait before it reads as before: when memory is so short that pages go as fast as they come, it must still get on.
+const TRIES: u32 = 64
+
+fn trip_of(w: World, node: u32, i: u64) -> u64 { for j in 0..w.disks.trips.len() { if w.disks.trips[j].node == node && i >= w.disks.trips[j].p && i < w.disks.trips[j].p + w.disks.trips[j].frames.len() { return j } }; SQ_NONE }
+/// Something is written to disk `k`: what is on its way from there may be the old or the new.
+@inline fn trips_hit(mut w: World, k: i32, at_: u64, n: u64) { if w.disks.pieces.len() > 0 { pieces_hit(mut w, k, at_, n) }; for j in 0..w.disks.trips.len() { if w.disks.trips[j].k == k { for l in w.disks.trips[j].legs { if l.at < at_ + n && at_ < l.at + l.n { w.disks.trips[j].bad = true; break } } } }; for j in 0..w.disks.looks.len() { let l = w.disks.looks[j]; if l.k == k && l.b * l.bs < at_ + n && at_ < (l.b + l.n) * l.bs { w.disks.looks[j].bad = true } } }
+
+/// Which bytes of the disk belong in these frames. With `blank` what the disk does not have is filled with zeros.
+fn legs_of(w: World, s: u64, bs: u64, p: u64, frames: [u32], blank: bool) -> Vec<Leg> needs { K, std.Unsafe } {
+    let out: Vec<Leg> = []
+    let hit = false
+    let x = ext_at(w.disks.kept[s].exts, p * PG / bs, mut hit)
+    for j in 0..frames.len() {
+        let a = (p + j) * PG
+        let mem = at(w, frames[j].to_u64())
+        let done: u64 = 0
+        while done < PG {
+            while x < w.disks.kept[s].exts.len() && (w.disks.kept[s].exts[x].at + w.disks.kept[s].exts[x].n) * bs <= a + done { x += 1 }
+            let y = if x < w.disks.kept[s].exts.len() { w.disks.kept[s].exts[x] } else { Ext { at: 1 << 50, n: 0, to: 0, raw: true } }
+            if y.at * bs > a + done || y.raw {
+                let end = if y.at * bs > a + done { y.at * bs } else { (y.at + y.n) * bs }
+                let n = std.num.min(end - a - done, PG - done)
+                if blank { let _ = K.fill(mem + done, 0, n) }
+                done += n
+                continue
+            }
+            let n = std.num.min((y.at + y.n) * bs - a - done, PG - done)
+            let from_ = y.to * bs + (a + done - y.at * bs)
+            let l = out.len()
+            if l > 0 && out[l - 1].at + out[l - 1].n == from_ && out[l - 1].mem + out[l - 1].n == mem + done { out[l - 1].n += n } else { out.push(Leg { at: from_, mem: mem + done, n, id: -1 }) }
+            done += n
+        }
+    }
+    out
+}
+/// Asks for up to `most` missing pages of a file from page `p` on. False: not this way.
+fn trip_start(mut w: World, node: u32, p: u64, most: u64) -> bool needs { K, std.Unsafe } {
+    let n = w.node(node)
+    if n.disk == 0 || n.kind != N_FILE || n.pages == 0 || w.disks.trips.len() >= 16 { return false }
+    let s = n.disk.to_u64() - 1
+    let d = w.disks.kept[s].fs
+    let k = w.disks.all[d].k
+    if w.disks.all[d].sq != 0 || w.disks.all[d].us != 0 || k >= 64 || w.disks.all[d].broken { return false }
+    let room = K.blk_room(k).to_u64()
+    // with little memory left the page is read the old way, alone with its neighbours: as buf_get has it
+    if room == 0 || pages_left(w) < reserve(w) * 2 + most { return false }
+    let end = std.num.min(p + most, std.num.min(pages_in(std.num.min(n.host_len, n.size)), n.room))
+    let e = p
+    while e < end && pg(n, e) == 0 && trip_of(w, node, e) == SQ_NONE { e += 1 }
+    if e == p { return false }
+    disk_exts(mut w, s)
+    let frames: Vec<u32> = []
+    for _ in p..e { frames.push(file_frame(mut w).to_u32()) }
+    // finding memory may have moved things: what is asked for is looked up only now
+    let bs = w.disks.all[d].bs
+    let legs = legs_of(w, s, bs, p, frames, true)
+    while legs.len() > room {
+        if frames.try_pop() is .Some(f) { drop_frame(mut w, f.to_u64()) }
+        legs = legs_of(w, s, bs, p, frames, false)
+    }
+    if frames.len() == 0 { return false }
+    for j in 0..legs.len() { legs[j].id = K.blk_send(k, 0, legs[j].at, legs[j].mem, legs[j].n) }
+    let ino = w.disks.kept[s].ino
+    let hole = legs.len() == 0
+    w.disks.trips.push(Trip { node, s, ino, k, p, frames, legs, bad: false })
+    // nothing but a hole: the disk has no part in it, and so nobody would ever hear that it is done
+    if hole { trip_land(mut w, w.disks.trips.len() - 1); return true }
+    K.blk_ring(k)
+    if !w.disks.unpaid { pay_disk(mut w, 254 << 8 | k.to_u32() * 16, 0, w.disks.trips[w.disks.trips.len() - 1].frames.len() * PG) }
+    w.host_reads += 1
+    true
+}
+fn trip_done(w: World, j: u64) -> bool needs { K } { for l in w.disks.trips[j].legs { if K.blk_state(w.disks.trips[j].k, l.id) == 0 { return false } }; true }
+/// Every byte of trip `j` has come: enters it, and lets go on who waited.
+fn trip_land(mut w: World, j: u64) needs { K, std.Unsafe } {
+    let got = w.disks.trips.try_remove(j)
+    if got is .None { return }
+    let t = got ?? Trip { node: 0, s: 0, ino: 0, k: 0, p: 0, frames: [], legs: [], bad: true }
+    let fine = !t.bad
+    for l in t.legs { if K.blk_state(t.k, l.id) != 1 { fine = false }; K.blk_free(t.k, l.id) }
+    let n = w.nodes.get(t.node.to_u64())
+    let s = t.s
+    if fine { fine = n.disk.to_u64() == s + 1 && n.pages != 0 && w.disks.kept[s].node == t.node && w.disks.kept[s].ino == t.ino && w.disks.kept[s].known && w.disks.all[w.disks.kept[s].fs].k == t.k }
+    if fine {
+        let now_ = legs_of(w, s, w.disks.all[w.disks.kept[s].fs].bs, t.p, t.frames, false)
+        fine = now_.len() == t.legs.len()
+        if fine { for i in 0..now_.len() { if now_[i].at != t.legs[i].at || now_[i].mem != t.legs[i].mem || now_[i].n != t.legs[i].n { fine = false; break } } }
+    }
+    for i in 0..t.frames.len() {
+        let f = t.frames[i].to_u64()
+        let p = t.p + i
+        if !fine || p >= n.room || p * PG >= n.host_len || p * PG >= n.size || pg(n, p) != 0 { drop_frame(mut w, f); continue }
+        let have = std.num.min(n.host_len - p * PG, PG)
+        if have < PG { let _ = K.fill(at(w, f) + have, 0, PG - have) }
+        pg_put(mut w, n, p, f.to_u32())
+        listed(mut w, s, p)
+    }
+    for i in 0..w.tasks.len() {
+        if !w.tasks[i].away || w.tasks[i].away_ino != t.node || w.tasks[i].away_page < t.p || w.tasks[i].away_page >= t.p + t.frames.len() { continue }
+        w.tasks[i].away = false
+        w.tasks[i].tried = true
+        // also when it does not sleep yet: a call that has to wait writes out what has waited long before it lies down (all_rest), and that may bring the page
+        if !w.tasks[i].paged { w.tasks[i].woken = true }
+    }
+    w.stir += 1
+}
+/// Whoever has the lock looks here in passing: what has come is entered.
+fn disk_turn(mut w: World) needs { K, std.Unsafe } {
+    lands_turn(mut w)
+    if w.disks.trips.len() + w.disks.looks.len() + w.disks.coming == 0 { return }
+    K.blk_turn()
+    if w.disks.coming != 0 { pieces_turn(mut w) }
+    let q: u64 = 0
+    while q < w.disks.looks.len() { if K.blk_state(w.disks.looks[q].k, w.disks.looks[q].id) != 0 { look_land(mut w, q) } else { q += 1 } }
+    let j: u64 = 0
+    while j < w.disks.trips.len() { if trip_done(w, j) { trip_land(mut w, j) } else { j += 1 } }
+}
+/// Asks for the pages around `i`, and for those behind them if the file is read in order. False: page `i` is not on its way.
+fn trips_for(mut w: World, node: u32, i: u64) -> bool needs { K, std.Unsafe } {
+    let n = w.nodes.get(node.to_u64())
+    let j = trip_of(w, node, i)
+    if j == SQ_NONE {
+        let from_ = if n.host_len <= 262144 { 0 } else { i / TRIP * TRIP }
+        let p = i
+        while p > from_ && p <= n.room && pg(n, p - 1) == 0 && trip_of(w, node, p - 1) == SQ_NONE { p -= 1 }
+        if !trip_start(mut w, node, p, from_ + (if n.host_len <= 262144 { 64 } else { TRIP }) - p) { return false }
+        j = trip_of(w, node, i)
+        if j == SQ_NONE { return false } // no room for all of it, or it is there already
+    }
+    let a = w.disks.trips[j].p
+    let b = a + w.disks.trips[j].frames.len()
+    if a > 0 && page_ready(w, node, a - 1) != 0 && pages_left(w) > 4096 { let _ = trip_start(mut w, node, b, TRIP) }
+    true
+}
+@inline fn on_sq(w: World, node: u32) -> bool needs { std.Unsafe } { let k = disk_of(w, node); k != 0 && w.disks.all[k - 1].sq != 0 }
+/// Whether the program that runs now has to wait for page `i` of a file; then it is on its way.
+fn to_fetch(mut w: World, node: u32, i: u64) -> bool needs { K, std.Unsafe } {
+    if !w.many || !w.fetching { return false } // without the word fetch=on nothing is ever asked for: the old way at once
+    let t = w.cur
+    w.tasks[t].away = false
+    if page_ready(w, node, i) != 0 { w.tasks[t].tried = false; w.tasks[t].tries = 0; return false }
+    let n = w.node(node)
+    if n.disk == 0 || n.kind != N_FILE || i * PG >= n.host_len || i * PG >= n.size { return false }
+    if w.tasks[t].tried && w.tasks[t].away_ino == node && w.tasks[t].away_page == i || w.tasks[t].tries >= TRIES { w.tasks[t].tried = false; w.tasks[t].tries = 0; return false }
+    // a wait like this can't be broken off, as in Linux; who has a signal waiting reads now
+    if w.rec_on || w.fixed || w.forked || w.saves.len() > 0 || w.uf_ranges.len() > 0 || w.tasks[t].tr || due(w, t) != 0 { return false }
+    if on_sq(w, node) {
+        let was = w.disks.asked
+        if !w.tables_on || !sq_page_waits(mut w, node, i) || !disk_aside(mut w) { w.tasks[t].tries = 0; return false }
+        if w.disks.asked != was { w.tasks[t].tries += 1 }
+        return true
+    }
+    let _ = own_pages(mut w, node, if n.size <= 1 << 28 { pages_in(n.size) } else { std.num.max(i + 1, pages_in(n.host_len)) })
+    if !trips_for(mut w, node, i) { return false }
+    w.tasks[t].away = true
+    w.tasks[t].away_ino = node
+    w.tasks[t].away_page = i
+    w.tasks[t].tries += 1
+    true
+}
+/// The first page of a read that has to be waited for. What is far behind it comes when its turn comes.
+fn read_waits(mut w: World, fd: u64, n: u64, at_pos: Option<u64>) -> bool needs { K, std.Unsafe } {
+    if !w.many || !w.fetching || n == 0 { return false }
+    let f = open_of(w, fd)
+    if f == 0 || w.files[f].kind != F_REG || w.files[f].flags & 3 == 1 || w.files[f].flags & O_PATH != 0 || w.files[f].b == SECRET || w.listen { return false }
+    let node = w.files[f].ino
+    if w.node(node).disk == 0 { return false }
+    let pos = at_pos ?? w.pos_of(f)
+    let size = std.num.min(w.node(node).size, w.node(node).host_len)
+    if pos >= size { return false }
+    let last = (std.num.min(pos + std.num.min(n, 1 << 20), size) - 1) / PG
+    let i = pos / PG
+    // a block of an image that has come is unpacked here, and then the next one is looked for: the read itself would wait for that one with the lock
+    let packed = on_sq(w, node)
+    // counted over the whole read: were its pages dropped as fast as they come, it would begin anew for ever
+    if packed && w.tasks[w.cur].tries >= TRIES { w.tasks[w.cur].tries = 0; return false }
+    while i <= last { if page_ready(w, node, i) == 0 { let had = w.tasks[w.cur].tries; if to_fetch(mut w, node, i) { return true }; w.tasks[w.cur].tries = had; if !packed || page_of(mut w, node, i) == 0 { return false } }; i += 1 }
+    w.tasks[w.cur].tried = false
+    w.tasks[w.cur].tries = 0
+    false
+}
+/// Page `i`, for who can't be put aside: waits for the device with the lock. 0: read it the old way.
+fn trip_now(mut w: World, node: u32, i: u64) -> u64 needs { K, std.Unsafe } {
+    if !w.fetching { return page_ready(w, node, i) }
+    // with one processor nobody else comes by for what was read ahead
+    if !w.many { disk_turn(mut w); let f = page_ready(w, node, i); if f != 0 { return f } }
+    if !trips_for(mut w, node, i) { return page_ready(w, node, i) }
+    let j = trip_of(w, node, i)
+    if j == SQ_NONE { return page_ready(w, node, i) }
+    for l in w.disks.trips[j].legs.clone() { K.blk_wait(w.disks.trips[j].k, l.id) }
+    trip_land(mut w, j)
+    page_ready(w, node, i)
+}
+
+// ---- the tables of a file system: folders, inodes, and where files lie
+/// Blocks `b` to `b + n` of file system `d` on their way into its cache (d_blk). `bad`: something there was written or given up since they were asked for.
+/// Who reads what: only the cache is filled, and only with blocks it does not have. A block of tables that changes is in the cache from then on (d_blank, d_mark), and what
+/// was written past the cache marks the look (trips_hit), so what is entered late is what reading now would bring.
+@derive(Copy) pub struct Ask4 { d: u64, k: i32, bs: u64, b: u64, n: u64, buf: u64, id: i32, no: u64, bad: bool }
+/// In place of a file, for a program that waits for tables.
+const TABLES: u32 = 0xffffffff
+
+fn looks_void(mut w: World, d: u64, b: u64) { for j in 0..w.disks.looks.len() { let l = w.disks.looks[j]; if l.d == d && b >= l.b && b < l.b + l.n { w.disks.looks[j].bad = true } } }
+fn look_of(w: World, d: u64, b: u64) -> bool { for l in w.disks.looks { if l.d == d && b >= l.b && b < l.b + l.n { return true } }; false }
+@inline fn has_blk(w: World, d: u64, b: u64) -> bool { w.disks.all[d].cache.lookup(b).is_some() }
+/// Asks for those blocks, neighbours together, as far as the disk has room. True: at least one of them is on its way.
+fn looks_ask(mut w: World, d: u64, move need: Vec<u64>) -> bool needs { K, std.Unsafe } {
+    let k = w.disks.all[d].k
+    let bs = w.disks.all[d].bs
+    need.sort()
+    let any = false
+    let sent: u64 = 0
+    let i: u64 = 0
+    while i < need.len() {
+        let b = need[i]
+        if look_of(w, d, b) { any = true; i += 1; continue }
+        if K.blk_room(k) == 0 || w.disks.looks.len() >= 80 { break }
+        let n: u64 = 1
+        let j = i + 1
+        while j < need.len() && (n + 1) * bs <= 65536 { if need[j] == b + n - 1 { j += 1; continue }; if need[j] != b + n || look_of(w, d, b + n) { break }; n += 1; j += 1 }
+        let buf = buf_get(w, n * bs)
+        if buf == 0 { break } // little memory is left: whoever asks reads block by block then, with the lock
+        w.disks.asked += 1
+        w.disks.looks.push(Ask4 { d, k, bs, b, n, buf, id: K.blk_send(k, 0, b * bs, buf, n * bs), no: w.disks.asked, bad: false })
+        any = true
+        sent += n * bs
+        i = j
+    }
+    if sent > 0 { K.blk_ring(k); w.host_reads += 1; if !w.disks.unpaid { pay_disk(mut w, 254 << 8 | k.to_u32() * 16, 0, sent) } }
+    any
+}
+fn look_land(mut w: World, j: u64) needs { K, std.Unsafe } {
+    let got = w.disks.looks.try_remove(j)
+    let .Some(l) = got else { return }
+    let how = K.blk_state(l.k, l.id)
+    let fine = how == 1 && (!l.bad || w.tables_tease == 1)
+    K.blk_free(l.k, l.id)
+    if fine && w.disks.all[l.d].on && w.disks.all[l.d].k == l.k && w.disks.all[l.d].bs == l.bs {
+        for i in 0..l.n {
+            if has_blk(w, l.d, l.b + i) { continue }
+            let p = blk_room_new(mut w, l.bs, l.b + i)
+            let _ = K.copy(p, l.buf + i * l.bs, l.bs)
+            let _ = w.disks.all[l.d].cache.insert(l.b + i, p)
+        }
+    }
+    buf_give(l.buf, l.n * l.bs)
+    disk_woken(mut w, how != 1)
+}
+/// The block an inode is in, if it is known; otherwise the block that says so is needed first.
+fn inode_blk(mut w: World, d: u64, ino: u64, mut need: Vec<u64>) -> Option<u64> needs { K, std.Unsafe } {
+    let e = w.disks.all[d].iper
+    if ino == 0 || ino > w.disks.all[d].groups * e { return .None }
+    let bs = w.disks.all[d].bs
+    let g = (ino - 1) / e
+    let t = w.disks.all[d].first + 1 + g * w.disks.all[d].dsz / bs
+    if !has_blk(w, d, t) { if t < w.disks.all[d].blocks { need.push(t) }; return .None }
+    let b = d_gd_get(mut w, d, g, 8) + (ino - 1) % e * w.disks.all[d].isz / bs
+    if b < w.disks.all[d].blocks { .Some(b) } else { .None }
+}
+fn tree_needs(mut w: World, d: u64, p: u64, room: u64, deep: u64, mut need: Vec<u64>) needs { K, std.Unsafe } {
+    let n = r16(p + 2).to_u64()
+    let e = r16(p + 6).to_u64()
+    if r16(p) != 0xf30a || n > room || e == 0 || e > 5 || deep > 5 { return }
+    for i in 0..n {
+        let q = p + 12 + i * 12
+        let to = r32(q + 4).to_u64() | r16(q + 8).to_u64() << 32
+        if !d_may(mut w, d, to, 1) { return }
+        if !has_blk(w, d, to) { need.push(to) } else if e > 1 { let b = d_blk(mut w, d, to); tree_needs(mut w, d, b, (w.disks.all[d].bs - 12) / 12, deep + 1, mut need) }
+    }
+}
+/// What has to come from the disk before folder `dir` can be listed, as far as that is known by now: first where it lies, then its names, then their inodes.
+fn dir_needs(mut w: World, dir: u32) -> Vec<u64> needs { K, std.Unsafe } {
+    let need: Vec<u64> = []
+    if !w.tables_on || dir & PROC != 0 { return need }
+    let n = w.node(dir)
+    if n.disk == 0 || n.kind != N_DIR { return need }
+    let s = n.disk.to_u64() - 1
+    let d = w.disks.kept[s].fs
+    if !w.disks.all[d].on || w.disks.all[d].sq != 0 || w.disks.all[d].us != 0 || w.disks.all[d].fat != 0 || w.disks.all[d].raw || w.disks.all[d].broken || w.disks.all[d].k >= 64 || w.disks.kept[s].ino == 0 { return need }
+    let bs = w.disks.all[d].bs
+    if !w.disks.kept[s].known {
+        let own = w.disks.kept[s].ino.to_u64()
+        let .Some(b) = inode_blk(mut w, d, own, mut need) else { return need }
+        if !has_blk(w, d, b) { need.push(b); return need }
+        let p = d_blk(mut w, d, b) + (own - 1) % w.disks.all[d].iper * w.disks.all[d].isz % bs
+        if r32(p + 0x20) & 0x80000 != 0 { tree_needs(mut w, d, p + 0x28, 4, 0, mut need) }
+        if need.len() > 0 { return need }
+        disk_exts(mut w, s)
+    }
+    if !d_sane(w, d, w.disks.kept[s].exts) { return need }
+    let own: Vec<u64> = []
+    for x in w.disks.kept[s].exts { for i in 0..x.n { if (x.at + i) * bs >= n.size { break }; own.push(x.to + i); if !has_blk(w, d, x.to + i) { need.push(x.to + i) } } }
+    if need.len() > 0 { return need }
+    let last: u64 = 0
+    for b in own {
+        let p = d_blk(mut w, d, b)
+        let q: u64 = 0
+        while q + 8 <= bs {
+            let l = r16(p + q + 4).to_u64()
+            let ino = r32(p + q).to_u64()
+            if l < 8 || l % 4 != 0 || q + l > bs { break }
+            q += l
+            if ino == 0 || w.disks.all[d].nodes.lookup(ino) is .Some(_) { continue }
+            let .Some(at_) = inode_blk(mut w, d, ino, mut need) else { continue }
+            if at_ == last { continue }
+            if !has_blk(w, d, at_) { need.push(at_); last = at_; continue }
+            let r = d_blk(mut w, d, at_) + (ino - 1) % w.disks.all[d].iper * w.disks.all[d].isz % bs
+            let more = r32(r + 0x68).to_u64() | r16(r + 0x76).to_u64() << 32
+            if more != 0 && !has_blk(w, d, more) && d_may(mut w, d, more, 1) { need.push(more) }
+        }
+    }
+    need
+}
+/// The same for who can't be put aside: all that is needed is asked for together, and waited for with the lock.
+fn tables_now(mut w: World, dir: u32) needs { K, std.Unsafe } {
+    if !w.fetching { return }
+    for _ in 0..64u64 {
+        let need = dir_needs(mut w, dir)
+        if need.len() == 0 { return }
+        let d = w.disks.kept[w.nodes.get(dir.to_u64()).disk.to_u64() - 1].fs
+        let first_ = need[0]
+        if !looks_ask(mut w, d, need) { return }
+        let j: u64 = 0
+        while j < w.disks.looks.len() { if w.disks.looks[j].d == d { K.blk_wait(w.disks.looks[j].k, w.disks.looks[j].id); look_land(mut w, j) } else { j += 1 } }
+        if !has_blk(w, d, first_) { return } // it can't be read, or somebody wrote there: the old way says so
+    }
+}

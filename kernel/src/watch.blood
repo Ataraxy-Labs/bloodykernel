@@ -1,0 +1,144 @@
+/// inotify: programs that want to hear when files change. Costs one test per change while nobody listens.
+namespace kern
+
+@derive(Copy) pub struct Ear { file: u32, wd: u32, ino: u32, mask: u32 }
+
+/// Whoever listens has changed. While nobody does, nothing has to be told; and while nobody wants to hear of reads, opens and closes, those may be answered without the one lock.
+fn ears_weigh(mut w: World) needs { K, std.Unsafe } {
+    let some_ = w.ears.len() > 0 || w.fans.len() > 0
+    let use_ = w.ears.any({ e => e.mask & 0x39 != 0 })
+    if some_ && !w.listen { w.listen = true; w.stir += 1; ears_begin(mut w) }
+    else if !some_ && w.listen && w.ears_fall { w.listen = false; w.stir += 1; w.ghosts.clear() }
+    if use_ != w.ears_use { w.ears_use = use_; w.stir += 1 }
+}
+fn ear_push(mut w: World, f: u64, wd: u32, mask: u32, cookie: u32, name: [u8]) {
+    if w.files[f].kind != F_EARS { if name.len() > 0 || mask & 0x40000000 != 0 { w.dir_news.push(f) }; return }
+    let b: Vec<u8> = []
+    let len = if name.len() == 0 { 0u64 } else { (name.len() + 16) / 16 * 16 }
+    for x in [wd, mask, cookie, len.to_u32()] { for k in 0..4u32 { b.push((x >> (k * 8) & 255).to_u8()) } }
+    b.push_bytes(name)
+    while b.len() < 16 + len { b.push(0) }
+    if w.files[f].held >= setting(w, "/proc/sys/fs/inotify/max_queued_events", 1048576) {
+        // too many wait: one last word, that some were lost
+        if w.files[f].full { return }
+        w.files[f].full = true
+        b = []
+        for x in [0xffffffffu32, 0x4000, 0, 0] { for k in 0..4u32 { b.push((x >> (k * 8) & 255).to_u8()) } }
+    }
+    // the same thing twice in a row is told once
+    let t = w.files[f].text.len()
+    if ears_left(w, f) >= b.len() && w.files[f].pos == b.len() && w.files[f].text[t - b.len()..] == b { return }
+    w.files[f].pos = b.len()
+    w.files[f].text.push_bytes(b)
+    w.files[f].a += 1
+    w.files[f].held += 1
+    if w.named_on { rung_all(mut w, word_bell(f)) } else { w.events += 1 }
+}
+/// Something happened to a name in a folder.
+fn tell_in(mut w: World, dir: u32, name: [u8], mask: u32, cookie: u32) needs { K, std.Unsafe } {
+    if w.hush { return }
+    if w.fans.len() > 0 { fan_tell(mut w, dir, 0, name, mask.to_u64(), name.len() > 0) }
+    ears_in(mut w, dir, name, mask, cookie)
+}
+fn ears_in(mut w: World, dir: u32, name: [u8], mask: u32, cookie: u32) needs { K, std.Unsafe } {
+    if !ear_near(w, dir) { return }
+    let once = false
+    for e in w.ears.clone() { if e.ino == dir && e.mask & mask & 0x10000fff != 0 && (mask & 0x10000000 == 0 || w.files[e.file.to_u64()].kind != F_EARS) { ear_push(mut w, e.file.to_u64(), e.wd, mask, cookie, name); if e.mask & 0x80000000 != 0 { once = true } } }
+    // who asked for one event only has had it
+    if once { let k: u64 = w.ears.len(); while k > 0 { k -= 1; if k < w.ears.len() { let e = w.ears[k]; if e.ino == dir && e.mask & 0x80000000 != 0 && e.mask & mask & 0xfff != 0 && w.files[e.file.to_u64()].kind == F_EARS { ear_drop(mut w, k, true) } } } }
+}
+/// Something happened to a file: its own listeners hear it, and those of its folder, with its name.
+fn tell(mut w: World, ino: u32, mask: u32) needs { K, std.Unsafe } {
+    if ino == 0 || ino & PROC != 0 { return }
+    let n = w.nodes.get(ino.to_u64())
+    if w.hush { return }
+    let up: u32 = if n.dent != 0 && n.nlink > 0 { w.dents.get(n.dent.to_u64()).parent } else { 0 }
+    if w.fans.len() > 0 { let name: Vec<u8> = if n.dent != 0 && n.nlink > 0 { let d = w.dents.get(n.dent.to_u64()); raw_bytes(d.name, d.len.to_u64()) } else { [] }; fan_tell(mut w, ino, up, name, mask.to_u64(), false) }
+    // that the thing itself went or moved is told without saying that it is a folder
+    let bits = mask | (if n.kind == N_DIR && mask & 0xc00 == 0 { 0x40000000 } else { 0 })
+    // the folder hears first, with the name
+    if n.dent != 0 && n.nlink > 0 && mask & 0xc00 == 0 { let d = w.dents.get(n.dent.to_u64()); let name = raw_bytes(d.name, d.len.to_u64()); ears_in(mut w, d.parent, name, bits, 0) }
+    else if n.nlink == 0 && mask & 0xc00 == 0 { for g in w.ghosts.clone() { if g.0 == ino { ears_named(mut w, g.1, g.2, bits) } } }
+    if n.kind != N_DIR && mask & 0xc00 == 0 && w.ears.len() > 0 { for o in 0..w.overs.len() { let z = w.overs[o].inns.lookup(ino) ?? 0; if z != 0 { let d = w.dents.get(z.to_u64()); let name = raw_bytes(d.name, d.len.to_u64()); ears_in(mut w, d.parent, name, bits, 0) } } }
+    ears_in(mut w, ino, [], bits, 0)
+}
+fn ear_drop(mut w: World, k: u64, say: bool) needs { K, std.Unsafe } {
+    let e = w.ears[k]
+    let _ = w.ears.try_remove(k)
+    if w.ears.len() == 0 || e.mask & 0x39 != 0 { ears_weigh(mut w) }
+    if say { ear_push(mut w, e.file.to_u64(), e.wd, 0x8000, 0, []) }
+    release_ino(mut w, e.ino)
+}
+/// A name was taken away while the file is still open: what happens to it goes on being told to the folder, except to who asked not to hear it.
+fn ears_named(mut w: World, dir: u32, name: [u8], bits: u32) needs { K, std.Unsafe } {
+    if !ear_near(w, dir) { return }
+    for e in w.ears.clone() { if e.ino == dir && e.mask & bits & 0xfff != 0 && e.mask & 0x4000000 == 0 { ear_push(mut w, e.file.to_u64(), e.wd, bits, 0, name) } }
+}
+fn ghost(mut w: World, ino: u32, dir: u32, name: [u8]) {
+    if !w.ears.any({ e => e.ino == dir }) || !w.files.any({ f => f.refs > 0 && f.ino == ino && f.kind == F_REG }) { return }
+    if w.ghosts.len() > 255 { let _ = w.ghosts.try_remove(0) }
+    w.ghosts.push((ino, dir, name.to_vec()))
+}
+/// The file itself is gone.
+fn tell_gone(mut w: World, ino: u32) needs { K, std.Unsafe } {
+    tell_in(mut w, ino, [], 0x400, 0)
+    if !ear_near(w, ino) { return }
+    let k: u64 = w.ears.len()
+    while k > 0 { k -= 1; if k < w.ears.len() && w.ears[k].ino == ino { ear_drop(mut w, k, true) } }
+}
+fn ears_closed(mut w: World, f: u64) needs { K, std.Unsafe } { let k: u64 = w.ears.len(); while k > 0 { k -= 1; if w.ears[k].file.to_u64() == f { ear_drop(mut w, k, false) } }; ears_weigh(mut w) }
+fn sys_inotify(mut w: World, nr: u64, a: u64, b: u64, c: u64) -> i64 needs { K, std.Unsafe } {
+    if nr == 26 {
+        if a & ~0x80800u64 != 0 { return -22 }
+        let who = w.procs[me(w)].euid
+        if most_full(w, K_EARS, w.procs[me(w)].own.user, who) { return -24 }
+        let f = file_new(mut w, F_EARS, 0, (a & 0x800).to_u32())
+        w.files[f].o_uid = who; w.files[f].by = opener_now(w)
+        return fd_new(mut w, f, a & 0x80000 != 0, 0)
+    }
+    let f = open_of(w, a)
+    if f == 0 { return -9 }
+    if w.files[f].kind != F_EARS { return -22 }
+    if nr == 28 { for k in 0..w.ears.len() { if w.ears[k].file.to_u64() == f && w.ears[k].wd == b.to_u32() { ear_drop(mut w, k, true); return 0 } }; return -22 }
+    let mask = c.to_u32()
+    if mask & 0xfff == 0 { return -22 }
+    let t = nowhere()
+    let rc = find(mut w, 0xffffff9c, b, mask & 0x2000000 == 0, mut t)
+    if rc < 0 { return rc }
+    if t.ino == 0 { return -2 }
+    if mask & 0x1000000 != 0 && w.node(t.ino).kind != N_DIR { return -20 }
+    if ear_near(w, t.ino) { for k in 0..w.ears.len() { if w.ears[k].file.to_u64() == f && w.ears[k].ino == t.ino {
+        if mask & 0x10000000 != 0 { return -17 }
+        w.ears[k].mask = if mask & 0x20000000 != 0 { w.ears[k].mask | mask } else { mask }
+        ears_weigh(mut w)
+        return w.ears[k].wd.to_i64()
+    } } }
+    if most_full(w, K_WATCHES, w.files[f].by.user, w.files[f].o_uid) { return -28 }
+    w.files[f].b += 1
+    let wd = w.files[f].b.to_u32()
+    hold_ino(mut w, t.ino)
+    ear_noted(mut w, t.ino)
+    w.ears.push(Ear { file: f.to_u32(), wd, ino: t.ino, mask })
+    // one more changes only what its own mask says; the whole list is looked at when one goes
+    if !w.listen || (mask & 0x39 != 0 && !w.ears_use) { ears_weigh(mut w) }
+    wd.to_i64()
+}
+/// Bytes of news not read yet. What was read stays in front until it is half of all: `seen_to` says how far.
+@inline fn ears_left(w: World, f: u64) -> u64 { w.files[f].text.len() - w.files[f].seen_to }
+fn ears_read(mut w: World, f: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    let left = ears_left(w, f)
+    if left == 0 { return if w.files[f].flags & O_NONBLOCK != 0 { -11 } else { BLOCK } }
+    let from_ = w.files[f].seen_to
+    let k: u64 = 0
+    let got: u64 = 0
+    while k < left { let l = 16 + g32(w.files[f].text, from_ + k + 12); if k + l > n { break }; k += l; got += 1 }
+    if k == 0 { return -22 }
+    let part: Vec<u8> = w.files[f].text[from_..from_ + k].to_vec()
+    if !put_bytes(mut w, va, part) { return -14 }
+    w.files[f].seen_to = from_ + k
+    if w.files[f].seen_to * 2 >= w.files[f].text.len() { w.files[f].text.drop_front(from_ + k); w.files[f].seen_to = 0 }
+    w.files[f].held -= std.num.min(got, w.files[f].held)
+    w.files[f].full = false
+    if left == k { w.files[f].pos = 0 }
+    k.to_i64()
+}

@@ -1,0 +1,542 @@
+/// Folders laid over each other (overlayfs), as Docker keeps its images: some that are only read, and one on top that takes every change.
+///
+/// Each folder of the result is a node of its own, which knows the folders it is made of. A file in it is the file below itself, until
+/// somebody changes it: then it is copied to the top folder and the copy takes its place. A name that was removed leaves a mark there
+/// (a device 0:0), and a folder that hides what is below it carries an attribute. Both are what Linux writes, so either can read the other's.
+namespace kern
+
+/// One overlay file system. `inns` says where a file is found in it: its node, and the entry of the result that shows it (0: nowhere any more).
+pub struct Over { sb: u32, root: u32, live: bool = true, user: bool = false, moves: bool = false, inns: std.Map<u32, u32>,
+    /// for what lies in a layer whose mount shows other owners: which
+    ids: std.Map<u32, u32> }
+/// A folder of the result: the overlay it belongs to, the folder on top (0 until something changes) and those below, the upper ones first.
+pub struct Fold { over: u32, up: u32 = 0, lows: Vec<u32> }
+
+fn ov_whiteout(n: Node) -> bool { n.kind == N_CHAR && n.rdev == 0 }
+fn ov_mark(w: World, over: u32, what: str) -> Vec<u8> { std.bytes.of_str("${if w.overs[over.to_u64()].user { "user" } else { "trusted" }}.overlay.$what") }
+fn ov_opaque(mut w: World, over: u32, dir: u32) -> bool needs { K, std.Unsafe } { if no_attrs(w) { return false }; attr_get(mut w, dir, ov_mark(w, over, "opaque")) is .Some(v) && v == b"y" }
+/// The overlay a mount shows, counted from 1. 0 when it shows something else.
+@inline fn ov_of(w: World, m: u32) -> u32 { if w.overs.len() == 0 || m == 0 { 0 } else { w.sbs[w.mnts[m.to_u64()].sb.to_u64()].over } }
+
+fn ov_fold(mut w: World, like: u32, over: u32, up: u32, move lows: Vec<u32>, loaded: bool) -> u32 needs { K, std.Unsafe } {
+    let k = fold_new(mut w, Fold { over, up, lows })
+    let n = w.node(like)
+    if w.idmaps.len() > 0 { n = seen_by(w, w.overs[over.to_u64()].ids.lookup(like) ?? 0, n) }
+    node_new(mut w, Node { kind: N_DIR, loaded, mode: n.mode, uid: n.uid, gid: n.gid, mtime: n.mtime, atime: n.atime, ctime: n.ctime, size: 4096, acl: n.acl, dacl: n.dacl, ov: k.to_u32() + 1 })
+}
+/// The record of a folder of the result. Those of an overlay that is gone are had again (tidy_files).
+fn fold_new(mut w: World, move f: Fold) -> u64 { if w.spare_folds.try_pop() is .Some(k) { w.folds[k.to_u64()] = move f; return k.to_u64() }; w.folds.push(move f); w.folds.len() - 1 }
+/// Finds out what a folder of the result holds. The upper layers win; folders of one name are one folder.
+fn ov_load(mut w: World, dir: u32) needs { K, std.Unsafe } {
+    let n = w.node(dir)
+    n.loaded = true
+    w.set_node(dir, n)
+    let k = n.ov.to_u64() - 1
+    let over = w.folds[k].over
+    let up = w.folds[k].up
+    let layers: Vec<u32> = if up != 0 { [up] } else { [] }
+    for x in w.folds[k].lows { layers.push(x) }
+    // of each name: its entry here, its folder if it is one, whether what is still to come can add to it, whether it is a mark
+    let seen: Vec<(u32, u64, bool, bool)> = []
+    let at_ = std.Map.new<u32, u64>()
+    let was = w.ov_fill
+    w.ov_fill = true
+    for r in layers {
+        if !w.node(r).loaded { load_dir(mut w, r) }
+        let ids = if w.idmaps.len() == 0 { 0 } else { w.overs[over.to_u64()].ids.lookup(r) ?? 0 }
+        let d = w.nodes.get(r.to_u64()).first
+        while d != 0 {
+            let e = w.dents.get(d.to_u64())
+            d = e.sib
+            let q = w.node(e.ino)
+            if ids != 0 { let _ = w.overs[over.to_u64()].ids.insert(e.ino, ids) }
+            let name = raw_bytes(e.name, e.len.to_u64())
+            let old = dent_of(mut w, dir, name)
+            if old != 0 {
+                let .Some(i) = at_.lookup(old) else { continue }
+                if seen[i].2 { continue }
+                if q.kind != N_DIR { seen[i].2 = true; continue }
+                w.folds[seen[i].1].lows.push(e.ino)
+                if ov_opaque(mut w, over, e.ino) { seen[i].2 = true }
+                continue
+            }
+            if q.kind == N_DIR && e.ino & PROC == 0 {
+                let shut = ov_opaque(mut w, over, e.ino)
+                let below_: Vec<u32> = if r == up { [] } else { [e.ino] }
+                let c = ov_fold(mut w, e.ino, over, if r == up { e.ino } else { 0 }, move below_, false)
+                enter(mut w, dir, name, c)
+                seen.push((dent_of(mut w, dir, name), w.node(c).ov.to_u64() - 1, shut, false))
+            } else {
+                enter(mut w, dir, name, e.ino)
+                seen.push((dent_of(mut w, dir, name), 0, true, ov_whiteout(q)))
+                if !ov_whiteout(q) { let _ = w.overs[over.to_u64()].inns.insert(e.ino, seen[seen.len() - 1].0) }
+            }
+            let _ = at_.insert(seen[seen.len() - 1].0, seen.len() - 1)
+        }
+    }
+    for x in seen { if x.3 { let e = w.dents.get(x.0.to_u64()); let name = raw_bytes(e.name, e.len.to_u64()); leave(mut w, dir, name) } }
+    w.ov_fill = was
+}
+/// What a folder of the result is told about itself goes for the one on top too.
+fn ov_mirror(mut w: World, n: Node) needs { K, std.Unsafe } {
+    let up = w.folds[n.ov.to_u64() - 1].up
+    if up == 0 { return }
+    let u = w.node(up)
+    if u.mode == n.mode && u.uid == n.uid && u.gid == n.gid && u.mtime == n.mtime && u.atime == n.atime && u.ctime == n.ctime && u.nlink == n.nlink && u.acl == n.acl && u.dacl == n.dacl { return }
+    u.mode = n.mode; u.uid = n.uid; u.gid = n.gid; u.mtime = n.mtime; u.atime = n.atime; u.ctime = n.ctime; u.nlink = n.nlink; u.acl = n.acl; u.dacl = n.dacl
+    w.set_node(up, u)
+}
+/// The folder on top that goes with a folder of the result, made now if there was none. 0 when the overlay has no top.
+fn ov_top(mut w: World, dir: u32) -> u32 needs { K, std.Unsafe } {
+    let n = w.node(dir)
+    let k = n.ov.to_u64() - 1
+    if w.folds[k].up != 0 { return w.folds[k].up }
+    if n.dent == 0 || w.overs[w.folds[k].over.to_u64()].root == dir { return 0 }
+    let above = ov_top(mut w, n.parent)
+    if above == 0 { return 0 }
+    let e = w.dents.get(n.dent.to_u64())
+    let name = raw_bytes(e.name, e.len.to_u64())
+    let i = node_new(mut w, Node { kind: N_DIR, mode: n.mode, uid: n.uid, gid: n.gid, mtime: n.mtime, atime: n.atime, ctime: wall_clock(w), size: 4096, acl: n.acl, dacl: n.dacl })
+    let from_ = w.folds[k].lows[0]
+    ov_attrs(mut w, from_, i)
+    enter(mut w, above, name, i)
+    w.folds[k].up = i
+    i
+}
+fn ov_attrs(mut w: World, from_: u32, to: u32) needs { K, std.Unsafe } {
+    if no_attrs(w) { return }
+    let all = attrs_of(mut w, from_) ?? { return }
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    for x in all { if !begins(x.0, b"trusted.overlay.") && !begins(x.0, b"user.overlay.") { out.push((x.0.clone(), x.1.clone())) } }
+    if out.len() > 0 { let _ = attrs_set(mut w, to, out) }
+}
+/// Whether a layer below has something of this name to show in folder `dir`.
+fn ov_below(mut w: World, k: u64, name: [u8]) -> bool needs { K, std.Unsafe } {
+    for r in w.folds[k].lows.clone() { let i = lookup(mut w, r, name); if i != 0 { return !ov_whiteout(w.node(i)) } }
+    false
+}
+/// Whether `ino` in folder `dir` still is a file of a layer below: removing the name must not touch it.
+fn ov_lower(mut w: World, dir: u32, name: [u8], ino: u32) -> bool needs { K, std.Unsafe } {
+    if dir & PROC != 0 { return false }
+    let v = w.node(dir).ov
+    if v == 0 { return false }
+    let up = w.folds[v.to_u64() - 1].up
+    up == 0 || lookup(mut w, up, name) != ino
+}
+/// A folder that can't be renamed: part of it lies in a layer below. Linux says "another file system", and mv copies.
+fn ov_stuck(w: World, ino: u32, n: Node) -> bool { n.ov != 0 && (w.folds[n.ov.to_u64() - 1].up == 0 || w.folds[n.ov.to_u64() - 1].lows.len() > 0) }
+
+/// Makes a folder of the result wholly one of the top, so that it can move, where the overlay may do that (redirect_dir=on).
+/// Linux leaves a note there that says where the rest lies; we copy it up, which reads the same.
+fn ov_whole(mut w: World, m: u32, dir: u32) -> i64 needs { K, std.Unsafe } {
+    let n = w.node(dir)
+    if !ov_stuck(w, dir, n) { return 0 }
+    let k = n.ov.to_u64() - 1
+    if !w.overs[w.folds[k].over.to_u64()].moves { return -18 }
+    if !n.loaded { ov_load(mut w, dir) }
+    let up = ov_top(mut w, dir)
+    if up == 0 { return -18 }
+    let d = w.nodes.get(dir.to_u64()).first
+    let all: Vec<u32> = []
+    while d != 0 { all.push(d); d = w.dents.get(d.to_u64()).sib }
+    for x in all {
+        let i = w.dents.get(x.to_u64()).ino
+        if w.node(i).kind == N_DIR { let r = ov_whole(mut w, m, i); if r < 0 { return r } } else { w.at_dent = x; let r = ov_change(mut w, m, mut i, false); if r < 0 { return r } }
+    }
+    let mark = ov_mark(w, w.folds[k].over, "opaque")
+    let _ = attr_put(mut w, up, mark, b"y".to_vec())
+    w.folds[k].lows = []
+    0
+}
+/// A new name in a folder of the result: it goes to the folder on top first.
+fn ov_enter(mut w: World, dir: u32, name: [u8], ino: u32) needs { K, std.Unsafe } {
+    let k = w.node(dir).ov.to_u64() - 1
+    let up = ov_top(mut w, dir)
+    let there = ino
+    if up != 0 {
+        let mark = lookup(mut w, up, name)
+        if mark != 0 { leave(mut w, up, name); unlink_ino(mut w, mark) }
+        let n = w.node(ino)
+        if n.kind == N_DIR {
+            if n.ov == 0 {
+                there = node_new(mut w, Node { kind: N_DIR, mode: n.mode, uid: n.uid, gid: n.gid, mtime: n.mtime, atime: n.atime, ctime: n.ctime, size: 4096, acl: n.acl, dacl: n.dacl })
+                n.ov = fold_new(mut w, Fold { over: w.folds[k].over, up: there, lows: [] }).to_u32() + 1
+                w.set_node(ino, n)
+            } else { there = w.folds[n.ov.to_u64() - 1].up }
+            if w.folds[k].lows.len() > 0 { let m = ov_mark(w, w.folds[k].over, "opaque"); let _ = attr_put(mut w, there, m, b"y".to_vec()) }
+        }
+        enter(mut w, up, name, there)
+    }
+    w.ov_fill = true
+    enter(mut w, dir, name, ino)
+    w.ov_fill = false
+    if w.node(ino).kind != N_DIR { let o = w.folds[k].over.to_u64(); let d = dent_of(mut w, dir, name); let _ = w.overs[o].inns.insert(ino, d) }
+}
+fn ov_leave(mut w: World, dir: u32, name: [u8]) needs { K, std.Unsafe } {
+    let k = w.node(dir).ov.to_u64() - 1
+    let d = dent_of(mut w, dir, name)
+    if d == 0 { return }
+    let ino = w.dents.get(d.to_u64()).ino
+    let o = w.folds[k].over.to_u64()
+    if w.overs[o].inns.lookup(ino) == .Some(d) { let _ = w.overs[o].inns.insert(ino, 0) }
+    w.ov_fill = true
+    leave(mut w, dir, name)
+    w.ov_fill = false
+    let hides = ov_below(mut w, k, name)
+    let up = if hides { ov_top(mut w, dir) } else { w.folds[k].up }
+    if up == 0 { return }
+    if lookup(mut w, up, name) != 0 { leave(mut w, up, name) }
+    if hides { let t = wall_clock(w); let i = node_new(mut w, Node { kind: N_CHAR, mode: 0, mtime: t, atime: t, ctime: t }); enter(mut w, up, name, i) }
+}
+
+/// An empty folder is about to go: what its place in the top folder still holds are only marks of names that are gone, and they go with it.
+fn ov_emptied(mut w: World, k: u64) needs { K, std.Unsafe } {
+    let up = w.folds[k].up
+    if up == 0 { return }
+    if !w.node(up).loaded { load_dir(mut w, up) }
+    let marks: Vec<(Vec<u8>, u32)> = []
+    let d = w.node(up).first
+    while d != 0 { let e = w.dents.get(d.to_u64()); d = e.sib; if e.ino & PROC == 0 && ov_whiteout(w.node(e.ino)) { marks.push((raw_bytes(e.name, e.len.to_u64()), e.ino)) } }
+    for x in marks { leave(mut w, up, x.0); unlink_ino(mut w, x.1) }
+}
+/// Something is about to change `ino`, reached through mount `m`: from here on it is a file of the top folder.
+fn ov_change(mut w: World, m: u32, mut ino: u32, empty: bool) -> i64 needs { K, std.Unsafe } {
+    let v = ov_of(w, m)
+    if v == 0 || ino & PROC != 0 { return 0 }
+    let o = v.to_u64() - 1
+    let n = w.node(ino)
+    if n.kind == N_DIR { if n.ov != 0 { let _ = ov_top(mut w, ino) }; return 0 }
+    let d = w.at_dent
+    let good = false
+    if d != 0 { let e = w.dents.get(d.to_u64()); let p = w.nodes.get(e.parent.to_u64()); good = e.ino == ino && p.ov != 0 && w.folds[p.ov.to_u64() - 1].over == v - 1 }
+    if !good { d = w.overs[o].inns.lookup(ino) ?? 0 }
+    if d == 0 { return 0 }
+    let e = w.dents.get(d.to_u64())
+    let name = raw_bytes(e.name, e.len.to_u64())
+    if !ov_lower(mut w, e.parent, name, ino) { return 0 }
+    let up = ov_top(mut w, e.parent)
+    if up == 0 { return -30 }
+    // the copy stays in memory until it is whole and has its name
+    // a few pages are what `reserve` is there for
+    // what a program serves comes into memory first: the call waits for it and is asked again, nothing has changed yet
+    if n.kind == N_FILE && !empty && us_not_here(w, ino) { let r = us_fetch(mut w, ino); if r < 0 { return r }; n = w.node(ino) }
+    let much = if n.kind != N_FILE || empty { 0 } else if n.disk != 0 { pages_in(n.size) } else { held_pages(n) }
+    if much > 64 && !room_for(mut w, much) { return -12 }
+    let by = seen(w, m, ino, n)
+    if by.uid == 0xffffffff || by.gid == 0xffffffff { return -75 }
+    let new = ov_copy(mut w, ino, empty)
+    if new == 0 { return -5 }
+    if by.uid != n.uid || by.gid != n.gid { let c = w.node(new); c.uid = by.uid; c.gid = by.gid; w.set_node(new, c) }
+    enter(mut w, up, name, new)
+    // the name means another file from here on, and no node of this folder says so by itself
+    gen_up(w, gen_node(e.parent)); gen_up(w, gen_node(ino)); opens_all(mut w)
+    e.ino = new
+    w.dents.put(mut w.heap, d.to_u64(), e)
+    let _ = w.overs[o].inns.insert(new, d)
+    if w.overs[o].inns.lookup(ino) == .Some(d) { let _ = w.overs[o].inns.insert(ino, 0) }
+    // who has it open sees the copy from now on; what is mapped already stays as it was
+    for i in 1..w.files.len() { if w.files[i].refs > 0 && w.files[i].ino == ino && ov_of(w, w.files[i].m) == v { hold_ino(mut w, new); file_shut(mut w, i); w.files[i].ino = new; release_ino(mut w, ino) } }
+    for i in 1..w.mnts.len() { if w.mnts[i].live && w.mnts[i].at == ino && ov_of(w, w.mnts[i].up) == v { hold_ino(mut w, new); w.mnts[i].at = new; cover(mut w, new); release_ino(mut w, ino) } }
+    ino = new
+    0
+}
+/// The same for a name that is about to move.
+fn ov_both(mut w: World, mut t: Walked) -> i64 needs { K, std.Unsafe } { if w.node(t.dir).ov == 0 { return 0 }; w.at_dent = dent_of(mut w, t.dir, t.name); let i = t.ino; let rc = ov_change(mut w, t.dm, mut i, false); t.ino = i; rc }
+/// How many pages a file in memory really has: its holes are not copied.
+fn held_pages(n: Node) -> u64 needs { std.Unsafe } {
+    if n.pages == 0 { return 0 }
+    let last_ = std.num.min(pages_in(n.size), n.room); let next_: u64 = 0; let k: u64 = 0
+    while true { let i = pg_next(n, next_, last_); if i >= last_ { break }; next_ = i + 1; k += 1 }
+    k
+}
+/// The copy, or 0 when the original can't be read.
+fn ov_copy(mut w: World, ino: u32, empty: bool) -> u32 needs { K, std.Unsafe } {
+    let n = w.node(ino)
+    let c = n
+    c.pages = 0; c.room = 0; c.by = 0; c.hfd = -1; c.nlink = 1; c.opens = 0; c.dent = 0; c.parent = 0; c.pipe = 0; c.ctime = wall_clock(w)
+    // the copy is a file of its own, for the disk too: it gets its place there with its name
+    if n.disk != 0 { c.disk = 0; c.host_len = 0 }
+    c.same = if n.same != 0 { n.same } else { ino }
+    if empty { c.size = 0; c.host_len = 0 }
+    let i = node_new(mut w, c)
+    ov_attrs(mut w, ino, i)
+    if n.kind == N_FILE && !empty && w.asides.len() > 0 { let l = w.asides.clone(); for x in l { if x.ino == ino { aside_add(mut w, i, x.a, x.b) } } }
+    if n.kind != N_FILE || n.pages == 0 && n.disk == 0 || empty { return i }
+    let most = if n.disk != 0 { pages_in(n.size) } else { std.num.min(pages_in(n.size), n.room) }
+    let q = own_pages(mut w, i, std.num.max(most, 1))
+    // pages that aren't in memory yet come from the host when they are asked for, as they would have for the original
+    let next_ = 0; let last_ = most; while true { let k = if n.disk != 0 { next_ } else { pg_next(n, next_, last_) }; if k >= last_ { break }; next_ = k + 1;
+        if n.disk != 0 && k % 64 == 63 { room_ask(mut w) }
+        let f = if n.disk == 0 { pg(n, k).to_u64() } else if k * PG < n.host_len { page_of(mut w, ino, k) } else { page_ready(w, ino, k) }
+        // a page that can't be read: no copy, rather than one with zeros in it. Nobody has seen it yet
+        if f == 0 && n.disk != 0 && k * PG < n.host_len { let z = w.node(i); z.nlink = 0; z.sb = 0; w.set_node(i, z); drop_node(mut w, i); return 0 }
+        if f == 0 { continue }
+        let g = file_frame(mut w)
+        let _ = K.copy(at(w, g), at(w, f), PG)
+        pg_put(mut w, q, k, g.to_u32())
+    }
+    i
+}
+/// Where a file is entered: for one seen through an overlay the entry of the result.
+fn dent_in(w: World, m: u32, ino: u32, n: Node) -> u32 {
+    if w.overs.len() == 0 || n.kind == N_DIR { return n.dent }
+    let v = ov_of(w, m)
+    if v == 0 { return n.dent }
+    let d = w.overs[v.to_u64() - 1].inns.lookup(ino) ?? 0
+    if d == 0 { n.dent } else { d }
+}
+
+// ---- mounting one
+
+/// Splits the list of layers: `:` between them, `\` takes the next letter as it is.
+fn ov_split(s: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let one: Vec<u8> = []
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() { if b[i] == 92 && i + 1 < b.len() { i += 1; one.push(b[i]) } else if b[i] == ':' { out.push(one.clone()); one = [] } else { one.push(b[i]) }; i += 1 }
+    out.push(one)
+    out
+}
+fn ov_folder(mut w: World, path: Vec<u8>, mut m: u32) -> i64 needs { K, std.Unsafe } {
+    let r = ov_find(mut w, path, mut m)
+    if r < 0 && r != -22 { klog_say(mut w, 3, "overlayfs: failed to resolve '${std.text.from_utf8_lossy(path)}': $r") }
+    r
+}
+fn ov_find(mut w: World, path: Vec<u8>, mut m: u32) -> i64 needs { K, std.Unsafe } {
+    if path.len() == 0 { return -22 }
+    let t = nowhere()
+    let start: u32 = 0
+    let rc = start_of(mut w, 0xffffff9c, path, mut start)
+    if rc < 0 { return rc }
+    rc = walk(mut w, start, path, true, mut t)
+    if rc < 0 { return rc }
+    if t.ino == 0 { return -2 }
+    if t.ino & PROC != 0 { return -22 }
+    if w.node(t.ino).kind != N_DIR { return -22 }
+    if t.m == 0 && w.mounted { t.m = first_mnt(w, t.ino) }
+    m = t.m
+    t.ino.to_i64()
+}
+fn ov_make(mut w: World, src: str, opts: str) -> i64 needs { K, std.Unsafe } {
+    let redirect = ""; let meta = ""; let index = ""; let export_ = ""
+    ov_sweep(mut w)
+    let low_ids: Vec<(u32, u32)> = []
+    let lows: Vec<u32> = []; let up: u32 = 0; let work: u32 = 0; let um: u32 = 0; let wm: u32 = 0
+    let show = ""; let user = false; let has_up = false; let has_work = false
+    let parts: Vec<str> = []
+    // a comma can be part of a name when a \ stands before it
+    for o in opts.split(",") { if parts.len() > 0 && parts[parts.len() - 1].ends_with("\\") { let l = parts.len() - 1; parts[l].push(","); parts[l].push(o) } else { parts.push(o.clone()) } }
+    let below: Vec<Vec<u8>> = []; let up_path: Vec<u8> = []; let work_path: Vec<u8> = []; let said: [str; 3] = ["", "", ""]
+    for o in parts {
+        if o == "" { continue }
+        let b = std.bytes.of_str(o)
+        let c: u64 = 0
+        while c < b.len() && b[c] != '=' { c += 1 }
+        let key = std.text.from_utf8_lossy(b[..c])
+        let v = if c < b.len() { std.text.from_utf8_lossy(b[c + 1..]) } else { "" }
+        if key == "lowerdir" { below = ov_split(v); said[0] = v }
+        else if key == "lowerdir+" { below.push(std.bytes.of_str(v)); if said[0] != "" { said[0].push(":") }; said[0].push(v) }
+        else if key == "upperdir" { up_path = ov_split(std.text.replace(v, ":", "\\:"))[0].clone(); said[1] = v; has_up = true }
+        else if key == "workdir" { work_path = ov_split(std.text.replace(v, ":", "\\:"))[0].clone(); said[2] = v; has_work = true }
+        else if key == "userxattr" { user = true }
+        else if key == "index" || key == "metacopy" || key == "nfs_export" || key == "xino" || key == "redirect_dir" || key == "uuid" || key == "verity" || key == "fsync" {
+            if !one_of(v, "on off auto follow nofollow null require strict volatile ordered") { return -22 }
+            if key == "redirect_dir" { redirect = v } else if key == "metacopy" { meta = v } else if key == "index" { index = v } else if key == "nfs_export" { export_ = v }
+        } else if key != "volatile" && key != "default_permissions" { return -22 }
+    }
+    if below.len() == 0 || said[0] == "" { return -22 }
+    // which go together. A file is always copied whole here, also where only its owner changes: metacopy is allowed to
+    if meta == "on" && (redirect == "off" || redirect == "nofollow" || export_ == "on") { return -22 }
+    if export_ == "on" && index == "off" { return -22 }
+    if user && (meta == "on" || redirect == "on") { return -22 }
+    if meta == "on" { redirect = "on" }
+    if export_ == "on" { index = "on" }
+    if has_up && !has_work { return -22 }
+    if !has_up { has_work = false }
+    for p in below {
+        if p.len() == 0 { let _ = stop(mut w, "an overlay with layers that hold only data (::) is not made"); return -22 }
+        let m: u32 = 0
+        let i = ov_folder(mut w, p, mut m)
+        if i < 0 { return i }
+        lows.push(i.to_u32())
+        if m != 0 && w.mnts[m.to_u64()].ids != 0 { low_ids.push((i.to_u32(), w.mnts[m.to_u64()].ids)) }
+    }
+    if lows.len() > 500 { return -22 }
+    if has_up {
+        let i = ov_folder(mut w, up_path, mut um)
+        if i < 0 { return i }
+        let j = ov_folder(mut w, work_path, mut wm)
+        if j < 0 { return j }
+        up = i.to_u32(); work = j.to_u32()
+        if w.node(up).ov != 0 || group_at(w, up).is_some() { return -22 }
+        if read_only(w, um) { return -22 }
+        if w.mnts[um.to_u64()].ids != 0 { return stop(mut w, "an overlay whose top folder is on a mount with other owners is not made") }
+        if um != wm || lies_in(w, up, work) || lies_in(w, work, up) { return -22 }
+        if w.saves.len() > 0 && save_of(w, up) >= 0 { return stop(mut w, "an overlay whose top folder is kept on the Mac is not made") }
+        for l in lows { if lies_in(w, l, up) || lies_in(w, l, work) { return -40 } }
+    } else if lows.len() < 2 { return -22 }
+    for i in 0..lows.len() { for j in 0..i { if lies_in(w, lows[i], lows[j]) || lies_in(w, lows[j], lows[i]) { return -40 } } }
+    if has_up && lookup(mut w, work, b"work") == 0 { let q = make_node(mut w, work, b"work", N_DIR, 0); let n = w.node(q); n.uid = fs_user(w.procs[me(w)]); n.gid = fs_group(w.procs[me(w)]); w.set_node(q, n) }
+    show = "lowerdir=${said[0]}"
+    if has_up { show.push(",upperdir=${said[1]},workdir=${said[2]}") }
+    if redirect == "on" { show.push(",redirect_dir=on") }
+    if index == "on" { show.push(",index=on") }
+    if has_up { show.push(",uuid=on") }
+    if export_ == "on" { show.push(",nfs_export=on") }
+    if meta == "on" { show.push(",metacopy=on") }
+    if user { show.push(",userxattr") }
+    if w.rec_on { never(mut w, "it laid folders over each other") }
+    let o = (w.spare_overs.try_pop() ?? w.overs.len().to_u32())
+    for l in lows { hold_ino(mut w, l) }
+    if up != 0 { hold_ino(mut w, up) }
+    let new = Over { sb: 0, root: 0, user, moves: redirect == "on", inns: std.Map.new<u32, u32>(), ids: std.Map.new<u32, u32>() }
+    if o.to_u64() < w.overs.len() { w.overs[o.to_u64()] = move new } else { w.overs.push(move new) }
+    for x in low_ids { let _ = w.overs[o.to_u64()].ids.insert(x.0, x.1) }
+    let r = ov_fold(mut w, if up != 0 { up } else { lows[0] }, o, up, move lows, false)
+    let s = sb_new(mut w, "overlay", src, show, r)
+    w.sbs[s.to_u64()].over = o + 1
+    w.sbs[s.to_u64()].ro = !has_up
+    w.overs[o.to_u64()].sb = s
+    w.overs[o.to_u64()].root = r
+    s.to_i64()
+}
+/// Overlays nobody can reach any more are forgotten.
+fn ov_sweep(mut w: World) needs { K, std.Unsafe } {
+    let open_ = drafts_used(w) // made with fsopen and not mounted yet: nobody shows it, but it is in use
+    for o in 0..w.overs.len() {
+        if !w.overs[o].live { continue }
+        let used = false
+        for i in 1..w.mnts.len() { if w.mnts[i].sb == w.overs[o].sb && w.overs[o].sb != 0 { used = true; break } }
+        for i in 0..w.drafts.len() { if open_[i] && w.drafts[i].sb == w.overs[o].sb { used = true } }
+        if used { continue }
+        w.overs[o].live = false
+        w.overs[o].inns = std.Map.new<u32, u32>()
+        let r = w.node(w.overs[o].root).ov.to_u64() - 1
+        let held = w.folds[r].lows.clone()
+        held.push(w.folds[r].up)
+        for x in held { release_ino(mut w, x) }
+        for k in 0..w.folds.len() { if w.folds[k].over.to_u64() == o { w.folds[k].lows = [] } }
+    }
+}
+
+fn begins(a: [u8], b: [u8]) -> bool { a.len() >= b.len() && a[..b.len()] == b }
+
+// ---- extended attributes: small things kept with a file under a name
+
+fn attr_get(mut w: World, ino: u32, name: [u8]) -> Option<Vec<u8>> needs { K, std.Unsafe } { let all = attrs_of(mut w, ino) ?? { return .None }; for x in all { if x.0 == name { return .Some(x.1.clone()) } }; .None }
+fn attr_put(mut w: World, ino: u32, name: Vec<u8>, v: Vec<u8>) -> i64 needs { K, std.Unsafe } { let all = attrs_of(mut w, ino) ?? { [] }; for i in 0..all.len() { if all[i].0 == name { let _ = all.try_remove(i); break } }; all.push((name.clone(), v.clone())); attrs_set(mut w, ino, all) }
+fn attr_drop(mut w: World, ino: u32, name: [u8]) -> bool needs { K, std.Unsafe } {
+    let all = attrs_of(mut w, ino) ?? { return false }
+    for i in 0..all.len() { if all[i].0 == name { let _ = all.try_remove(i); let _ = attrs_set(mut w, ino, all); return true } }
+    false
+}
+/// Rights a file gives, set by the root of a user space, count only there: the number of that root is written down with them.
+fn cap_store(w: World, mut v: Vec<u8>) -> bool {
+    if v.len() == 20 && right_in(w, 0, 31) { return true }
+    let root = uid_real(w, if v.len() == 24 { v[20].to_u32() | v[21].to_u32() << 8 | v[22].to_u32() << 16 | v[23].to_u32() << 24 } else { 0 })
+    if root == 0xffffffff { return false }
+    v.truncate(20); v[3] = 3
+    for i in 0..4u32 { v.push((root >> (i * 8) & 255).to_u8()) }
+    true
+}
+/// The same on the way out. False when they are of a space that is none of the program's.
+fn cap_show(w: World, mut v: Vec<u8>) -> bool {
+    let long = v.len() == 24
+    if v.len() != 20 && !long { return true }
+    let root = if long { v[20].to_u32() | v[21].to_u32() << 8 | v[22].to_u32() << 16 | v[23].to_u32() << 24 } else { 0 }
+    let u = w.procs[me(w)].own.user
+    let seen = map_out(w.sp.users[u.to_u64()].umap, root)
+    if seen is .Some(x) { if x != 0 { if !long { v[3] = 3; for _ in 0..4 { v.push(0) } }; for i in 0..4u64 { v[20 + i] = (x >> (i * 8).to_u32() & 255).to_u8() }; return true } }
+    // of its own space, or of one that this one lies in
+    while !is_zero(w, u, root) { if u == 0 { return false }; u = w.sp.users[u.to_u64()].up }
+    v.truncate(20); v[3] = 2
+    true
+}
+fn word_at(v: [u8], i: u64) -> u32 { v[i].to_u32() | v[i + 1].to_u32() << 8 | v[i + 2].to_u32() << 16 | v[i + 3].to_u32() << 24 }
+/// The rights a file gives to whoever starts it: given, given if the caller hands them on, and whether they are in use at once. Those of a space this program is not in don't count.
+fn cap_file(mut w: World, ino: u32) -> Option<(u64, u64, bool)> needs { K, std.Unsafe } {
+    let n = w.node(ino)
+    if w.attrs.len() == 0 && n.disk == 0 { return .None } // a disk's are read when somebody asks
+    let home = attr_home(w, ino, n)
+    let v = attr_get(mut w, home, b"security.capability") ?? { return .None }
+    if !(v.len() == 20 && v[3] == 2) && !(v.len() == 24 && v[3] == 3) { return .None }
+    let root = if v.len() == 24 { word_at(v, 20) } else { 0 }
+    let u = w.procs[me(w)].own.user
+    while !is_zero(w, u, root) { if u == 0 { return .None }; u = w.sp.users[u.to_u64()].up }
+    let all: u64 = 0x1ffffffffff
+    .Some(((word_at(v, 4).to_u64() | word_at(v, 12).to_u64() << 32) & all, (word_at(v, 8).to_u64() | word_at(v, 16).to_u64() << 32) & all, v[0] & 1 != 0))
+}
+/// All the rights this program could still come to have.
+fn cap_bound(w: World, p: u64) -> u64 { w.procs[p].own.bound & (if w.procs[p].own.user != 0 || w.all { 0x1ffffffffff } else { 0xa82425fb }) }
+/// setxattr, getxattr, listxattr and removexattr, by path, by path without following a link, and by descriptor: calls 5 to 16.
+fn attr_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 needs { K, std.Unsafe } {
+    let what = (nr - 5) / 3
+    let how = (nr - 5) % 3
+    let name: Vec<u8> = []
+    if what == 0 && e & ~3u64 != 0 { return -22 }
+    if what != 2 { let rc = get_text(mut w, b, 256, mut name); if rc == -36 { return -34 }; if rc < 0 { return rc }; if name.len() == 0 || name.len() > 255 { return -34 } }
+    if what == 0 && d > 65536 { return -7 }
+    let value: Vec<u8> = []
+    if what == 0 && d > 0 { if !from_user(mut w, w.bounce, c, d) { return -14 }; value = raw_bytes(w.bounce, d) }
+    let ino: u32 = 0
+    let m: u32 = 0
+    if how == 2 { let f = open_of(w, a); if f == 0 || w.files[f].kind == F_PATH { return -9 }; ino = w.files[f].ino; m = w.files[f].m } else { let rc = find_node(mut w, 0xffffff9c, a, how == 0, mut ino); if rc < 0 { return rc }; m = w.at_m }
+    let change = what == 0 || what == 3
+    if ino == 0 || ino & PROC != 0 { return if what == 2 { 0 } else { -95 } }
+    let n = seen(w, m, ino, w.node(ino))
+    let mine = std.text.from_utf8_lossy(name)
+    if what != 2 {
+        if change && read_only(w, m) { return -30 }
+        if change && n.marks & 0x30 != 0 { return -1 }
+        if mine.starts_with("user.") {
+            if n.kind != N_FILE && n.kind != N_DIR { return if change { -1 } else { -61 } }
+            if change && n.kind == N_DIR && n.mode & 0x200 != 0 && !power_of(w, n, 3) && fs_user(w.procs[me(w)]) != n.uid { return -1 }
+            if !may(w, n, if change { 2 } else { 4 }) { return -13 }
+        } else if mine.starts_with("trusted.") { if !right_in(w, 0, 21) { return if change { -1 } else { -61 } } }
+        else if mine.starts_with("security.") {
+            if change { if mine == "security.capability" { if what == 0 && !(value.len() == 20 && value[3] == 2) && !(value.len() == 24 && value[3] == 3) { return -22 }; if !power_of(w, n, 31) { return -1 }; if what == 0 && !cap_store(w, mut value) { return -22 } } else if !right_in(w, 0, 21) { return -1 } }
+        } else {
+            let by_default = mine == "system.posix_acl_default"
+            if n.kind == N_LINK || !by_default && mine != "system.posix_acl_access" { return -95 }
+            if change { return acl_set(mut w, m, ino, by_default, value) }
+            let k = if by_default { n.dacl } else { n.acl }
+            if k == 0 { return -61 }
+            let o = acl_bytes(w, k)
+            return if d == 0 { o.len().to_i64() } else if d < o.len() { -34 } else if put_bytes(mut w, c, o) { o.len().to_i64() } else { -14 }
+        }
+        if mine == "user." || mine == "trusted." || mine == "security." { return -22 }
+    }
+    let ov = ov_of(w, m)
+    // an overlay keeps its own notes out of sight; names of the same kind that a program uses are stored one deeper
+    let notes: Vec<u8> = if ov == 0 { [] } else { ov_mark(w, ov - 1, "") }
+    if ov != 0 && begins(name, notes) { let x = notes.clone(); x.push_bytes(b"overlay."); x.push_bytes(name[notes.len()..]); name = x }
+    if change {
+        let home0 = attr_home(w, ino, n)
+        let had = attr_get(mut w, home0, name)
+        if what == 0 && e & 1 != 0 && had.is_some() { return -17 }
+        if (what == 3 || e & 2 != 0) && !had.is_some() { return -61 }
+        let rc = ov_change(mut w, m, mut ino, false)
+        if rc < 0 { return rc }
+        if w.rec_on { never(mut w, "it gave a file an attribute") }
+        let home = attr_home(w, ino, w.node(ino))
+        if what == 0 { let r = attr_put(mut w, home, name, value); if r < 0 { return r } } else { let _ = attr_drop(mut w, home, name) }
+        let x = w.node(ino); x.ctime = wall_clock(w); w.set_node(ino, x)
+        if w.listen { tell(mut w, ino, 4) }
+        return 0
+    }
+    if no_attrs(w) && n.acl == 0 && n.dacl == 0 { return if what == 2 { 0 } else { -61 } }
+    let home = attr_home(w, ino, n)
+    let out: Vec<u8> = []
+    let at_ = b; let room = c
+    if what == 1 { out = attr_get(mut w, home, name) ?? { return -61 }; at_ = c; room = d; if mine == "security.capability" && !cap_show(w, mut out) { return -75 } } else {
+        if n.acl != 0 { out.push_bytes(b"system.posix_acl_access"); out.push(0) }
+        if n.dacl != 0 { out.push_bytes(b"system.posix_acl_default"); out.push(0) }
+        for x in attrs_of(mut w, home) ?? { [] } { if (begins(x.0, b"trusted.") && !right_in(w, 0, 21)) || false { continue }; if ov != 0 && begins(x.0, notes) { if begins(x.0[notes.len()..], b"overlay.") { out.push_bytes(notes); out.push_bytes(x.0[notes.len() + 8..]); out.push(0) }; continue }; out.push_bytes(x.0); out.push(0) }
+    }
+    if room == 0 { return out.len().to_i64() }
+    if room < out.len() { return -34 }
+    if out.len() == 0 || put_bytes(mut w, at_, out) { out.len().to_i64() } else { -14 }
+}
+/// The file whose attributes these are: for a folder of an overlay its uppermost part.
+fn attr_home(w: World, ino: u32, n: Node) -> u32 { if n.ov == 0 { ino } else { let k = n.ov.to_u64() - 1; if w.folds[k].up != 0 { w.folds[k].up } else { w.folds[k].lows[0] } } }

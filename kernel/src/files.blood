@@ -1,0 +1,2134 @@
+/// Open files: what a descriptor leads to, and every call that takes one or names a path.
+namespace kern
+
+/// A call answers this when it has to wait; it is asked again after the next event.
+const BLOCK: i64 = -100000
+
+const O_CREAT: u32 = 0x40
+const O_EXCL: u32 = 0x80
+const O_TRUNC: u32 = 0x200
+const O_APPEND: u32 = 0x400
+const O_NONBLOCK: u32 = 0x800
+const O_DIRECTORY: u32 = 0x4000
+const O_NOFOLLOW: u32 = 0x8000
+/// What an open file remembers of the flags it was opened with, and which of them can be changed later.
+const O_KEPT: u32 = 0x15fc00
+const O_SET: u32 = 0x50c00
+const O_CLOEXEC: u32 = 0x80000
+const O_PATH: u32 = 0x200000
+const O_TMPFILE: u32 = 0x400000
+
+/// The open file behind a descriptor of the current program, 0 when there is none.
+fn open_of(w: World, fd: u64) -> u64 {
+    if fd == OPFD && w.op_file != 0 { return w.op_file }
+    let p = me(w)
+    let i = fd & 0xffffffff
+    if w.keeps { for x in w.tasks[w.cur].kept { if x.0.to_u64() == i { return x.1.to_u64() } } }
+    slot_of(w, p, i)
+}
+fn slot_of(w: World, p: u64, i: u64) -> u64 { if i >= w.procs[p].fds.len() { 0 } else { w.procs[p].fds[i].file.to_u64() } }
+/// Whether task `i`, which waits, waits in a call on this descriptor.
+fn waits_at(mut w: World, i: u64, fd: u64) -> bool needs { K, std.Unsafe } {
+    let nr = w.tasks[i].regs[8]; let a = w.tasks[i].regs[0]; let b = w.tasks[i].regs[1]; let c = w.tasks[i].regs[2]
+    let is_ = a & 0xffffffff == fd
+    if nr == 22 || nr == 441 || nr == 25 || nr == 29 || nr == 32 || (nr >= 63 && nr <= 70) || nr == 75 || nr == 182 || nr == 183 || nr == 202 || nr == 242 || nr == 203 || nr == 206 || nr == 207 || nr == 211 || nr == 212 || nr == 243 || nr == 269 || nr == 426 { return is_ }
+    if nr == 71 || nr == 77 { return is_ || b & 0xffffffff == fd }
+    if nr == 76 || nr == 285 { return is_ || c & 0xffffffff == fd }
+    if nr == 73 || nr == 1007 { for k in 0..std.num.min(b & 0xffffffff, 65536) { if get32(mut w, a.wrapping_add(k * 8)) == .Some(fd.to_u32()) { return true } } }
+    if (nr == 72 || nr == 1023) && fd < (a & 0xffffffff) { for s in 1..4u64 { let set = w.tasks[i].regs[s]; if set != 0 { if get64(mut w, set.wrapping_add(fd / 64 * 8)) is .Some(v) { if v >> fd % 64 & 1 != 0 { return true } } } } }
+    false
+}
+/// Descriptor `fd` is about to go: calls of other threads that wait on it keep the file until they are over, as on Linux.
+fn keep_files(mut w: World, p: u64, fd: u64) needs { K, std.Unsafe } {
+    if w.kept_on && !w.mms[w.procs[p].mm].threads { return } // it never had a second thread
+    let f = w.procs[p].fds[fd].file
+    for i in 0..w.tasks.len() {
+        if w.tasks[i].proc != p || w.tasks[i].state != 1 || i == w.cur || w.tasks[i].own_files || !waits_at(mut w, i, fd) || w.tasks[i].kept.any({ x => x.0.to_u64() == fd }) { continue }
+        w.tasks[i].kept.push((fd.to_u32(), f)); w.files[f.to_u64()].refs += 1; w.keeps = true
+    }
+}
+/// Gives back what calls that are over have kept.
+fn kept_over(mut w: World) needs { K, std.Unsafe } {
+    w.keeps = false
+    for i in 0..w.tasks.len() {
+        if w.tasks[i].kept.len() == 0 { continue }
+        if w.tasks[i].state == 1 { w.keeps = true; continue }
+        let l = w.tasks[i].kept.clone(); w.tasks[i].kept = []
+        for x in l { file_drop(mut w, x.1.to_u64()) }
+    }
+}
+fn file_new(mut w: World, kind: u8, ino: u32, flags: u32) -> u64 needs { K, std.Unsafe } {
+    let f = File { refs: 1, kind, ino, flags, text: [], list: [], who: [], from_: [], came: [], opts: [] }
+    if ino != 0 { hold_ino(mut w, ino); if w.mounted && (ino & PROC != 0 || w.nodes.get(ino.to_u64()).nlink > 0) { f.m = w.at_m } }
+    if w.sp.any && w.tasks.len() > 0 { f.netns = w.procs[me(w)].own.net }
+    // a pipe or a socket belongs to whoever made it
+    if ino == 0 && w.tasks.len() > 0 { let p = w.procs[me(w)]; if fs_user(p) != 0 || fs_group(p) != 0 { f.by = opener_now(w) } }
+    if w.files.len() == 0 { w.files.push(File { refs: 1, kind: F_NULL, text: [], list: [], who: [], from_: [], came: [], opts: [] }) }
+    if w.places_on { let i = place_low(mut w); if i != 0 { w.files[i] = move f; return i }; w.files.push(move f); return w.files.len() - 1 }
+    for i in std.num.max(w.file_low, 1)..w.files.len() { if w.files[i].refs == 0 && place_take(mut w, i) { w.files[i] = move f; w.file_low = i; return i } }
+    w.files.push(move f)
+    w.file_low = w.files.len() - 1
+    w.files.len() - 1
+}
+/// Puts an open file at the lowest free descriptor from `least` up. A negative error number when there are too many.
+fn fd_new(mut w: World, file: u64, cloexec: bool, least: u64) -> i64 needs { K, std.Unsafe } {
+    let p = me(w)
+    let low = w.procs[p].fd_low
+    let i = std.num.max(least, low)
+    while i < w.procs[p].fds.len() && w.procs[p].fds[i].file != 0 { i += 1 }
+    if least <= low { w.procs[p].fd_low = i }
+    if i >= w.procs[p].nofile { file_drop(mut w, file); return -24 }
+    while w.procs[p].fds.len() <= i { w.procs[p].fds.push(Fd {}) }
+    board_off(w, p, i)
+    w.procs[p].fds[i] = Fd { file: file.to_u32(), cloexec }
+    i.to_i64()
+}
+/// An end of pipe `p` is gone: that is for those who listen to this pipe, as its bytes are.
+@inline fn end_gone(mut w: World, p: u64) { if w.ends_on { rung(mut w, pipe_bell(p)) } else { aside(mut w) } }
+fn file_drop(mut w: World, f: u64) needs { K, std.Unsafe } {
+    w.files[f].refs -= 1
+    if w.files[f].refs > 0 { return }
+    let kind = w.files[f].kind
+    file_shut(mut w, f)
+    if kind == F_READ_END || kind == F_WRITE_END || kind == F_BOTH { let p = w.files[f].a; pipe_shut(mut w, p) }
+    if kind == F_TEXT { if w.gongs.len() > 0 { w.gongs.retain({ x => x.file != f }) }; for k in 0..w.sp.groups.len() { if w.sp.groups[k].peaks.len() > 0 { w.sp.groups[k].peaks.retain({ x => x.0 != f }) } } }
+    let a = w.files[f].a
+    let b = w.files[f].b
+    if kind == F_READ_END || kind == F_WRITE_END || kind == F_BOTH || kind == F_PAIR { w.pipe_low = std.num.min(w.pipe_low, if kind == F_PAIR { std.num.min(a, b) } else { a }) }
+    if kind == F_READ_END || kind == F_BOTH { w.pipes[a].readers -= 1; if w.pipes[a].readers == 0 { pipe_eased(mut w, a) }; noted(mut w, pipe_key(a)); end_gone(mut w, a) }
+    if w.asyncs.len() > 0 { sweep_drop(mut w, f) }
+    if w.odds.len() > 0 && kind != F_READ_END && kind != F_WRITE_END { let k = odd_key(w, f); odd_drop(mut w, k) }
+    if kind == F_WRITE_END || kind == F_BOTH { w.pipes[a].writers -= 1; if w.pipes[a].writers == 0 { pipe_came(mut w, a) }; noted(mut w, pipe_key(a)); end_gone(mut w, a) }
+    if kind == F_PAIR { w.pipes[a].readers -= 1; w.pipes[b].writers -= 1; pipe_came(mut w, b); noted(mut w, pipe_key(a)); noted(mut w, pipe_key(b)); end_gone(mut w, a); end_gone(mut w, b)
+        if w.pipes[a].readers == 0 && w.pipes[a].gifts.len() > 0 { let left = w.pipes[a].gifts.clone(); w.pipes[a].gifts = []; for g in left { for x in g.files { file_drop(mut w, x.to_u64()) } } } }
+    if (kind == F_READ_END || kind == F_WRITE_END || kind == F_BOTH) && w.pipes[a].readers == 0 && w.pipes[a].writers == 0 { w.pipes[a].data = []; w.pipes[a].from_ = 0; if w.pipes[a].lent.len() > 0 { lent_back(mut w, a) }; pipe_pays(mut w, a); if w.odds.len() > 0 { odd_drop(mut w, 1 << 40 | a) } }
+    if kind == F_PAIR { for q in [a, b] { if w.pipes[q].readers == 0 && w.pipes[q].writers == 0 { w.pipes[q].data = []; w.pipes[q].from_ = 0; if w.pipes[q].lent.len() > 0 { lent_back(mut w, q) }; pipe_pays(mut w, q) } } }
+    if kind == F_SO { so_close(mut w, a) }
+    if kind == F_NET { let _ = K.close(a.to_i32()); aside(mut w) }
+    if w.files[f].hung { w.files[f].hung = false; if w.ttys[a].users == 0 && w.ttys[a].gone { w.ttys[a].live = false } } else if kind == F_PTM || kind == F_TTY { tty_closed(mut w, a, kind == F_PTM) }
+    if kind == F_URING { ring_left(mut w, a) }
+    if w.files[f].came.len() > 0 && kind != F_NLINK { let left = w.files[f].came.clone(); w.files[f].came = []; for x in left { file_drop(mut w, x.to_u64()) } }
+    w.files[f].lis = 0
+    if w.files[f].watched {
+        // it leaves every epoll now, before its place is taken by another file
+        w.files[f].watched = false
+        for q in 0..w.eyes.len() { let e = w.eyes[q].file.to_u64(); if e != 0 { let n = w.files[e].list.len(); w.files[e].list.retain({ x => x.file.to_u64() != f }); if w.files[e].list.len() != n { eyes_lost(mut w, e) } } }
+    }
+    file_left(mut w, f)
+    let ino = w.files[f].ino
+    if kind == F_EPOLL { eyes_closed(mut w, f) }
+    if kind == F_UFFD { uf_closed(mut w, f) }
+    if kind == F_CAGE { cage_closed(mut w, f) }
+    if kind == F_PERF { perf_closed(mut w, a) }
+    if kind == F_TUN { tun_closed(mut w, f) }
+    if kind == F_FAN { fan_closed(mut w, f) }
+    if kind == F_LOOP { loop_closed(mut w, a) }
+    if w.listen { if kind == F_EARS || kind == F_DIR { ears_closed(mut w, f) }; if b != QUIET && (kind == F_REG || kind == F_DIR) { let was = w.at_m; w.at_m = w.files[f].m; tell(mut w, ino, if w.files[f].flags & 3 != 0 { 8 } else { 0x10 }); w.at_m = was
+        // the last one who had it open, and no name: now it is gone
+        if kind == F_REG && ino & PROC == 0 && w.nodes.get(ino.to_u64()).nlink == 0 && !w.files.any({ x => x.refs > 0 && x.ino == ino }) { tell_gone(mut w, ino); w.ghosts.retain({ g => g.0 != ino }) } } }
+    w.files[f].ino = 0
+    w.files[f].text = []
+    w.files[f].list = []
+    if w.locks.len() > 0 { let n = w.locks.len(); w.locks.retain({ l => l.owner != 0x8000000000000000 + f }); if w.locks.len() != n { w.events += 1 } } // whoever waits for the lock has to hear of it
+    if ino != 0 { release_ino(mut w, ino) }
+    place_back(mut w, f)
+}
+fn fd_close(mut w: World, p: u64, i: u64) -> i64 needs { K, std.Unsafe } {
+    if i >= w.procs[p].fds.len() || w.procs[p].fds[i].file == 0 { return -9 }
+    let f = w.procs[p].fds[i].file.to_u64()
+    if w.procs[p].state == 0 && w.tasks.len() > 1 && p == me(w) { keep_files(mut w, p, i) }
+    if w.files[f].kind == F_POST { let q = w.files[f].a; if w.posts[q].tell == w.procs[p].pid { w.posts[q].tell = 0; post_word(mut w, q, 2) } }
+    board_off(w, p, i)
+    w.procs[p].fds[i] = Fd {}
+    if i < w.procs[p].fd_low { w.procs[p].fd_low = i }
+    if w.locks.len() > 0 { let ino = lock_no(w, f); let n = w.locks.len(); w.locks.retain({ l => !(l.owner == p && l.ino == ino) }); if w.locks.len() != n { w.events += 1 } }
+    file_drop(mut w, f)
+    0
+}
+
+/// Where a call's path starts: a folder descriptor or the current folder (-100).
+fn start_of(mut w: World, fd: u64, path: [u8], mut start: u32) -> i64 needs { K, std.Unsafe } {
+    if path.len() > 0 && path[0] == '/' { start = top(w); return 0 }
+    if fd & 0xffffffff == 0xffffff9c { start = w.procs[me(w)].cwd; w.start_m = w.procs[me(w)].own.cwd_m; return 0 }
+    let f = open_of(w, fd)
+    if f == 0 { return -9 }
+    let ino = w.files[f].ino
+    if ino == 0 || w.node(ino).kind != N_DIR { return -20 }
+    start = ino
+    w.start_m = w.files[f].m
+    0
+}
+/// Reads a path from the program and follows it. `out.ino` is 0 when only the last part is missing.
+fn find(mut w: World, fd: u64, va: u64, follow: bool, mut out: Walked) -> i64 needs { K, std.Unsafe } {
+    let path: Vec<u8> = []
+    let rc = get_text(mut w, va, 4096, mut path)
+    if rc < 0 { return rc }
+    if path.len() == 0 { return -2 }
+    let start: u32 = 0
+    rc = start_of(mut w, fd, path, mut start)
+    if rc < 0 { return rc }
+    if w.trace { w.said = std.text.from_utf8_lossy(path) }
+    if w.noting { w.noted = path.clone() }
+    walk_own(mut w, start, path, follow, mut out)
+}
+/// The same for a file that has to be there.
+fn find_node(mut w: World, fd: u64, va: u64, follow: bool, mut ino: u32) -> i64 needs { K, std.Unsafe } {
+    let t = nowhere()
+    t.bare = true
+    let rc = find(mut w, fd, va, follow, mut t)
+    if rc < 0 { return rc }
+    if t.ino == 0 { return -2 }
+    ino = t.ino; w.at_ino = ino
+    0
+}
+
+@inline fn in_group(w: World, gid: u32) -> bool { let p = w.procs[me(w)]; fs_group(p) == gid || p.groups.contains(gid) }
+/// The rights a new file in folder `up` gets. The folder's group may be one its maker is not in: then the file does not run as that group.
+fn new_mode(w: World, up: Node, mode: u32) -> u32 {
+    let m = mode & 0xfff
+    if up.mode & 0x400 != 0 && m & 0x408 == 0x408 && !in_group(w, up.gid) && !power_of(w, up, 4) { m = m & ~0x400u32 }
+    if up.dacl != 0 { m } else { m & ~w.procs[me(w)].umask } // a folder with a list to hand on doesn't ask the umask
+}
+fn openat_go(mut w: World, dir: u64, va: u64, flags: u32, mode: u32) -> i64 needs { K, std.Unsafe } {
+    let t = nowhere()
+    if flags & O_TMPFILE != 0 {
+        let rc = find(mut w, dir, va, true, mut t)
+        if rc < 0 { return rc }
+        if t.ino == 0 { return -2 }
+        if w.node(t.ino).kind != N_DIR { return -20 }
+        if read_only(w, t.m) { return -30 }
+        if no_owner(w, t.m) { return -75 }
+        if tm_full(w, t.ino) { return -28 }
+        let bits = new_mode(w, w.node(t.ino), mode)
+        let from_ = w.node(t.ino).dacl
+        let acl: u32 = if from_ != 0 { acl_born(mut w, from_, mut bits) } else { 0 }
+        let i = node_new(mut w, Node { kind: N_FILE, mode: bits, acl, nlink: 0, uid: fs_user(w.procs[me(w)]), gid: if w.node(t.ino).mode & 0x400 != 0 { w.node(t.ino).gid } else { fs_group(w.procs[me(w)]) }, mtime: wall_clock(w), sb: w.node(t.ino).sb })
+        if w.node(i).sb != 0 { let x = w.node(i); tm_adopt(mut w, x) }
+        let f = file_new(mut w, F_REG, i, flags & 0x3 | flags & O_KEPT | 0x20000)
+        if w.mounted { w.files[f].m = t.m }
+        return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
+    }
+    let make = flags & O_CREAT != 0
+    t.keep = make
+    let rc = find(mut w, dir, va, flags & O_NOFOLLOW == 0 && !(make && flags & O_EXCL != 0), mut t)
+    if rc < 0 { return rc }
+    if make && t.slash { return -21 }
+    if t.link && flags & O_PATH == 0 && !(make && flags & O_EXCL != 0) { return if flags & O_DIRECTORY != 0 { -20 } else { -40 } }
+    if t.ino == 0 {
+        if !make { return -2 }
+        if t.dir & PROC != 0 { return if pr_what(t.dir) != P_SYS || place_of(w, t.dir).1.starts_with("/proc") { -2 } else if read_only(w, t.dm) { -30 } else { -13 } }
+        let up = w.node(t.dir)
+        if up.nlink == 0 { return -2 }
+        if read_only(w, t.dm) { return -30 }
+        if up.marks & 0x10 != 0 { return -1 }
+        if no_owner(w, t.dm) { return -75 }
+        if !may(w, seen(w, t.dm, t.dir, up), 3) || group_at(w, t.dir).is_some() || tf_is(up) { return -13 }
+        if walled_in(w) && !wall_ok(w, t.dir, t.dm, 256 | (if flags & 3 != 0 { LL_WRITE } else { 0 }) | (if flags & 3 != 1 { LL_READ } else { 0 })) { return -13 }
+        let kept = save_make(mut w, t.dir, t.name, N_FILE, new_mode(w, up, mode), [])
+        if kept < 0 { return kept }
+        if tm_full(w, t.dir) { return -28 }
+        if q_at(w, t.dir) is .Some(h) {
+            if !q_alive(w, h) { return -13 }
+            let k = q_make(mut w, h, t.name, new_mode(w, up, mode), 10, 8192)
+            return q_open(mut w, k, flags & 0x3 | flags & O_KEPT | 0x20000, flags & O_CLOEXEC != 0)
+        }
+        t.ino = make_node(mut w, t.dir, t.name, N_FILE, new_mode(w, up, mode))
+        if w.listen { tell(mut w, t.ino, 0x20) }
+        let f = file_new(mut w, F_REG, t.ino, flags & 0x3 | flags & O_KEPT | 0x20000)
+        w.files[f].backlog = 1 // made by this open: fcntl can ask
+        return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
+    }
+    if make && flags & O_EXCL != 0 { return -17 }
+    let n = w.node(t.ino)
+    if n.kind == N_DIR && make { return -21 }
+    w.door = tty_door(mut w, t)
+    open_node(mut w, t.ino, flags)
+}
+/// Whether some program was started from this file: nobody may write to it then.
+fn runs(w: World, ino: u32) -> bool { for p in w.procs { if p.state == 0 && p.exe == ino { return true } }; false }
+/// Whether somebody has the file open for writing: it can't be started then.
+fn written_now(w: World, ino: u32) -> bool { for f in w.files { if f.refs > 0 && f.ino == ino && f.kind == F_REG && f.flags & 3 != 0 && !f.uncounted { return true } }; false }
+fn open_node(mut w: World, ino0: u32, flags: u32) -> i64 needs { K, std.Unsafe } {
+    let ino = ino0
+    let n = w.node(ino)
+    let acc = flags & 3
+    if flags & O_DIRECTORY != 0 && n.kind != N_DIR { return -20 }
+    if flags & O_PATH != 0 {
+        let f = file_new(mut w, F_PATH, ino, O_PATH | flags & (O_DIRECTORY | O_NOFOLLOW))
+        return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
+    }
+    if acc != 0 && ino & PROC != 0 && n.kind == N_FILE && n.mode & 0x92 == 0 && pr_what(ino) == P_SYS && pr_fd(ino) > 2 { return -13 } // nothing in /sys takes a write there, root's neither
+    let keep = acc | flags & O_KEPT | 0x20000
+    if n.kind == N_LINK {
+        if ino & PROC != 0 && pr_what(ino) == P_FD {
+            // opening /proc/self/fd/N of something without a name
+            let .Some(i) = proc_index(w, pid_whole(w, pr_pid(ino))) else { return -2 }
+            let old = fd_seen(w, i, pr_fd(ino).to_u64())
+            let k = w.files[old].kind
+            let a = w.files[old].a
+            if k == F_READ_END || k == F_WRITE_END {
+                let f = file_new(mut w, if acc == 0 { F_READ_END } else { F_WRITE_END }, 0, keep)
+                w.files[f].a = a
+                pipe_shut(mut w, a)
+                if acc == 0 { w.pipes[a].readers += 1 } else { w.pipes[a].writers += 1 }
+                return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
+            }
+            if k == F_HOST { let f = file_new(mut w, F_HOST, 0, keep); w.files[f].a = a; return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0) }
+            return -6
+        }
+        return -40
+    }
+    // who empties a file writes to it, even if it is then only read
+    let want: u32 = (if acc == 0 { 4 } else if acc == 1 { 2 } else { 6 }) | (if flags & O_TRUNC != 0 { 2 } else { 0 })
+    if (acc != 0 || flags & O_TRUNC != 0) && (n.kind == N_FILE || n.kind == N_DIR) && read_only(w, w.at_m) { return if n.kind == N_DIR && acc != 0 { -21 } else { -30 } }
+    if (n.kind == N_CHAR || n.kind == N_BLOCK) && mnt_has(w, w.at_m, M_NODEV) { return -13 }
+    if n.marks & 0x30 != 0 && ((n.marks & 0x10 != 0 && want & 2 != 0) || flags & O_TRUNC != 0 || (acc != 0 && flags & O_APPEND == 0)) { return -1 }
+    // limits of a space of users: whoever may set them there does, whoever the file belongs to
+    if want & 2 != 0 && most_is(ino) { if !right_in(w, w.procs[me(w)].own.user, 24) { return -13 } } else if !may(w, seen(w, w.at_m, ino, n), want) { return -13 }
+    if flags & 0x40000 != 0 && ino & PROC == 0 && fs_user(w.procs[me(w)]) != seen(w, w.at_m, ino, n).uid && !power_of(w, seen(w, w.at_m, ino, n), 3) { return -1 } // only its owner may read it unseen
+    if walled_in(w) && !wall_ok(w, ino, w.at_m, if n.kind == N_DIR { LL_LIST } else { (if want & 4 != 0 { LL_READ } else { 0 }) | (if want & 2 != 0 { LL_WRITE } else { 0 }) | (if flags & O_TRUNC != 0 { LL_TRUNC } else { 0 }) }) { return -13 }
+    if ino & PROC != 0 { let rc = proc_shut(w, ino); if rc < 0 { return rc } }
+    if n.kind == N_DIR { if acc != 0 { return -21 }; if w.listen { if w.fans.len() > 0 { let r = fan_ask(mut w, ino, 0x10000); if r != 0 { return r } }; tell(mut w, ino, 0x20) }; let f = file_new(mut w, F_DIR, ino, keep | O_DIRECTORY); if ino & PROC != 0 && pr_what(ino) == P_PID { if proc_index(w, pid_whole(w, pr_pid(ino))) is .Some(i) { w.files[f].b = w.procs[i].serial } }; return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0) }
+    if n.kind == N_SOCK { return -6 }
+    if (acc != 0 || flags & O_TRUNC != 0) && n.kind == N_FILE && runs(w, ino) { return -26 }
+    let kind = F_REG
+    if n.kind == N_FIFO {
+        if n.pipe == 0 { let q = pipe_new(mut w); w.pipes[q].room = pipe_room(w); w.pipes[q].named = true; w.pipes[q].node = ino; n.pipe = q.to_u32() + 1; w.set_node(ino, n) }
+        let q = n.pipe.to_u64() - 1
+        pipe_shut(mut w, q)
+        if acc == 2 {
+            // both ends at once never waits
+            let f = file_new(mut w, F_BOTH, ino, keep)
+            w.files[f].a = q
+            w.pipes[q].readers += 1; w.pipes[q].met_r += 1; w.pipes[q].writers += 1; w.pipes[q].met_w += 1
+            w.events += 1
+            return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
+        }
+        let task = w.cur
+        // each side waits for the other; what counts is having met, not still being there
+        if w.tasks[task].done == 0 {
+            if acc == 1 && flags & O_NONBLOCK != 0 && w.pipes[q].readers == 0 { return -6 }
+            let f = file_new(mut w, if acc == 0 { F_READ_END } else { F_WRITE_END }, 0, keep)
+            w.files[f].a = q
+            if acc == 0 { w.pipes[q].readers += 1; w.pipes[q].met_r += 1 } else { w.pipes[q].writers += 1; w.pipes[q].met_w += 1 }
+            w.events += 1
+            if acc == 0 && w.pipes[q].writers == 0 { w.files[f].b = w.pipes[q].met_w + 1 } // no end of file before somebody wrote
+            if (acc == 0 && (w.pipes[q].writers > 0 || flags & O_NONBLOCK != 0)) || (acc == 1 && w.pipes[q].readers > 0) { return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0) }
+            w.tasks[task].done = f; w.tasks[task].opening = f
+            w.tasks[task].futex = if acc == 0 { w.pipes[q].met_w } else { w.pipes[q].met_r }
+            return BLOCK
+        }
+        let f = w.tasks[task].done
+        if w.tasks[task].interrupted { w.tasks[task].opening = 0; file_drop(mut w, f); return -4 }
+        if (if acc == 0 { w.pipes[q].met_w } else { w.pipes[q].met_r }) == w.tasks[task].futex { return BLOCK }
+        w.tasks[task].opening = 0
+        return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
+    }
+    if n.kind == N_CHAR || n.kind == N_BLOCK {
+        let r = n.rdev
+        if !device_ok(w, n.kind, r, if acc == 0 { 2 } else if acc == 1 { 4 } else { 6 }) { return -1 }
+        if n.kind == N_BLOCK || r == 0xaed { return loop_open(mut w, ino, n, flags, keep) }
+        if tty_device(mut w, ino, r, flags, keep) is .Some(v) { return v }
+        if r == 0xac8 { return tun_open(mut w, ino, flags, keep) }
+        if r == 0x10b {
+            if acc != 1 && setting(w, "/proc/sys/kernel/dmesg_restrict", 0) != 0 && !right_in(w, 0, 34) { return -1 }
+            let f = file_new(mut w, F_KMSG, ino, keep)
+            w.pos_to(f, w.klog_gone)
+            return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
+        }
+        kind = if r == 0x103 { F_NULL } else if r == 0x105 { F_ZERO } else if r == 0x107 { F_FULL } else if r == 0x108 || r == 0x109 { F_RANDOM } else if r == 0xaff { F_FORK } else if r == UF_DEV { F_UFDEV } else if r == 0xaed || r == 0xae5 { F_NULL } else { 0 }
+        if r == VS_DEV { kind = F_VSDEV }
+        if r == 0xae5 { log_opened(mut w, r) }
+        if kind == 0 { return -6 }
+    }
+    if w.overs.len() > 0 && n.kind == N_FILE && (acc != 0 || flags & O_TRUNC != 0) { let rc = ov_change(mut w, w.at_m, mut ino, flags & O_TRUNC != 0); if rc < 0 { return rc }; n = w.node(ino) }
+    if w.leases.len() > 0 && n.kind == N_FILE { let rc = lease_break(mut w, ino, acc != 0 || flags & 0x200 != 0, flags & O_NONBLOCK != 0); if rc != 0 { return rc } }
+    if ino & PROC != 0 && pr_what(ino) >= P_TEXT && pr_what(ino) < P_INFO && TEXTS[(pr_what(ino) - P_TEXT).to_u64()].1 == "mem" {
+        if w.rec_on { never(mut w, "it read another program's memory") }
+        let .Some(i) = proc_index(w, pid_whole(w, pr_pid(ino))) else { return -2 }
+        if !may_watch(w, i, false) { return -13 }
+        let f = file_new(mut w, F_MEM, ino, keep)
+        w.files[f].a = pid_whole(w, pr_pid(ino)).to_u64(); w.files[f].b = w.procs[i].life
+        return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
+    }
+    if n.pipe != 0 && is_queue(w, n) { return q_open(mut w, ino, keep, flags & O_CLOEXEC != 0) }
+    if ino & PROC != 0 || (n.kind == N_FILE && (n.pipe & 0xff000000 == GMARK || tf_is(n))) {
+        if ino & PROC == 0 && acc != 0 && flags & O_TRUNC != 0 && tf_is(n) { let r = tf_fresh(mut w, ino); if r < 0 { return r } }
+        // whether groups may be set is asked for here, not when it is written
+        if acc != 0 && ino & PROC != 0 && pr_what(ino) == P_MORE && pr_fd(ino) == 4 { if proc_index(w, pid_whole(w, pr_pid(ino))) is .Some(i) { if !right_in(w, w.procs[i].own.user, 21) { return -13 } } }
+        if w.numa && ino & PROC != 0 && pr_what(ino) == P_SYS { node_look(mut w, ino) }
+        let text = if acc == 1 { [] } else if ino & PROC == 0 { std.bytes.of_str(group_text(mut w, ino, 0)) } else if ino == pr(P_MORE, 0, 67) { config_bytes(mut w) } else if pr_what(ino) == P_MORE { std.bytes.of_str(more_text(w, ino)) } else if pr_what(ino) == P_NSFILE { [] } else { proc_text(mut w, ino) }
+        if w.rec_on && ino & PROC != 0 { note_proc(mut w, ino, text) }
+        let f = file_new(mut w, F_TEXT, ino, keep)
+        w.files[f].text = move text
+        w.files[f].by = opener_now(w)
+        told_mounts(mut w, f)
+        return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
+    }
+    if w.fans.len() > 0 { let r = fan_ask(mut w, ino, 0x10000); if r != 0 { return r } }
+    if n.kind == N_FILE && flags & O_TRUNC != 0 && n.size > 0 && n.seals & 2 != 0 { return -1 }
+    if n.kind == N_FILE && flags & O_TRUNC != 0 && n.size > 0 { let _ = set_size(mut w, ino, 0); drop_ids(mut w, ino); touch(mut w, ino); if w.listen { tell(mut w, ino, 2) } }
+    if w.listen { tell(mut w, ino, 0x20) }
+    let f = file_new(mut w, kind, ino, keep)
+    fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
+}
+
+/// Bytes waiting in a pipe.
+@inline fn waiting(w: World, p: u64) -> u64 needs { std.Unsafe } { if pipe_out_now(w, p) is .Some(n) { n } else { w.pipes[p].data.len() - w.pipes[p].from_ } }
+fn pipe_read(mut w: World, p: u64, va: u64, n: u64, nonblock: bool, peek: bool) -> i64 needs { K, std.Unsafe } {
+    pipe_shut(mut w, p)
+    let have = waiting(w, p)
+    if n == 0 { return 0 }
+    if have == 0 && !(w.pipes[p].packet && w.pipes[p].packets.len() > 0) {
+        if w.pipes[p].writers == 0 { return 0 }
+        return if nonblock { -11 } else { BLOCK }
+    }
+    let whole = if w.pipes[p].packet { w.pipes[p].packets[0] } else { have }
+    let k = std.num.min(n, whole)
+    let a = w.pipes[p].from_
+    if k > LIMIT || !in_reach(w, va) { return -14 }
+    let lent = w.pipes[p].lent.len() > 0
+    let now: Vec<u8> = if lent { pipe_part(w, p, k) } else { [] }
+    let put: u64 = 0
+    while put < k {
+        let h = user(mut w, va + put, true)
+        if h == 0 { return -14 }
+        let c = std.num.min(k - put, PG - (va + put) % PG)
+        let _ = if lent { K.copy_in(h, now[put..put + c], c) } else { K.copy_in(h, w.pipes[p].data[a + put..a + put + c], c) }
+        put += c
+    }
+    if peek { return k.to_i64() }
+    // the rest of a packet that didn't fit is lost, as in Linux
+    pipe_opens(mut w, p)
+    w.pipes[p].from_ += if w.pipes[p].packet { whole } else { k }
+    if w.pipes[p].packet { let _ = w.pipes[p].packets.try_remove(0) }
+    if w.pipes[p].from_ == w.pipes[p].data.len() { w.pipes[p].data.clear(); w.pipes[p].from_ = 0 }
+    else if w.pipes[p].from_ > 131072 { let c = w.pipes[p].from_; w.pipes[p].data.drop_front(c); w.pipes[p].from_ = 0 }
+    if lent { lent_back(mut w, p) }
+    pipe_pays(mut w, p)
+    touched(mut w, p)
+    k.to_i64()
+}
+fn pipe_write(mut w: World, p: u64, va: u64, n: u64, nonblock: bool) -> i64 needs { K, std.Unsafe } {
+    let t = w.cur
+    pipe_shut(mut w, p)
+    if w.pipes[p].readers == 0 { if w.tasks[t].done > 0 { return w.tasks[t].done.to_i64() }; signal_task(mut w, t, 13, 0); return -32 }
+    if n == 0 && !w.pipes[p].packet { return 0 }
+    let done = w.tasks[t].done
+    let free = w.pipes[p].room - std.num.min(w.pipes[p].room, waiting(w, p))
+    let left = n - done
+    // up to 4096 bytes go in one piece or not at all
+    if w.pipes[p].packet { if left > 200000 { return -90 }; if free < left && waiting(w, p) > 0 { return if nonblock { -11 } else { BLOCK } } }
+    else if free == 0 || (n <= PG && free < left) { return if nonblock { if done > 0 { done.to_i64() } else { -11 } } else { BLOCK } }
+    let k = if w.pipes[p].packet { left } else { std.num.min(free, left) }
+    if !pipe_may(mut w, p, k) { return if done > 0 { done.to_i64() } else { -12 } }
+    let got: u64 = 0
+    while got < k {
+        let h = user(mut w, va + done + got, false)
+        if h == 0 { if done + got == 0 { return -14 }; break }
+        let c = std.num.min(k - got, PG - (va + done + got) % PG)
+        let _ = K.copy_out(mut w.page, h, c)
+        pipe_came(mut w, p)
+        w.pipes[p].data.push_bytes(w.page[0..c])
+        w.pipes[p].total += c
+        got += c
+    }
+    pipe_pays(mut w, p)
+    if w.pipes[p].packet { w.pipes[p].packets.push(got) }
+    owe_note(mut w, p)
+    touched(mut w, p)
+    if done + got < n && got == k && !w.pipes[p].packet {
+        if nonblock { return (done + got).to_i64() }
+        w.tasks[t].done = done + got
+        return BLOCK
+    }
+    (done + got).to_i64()
+}
+
+fn sys_read(mut w: World, fd: u64, va: u64, n: u64, at_pos: Option<u64>) -> i64 needs { K, std.Unsafe } {
+    let f = open_of(w, fd)
+    if f == 0 { return -9 }
+    read_file(mut w, f, va, n, at_pos)
+}
+fn read_file(mut w: World, f: u64, va: u64, want: u64, at_pos: Option<u64>) -> i64 needs { K, std.Unsafe } {
+    let kind = w.files[f].kind
+    let flags = w.files[f].flags
+    if at_pos.is_some() && no_place(kind) { return -29 }
+    if flags & 3 == 1 || flags & O_PATH != 0 { return -9 }
+    let n = std.num.min(want, 0x7ffff000)
+    let pos = at_pos ?? w.pos_of(f)
+    let wait = flags & O_NONBLOCK != 0
+    if kind == F_REG {
+        if w.files[f].b == SECRET { return -22 }
+        let ino = w.files[f].ino
+        if w.listen { w.hush = w.files[f].b == QUIET; w.at_m = w.files[f].m; if w.fans.len() > 0 { let r = fan_ask(mut w, ino, 0x20000); if r != 0 { return r } } }
+        let k = file_read(mut w, ino, pos, va, n)
+        w.hush = false
+        if k > 0 && at_pos.is_none() { w.pos_to(f, pos + k.to_u64()) }
+        return k
+    }
+    if kind == F_READ_END || kind == F_BOTH { let p = w.files[f].a; return pipe_read(mut w, p, va, n, wait, false) }
+    if kind == F_KMSG { return klog_read(mut w, f, va, n, wait) }
+    if kind == F_PAIR { let p = w.files[f].a; return pipe_read(mut w, p, va, n, wait, false) }
+    if kind == F_DIR { return -21 }
+    if kind == F_NULL { return 0 }
+    if kind == F_TEXT && n > 0 && w.files[f].text.len() == 0 && w.files[f].ino & PROC != 0 && pr_what(w.files[f].ino) == P_SYS { if place_of(w, w.files[f].ino).1.ends_with("/carrier") { return -22 } } // nobody can tell while the device is off
+    if kind == F_TEXT {
+        // a group's file read again from the start says what is true now
+        if w.files[f].ino & PROC == 0 && group_over(w, w.files[f].ino) { return -19 }
+        if pos == 0 && w.files[f].ino & PROC == 0 { let i = w.files[f].ino; w.files[f].text = std.bytes.of_str(group_text(mut w, i, f)) }
+        if pos == 0 && w.strains && w.files[f].ino & PROC != 0 && strain_file(mut w, f).is_some() { let i = w.files[f].ino; w.files[f].text = proc_text(mut w, i) }
+        if w.files[f].ino & PROC != 0 && pr_what(w.files[f].ino) == P_TABLE && table_at(w.files[f].ino).0 == "/proc/#/pagemap" { let i = w.files[f].ino; let all_ = opener_right(w, w.files[f].by, 0, 21); let r = page_map(mut w, i, pos, va, n, all_); if r > 0 && at_pos.is_none() { w.pos_to(f, pos + r.to_u64()) }; return r }
+        if pos == 0 && n > 0 && w.files[f].again && w.files[f].ino & PROC != 0 { let r = text_anew(mut w, f); if r < 0 { return r } }
+        w.files[f].again = true
+        let len = w.files[f].text.len()
+        if pos >= len { return 0 }
+        let k = std.num.min(n, len - pos)
+        let part: Vec<u8> = w.files[f].text[pos..pos + k].to_vec()
+        if !put_bytes(mut w, va, part) { return -14 }
+        if at_pos.is_none() { w.pos_to(f, pos + k) }
+        return k.to_i64()
+    }
+    if kind == F_ZERO || kind == F_FULL || kind == F_RANDOM {
+        let done: u64 = 0
+        if kind == F_RANDOM { let u_ = w.nodes.get(w.files[f].ino.to_u64()).rdev == 0x109; let c = random_wait(mut w, w.files[f].flags & O_NONBLOCK != 0 && !u_); if c != 0 { return c }; return give_random(mut w, va, std.num.min(n, 33554431)) }
+        while done < n {
+            let h = user(mut w, va + done, true)
+            if h == 0 { return if done > 0 { done.to_i64() } else { -14 } }
+            let k = std.num.min(n - done, PG - (va + done) % PG)
+            let _ = K.fill(h, 0, k)
+            done += k
+        }
+        return n.to_i64()
+    }
+    if kind == F_HOST {
+        if w.rec_on { never(mut w, "it read our own input") }
+        if n == 0 { return 0 }
+        let q = w.small + 2048
+        w32(q, w.files[f].a.to_u32()); w32(q + 4, 1)
+        if K.poll(q, 1, 0) == 0 { w.asked_in = true; return if wait { -11 } else { BLOCK } }
+        let k = K.read(w.files[f].a.to_i32(), w.bounce, std.num.min(n, 65536))
+        if k < 0 { return -5 }
+        if !to_user(mut w, va, w.bounce, k.to_u64()) { return -14 }
+        return k
+    }
+    if kind == F_SIGNAL { return sig_read(mut w, f, va, n) }
+    if kind == F_POST {
+        let s = q_text(w, w.files[f].a)
+        let from_ = at_pos ?? w.pos_of(f)
+        if from_ >= s.len() || n == 0 { return 0 }
+        let part = s[from_..std.num.min(s.len(), from_.saturating_add(n))].to_vec()
+        if !put_bytes(mut w, va, part) { return -14 }
+        if at_pos.is_none() { w.pos_to(f, from_ + part.len()) }
+        return part.len().to_i64()
+    }
+    if kind == F_EARS { return ears_read(mut w, f, va, n) }
+    if kind == F_MEM { return mem_file(mut w, f, va, n, at_pos, false) }
+    if kind == F_UFFD { return uf_read(mut w, f, va, n) }
+    if kind == F_PERF { return perf_read(mut w, f, va, n) }
+    if kind == F_TUN { return tun_read(mut w, f, [(va, n)]) }
+    if kind == F_FAN { return fan_read(mut w, f, va, n) }
+    if kind == F_LOOP { let k = loop_read(mut w, f, va, n, pos); if k > 0 && at_pos.is_none() { w.pos_to(f, pos + k.to_u64()) }; return k }
+    if kind == F_LOOPS { return -22 }
+    if kind == F_PTM || kind == F_TTY { return if at_pos.is_some() { -29 } else { tty_read(mut w, f, va, n) } }
+    if kind == F_COUNT {
+        if n < 8 { return -22 }
+        let c = w.files[f].a
+        if c == 0 { return if wait { -11 } else { BLOCK } }
+        let one = w.files[f].b == 1
+        if !put64(mut w, va, if one { 1 } else { c }) { return -14 }
+        w.files[f].a = if one { c - 1 } else { 0 }
+        count_eased(mut w, f)
+        count_rung(mut w, f)
+        return 8
+    }
+    if kind == F_TIMER {
+        if n < 8 { return -22 }
+        if w.files[f].want & 4 != 0 { w.files[f].want = w.files[f].want & 3; return -125 } // the clock was set, and it asked to be told
+        let c = timer_count(mut w, f)
+        if c == 0 { if wait { return -11 }; let t = w.cur; w.tasks[t].deadline = w.files[f].a; return BLOCK }
+        return if put64(mut w, va, c) { 8 } else { -14 }
+    }
+    if kind == F_FORK {
+        if !w.forked || w.order.len() == 0 { w.forked = false; w.at_fork = true; w.asker = w.cur; return BLOCK }
+        let part: Vec<u8> = w.order[..std.num.min(n, w.order.len())].to_vec()
+        w.order.drop_front(part.len())
+        return if put_bytes(mut w, va, part) { part.len().to_i64() } else { -14 }
+    }
+    if kind == F_SO { return if at_pos.is_some() { -29 } else { so_read(mut w, f, [(va, n)]) } }
+    if kind == F_NLINK { return nl_call(mut w, f, 207, va, n, 0, 0, 0) }
+    if kind == F_DRAFT { return -61 }
+    if kind == F_NET { let told: u32 = 0; return net_take(mut w, f, [(va, n)], 0, mut told) }
+    if kind == F_PATH { -9 } else { -22 }
+}
+/// Up to 256 random bytes.
+fn random_bytes(mut w: World, to: u64, n: u64) needs { K, std.Unsafe } {
+    if !w.fixed { if K.entropy(to, n) != 0 { no_chance() }; return }
+    let i: u64 = 0
+    while i < n { w64(w.small + 80, random_word(mut w)); let _ = K.copy(to + i, w.small + 80, std.num.min(n - i, 8)); i += 8 }
+}
+fn give_random(mut w: World, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    let done: u64 = 0
+    if w.rec_on { note_chance(mut w) }
+    while done < n {
+        // 256 bytes are the most macOS gives at once. Nothing of what was handed out stays here
+        let k = std.num.min(n - done, 256)
+        let q = w.small + 1024
+        random_bytes(mut w, q, k)
+        let fine = to_user(mut w, va + done, q, k)
+        let _ = K.fill(q, 0, k)
+        if !fine { return if done > 0 { done.to_i64() } else { -14 } }
+        done += k
+    }
+    n.to_i64()
+}
+/// How often a timer went off since it was last read; moves it on.
+fn timer_count(mut w: World, f: u64) -> u64 needs { K } {
+    let t = w.files[f].a
+    let now = quiet_clock(w)
+    if t == 0 || now < t { return 0 }
+    let every = w.files[f].b
+    if every == 0 { w.files[f].a = 0; return 1 }
+    let c = 1 + (now - t) / every
+    w.files[f].a = t + c * every
+    c
+}
+
+fn write_file(mut w: World, f: u64, va: u64, want: u64, at_pos: Option<u64>) -> i64 needs { K, std.Unsafe } {
+    let kind = w.files[f].kind
+    let flags = w.files[f].flags
+    if at_pos.is_some() && no_place(kind) { return -29 }
+    if flags & 3 == 0 || flags & O_PATH != 0 { return -9 }
+    let n = std.num.min(want, 0x7ffff000)
+    let wait = flags & O_NONBLOCK != 0
+    if kind == F_REG {
+        if w.files[f].b == SECRET { return -22 }
+        let ino = w.files[f].ino
+        if w.rec_on && flags & O_APPEND != 0 { note_stat(mut w, ino) }
+        let pos = if flags & O_APPEND != 0 { w.node(ino).size } else { at_pos ?? w.pos_of(f) }
+        w.hush = w.files[f].b == QUIET
+        if w.listen { w.at_m = w.files[f].m }
+        let k = file_write(mut w, ino, pos, va, n)
+        w.hush = false
+        if k > 0 && at_pos.is_none() { w.pos_to(f, pos + k.to_u64()) }
+        return k
+    }
+    if kind == F_WRITE_END || kind == F_BOTH { let p = w.files[f].a; return pipe_write(mut w, p, va, n, wait) }
+    if kind == F_PAIR { let p = w.files[f].b; return pipe_write(mut w, p, va, n, wait) }
+    if kind == F_PTM || kind == F_TTY { return if at_pos.is_some() { -29 } else { tty_write(mut w, f, va, n) } }
+    if kind == F_MEM { return mem_file(mut w, f, va, n, at_pos, true) }
+    if kind == F_NLINK { return nl_call(mut w, f, 206, va, n, 0, 0, 0) }
+    if kind == F_RANDOM { return random_told(mut w, va, n) }
+    if kind == F_NULL || kind == F_ZERO { return n.to_i64() }
+    if kind == F_FULL { return -28 }
+    if kind == F_KMSG { return klog_write(mut w, [(va, n)], n) }
+    if kind == F_HOST {
+        let done: u64 = 0
+        let err = w.files[f].a == 2
+        while done < n {
+            let h = user(mut w, va + done, false)
+            if h == 0 { if done == 0 { return -14 }; break }
+            let k = std.num.min(n - done, PG - (va + done) % PG)
+            if w.keep { let part = raw_bytes(h, k); w.out.push_bytes(part) } else {
+                let gone: u64 = 0
+                while gone < k { let c = K.write(if err { 2 } else { 1 }, h + gone, k - gone); if c <= 0 { return if done + gone > 0 { (done + gone).to_i64() } else { let t = w.cur; signal_task(mut w, t, 13, 0); -32 } }; gone += c.to_u64() }
+            }
+            done += k
+        }
+        return done.to_i64()
+    }
+    if kind == F_COUNT {
+        if n < 8 { return -22 }
+        let .Some(v) = get64(mut w, va) else { return -14 }
+        if v == 0xffffffffffffffff { return -22 }
+        if v > 0xfffffffffffffffe - w.files[f].a { return if wait { -11 } else { BLOCK } }
+        w.files[f].a += v
+        count_came(mut w, f)
+        count_rung(mut w, f)
+        return 8
+    }
+    if kind == F_TEXT {
+        let b: Vec<u8> = Vec.filled(std.num.min(n, PG), 0)
+        let k = b.len()
+        if k > 0 { if !from_user(mut w, w.bounce, va, k) { return -14 }; let _ = K.copy_out(mut b, w.bounce, k) }
+        return text_write(mut w, f, move b, n)
+    }
+    if kind == F_EPOLL || kind == F_TIMER { return -22 }
+    if kind == F_SO { return if at_pos.is_some() { -29 } else { so_send(mut w, f, [(va, n)], .None, 0, [], [], .None) } }
+    if kind == F_NET { return net_send(mut w, f, [(va, n)], 0, 0, 0) }
+    if kind == F_FAN { return fan_answer(mut w, f, va, n) }
+    if kind == F_TUN { return tun_write(mut w, f, [(va, n)]) }
+    if kind == F_LOOP { let pos = at_pos ?? w.pos_of(f); let k = loop_write(mut w, f, va, n, pos); if k > 0 && at_pos.is_none() { w.pos_to(f, pos + k.to_u64()) }; return k }
+    if kind == F_LOOPS { return -22 }
+    if kind == F_PATH { -9 } else { -22 }
+}
+fn sys_write(mut w: World, fd: u64, va: u64, n: u64, at_pos: Option<u64>) -> i64 needs { K, std.Unsafe } {
+    let f = open_of(w, fd)
+    if f == 0 { return -9 }
+    write_file(mut w, f, va, n, at_pos)
+}
+/// readv and friends: one part after the other until one comes back short.
+fn sys_vec(mut w: World, fd: u64, va: u64, count: u64, pos: Option<u64>, writing: bool) -> i64 needs { K, std.Unsafe } {
+    let f = open_of(w, fd)
+    if f == 0 { return -9 }
+    if pos.is_some() && no_place(w.files[f].kind) { return -29 }
+    if w.files[f].flags & O_PATH != 0 || w.files[f].flags & 3 == (if writing { 0 } else { 1 }) { return -9 }
+    if count > 1024 { return -22 }
+    let parts: Vec<(u64, u64)> = []
+    let sum: u64 = 0
+    for i in 0..count {
+        let .Some(a) = get64(mut w, va + i * 16) else { return -14 }
+        let .Some(l) = get64(mut w, va + i * 16 + 8) else { return -14 }
+        if l > 0x7fffffffffffffff { return -22 }
+        l = std.num.min(l, 0x7ffff000 - sum) // together never more than one call may move
+        sum += l
+        if l > 0 { parts.push((a, l)) }
+    }
+    if w.files[f].kind == F_SO { if pos.is_some() { return -29 }; return if writing { so_send(mut w, f, parts, .None, 0, [], [], .None) } else { so_read(mut w, f, parts) } }
+    if w.files[f].kind == F_KMSG && writing { return klog_write(mut w, parts, sum) } // one message
+    if w.files[f].kind == F_TUN { return if writing { tun_write(mut w, f, parts) } else { tun_read(mut w, f, parts) } } // one packet, however many parts
+    if w.files[f].kind == F_NET { if pos.is_some() { return -29 }; let told: u32 = 0; return if writing { net_send(mut w, f, parts, 0, 0, 0) } else { net_take(mut w, f, parts, 0, mut told) } }
+    let t = w.cur
+    if writing && (w.files[f].kind == F_WRITE_END || w.files[f].kind == F_PAIR || w.files[f].kind == F_BOTH) {
+        // a pipe gets the parts as one piece
+        // (a very large one in pieces: what is already in the pipe is skipped, and a megabyte looked at)
+        let all: Vec<u8> = []
+        let skip = w.tasks[t].done
+        for x in parts { let i: u64 = std.num.min(skip, x.1); skip -= i; while i < x.1 && all.len() < 1048576 { let h = user(mut w, x.0 + i, false); if h == 0 { return -14 }; let k = std.num.min(x.1 - i, PG - (x.0 + i) % PG); let b = raw_bytes(h, k); all.push_bytes(b); i += k } }
+        let p = if w.files[f].kind == F_PAIR { w.files[f].b } else { w.files[f].a }
+        return pipe_give(mut w, p, all, sum, w.files[f].flags & O_NONBLOCK != 0)
+    }
+    let total: i64 = 0
+    for x in parts {
+        let q: Option<u64> = if pos is .Some(p) { .Some(p + total.to_u64()) } else { .None }
+        let k = if writing { write_file(mut w, f, x.0, x.1, q) } else { read_file(mut w, f, x.0, x.1, q) }
+        if k < 0 { return if total > 0 { w.tasks[t].done = 0; total } else { k } }
+        total += k
+        if k.to_u64() < x.1 { break }
+        // what is left of a pipe is taken without waiting
+        if !writing && w.files[f].kind != F_REG && ready(mut w, f) & 1 == 0 { break }
+    }
+    if parts.len() == 0 { return if writing { 0 } else { 0 } }
+    total
+}
+/// Writes bytes we hold ourselves to a pipe.
+/// `all` is what comes after the part already given, or the start of that; `sum` how much there is in total.
+fn pipe_give(mut w: World, p: u64, all: [u8], sum: u64, nonblock: bool) -> i64 needs { K, std.Unsafe } {
+    let t = w.cur
+    pipe_shut(mut w, p)
+    if w.pipes[p].readers == 0 { if w.tasks[t].done > 0 { return w.tasks[t].done.to_i64() }; signal_task(mut w, t, 13, 0); return -32 }
+    let done = w.tasks[t].done
+    let left = sum - std.num.min(done, sum)
+    let free = w.pipes[p].room - std.num.min(w.pipes[p].room, waiting(w, p))
+    if w.pipes[p].packet { if free < left && waiting(w, p) > 0 { return if nonblock { -11 } else { BLOCK } } }
+    else if left > 0 && (free == 0 || (sum <= PG && free < left)) { return if nonblock { if done > 0 { done.to_i64() } else { -11 } } else { BLOCK } }
+    let k = std.num.min(all.len(), if w.pipes[p].packet { left } else { std.num.min(free, left) })
+    if k > 0 && !pipe_may(mut w, p, k) { return if done > 0 { done.to_i64() } else { -12 } }
+    pipe_came(mut w, p)
+    w.pipes[p].data.push_bytes(all[..k])
+    pipe_pays(mut w, p)
+    w.pipes[p].total += k
+    if w.pipes[p].packet { w.pipes[p].packets.push(k) }
+    touched(mut w, p)
+    if done + k < sum { if nonblock { return (done + k).to_i64() }; w.tasks[t].done = done + k; return BLOCK }
+    sum.to_i64()
+}
+
+/// Open files without a place in them: nothing can be read or written at one.
+fn no_place(k: u8) -> bool { k == F_PERF || k == F_TUN || k == F_READ_END || k == F_WRITE_END || k == F_BOTH || k == F_PAIR || k == F_SO || k == F_NET || k == F_SIGNAL || k == F_EARS || k == F_NLINK || k == F_DRAFT || k == F_URING || k == F_UFFD || k == F_FAN || k == F_LOCK || k == F_CAGE || k == F_PTM || k == F_TTY || k == F_PIDFD || k == F_HOST || k == F_COUNT || k == F_EPOLL || k == F_TIMER }
+fn sys_lseek(mut w: World, fd: u64, off0: i64, how: u64) -> i64 needs { K, std.Unsafe } {
+    let off = off0
+    let f = open_of(w, fd)
+    if f == 0 { return -9 }
+    let k = w.files[f].kind
+    if no_place(k) { return -29 }
+    if k == F_PATH { return -9 }
+    if k == F_KMSG {
+        if off != 0 { return -29 }
+        w.pos_to(f, if how == 0 { w.klog_gone } else if how == 3 { std.num.max(w.log_clear, w.klog_gone) } else if how == 2 { klog_end(w) } else { return -22 })
+        return 0
+    }
+    let ino = w.files[f].ino
+    let size = if k == F_TEXT { w.files[f].text.len() } else if k == F_REG || k == F_POST { w.node(ino).size } else if k == F_LOOP { loop_size(w, w.files[f].a) } else { 0 }
+    if w.rec_on && k == F_REG && how >= 2 { note_stat(mut w, ino) }
+    if (how == 3 || how == 4) && (off < 0 || off.to_u64() >= size) { return -6 }
+    let base = if how == 0 { 0 } else if how == 1 { w.pos_of(f) } else if how == 2 { size } else if how == 3 || how == 4 { 0 } else { return -22 }
+    if k == F_VSDEV { return 0 }
+    if k == F_NULL || k == F_ZERO || k == F_FULL || k == F_RANDOM || k == F_FORK || k == F_UFDEV { return 0 }
+    if (how == 3 || how == 4) && k == F_REG { let h = hole_seek(mut w, ino, off.to_u64(), how == 3, size); if h != -1 { if h >= 0 { w.pos_to(f, h.to_u64()) }; return h } }
+    if how >= 3 && k == F_REG && w.nodes.get(ino.to_u64()).disk == 0 {
+        // the next page that is there, or the next that isn't; the end counts as a hole
+        let i = off.to_u64() / PG
+        let last = pages_in(size)
+        while i < last {
+            let set = if w.asides.len() > 0 { aside_end(w, ino, i) } else { 0 }
+            if (set != 0 || is_hole(w, ino, i)) != (how == 3) { break }
+            if set != 0 { i = std.num.min(set, last); continue }
+            // long stretches at once: with nothing behind the table, and what still comes from the host is no hole
+            let n = w.node(ino)
+            if how == 4 { i = std.num.max(i + 1, std.num.min(n.host_len / PG, last)) } else { let end = if n.pages == 0 { 0 } else { std.num.min(n.room, last) }; i = if i >= end { last } else { let k = pg_next(n, i, end); if k < end { k } else { last } } }
+        }
+        if i == last && how == 3 { return -6 }
+        off = std.num.min(std.num.max(i * PG, off.to_u64()), size).to_i64()
+    } else if how == 4 { off = size.to_i64() }
+    let b = base.to_i64()
+    if (off > 0 && b > 0x7fffffffffffffff - off) { return -75 }
+    let p = b + off
+    if p < 0 || p.to_u64() > size && k == F_REG && block_file(w, f) { return -22 }
+    w.pos_to(f, p.to_u64())
+    p
+}
+
+/// The text of a file in /proc as it is now, for whoever opened it: somebody else is given what was there then.
+fn text_anew(mut w: World, f: u64) -> i64 needs { K, std.Unsafe } {
+    let i = w.files[f].ino
+    let k = pr_what(i)
+    let a = opener_now(w); let b = w.files[f].by
+    if k == P_NSFILE || a.uid != b.uid || a.gid != b.gid || a.user != b.user || a.cg != b.cg || a.rights != b.rights { return 0 }
+    if k >= P_TEXT && k < P_INFO && k != P_SYS && TEXTS[(k - P_TEXT).to_u64()].0 == P_PID && proc_index(w, pid_whole(w, pr_pid(i))).is_none() {
+        return if one_of(TEXTS[(k - P_TEXT).to_u64()].1, "stat status statm limits cgroup") { -3 } else { w.files[f].text = []; 0 }
+    }
+    if proc_shut(w, i) < 0 { w.files[f].text = []; return 0 } // it has become another program since, one that may not be looked into
+    look_through(mut w, w.files[f].m)
+    let s = if k == P_MORE { std.bytes.of_str(more_text(w, i)) } else { proc_text(mut w, i) }
+    if w.rec_on { note_proc(mut w, i, s) }
+    w.files[f].text = move s
+    0
+}
+/// What locks go by: the file, or a number of its own for what has no name.
+const ODD: u32 = 0x40000000
+fn lock_no(w: World, f: u64) -> u32 { if w.files[f].ino != 0 { w.files[f].ino } else { ODD | (odd_no(w, f) & 0x3fffffff).to_u32() } }
+/// The number of something without a name.
+fn odd_no(w: World, f: u64) -> u64 { let k = w.files[f].kind; let a = w.files[f].a; if k == F_READ_END || k == F_WRITE_END || k == F_PAIR { a + 1005000 } else if k == F_SO || k == F_NET { a + 5000 } else if k == F_HOST { a + 9000 } else { f + 2009000 } }
+fn kind_bits(k: u8) -> u32 { if k == N_NONE { 0 } else if k == N_DIR { 0x4000 } else if k == N_LINK { 0xa000 } else if k == N_CHAR { 0x2000 } else if k == N_BLOCK { 0x6000 } else if k == N_FIFO { 0x1000 } else if k == N_SOCK { 0xc000 } else { 0x8000 } }
+/// The number a program sees for a file. For files of the host it comes from the name, so it doesn't depend on who looked first.
+fn ino_of(w: World, ino: u32, n: Node) -> u64 needs { std.Unsafe } {
+    if ino & PROC != 0 && pr_what(ino) == P_NSFILE { return ns_number(pr_fd(ino), pr_pid(ino)) }
+    // the folder of a process is another one than that of a later process of the same number
+    if ino & PROC != 0 && pr_what(ino) == P_PID { if proc_index(w, pid_whole(w, pr_pid(ino))) is .Some(i) { if w.procs[i].serial != 0 { return 0x100000000 | w.procs[i].serial } } }
+    if ino == PROC || ino == PROC | P_SYS || (ino != 0 && ino == w.sp.groups[0].dir) { return 1 } // where /proc, /sys and the groups begin
+    if w.pts.len() > 0 { for x in w.pts { if ino == x.dir { return 1 }; if ino == x.mx { return 2 } } }
+    if n.kind == N_CHAR && n.rdev >> 8 == 0x88 { return (n.rdev & 255).to_u64() + 3 }
+    if n.same != 0 { return ino_of(w, n.same, w.nodes.get(n.same.to_u64())) }
+    if n.host == 0 { return if w.base_ino != 0 && ino >= w.base_ino { 100000000 + (ino - w.base_ino).to_u64() } else { (ino.to_u64() + 1000) | n.gen.to_u64() << 32 } }
+    let h: u64 = 0xcbf29ce484222325
+    let p = n.host
+    while r8(p) != 0 { h = (h ^ r8(p).to_u64()).wrapping_mul(0x100000001b3); p += 1 }
+    (h ^ h >> 32) & 0xffffffffff | 0x10000000000
+}
+
+/// How much room a file takes, in halves of a kilobyte: a hole takes none.
+fn blocks_of(w: World, n: Node, ino: u32) -> u64 needs { std.Unsafe } {
+    if n.disk != 0 { return disk_blocks(w, n) }
+    if n.kind != N_FILE { return 0 }
+    if n.host != 0 || n.host_len != 0 { return pages_in(n.size) * 8 }
+    (pages_held(n) + aside_count(w, ino, n)) * 8
+}
+/// One file's facts, in the order both kinds of stat need them.
+fn describe(mut w: World, f: u64, ino: u32) -> Node needs { K, std.Unsafe } {
+    if ino != 0 { if w.rec_on { note_stat(mut w, ino) }; return w.node(ino) }
+    let k = w.files[f].kind
+    let t = w.boot
+    let own_ = k == F_PAIR || k == F_SO || k == F_NET || k == F_READ_END || k == F_WRITE_END || k == F_HOST
+    odd_of(w, f, Node { kind: if k == F_PAIR || k == F_SO || k == F_NET { N_SOCK } else if k == F_READ_END || k == F_WRITE_END || k == F_HOST { N_FIFO } else if k == F_PERF || k == F_URING || k == F_UFFD || k == F_FAN || k == F_LOCK || k == F_CAGE || k == F_PIDFD || k == F_COUNT || k == F_EPOLL || k == F_TIMER || k == F_SIGNAL || k == F_EARS { N_NONE } else { N_FILE }, mode: if k == F_PAIR || k == F_SO { 0x1ff } else { 0x180 }, uid: if own_ { w.files[f].by.uid } else { 0 }, gid: if own_ { w.files[f].by.gid } else { 0 }, mtime: t, atime: t, ctime: t })
+}
+/// The number of the file system the last path led into.
+fn dev_number(w: World) -> u64 { if !w.mounted { 37 + (if w.at_m == 0 { 0 } else { w.at_m - 1 }).to_u64() } else if w.at_m != 0 { let x = w.sbs[w.mnts[w.at_m.to_u64()].sb.to_u64()].minor.to_u64(); if x >> 20 != 0 { x >> 20 << 8 | x & 0xff } else { x } } else { 37 } }
+/// Only a disk has a first number: 254. In the table of file systems it lies above bit 20 of the second.
+fn dev_major(w: World) -> u32 { (dev_number(w) >> 8 & 0xfff).to_u32() }
+/// How much Linux says to read at once: little in /proc.
+fn read_size(ino: u32) -> u32 { if ino & PROC != 0 && pr_what(ino) != P_SYS { 1024 } else { 4096 } }
+fn put_statx(mut w: World, va: u64, n: Node, id: u64, ino: u32) -> i64 needs { K, std.Unsafe } {
+    let s = w.small + 512
+    let _ = K.fill(s, 0, 256)
+    let real = ino != 0 && ino & PROC == 0
+    w32(s, if real { 0x1fff } else { 0x17ff }); w32(s + 4, read_size(ino)); w32(s + 16, links_told(w, n)); w32(s + 20, uid_seen(w, n.uid)); w32(s + 24, gid_seen(w, n.gid)); w16(s + 28, (n.mode | kind_bits(n.kind)).to_u16())
+    w64(s + 32, id); w64(s + 40, if n.kind == N_BLOCK { 0 } else { n.size }); w64(s + 48, if n.sb != 0 { blocks_of(w, n, ino) } else { blocks_told(mut w, n) + aside_count(w, ino, n) * 8 })
+    // what chattr set and whether something is mounted here; behind it which of these can be told at all
+    w64(s + 8, (n.marks & 0x70).to_u64() | (if mount_root(w, ino) { 0x2000 } else { 0 })); w64(s + 56, if real { 0x203070 } else { 0x203000 })
+    let t = [(64u64, n.atime), (80u64, if real { if n.btime != 0 { n.btime } else { std.num.min(n.mtime, n.ctime) } } else { 0 }), (96u64, n.ctime), (112u64, n.mtime)]
+    for x in t { w64(s + x.0, stamp_s(x.1)); w32(s + x.0 + 8, stamp_n(x.1).to_u32()) }
+    w32(s + 128, n.rdev >> 8 & 0xfff); w32(s + 132, n.rdev & 255 | n.rdev >> 12 & 0xfff00); w32(s + 136, dev_major(w)); w32(s + 140, (dev_number(w) & 0xff).to_u32())
+    let m = if w.at_m == 0 { 1 } else { w.at_m.to_u64() }
+    // a file system in memory tells the time of birth, and all tell the two of change, only to who asked
+    let asked = arg(w, 3)
+    if real && asked & 0x800 == 0 && w.mounted && w.at_m != 0 && w.sbs[w.mnts[w.at_m.to_u64()].sb.to_u64()].kind.ends_with("tmpfs") { w32(s, r32(s) & ~0x800u32); for o in 80..92u64 { w8(s + o, 0) } }
+    if real && asked & 0xc0 == 0 { w32(s, r32(s) & ~0xc0u32); for o in 96..124u64 { w8(s + o, 0) } }
+    if arg(w, 3) & 0x4000 != 0 { w32(s, r32(s) & ~0x1000u32 | 0x4000); w64(s + 144, MNT_ID + m) } else { w64(s + 144, m + 19) }
+    if to_user(mut w, va, s, 256) { 0 } else { -14 }
+}
+/// newfstatat, fstat and statx. `out` is where it goes, `x` says which layout.
+fn sys_stat(mut w: World, dir: u64, va: u64, flags: u64, out: u64, x: bool) -> i64 needs { K, std.Unsafe } {
+    let ino: u32 = 0
+    let f: u64 = 0
+    if flags & ~0x7900u64 != 0 || (x && (flags & 0x6000 == 0x6000 || arg(w, 3) >> 31 & 1 != 0)) { return -22 }
+    let empty = flags & 0x1000 != 0
+    if empty && va != 0 {
+        let p: Vec<u8> = []
+        let rc = get_text(mut w, va, 4096, mut p)
+        if rc < 0 { return rc }
+        empty = p.len() == 0
+    }
+    if empty {
+        if dir & 0xffffffff == 0xffffff9c { ino = w.procs[me(w)].cwd; w.at_m = w.procs[me(w)].own.cwd_m } else {
+            f = open_of(w, dir)
+            if f == 0 { return -9 }
+            w.at_m = w.files[f].m; ino = w.files[f].ino
+        }
+    } else {
+        let rc = find_node(mut w, dir, va, flags & 0x100 == 0, mut ino)
+        if rc < 0 { return rc }
+        if flags & 0x100 == 0 && ino & PROC != 0 && pr_what(ino) == P_FD { if proc_index(w, pid_whole(w, pr_pid(ino))) is .Some(i) { let g = fd_seen(w, i, pr_fd(ino).to_u64()); if g != 0 { f = g; w.at_m = w.files[g].m; ino = w.files[g].ino } } }
+    }
+    if !w.mounted { w.at_m = if ino & PROC == 0 { 0 } else if pr_what(ino) == P_SYS { 4 } else { 2 } }
+    let fresh_ = user_fresh(mut w, ino)
+    if fresh_ < 0 { return fresh_ }
+    let n = describe(mut w, f, ino)
+    if ino & PROC == 0 { n = seen(w, w.at_m, ino, n) }
+    let id = if ino == 0 { odd_no(w, f) } else { ino_of(w, ino, n) }
+    if x { put_statx(mut w, out, n, id, ino) } else { put_stat(mut w, out, n, id, ino) }
+}
+
+/// Where a folder that was read to its end stays: names added later are not shown.
+const ALL_SEEN: u64 = 0x7fffffffffffffff
+fn sys_getdents(mut w: World, fd: u64, va: u64, room: u64) -> i64 needs { K, std.Unsafe } {
+    let f = open_of(w, fd)
+    if f == 0 { return -9 }
+    if w.files[f].kind != F_DIR { return if w.files[f].kind == F_PATH { -9 } else { -20 } }
+    let dir = w.files[f].ino
+    if dir & PROC != 0 { opens_all(mut w) }
+    let whole = false
+    let list: Vec<(Vec<u8>, u64, u64, u8)> = [] // name, number, position after it, kind
+    let pos = w.pos_of(f)
+    let up = parent_of(w, dir)
+    if pos == ALL_SEEN { return if w.node(dir).nlink == 0 { -2 } else { 0 } }
+    let self_n = w.node(dir)
+    let up_n = w.node(up)
+    if self_n.nlink == 0 { return -2 }
+    if !self_n.loaded && w.may_hold && dir_waits(mut w, dir) { return -11 }
+    if w.mounted { look_through(mut w, w.files[f].m) }
+    if w.listen { w.hush = w.files[f].b == QUIET; w.at_m = w.files[f].m; tell(mut w, dir, 1); w.hush = false }
+    if pos < 1 { list.push((std.bytes.of_str("."), ino_of(w, dir, self_n), 1, 4)) }
+    if pos < 2 { list.push((std.bytes.of_str(".."), ino_of(w, up, up_n), 2, 4)) }
+    if dir & PROC != 0 {
+        let all = proc_list(mut w, dir)
+        for i in 0..all.len() { if i + 2 >= pos { let n = w.node(all[i].1); list.push((std.bytes.of_str(all[i].0), all[i].1.to_u64(), i + 3, dtype(n.kind))) } }
+    } else {
+        if w.rec_on && pos == 0 { note_list(mut w, dir) }
+        if !self_n.loaded { load_dir(mut w, dir) }
+        let d = w.nodes.get(dir.to_u64()).first
+        let sum: u64 = 0
+        while d != 0 && sum < room {
+            let e = w.dents.get(d.to_u64())
+            if e.seq.to_u64() + 2 > pos {
+                let n = if e.ino & PROC != 0 { w.node(e.ino) } else { w.nodes.get(e.ino.to_u64()) }
+                list.push((raw_bytes(e.name, e.len.to_u64()), ino_of(w, e.ino, n), e.seq.to_u64() + 2, dtype(n.kind)))
+                sum += 24 + e.len.to_u64()
+            }
+            d = e.sib
+        }
+        whole = d == 0 && group_at(w, dir).is_none()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for x in list {
+        let size = (19 + x.0.len() + 1 + 7) / 8 * 8
+        if b.len() + size > room { if b.len() == 0 { return -22 }; whole = false; break }
+        let start = b.len()
+        b.push_u64_le(x.1); b.push_u64_le(x.2); b.push_u16_le(size.to_u16()); b.push_byte(x.3); b.push_bytes(x.0)
+        while b.len() < start + size { b.push_byte(0) }
+        w.pos_to(f, x.2)
+    }
+    if !put_bytes(mut w, va, b.view_of()) { w.pos_to(f, pos); return -14 }
+    if whole { w.pos_to(f, ALL_SEEN) }
+    b.len().to_i64()
+}
+fn dtype(k: u8) -> u8 { if k == N_DIR { 4 } else if k == N_LINK { 10 } else if k == N_CHAR { 2 } else if k == N_BLOCK { 6 } else if k == N_FIFO { 1 } else if k == N_SOCK { 12 } else { 8 } }
+
+/// For making something new: the folder and name must be free and writable.
+fn spot_for(mut w: World, dir: u64, va: u64, mut t: Walked, folder: bool) -> i64 needs { K, std.Unsafe } {
+    t.keep = true
+    let rc = find(mut w, dir, va, false, mut t)
+    if rc < 0 { return rc }
+    if t.ino != 0 { return -17 }
+    if t.slash && !folder { return -2 }
+    if t.dir & PROC != 0 { return -2 }
+    let n = w.node(t.dir)
+    if n.nlink == 0 { return -2 }
+    if read_only(w, t.dm) { return -30 }
+    if n.marks & 0x10 != 0 { return -1 }
+    if no_owner(w, t.dm) { return -75 }
+    if !may(w, seen(w, t.dm, t.dir, n), 3) { return -13 }
+    0
+}
+/// The error when a name may not be taken away: a folder one could write to has the sticky bit.
+fn no_take(mut w: World, dir: u32) -> i64 needs { K, std.Unsafe } { let n = w.node(dir); if may(w, n, 3) { -1 } else { -13 } }
+/// Whether the program may take `ino` out of folder `dir`: write rights, and in a sticky folder its own file.
+fn may_take(mut w: World, m: u32, dir: u32, ino: u32) -> bool needs { K, std.Unsafe } {
+    let d = seen(w, m, dir, w.node(dir))
+    let n = seen(w, m, ino, w.node(ino))
+    let e = fs_user(w.procs[me(w)])
+    (d.marks | n.marks) & 0x30 == 0 && may(w, d, 3) && (d.mode & 0x200 == 0 || power_of(w, n, 3) || n.uid == e || d.uid == e)
+}
+fn sys_mknod(mut w: World, dir: u64, va: u64, mode: u32, dev: u32) -> i64 needs { K, std.Unsafe } {
+    let k = mode & 0xf000
+    let kind = if k == 0 || k == 0x8000 { N_FILE } else if k == 0x1000 { N_FIFO } else if k == 0xc000 { N_SOCK } else if k == 0x2000 { N_CHAR } else if k == 0x6000 { N_BLOCK } else { return -22 }
+    let t = nowhere()
+    let rc = spot_for(mut w, dir, va, mut t, false)
+    if rc < 0 { return rc }
+    if walled_in(w) && !wall_ok(w, t.dir, t.dm, make_right(kind)) { return -13 }
+    let device = kind == N_CHAR || kind == N_BLOCK
+    if device {
+        if dev == 0 && kind == N_CHAR && w.node(t.dir).ov != 0 { return -1 }
+        if (dev != 0 || kind == N_BLOCK) && !right_in(w, 0, 27) { return -1 }
+        if !device_ok(w, kind, dev, 1) { return -1 }
+    }
+    if q_at(w, t.dir) is .Some(h) { if kind != N_FILE { return -1 }; if !q_alive(w, h) { return -13 }; let m = new_mode(w, w.node(t.dir), mode); let _ = q_make(mut w, h, t.name, m, 10, 8192); return 0 }
+    let kept = save_make(mut w, t.dir, t.name, kind, new_mode(w, w.node(t.dir), mode), [])
+    if kept < 0 { return kept }
+    if tm_full(w, t.dir) { return -28 }
+    let i = make_node(mut w, t.dir, t.name, kind, new_mode(w, w.node(t.dir), mode))
+    if dev != 0 && device { let n = w.node(i); n.rdev = dev; w.set_node(i, n) }
+    0
+}
+fn sys_mkdir(mut w: World, dir: u64, va: u64, mode: u32) -> i64 needs { K, std.Unsafe } {
+    let t = nowhere()
+    let rc = spot_for(mut w, dir, va, mut t, true)
+    if rc < 0 { return rc }
+    if walled_in(w) && !wall_ok(w, t.dir, t.dm, 128) { return -13 }
+    if q_at(w, t.dir).is_some() || tf_is(w.node(t.dir)) { return -1 }
+    if dir_most(w, t.dir) { return -31 }
+    let kept = save_make(mut w, t.dir, t.name, N_DIR, mode & ~w.procs[me(w)].umask, [])
+    if kept < 0 { return kept }
+    let g = group_at(w, t.dir)
+    if g is .Some(k) { if !group_fits(w, k) { return -11 } }
+    if tm_full(w, t.dir) { return -28 }
+    let i = make_node(mut w, t.dir, t.name, N_DIR, new_mode(w, w.node(t.dir), mode & 0x3ff))
+    if g is .Some(k) { group_born(mut w, k, t.name, i) }
+    0
+}
+fn sys_symlink(mut w: World, target: u64, dir: u64, va: u64) -> i64 needs { K, std.Unsafe } {
+    let to: Vec<u8> = []
+    let rc = get_text(mut w, target, 4096, mut to)
+    if rc < 0 { return rc }
+    if to.len() == 0 { return -2 }
+    let t = nowhere()
+    rc = spot_for(mut w, dir, va, mut t, false)
+    if rc < 0 { return rc }
+    if walled_in(w) && !wall_ok(w, t.dir, t.dm, 4096) { return -13 }
+    if q_at(w, t.dir).is_some() { return -1 }
+    let kept = save_make(mut w, t.dir, t.name, N_LINK, 0x1ff, to)
+    if kept < 0 { return kept }
+    if tm_full(w, t.dir) { return -28 }
+    let i = make_node(mut w, t.dir, t.name, N_LINK, 0x1ff)
+    let n = w.node(i)
+    n.link = w.heap.bytes(to)
+    n.size = to.len()
+    w.set_node(i, n)
+    0
+}
+fn sys_link(mut w: World, dir: u64, va: u64, dir2: u64, va2: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    let ino: u32 = 0
+    if flags & ~0x1400u64 != 0 { return -22 }
+    if flags & 0x1000 != 0 { let f = open_of(w, dir); if f == 0 { return -9 }; w.at_m = w.files[f].m; ino = w.files[f].ino; if ino == 0 { return -2 } } else {
+        let rc = find_node(mut w, dir, va, flags & 0x400 != 0, mut ino)
+        if rc < 0 { return rc }
+    }
+    let from_m = w.at_m
+    let from_d = w.at_dent
+    let t = nowhere()
+    let rc = spot_for(mut w, dir2, va2, mut t, false)
+    if rc < 0 { return rc }
+    if ino & PROC != 0 || (w.mounted && from_m != t.dm) { return -18 }
+    let n = w.node(ino)
+    if n.kind == N_DIR || q_at(w, t.dir).is_some() { return -1 }
+    if n.nlink == 0 && flags & 0x400 == 0 && flags & 0x1000 == 0 { return -2 }
+    if n.marks & 0x30 != 0 { return -1 }
+    if walled_in(w) { let from_ = if n.dent != 0 { w.dents.get(n.dent.to_u64()).parent } else { 0 }; if !wall_ok(w, t.dir, t.dm, make_right(n.kind)) { return -13 }; if from_ != t.dir && !(wall_ok(w, t.dir, t.dm, LL_REFER) && wall_ok(w, from_, t.dm, LL_REFER)) { return -18 } }
+    if w.overs.len() > 0 { w.at_dent = from_d; let rc = ov_change(mut w, from_m, mut ino, false); if rc < 0 { return rc } }
+    if tm_full(w, t.dir) { return -28 }
+    let kept = save_link(mut w, ino, t.dir, t.name)
+    if kept < 0 { return kept }
+    n = w.node(ino)
+    // in memory every name counts as a file, since it can only live there
+    if n.sb != 0 && n.nlink > 0 { w.sbs[n.sb.to_u64()].files += 1 }
+    n.nlink += 1
+    n.ctime = wall_clock(w)
+    w.set_node(ino, n)
+    enter(mut w, t.dir, t.name, ino)
+    touch(mut w, t.dir)
+    if w.listen { tell_in(mut w, ino, [], 4, 0); w.fan_kid = ino; tell_in(mut w, t.dir, t.name, 0x100, 0); w.fan_kid = 0 }
+    0
+}
+fn sys_unlink(mut w: World, dir: u64, va: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    let t = nowhere()
+    if flags & ~0x200u64 != 0 { return -22 }
+    let path: Vec<u8> = []
+    let rc = get_text(mut w, va, 4096, mut path)
+    if rc < 0 { return rc }
+    let end = path.len()
+    while end > 0 && path[end - 1] == '/' { end -= 1 }
+    let dotted = end > 0 && path[end - 1] == '.' && (end == 1 || path[end - 2] == '/')
+    let dots = end > 1 && path[end - 1] == '.' && path[end - 2] == '.' && (end == 2 || path[end - 3] == '/')
+    t.keep = true
+    rc = find(mut w, dir, va, false, mut t)
+    if rc < 0 { return rc }
+    if read_only(w, t.dm) && !dotted && !dots { return -30 }
+    if flags & 0x200 != 0 {
+        if dotted { return -22 }
+        if dots { return -39 }
+        if t.ino == 0 { return -2 }
+        if w.node(t.ino).kind != N_DIR { return -20 }
+        if t.ino == w.root || is_mount(w, t.m, t.ino) || (w.saves.len() > 0 && (save_index(w, t.ino) >= 0 || w.save_not.contains(t.ino))) || t.ino & PROC != 0 || t.name.len() == 0 { return -16 }
+        let n = w.node(t.ino)
+        if n.kind != N_DIR { return -20 }
+        if tf_is(n) { return -1 }
+        if !may_take(mut w, t.dm, t.dir, t.ino) { return no_take(mut w, t.dir) }
+        if group_at(w, t.ino) is .Some(g) { if t.ino == w.sp.groups[0].dir { return -16 }; let r = group_gone(mut w, g); if r < 0 { return r }; n = w.node(t.ino) }
+        if !n.loaded { load_dir(mut w, t.ino); n = w.node(t.ino) }
+        if w.rec_on { note_list(mut w, t.ino) }
+        if n.first != 0 { return -39 }
+        if walled_in(w) && !wall_ok(w, t.dir, t.dm, LL_RMDIR) { return -13 }
+        let kept = save_remove(mut w, t.dir, t.name, t.ino)
+        if kept < 0 { return kept }
+        if n.ov != 0 { ov_emptied(mut w, n.ov.to_u64() - 1) }
+        leave(mut w, t.dir, t.name)
+        let m = w.node(t.ino)
+        m.nlink = 0
+        if m.sb != 0 { tm_gone(mut w, m.sb); m.sb = 0 }
+        w.set_node(t.ino, m)
+        touch(mut w, t.dir)
+        if w.listen { tell_gone(mut w, t.ino); w.fan_kid = t.ino; tell_in(mut w, t.dir, t.name, 0x40000200, 0); w.fan_kid = 0 }
+        return 0
+    }
+    unlink_at(mut w, t)
+}
+/// Takes the name of anything but a folder away.
+fn unlink_at(mut w: World, t: Walked) -> i64 needs { K, std.Unsafe } {
+    if t.ino == 0 { return -2 }
+    if t.name.len() == 0 || w.node(t.ino).kind == N_DIR { return -21 }
+    if t.slash { return -20 }
+    if t.ino & PROC != 0 || group_at(w, t.dir).is_some() || tf_is(w.node(t.dir)) { return -1 }
+    if is_mount(w, t.m, t.ino) { return -16 }
+    if !may_take(mut w, t.dm, t.dir, t.ino) { return no_take(mut w, t.dir) }
+    if walled_in(w) && !wall_ok(w, t.dir, t.dm, LL_RM) { return -13 }
+    let kept = save_remove(mut w, t.dir, t.name, t.ino)
+    if kept < 0 { return kept }
+    let below = w.overs.len() > 0 && ov_lower(mut w, t.dir, t.name, t.ino)
+    leave(mut w, t.dir, t.name)
+    if w.listen { tell_in(mut w, t.ino, [], 4, 0); if w.node(t.ino).nlink == 1 { ghost(mut w, t.ino, t.dir, t.name); if !w.files.any({ f => f.refs > 0 && f.ino == t.ino }) { tell_gone(mut w, t.ino) } }; w.fan_kid = t.ino; tell_in(mut w, t.dir, t.name, 0x200, 0); w.fan_kid = 0 }
+    if !below { unlink_ino(mut w, t.ino) }
+    touch(mut w, t.dir)
+    0
+}
+/// Whether folder `x` is `d` or somewhere above it.
+/// The user space in which the file system of a file was mounted; what has no file belongs to the first.
+fn fs_owner(mut w: World, ino: u32) -> u32 needs { K, std.Unsafe } { if ino == 0 || ino & PROC != 0 { return 0 }; let b = w.node(ino).sb.to_u64(); if b < w.sbs.len() { w.sbs[b].user } else { 0 } }
+fn holds_dir(w: World, x: u32, d: u32) -> bool needs { std.Unsafe } { let i = d; while true { if i == x { return true }; if i == w.root || i == 0 || i & PROC != 0 { return false }; i = parent_of(w, i) }; false }
+fn sys_rename(mut w: World, dir: u64, va: u64, dir2: u64, va2: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    if flags & ~7u64 != 0 || (flags & 2 != 0 && flags & 5 != 0) { return -22 }
+    let a = nowhere()
+    a.keep = true
+    let rc = find(mut w, dir, va, false, mut a)
+    if rc < 0 { return rc }
+    let b = nowhere()
+    b.keep = true
+    rc = find(mut w, dir2, va2, false, mut b)
+    // in the order Linux looks at them
+    if rc < 0 { return rc }
+    if (w.mounted && a.pm != b.pm) || a.dir & PROC != b.dir & PROC { return -18 }
+    if a.name.len() == 0 { return -16 }
+    if b.name.len() == 0 { return if flags & 1 != 0 { -17 } else { -16 } }
+    if w.mounted && read_only(w, a.dm) { return -30 }
+    if a.ino != 0 && (q_at(w, a.dir).is_some() || q_at(w, b.dir).is_some() || tf_is(w.node(a.dir)) || tf_is(w.node(b.dir))) { return -1 }
+    if a.ino == 0 || (b.ino == 0 && w.node(b.dir).nlink == 0) { return -2 } // or a folder that is gone
+    if flags & 1 != 0 && b.ino != 0 { return -17 }
+    let n = w.node(a.ino)
+    if n.kind != N_DIR && (a.slash || (b.slash && flags != 2)) { return if flags == 2 && b.ino == 0 { -2 } else { -20 } }
+    if flags == 2 && b.ino == 0 { return -2 }
+    if a.dir != b.dir {
+        if n.kind == N_DIR && holds_dir(w, a.ino, b.dir) { return -22 }
+        if b.ino != 0 && holds_dir(w, b.ino, a.dir) { return if flags == 2 { -22 } else { -39 } }
+    }
+    if w.mounted && (is_mount(w, a.m, a.ino) || (b.ino != 0 && is_mount(w, b.m, b.ino))) {
+        if a.m == b.m && a.ino == b.ino && a.dir == b.dir && a.name == b.name { return 0 }
+        if a.dir & PROC == 0 {
+            if a.ino & PROC == 0 && !may_take(mut w, a.dm, a.dir, a.ino) { return no_take(mut w, a.dir) }
+            if !may(w, seen(w, b.dm, b.dir, w.node(b.dir)), 3) { return -13 }
+            if b.ino != 0 && b.ino & PROC == 0 && !may_take(mut w, b.dm, b.dir, b.ino) { return no_take(mut w, b.dir) }
+        }
+        if b.ino != 0 && flags != 2 {
+            let to_dir = w.node(b.ino).kind == N_DIR
+            if n.kind == N_DIR && !to_dir { return -20 }
+            if n.kind != N_DIR && to_dir { return -21 }
+        }
+        return -16
+    }
+    if a.dir & b.dir & PROC != 0 { return if a.ino == b.ino { 0 } else if b.ino == 0 { -2 } else { -1 } }
+    if (a.ino | a.dir | b.dir | b.ino) & PROC != 0 || save_apart(w, a.dir, b.dir) { return -18 }
+    if walled_in(w) && (a.ino != b.ino) {
+        let out = if n.kind == N_DIR { LL_RMDIR } else { LL_RM }
+        let gone = if b.ino == 0 { 0 } else if w.node(b.ino).kind == N_DIR { LL_RMDIR } else { LL_RM }
+        if !wall_ok(w, a.dir, a.dm, out | (if flags == 2 && b.ino != 0 { make_right(w.node(b.ino).kind) } else { 0 })) || !wall_ok(w, b.dir, b.dm, make_right(n.kind) | gone) { return -13 }
+        if a.dir != b.dir && !(wall_ok(w, a.dir, a.dm, LL_REFER) && wall_ok(w, b.dir, b.dm, LL_REFER)) { return -18 }
+    }
+    if flags == 2 {
+        // the two trade places
+        if b.ino == 0 { return -2 }
+        let o = w.node(b.ino)
+        if (a.slash && n.kind != N_DIR) || (b.slash && o.kind != N_DIR) { return -20 }
+        if a.ino == b.ino { return 0 }
+        if !may_take(mut w, a.dm, a.dir, a.ino) { return no_take(mut w, a.dir) }
+        if !may_take(mut w, b.dm, b.dir, b.ino) { return no_take(mut w, b.dir) }
+        let i = b.dir
+        while true { if i == a.ino { return -22 }; if i == w.root { break }; i = parent_of(w, i) }
+        i = a.dir
+        while true { if i == b.ino { return -22 }; if i == w.root { break }; i = parent_of(w, i) }
+        if w.overs.len() > 0 { let rc = ov_whole(mut w, a.dm, a.ino); if rc < 0 { return rc }; rc = ov_whole(mut w, b.dm, b.ino); if rc < 0 { return rc }; rc = ov_both(mut w, mut a); if rc < 0 { return rc }; rc = ov_both(mut w, mut b); if rc < 0 { return rc } }
+        let kept = save_rename(mut w, a, b, true)
+        if kept < 0 { return kept }
+        leave(mut w, a.dir, a.name)
+        leave(mut w, b.dir, b.name)
+        enter(mut w, b.dir, b.name, a.ino)
+        enter(mut w, a.dir, a.name, b.ino)
+        for x in [a.ino, b.ino] { let m = w.node(x); m.ctime = wall_clock(w); w.set_node(x, m) }
+        touch(mut w, a.dir)
+        touch(mut w, b.dir)
+        return 0
+    }
+    if b.slash && n.kind != N_DIR { return -20 }
+    if a.ino == b.ino { return 0 }
+    if !may_take(mut w, a.dm, a.dir, a.ino) { return no_take(mut w, a.dir) }
+    if w.node(b.dir).marks & 0x10 != 0 { return -1 }
+    if !may(w, w.node(b.dir), 3) { return -13 }
+    if b.ino != 0 && !may_take(mut w, b.dm, b.dir, b.ino) { return no_take(mut w, b.dir) }
+    if n.kind == N_DIR {
+        let i = b.dir
+        while true { if i == a.ino { return -22 }; if i == w.root { break }; i = parent_of(w, i) }
+    }
+    if b.ino != 0 {
+        let old = w.node(b.ino)
+        if old.kind == N_DIR {
+            if n.kind != N_DIR { return -21 }
+            if !old.loaded { load_dir(mut w, b.ino); old = w.node(b.ino) }
+            if old.first != 0 { return -39 }
+        } else if n.kind == N_DIR { return -20 }
+    }
+    if w.overs.len() > 0 { if n.ov != 0 && flags & 4 != 0 || w.node(a.dir).ov != 0 && flags & 4 != 0 { return -22 }; let rc = ov_whole(mut w, a.dm, a.ino); if rc < 0 { return rc }; rc = ov_both(mut w, mut a); if rc < 0 { return rc } }
+    if n.kind == N_DIR && b.ino == 0 && a.dir != b.dir && dir_most(w, b.dir) { return -31 }
+    let kept = save_rename(mut w, a, b, false)
+    if kept < 0 { return kept }
+    if b.ino != 0 {
+        let old = w.node(b.ino)
+        let below = w.overs.len() > 0 && ov_lower(mut w, b.dir, b.name, b.ino)
+        if old.ov != 0 { ov_emptied(mut w, old.ov.to_u64() - 1) }
+        leave(mut w, b.dir, b.name)
+        if old.kind == N_DIR { old = w.node(b.ino); old.nlink = 0; if old.sb != 0 { tm_gone(mut w, old.sb); old.sb = 0 }; w.set_node(b.ino, old) } else if !below { unlink_ino(mut w, b.ino) }
+    }
+    leave(mut w, a.dir, a.name)
+    enter(mut w, b.dir, b.name, a.ino)
+    if flags & 4 != 0 { let _ = make_node(mut w, a.dir, a.name, N_CHAR, 0) }
+    let m = w.node(a.ino); m.ctime = wall_clock(w); w.set_node(a.ino, m)
+    touch(mut w, a.dir)
+    touch(mut w, b.dir)
+    if w.fans.len() > 0 { fan_renamed(mut w, a.dir, a.name, b.dir, b.name, a.ino); w.fan_kid = a.ino }
+    if w.listen { w.ear_cookie += 1; let c = w.ear_cookie; let d: u32 = if n.kind == N_DIR { 0x40000000 } else { 0 }; tell_in(mut w, a.dir, a.name, 0x40 | d, c); tell_in(mut w, b.dir, b.name, 0x80 | d, c); w.fan_kid = 0; tell_in(mut w, a.ino, [], 0x800, 0); if a.dir == b.dir { ears_in(mut w, a.dir, a.name, 0x10000000, 0) } }
+    0
+}
+fn sys_readlink(mut w: World, dir: u64, va: u64, out: u64, room: u64) -> i64 needs { K, std.Unsafe } {
+    if room == 0 || room > 0x7fffffff { return -22 }
+    let ino: u32 = 0
+    let p: Vec<u8> = []
+    let rc = get_text(mut w, va, 4096, mut p)
+    if rc < 0 { return rc }
+    if p.len() == 0 { let f = open_of(w, dir); if f == 0 { return if dir & 0xffffffff == 0xffffff9c { -2 } else { -9 } }; w.at_m = w.files[f].m; ino = w.files[f].ino; if ino == 0 { return -2 } } else {
+        rc = find_node(mut w, dir, va, false, mut ino)
+        if rc < 0 { return rc }
+    }
+    let n = w.node(ino)
+    if n.kind != N_LINK { return if p.len() == 0 { -2 } else { -22 } }
+    if ino & PROC != 0 && !link_open(w, ino) { return -13 }
+    let t = link_text(mut w, ino, n)
+    if t.len() == 0 { return -2 }
+    let k = std.num.min(room, t.len())
+    if put_bytes(mut w, out, t[..k]) { k.to_i64() } else { -14 }
+}
+/// access asks for the user who started the program, not for whom it acts as (unless told to): a set-uid program finds out what its caller may do.
+fn sys_access(mut w: World, dir: u64, va: u64, mode: u32, flags: u64) -> i64 needs { K, std.Unsafe } {
+    let p = me(w)
+    if flags & 0x200 != 0 { return access_as(mut w, dir, va, mode, flags) }
+    let was = (w.procs[p].euid, w.procs[p].egid, w.procs[p].caps, w.procs[p].own.fsu, w.procs[p].own.fsg)
+    let root = is_zero(w, w.procs[p].own.user, w.procs[p].uid)
+    w.procs[p].own.fsu = 0xffffffff; w.procs[p].own.fsg = 0xffffffff
+    w.procs[p].euid = w.procs[p].uid; w.procs[p].egid = w.procs[p].gid; w.procs[p].caps = if root { w.procs[p].permitted } else { 0 }
+    let rc = access_as(mut w, dir, va, mode, flags)
+    w.procs[p].euid = was.0; w.procs[p].egid = was.1; w.procs[p].caps = was.2; w.procs[p].own.fsu = was.3; w.procs[p].own.fsg = was.4
+    rc
+}
+fn access_as(mut w: World, dir: u64, va: u64, mode: u32, flags: u64) -> i64 needs { K, std.Unsafe } {
+    if mode & ~7u32 != 0 { return -22 }
+    let ino: u32 = 0
+    if flags & 0x1000 != 0 {
+        let p: Vec<u8> = []
+        let rc = get_text(mut w, va, 4096, mut p)
+        if rc < 0 { return rc }
+        if p.len() == 0 {
+            if dir & 0xffffffff == 0xffffff9c { ino = w.procs[me(w)].cwd } else { let f = open_of(w, dir); if f == 0 { return -9 }; ino = w.files[f].ino; if ino == 0 { return if may(w, describe(mut w, f, 0), mode) { 0 } else { -13 } } }
+            return if may(w, w.node(ino), mode) { 0 } else { -13 }
+        }
+    }
+    let rc = find_node(mut w, dir, va, flags & 0x100 == 0, mut ino)
+    if rc < 0 { return rc }
+    let n = w.node(ino)
+    if mode & 2 != 0 && (n.kind == N_FILE || n.kind == N_DIR || n.kind == N_LINK) && read_only(w, w.at_m) { return -30 }
+    if mode & 1 != 0 && n.kind == N_FILE && mnt_has(w, w.at_m, M_NOEXEC) { return -13 }
+    if mode & 2 != 0 && n.marks & 0x10 != 0 { return -1 }
+    if may(w, seen(w, w.at_m, ino, n), mode) { 0 } else { -13 }
+}
+/// What a path names, or with an empty path and the flag for it (0x1000) what the descriptor stands for. 0x100: a link itself.
+fn named_or_fd(mut w: World, dir: u64, va: u64, flags: u64, mut ino: u32) -> i64 needs { K, std.Unsafe } {
+    if flags & 0x1000 != 0 {
+        let q: Vec<u8> = []
+        let rc = get_text(mut w, va, 4096, mut q)
+        if rc < 0 { return rc }
+        if q.len() == 0 {
+            if dir & 0xffffffff == 0xffffff9c { ino = w.procs[me(w)].cwd; w.at_m = w.procs[me(w)].own.cwd_m; return 0 }
+            let f = open_of(w, dir)
+            if f == 0 { return -9 }
+            w.at_m = w.files[f].m; ino = w.files[f].ino
+            return if ino == 0 { -22 } else { 0 }
+        }
+    }
+    find_node(mut w, dir, va, flags & 0x100 == 0, mut ino)
+}
+fn sys_chmod(mut w: World, ino0: u32, mode: u32) -> i64 needs { K, std.Unsafe } {
+    let ino = ino0
+    if ino == 0 { return -95 }
+    if ino & PROC != 0 { return -1 }
+    if w.node(ino0).seals & 32 != 0 && (w.node(ino0).mode ^ mode) & 0x49 != 0 { return -1 } // a memory file sealed against running, or for it
+    if read_only(w, w.at_m) { return -30 }
+    let n = w.node(ino)
+    if n.marks & 0x30 != 0 { return -1 }
+    let e = fs_user(w.procs[me(w)])
+    let by = seen(w, w.at_m, ino, n)
+    if !power_of(w, by, 3) && e != by.uid { return -1 }
+    if w.overs.len() > 0 { let rc = ov_change(mut w, w.at_m, mut ino, false); if rc < 0 { return rc }; n = w.node(ino) }
+    let was = n.mode
+    n.mode = mode & 0xfff
+    // the mark that hands on the group only for who is in it
+    if n.mode & 0x400 != 0 && by.gid != fs_group(w.procs[me(w)]) && !w.procs[me(w)].groups.contains(by.gid) && !power_of(w, by, 4) { n.mode = n.mode & ~0x400u32 }
+    acl_follow(mut w, mut n)
+    n.ctime = wall_clock(w)
+    w.set_node(ino, n)
+    let kept = save_facts(mut w, ino, false)
+    if kept < 0 { n.mode = was; w.set_node(ino, n); return kept }
+    if w.listen { tell(mut w, ino, 4) }
+    0
+}
+fn sys_chown(mut w: World, ino0: u32, uid: u32, gid: u32) -> i64 needs { K, std.Unsafe } {
+    let ino = ino0
+    if ino == 0 { return -95 }
+    if ino & PROC != 0 { return -1 }
+    let n = w.node(ino)
+    let p = me(w)
+    let e = fs_user(w.procs[p])
+    if read_only(w, w.at_m) { return -30 }
+    if n.marks & 0x30 != 0 { return -1 }
+    let by = seen(w, w.at_m, ino, n)
+    if !power_of(w, by, 0) && !((uid == 0xffffffff || uid == by.uid) && e == by.uid && (gid == 0xffffffff || gid == fs_group(w.procs[p]) || w.procs[p].groups.contains(gid))) { return -1 }
+    if w.overs.len() > 0 { let rc = ov_change(mut w, w.at_m, mut ino, false); if rc < 0 { return rc }; n = w.node(ino) }
+    let ku = kept_uid(w, w.at_m, uid); let kg = kept_gid(w, w.at_m, gid)
+    if (uid != 0xffffffff && ku == 0xffffffff) || (gid != 0xffffffff && kg == 0xffffffff) { return -75 }
+    if uid != 0xffffffff { n.uid = ku }
+    if gid != 0xffffffff { n.gid = kg }
+    cap_gone(mut w, ino, n)
+    if n.kind == N_FILE && (uid != 0xffffffff || gid != 0xffffffff) { n.mode = n.mode & 0x3ff | (if n.mode & 0x408 == 0x400 { 0x400 } else { 0 }) }
+    n.ctime = wall_clock(w)
+    w.set_node(ino, n)
+    if w.listen { tell(mut w, ino, 4) }
+    0
+}
+fn sys_utimens(mut w: World, dir: u64, va: u64, times: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
+    let v: [u64; 4] = [0; 4]
+    if times != 0 {
+        for i in 0..4u64 { let .Some(x) = get64(mut w, times.wrapping_add(i * 8)) else { return -14 }; v[i] = x }
+        // nothing to change: not even the name is looked at
+        if v[1] == 0x3ffffffe && v[3] == 0x3ffffffe { return 0 }
+    }
+    times_put(mut w, dir, va, times != 0, v, flags)
+}
+fn times_put(mut w: World, dir: u64, va: u64, given: bool, v: [u64; 4], flags: u64) -> i64 needs { K, std.Unsafe } {
+    let ino: u32 = 0
+    let f: u64 = 0
+    if va == 0 && dir & 0xffffffff != 0xffffff9c { if flags != 0 { return -22 }; f = open_of(w, dir); if f == 0 { return -9 }; w.at_m = w.files[f].m; ino = w.files[f].ino } else {
+        let rc = find_node(mut w, dir, va, flags & 0x100 == 0, mut ino)
+        if rc < 0 { return rc }
+    }
+    if ino & PROC != 0 { return -1 }
+    let now = wall_clock(w)
+    let t: [u64; 2] = [now, now]
+    let n = if ino == 0 { describe(mut w, f, 0) } else { w.node(ino) }
+    if given {
+        let old: [u64; 2] = [n.atime, n.mtime]
+        for i in 0..2u64 {
+            let s = v[i * 2]
+            let ns_ = v[i * 2 + 1]
+            if ns_ == 0x3fffffff { continue }
+            if ns_ == 0x3ffffffe { t[i] = old[i]; continue }
+            if ns_ >= 1000000000 { return -22 }
+            t[i] = stamp(s.to_i64(), ns_)
+        }
+    }
+    if ino == 0 { return odd_set(mut w, f, 0xffffffff, 0xffffffff, 0xffffffff, .Some((t[0], t[1]))) }
+    if read_only(w, w.at_m) { return -30 }
+    if n.marks & 0x10 != 0 || (n.marks != 0 && n.marks & 0x20 != 0 && given) { return -1 }
+    let by = seen(w, w.at_m, ino, n)
+    if !power_of(w, by, 3) && fs_user(w.procs[me(w)]) != by.uid && !(!given && may(w, by, 2)) { return if !given { -13 } else { -1 } }
+    if w.overs.len() > 0 { let rc = ov_change(mut w, w.at_m, mut ino, false); if rc < 0 { return rc }; n = w.node(ino) }
+    n.atime = t[0]; n.mtime = t[1]; n.ctime = now
+    w.set_node(ino, n)
+    let kept = save_facts(mut w, ino, true)
+    if kept < 0 { return kept }
+    if w.listen { tell(mut w, ino, 4) }
+    0
+}
+/// truncate and ftruncate: not on a file that never changes or only grows, whatever the size.
+fn resize(mut w: World, ino: u32, size: i64, by_name: bool) -> i64 needs { K, std.Unsafe } { if size >= 0 && ino != 0 && w.node(ino).marks & 0x30 != 0 { -1 } else { sys_truncate(mut w, ino, size, by_name) } }
+fn sys_truncate(mut w: World, ino0: u32, size: i64, by_name: bool) -> i64 needs { K, std.Unsafe } {
+    let ino = ino0
+    if size < 0 { return -22 }
+    if ino == 0 || ino & PROC != 0 { return -22 }
+    let n = w.node(ino)
+    if size.to_u64() > far_end(n) { return -27 }
+    if n.kind == N_DIR { return -21 }
+    if n.kind != N_FILE { return -22 }
+    if read_only(w, w.at_m) { return -30 }
+    if by_name && runs(w, ino) { return -26 } // who has it open for writing already may go on
+    if (n.seals & 2 != 0 && size.to_u64() < n.size) || (n.seals & 4 != 0 && size.to_u64() > n.size) { return -1 }
+    if size.to_u64() > n.size && size.to_u64() > w.procs[me(w)].fsize { return past_limit(mut w) }
+    if by_name && w.leases.len() > 0 { let rc = lease_break(mut w, ino, true, false); if rc != 0 { return rc } }
+    if w.overs.len() > 0 { let rc = ov_change(mut w, w.at_m, mut ino, size == 0); if rc < 0 { return rc }; n = w.node(ino) }
+    if !set_size(mut w, ino, size.to_u64()) { return -5 }
+    drop_ids(mut w, ino)
+    if w.listen { tell(mut w, ino, 2) }
+    touch(mut w, ino)
+    0
+}
+/// Whether two open files lie in different file systems. Two places where the same one was mounted are one.
+fn far_apart(mut w: World, a: u64, b: u64) -> bool needs { K, std.Unsafe } {
+    let x = w.files[a].ino; let y = w.files[b].ino
+    if save_apart(w, x, y) { return true }
+    let m = w.files[a].m.to_u64(); let o = w.files[b].m.to_u64()
+    if w.mounted && m != 0 && o != 0 && m < w.mnts.len() && o < w.mnts.len() { return w.mnts[m].sb != w.mnts[o].sb }
+    w.node(x).sb != w.node(y).sb
+}
+/// Copies between two files inside the kernel: sendfile and copy_file_range.
+fn sys_copy(mut w: World, from_: u64, to: u64, off_in: u64, off_out: u64, want: u64, range: bool) -> i64 needs { K, std.Unsafe } {
+    let a = open_of(w, from_)
+    let b = open_of(w, to)
+    if a == 0 || b == 0 { return -9 }
+    if range && (w.files[a].kind == F_DIR || w.files[b].kind == F_DIR) { return -21 }
+    if range && (w.files[a].kind != F_REG || w.files[b].kind != F_REG) { return -22 }
+    if w.files[a].flags & 3 == 1 || w.files[b].flags & 3 == 0 { return -9 }
+    if !can_give(w, a) || (range && (w.files[a].kind != F_REG || w.files[b].kind != F_REG)) { return -22 }
+    // writing to a file opened for appending: Linux says no, and cat then writes by itself
+    if w.files[b].flags & O_APPEND != 0 { return if range { -9 } else { -22 } }
+    let src = w.files[a].ino
+    if w.files[a].kind == F_REG && w.node(src).kind != N_FILE && (range || w.node(src).kind != N_BLOCK) { return -22 }
+    if range && far_apart(mut w, a, b) { return -18 }
+    let pos = if off_in != 0 { get64(mut w, off_in) ?? { return -14 } } else { w.pos_of(a) }
+    if pos >> 63 != 0 { return -22 }
+    // the place is written back even when nothing was moved, so it must be ours to write
+    if off_in != 0 && !range && !put64(mut w, off_in, pos) { return -14 }
+    let t = w.cur
+    let n = std.num.min(want, 65536)
+    if range && w.files[b].ino == src {
+        // how much there is to copy counts, not how much was asked for; and that is known only for the whole, not for our piece of it
+        let to_ = if off_out != 0 { get64(mut w, off_out) ?? { return -14 } } else { w.pos_of(b) }
+        let long = std.num.min(want, w.node(src).size.saturating_sub(pos))
+        if to_ < pos.saturating_add(long) && pos < to_.saturating_add(long) { return -22 }
+    }
+    let part = part_of(mut w, a, pos, n)
+    if part.len() == 0 { return if n > 0 && part_bad(w, a, pos) { -5 } else { 0 } }
+    let kind = w.files[b].kind
+    let k: i64 = 0
+    if kind == F_REG {
+        let dst = w.files[b].ino
+        let p = if off_out != 0 { get64(mut w, off_out) ?? { return -14 } } else { w.pos_of(b) }
+        if p >= far_end(w.node(dst)) { return -27 }
+        if w.files[b].b == SECRET { return -22 }
+        if w.listen { w.at_m = w.files[b].m }
+        k = file_put(mut w, dst, p, part)
+        if k < 0 { return k }
+        if off_out != 0 { if !put64(mut w, off_out, p + k.to_u64()) { return -14 } } else { w.pos_to(b, p + k.to_u64()) }
+    } else if kind == F_LOOP {
+        let p = w.pos_of(b)
+        k = loop_in(mut w, b, p, part)
+        if k < 0 { return k }
+        w.pos_to(b, p + k.to_u64())
+    } else if kind == F_WRITE_END || kind == F_BOTH || kind == F_PAIR {
+        let q = w.files[b].a
+        pipe_shut(mut w, q)
+        let had = w.tasks[t].done; let came = w.pipes[q].total
+        k = pipe_give(mut w, if kind == F_PAIR { w.files[b].b } else { w.files[b].a }, part[std.num.min(part.len(), w.tasks[w.cur].done)..], part.len(), w.files[b].flags & O_NONBLOCK != 0)
+        if kind != F_PAIR && w.files[a].kind == F_REG { let n = w.pipes[q].total - came; pipe_lend(mut w, q, src, pos + had, n) }
+        if k < 0 { return k }
+    } else if kind == F_NULL { k = part.len().to_i64() } else if kind == F_HOST {
+        if w.keep { w.out.push_bytes(part) } else { let c = K.copy_in(w.bounce, part, part.len()); let g = K.write(w.files[b].a.to_i32(), c, part.len()); if g < 0 { signal_task(mut w, t, 13, 0); return -32 } }
+        k = part.len().to_i64()
+    } else if kind == F_NET {
+        let c = K.copy_in(w.bounce, part, part.len())
+        k = K.sendto(w.files[b].a.to_i32(), c, part.len(), 0, 0, 0)
+        if k < 0 { let e = host_error(); return if e == -11 { net_wait(mut w, b, OUT, w.files[b].flags & O_NONBLOCK != 0) } else { e } }
+    } else if kind == F_SO {
+        k = so_give(mut w, b, move part, false)
+        if k < 0 { return k }
+    } else { return -22 }
+    if off_in != 0 { if !put64(mut w, off_in, pos + k.to_u64()) { return -14 } } else { w.pos_to(a, pos + k.to_u64()) }
+    k
+}
+
+/// What a new pipe holds: less when the most an ordinary user may ask for was set lower.
+fn pipe_room(w: World) -> u64 { if w.knobs.len() == 0 { return 65536 }; let m = setting(w, "/proc/sys/fs/pipe-max-size", 1048576); if m < 65536 && !right_in(w, 0, 24) { m } else { 65536 } }
+fn pipe_new(mut w: World) -> u64 { 
+    // `pipe_low`: before it there is none that is free
+    for i in w.pipe_low..w.pipes.len() { if w.pipes[i].readers == 0 && w.pipes[i].writers == 0 && !w.pipes[i].named { w.pipes[i] = Pipe { data: [], packets: [], gifts: [] }; w.pipe_low = i; return i } }
+    w.pipe_low = w.pipes.len()
+    w.pipes.push(Pipe { data: [], packets: [], gifts: [] })
+    w.pipes.len() - 1
+}
+fn put_pair(mut w: World, va: u64, a: i64, b: i64) -> i64 needs { K, std.Unsafe } {
+    if a < 0 || b < 0 { let p = me(w); if a >= 0 { let _ = fd_close(mut w, p, a.to_u64()) }; if b >= 0 { let _ = fd_close(mut w, p, b.to_u64()) }; return -24 }
+    if put32(mut w, va, a.to_u32()) && put32(mut w, va + 4, b.to_u32()) { return 0 }
+    let p = me(w)
+    let _ = fd_close(mut w, p, a.to_u64())
+    let _ = fd_close(mut w, p, b.to_u64())
+    -14
+}
+fn sys_pipe(mut w: World, va: u64, flags: u32) -> i64 needs { K, std.Unsafe } {
+    if flags & ~(O_CLOEXEC | O_NONBLOCK | 0x10000) != 0 { return -22 }
+    let p = pipe_new(mut w)
+    w.pipes[p].room = pipe_room(w)
+    let r = file_new(mut w, F_READ_END, 0, flags & O_NONBLOCK)
+    w.files[r].a = p
+    w.pipes[p].readers = 1
+    let x = file_new(mut w, F_WRITE_END, 0, flags & O_NONBLOCK | 1)
+    w.files[x].a = p
+    w.pipes[p].writers = 1
+    let a = fd_new(mut w, r, flags & O_CLOEXEC != 0, 0)
+    let b = fd_new(mut w, x, flags & O_CLOEXEC != 0, 0)
+    put_pair(mut w, va, a, b)
+}
+/// What poll would say about an open file: 1 readable, 4 writable, 8 broken, 16 hung up.
+fn ready(mut w: World, f: u64) -> u32 needs { K, std.Unsafe } { ready_for(mut w, f, true) }
+/// The kinds that are asked about most stand in front. `out`: whether somebody wants to know about writing; a socket's room is not worked out for the others.
+@inline fn ready_for(mut w: World, f: u64, out: bool) -> u32 needs { K, std.Unsafe } {
+    let k = w.files[f].kind
+    if k == F_SO { let s = w.files[f].a; return if w.socks[s].fam == PACKET { pk_ready(mut w, s) } else { so_state(w, w.socks[s], s, out) } }
+    let a = w.files[f].a
+    if k == F_COUNT { return (if a == 0xffffffffffffffff { 8 } else { 0 }) | (if a > 0 { 1 } else { 0 }) | (if a < 0xfffffffffffffffe { 4 } else { 0 }) }
+    // whoever asks may lie down over the answer: from here to the end of the turn nothing goes in or out without us
+    if k == F_READ_END || k == F_WRITE_END || k == F_BOTH { pipe_shut(mut w, a) }
+    if k == F_READ_END { return (if waiting(w, a) > 0 { 1 } else { 0 }) | (if w.pipes[a].writers == 0 && w.files[f].b != w.pipes[a].met_w + 1 { 16 } else { 0 }) }
+    ready_rest(mut w, f)
+}
+fn ready_rest(mut w: World, f: u64) -> u32 needs { K, std.Unsafe } {
+    let k = w.files[f].kind
+    if k == F_REG { return 5 }
+    let a = w.files[f].a
+    let b = w.files[f].b
+    if k == F_NULL { let r = user_ready(w, f); if r >= 0 { return r.to_u32() } }
+    if k == F_BOTH { return (if waiting(w, a) > 0 { 1 } else { 0 }) | (if w.pipes[a].room >= waiting(w, a) + PG { 4 } else { 0 }) }
+    if k == F_WRITE_END { return (if w.pipes[a].readers == 0 { 8 } else { 0 }) | (if w.pipes[a].room >= waiting(w, a) + PG { 4 } else { 0 }) }
+    if k == F_PAIR {
+        let gone = w.pipes[a].writers == 0
+        return (if waiting(w, a) > 0 || gone || w.pipes[a].packets.len() > 0 { 1 } else { 0 }) | (if gone { 0x2010 } else { 0 }) | (if gone || w.pipes[b].room >= waiting(w, b) + PG { 4 } else { 0 })
+    }
+    if k == F_PTM || k == F_TTY { return tty_ready(w, f) }
+    if k == F_NLINK { return (if w.files[f].came.len() > 0 { 1 } else { 0 }) | 4 }
+    if k == F_DRAFT { return 0 }
+    if k == F_URING { return ring_ready(mut w, a) }
+    if k == F_PERF { return perf_ready(mut w, a) }
+    if k == F_KMSG { return if w.pos_of(f) < w.klog_gone { 11 } else if w.pos_of(f) < klog_end(w) { 1 } else { 0 } }
+    if k == F_PIDFD { let i = pidfd_index(w, f); return if i is .Some(x) { if w.procs[x].state != 0 { 1 } else { 0 } } else { 1 } }
+    if k == F_POST { return (if w.posts[a].list.len() > 0 { 1 } else { 0 }) | (if w.posts[a].list.len() < w.posts[a].most { 4 } else { 0 }) }
+    if k == F_EARS { return if ears_left(w, f) > 0 { 1 } else { 0 } }
+    if k == F_UFFD { return uf_ready(w, f) }
+    if k == F_CAGE { return cage_ready(w, f) }
+    if k == F_PERF { return 16 } // without a ring of samples it always says so
+    if k == F_TUN { return tun_ready(w, f) }
+    if k == F_FAN { return if w.fans[fan_of(w, f)].queue.len() > 0 { 1 } else { 0 } }
+    if k == F_SIGNAL { return if sig_waiting(w, f) != 0 { 1 } else { 0 } }
+    if k == F_TIMER { return if w.files[f].want & 4 != 0 || (a != 0 && quiet_clock(w) >= a) { 1 } else { 0 } }
+    if k == F_EPOLL { eyes_net(mut w, f); let n = if w.files[f].list.len() > FEW { eyes_look(mut w, f) } else { ALL }; for j in 0..eyes_n(w, f, n) {
+        let i = eyes_at(w, n, j)
+        let x = w.files[f].list[i]; let q = x.file.to_u64()
+        if w.files[q].refs == 0 { continue }
+        let have = ready(mut w, q) & x.events & 0xffff
+        // a change that was told already is none
+        if have != 0 && x.events & 0x80000000 != 0 { if by_change(w.files[q].kind) { if have & ~x.last == 0 { continue } } else { let mark = ready_mark(w, q, have); if mark == x.last || no_news(w.files[q].kind, have, mark, x.last) { continue } } }
+        if have != 0 { return 1 }
+    }; return 0 }
+    if k == F_HOST {
+        if a != 0 { return 4 }
+        let q = w.small + 2048
+        w32(q, 0); w32(q + 4, 1)
+        if K.poll(q, 1, 0) != 0 { return 1 }
+        w.asked_in = true
+        return 0
+    }
+    if k == F_NET { return if w.files[f].came.len() > 0 { 1 } else if w.files[f].lis == 1 { 0 } else { net_ready(w, f) } }
+    if k == F_FORK { return if w.forked && w.order.len() > 0 { 1 } else { 0 } }
+    if k == F_TEXT && strain_file(mut w, f).is_some() { return 5 | bell_rings(w, f) }
+    if k == F_TEXT && tells_mounts(w, f) { return if w.files[f].b != 0 && mounts_sum(w) != w.files[f].b { 11 } else { 1 } }
+    5
+}
+/// Whoever looks at the list of mounts hears once of each change (POLLERR and POLLPRI).
+fn told_mounts(mut w: World, f: u64) { if w.gongs.len() > 0 { bell_heard(mut w, f) }; if tells_mounts(w, f) { w.files[f].b = mounts_sum(w) } }
+/// The next moment a watched timer goes off, so a waiting task wakes for it.
+@inline fn timer_deadline(w: World, f: u64, mut soonest: u64) needs { K } { let k = w.files[f].kind; if k == F_TIMER || k == F_EPOLL || k == F_SO { timer_within(w, f, mut soonest) } }
+fn timer_within(w: World, f: u64, mut soonest: u64) needs { K } {
+    let k = w.files[f].kind
+    if k == F_TIMER && w.files[f].a != 0 && (soonest == 0 || w.files[f].a < soonest) { soonest = w.files[f].a }
+    if k == F_SO { let u = w.socks[w.files[f].a].silent; if u > quiet_clock(w) && (soonest == 0 || u < soonest) { soonest = u } }
+    if k == F_EPOLL { let n = eyes_old(w, f); for j in 0..eyes_n(w, f, n) { let i = eyes_at(w, n, j); timer_deadline(w, w.files[f].list[i].file.to_u64(), mut soonest) } }
+}
+/// Waits for at most `wait` nanoseconds (none: for ever). The first time sets the deadline; later rounds keep it.
+fn hold_on(mut w: World, wait: Option<u64>, timer: u64) -> i64 needs { K } {
+    let t = w.cur
+    if w.tasks[t].limit == 0 { if wait is .Some(n) { w.tasks[t].limit = quiet_clock(w).saturating_add(n) } }
+    let d = w.tasks[t].limit
+    w.tasks[t].deadline = if timer != 0 && (d == 0 || timer < d) { timer } else { d }
+    BLOCK
+}
+fn time_up(w: World) -> bool needs { K } { let d = w.tasks[w.cur].limit; d != 0 && quiet_clock(w) >= d }
+
+fn sys_poll(mut w: World, va: u64, n: u64, wait: Option<u64>) -> i64 needs { K, std.Unsafe } {
+    if n > 65536 { return -22 }
+    let hits: i64 = 0
+    let timer: u64 = 0
+    for i in 0..n {
+        let .Some(fd) = get32(mut w, va + i * 8) else { return -14 }
+        let .Some(e) = get32(mut w, va + i * 8 + 4) else { return -14 }
+        let got: u32 = 0
+        if fd < 0x80000000 {
+            let f = open_of(w, fd.to_u64())
+            if f == 0 { got = 32 } else {
+                got = ready(mut w, f) & (e & 0xffff | 24)
+                // the usual twins of "readable" and "writable"
+                if got & 1 != 0 { got = got | e & 0x40 }
+                if ready(mut w, f) & 4 != 0 { got = got | e & 0x100 }
+                // the number was closed meanwhile: that is only seen once the old file has something to say
+                if got != 0 && w.keeps && w.op_file == 0 { let now_ = slot_of(w, me(w), fd.to_u64()); if now_ != f { got = if now_ == 0 { 32 } else { ready(mut w, now_) & (e & 0xffff | 24) } } }
+                if got & 10 != 0 && w.files[f].kind == F_TEXT { told_mounts(mut w, f) }
+                timer_deadline(w, f, mut timer)
+                if w.net && got == 0 { net_want(mut w, f, e) }
+            }
+        }
+        if !put32(mut w, va + i * 8 + 4, e & 0xffff | got << 16) { return -14 }
+        if got != 0 { hits += 1 }
+    }
+    if hits > 0 || time_up(w) || wait == .Some(0) { return hits }
+    hold_on(mut w, wait, timer)
+}
+fn sys_select(mut w: World, n: u64, r: u64, wr: u64, ex: u64, wait: Option<u64>) -> i64 needs { K, std.Unsafe } {
+    if n > 65536 { return -22 }
+    let words = (n + 63) / 64
+    let p = me(w)
+    let timed_ = false
+    let sets = [r, wr, ex]
+    let out: Vec<u64> = Vec.filled(words * 3, 0)
+    let hits: i64 = 0
+    let timer: u64 = 0
+    for s in 0..3u64 {
+        if sets[s] == 0 { continue }
+        for i in 0..words {
+            let .Some(bits) = get64(mut w, sets[s] + i * 8) else { return -14 }
+            if bits == 0 { continue }
+            let left = if i * 64 + 64 > n { bits & (1u64 << n % 64) - 1 } else { bits }
+            while left != 0 {
+                let k = left.trailing_zeros()
+                left = left & (left - 1)
+                let j = i * 64 + k
+                let f = if w.op_file == 0 && !w.keeps { if j < w.procs[p].fds.len() { w.procs[p].fds[j].file.to_u64() } else { 0 } } else { open_of(w, j) }
+                if f == 0 { return -9 }
+                let have = if w.files[f].kind == F_REG { 5u32 } else { timed_ = true; ready(mut w, f) }
+                if have != 0 && w.keeps && w.op_file == 0 { let now_ = slot_of(w, p, j); if now_ != f { have = if now_ == 0 { 31 } else { ready(mut w, now_) } } }
+                let on = if s == 0 { have & 25 != 0 } else if s == 1 { have & 12 != 0 } else { have & 2 != 0 }
+                if !on && w.net && s < 2 { net_want(mut w, f, if s == 0 { 1 } else { 4 }) }
+                if on { hits += 1; out[s * words + i] = out[s * words + i] | 1 << k }
+            }
+        }
+    }
+    if hits == 0 && !time_up(w) && wait != .Some(0) {
+        if timed_ { for s in 0..3u64 { if sets[s] != 0 { for j in 0..n { if get64(mut w, sets[s] + j / 64 * 8) is .Some(v) { if v >> j % 64 & 1 != 0 { let f = open_of(w, j); if f != 0 { timer_deadline(w, f, mut timer) } } } } } } }
+        return hold_on(mut w, wait, timer)
+    }
+    for s in 0..3u64 { if sets[s] != 0 { for i in 0..words { if !put64(mut w, sets[s] + i * 8, out[s * words + i]) { return -14 } } } }
+    hits
+}
+/// Whether looking at a file for poll can tell anything.
+fn can_poll(w: World, f: u64) -> bool needs { std.Unsafe } {
+    let k = w.files[f].kind
+    if k == F_TEXT { return w.files[f].ino & PROC == 0 || tells_mounts(w, f) || pr_what(w.files[f].ino) == P_SYS || std.text.from_utf8_lossy(proc_path(w, w.files[f].ino)).starts_with("/proc/sys/") }
+    !(k == F_REG || k == F_DIR || k == F_NULL || k == F_ZERO || k == F_FULL || k == F_DRAFT || (k == F_RANDOM && w.files[f].ino != 0 && w.nodes.get(w.files[f].ino.to_u64()).rdev == 0x109))
+}
+fn tells_mounts(w: World, f: u64) -> bool {
+    let i = w.files[f].ino
+    if i & PROC == 0 || pr_what(i) < P_TEXT || pr_what(i).to_u64() - P_TEXT.to_u64() >= TEXTS.len() { return false }
+    let n = TEXTS[(pr_what(i) - P_TEXT).to_u64()].1
+    n == "mounts" || n == "mountinfo" || n == "mountstats"
+}
+/// Changes whenever something is mounted or taken away.
+fn mounts_sum(w: World) -> u64 {
+    let s: u64 = 1
+    let q = if w.tasks.len() > 0 { w.procs[me(w)].space } else { 0 }
+    for i in 1..w.mnts.len() { let m = w.mnts[i]; if m.live && m.space == q { s = s.wrapping_mul(1000003).wrapping_add(i << 32 | m.sb.to_u64() << 8 | m.flags.to_u64()) } }
+    s
+}
+/// How many epolls deep it goes below `e`, and whether `f` is among them (then more than any depth).
+fn epoll_depth(w: World, e: u64, f: u64, deep: u64) -> u64 {
+    if e == f || deep > 6 { return 99 }
+    let most: u64 = 0
+    for x in w.files[e].list { let k = x.file.to_u64(); if w.files[k].refs > 0 && w.files[k].kind == F_EPOLL { most = std.num.max(most, 1 + epoll_depth(w, k, f, deep + 1)) } }
+    most
+}
+fn epoll_above(w: World, e: u64, deep: u64) -> u64 {
+    if deep > 6 { return 99 }
+    let most: u64 = 0
+    for k in 1..w.files.len() { if w.files[k].refs > 0 && w.files[k].kind == F_EPOLL && w.files[k].list.any({ x => x.file.to_u64() == e }) { most = std.num.max(most, 1 + epoll_above(w, k, deep + 1)) } }
+    most
+}
+fn sys_epoll_ctl(mut w: World, ep: u64, op: u64, fd: u64, va: u64) -> i64 needs { K, std.Unsafe } {
+    let events: u32 = 0; let data: u64 = 0
+    if op & 0xffffffff != 2 {
+        events = get32(mut w, va) ?? { return -14 }
+        data = get64(mut w, va + EVENT_DATA) ?? { return -14 }
+    }
+    let e = open_of(w, ep)
+    let f = open_of(w, fd)
+    if e == 0 || f == 0 || (w.files[e].flags | w.files[f].flags) & O_PATH != 0 { return -9 }
+    if !can_poll(w, f) { return -1 }
+    if w.files[e].kind != F_EPOLL || e == f { return -22 }
+    let inner = w.files[f].kind == F_EPOLL
+    let alone = events & 0x10000000 != 0
+    if alone && op != 2 && (op == 3 || inner || events & ~0xf000001du32 & ~0x40000000 != 0 || events & 0x40000000 != 0) { return -22 }
+    if op == 1 && inner {
+        // no rings, and no more than five one inside the other
+        let below = epoll_depth(w, f, e, 0)
+        if below >= 99 || below + 1 + epoll_above(w, e, 0) > 4 { return -40 }
+    }
+    let at_: u64 = w.files[e].list.len()
+    for i in 0..at_ { if w.files[e].list[i].fd == fd.to_u32() && w.files[e].list[i].file == f.to_u32() { at_ = i; break } }
+    let there = at_ < w.files[e].list.len()
+    if op == 2 { if !there { return -2 }; let _ = w.files[e].list.try_remove(at_); w.files[e].opts.clear(); eyes_lost(mut w, e); return 0 }
+    w.has_epoll = true
+    let _ = eyes_of(mut w, e)
+    if w.files[f].kind == F_NET && net_logs() { eyes_far(mut w, e, f) }
+    eyes_net(mut w, e)
+    w.arrived += 1
+    let x = Watch { file: f.to_u32(), fd: fd.to_u32(), events: events & ~0x08000000u32 | 24 | (if w.files[f].kind == F_TEXT { 0x08000000 } else { 0 }), last: 0, data, told: w.arrived }
+    aside(mut w)
+    // who is ready already stands in line from now on
+    let now_ = if op == 1 && there { 0 } else { ready_for(mut w, f, events & 4 != 0) & x.events & 0xffff }
+    if now_ != 0 { x.seat = w.arrived } else if op == 1 && !there { came_forget(mut w, f) } // what came before does not count
+    if op == 1 { if there { return -17 }; if w.files[f].watched && w.files[e].list.any({ y => y.file == x.file }) { let q = w.files[e].a - 1; w.eyes[q].twins = true }; w.files[e].list.push(x); eyes_set(mut w, e, at_, true); w.files[f].watched = true; if w.files[f].kind == F_READ_END || w.files[f].kind == F_WRITE_END || w.files[f].kind == F_BOTH { let p = w.files[f].a; pipe_shut(mut w, p); w.pipes[p].heard = true }; return 0 }
+    if op == 3 { if !there { return -2 }; if w.files[e].list[at_].events & 0x10000000 != 0 { return -22 }; let had = place_now(w, w.files[e].list[at_]); if had != 0 { x.seat = had }; w.files[e].list[at_] = x; eyes_set(mut w, e, at_, false); return 0 }
+    -22
+}
+/// The outside of a Mac says what is ready, never when it changed.
+@inline fn by_change(k: u8) -> bool { k == F_NET && !net_logs() }
+/// That less is ready than before is no news, nor is what his own reading and writing did: only what came, what made room, or a new end.
+@inline fn no_news(k: u8, have: u32, mark: u32, last: u32) -> bool { have != 0 && last != 0 && (mark ^ last) >> 8 == 0 && have & ~last & (if k == F_NET { 0x1e } else { 0x1a }) == 0 && (takes_turns(k) || k == F_SO || k == F_COUNT || k == F_NET) }
+/// How a file stands for a watch that tells of changes only: what is ready and how much ever came.
+fn ready_mark(w: World, f: u64, have: u32) -> u32 {
+    let k = w.files[f].kind
+    let a = w.files[f].a
+    // who writes is told again once a full pipe was read from, even if it was full and empty again before anybody looked
+    let sum = if k == F_READ_END { w.pipes[a].total } else if k == F_WRITE_END { w.pipes[a].opened } else if k == F_BOTH { w.pipes[a].total + w.pipes[a].opened } else if k == F_PAIR { w.pipes[a].total + w.pipes[w.files[f].b].opened }
+        else if k == F_URING { w.urings[a].posted } else if k == F_COUNT || k == F_NET { w.files[f].turns.to_u64() } else if k == F_PTM { w.ttys[a].out_n.to_u64() } else if k == F_TTY { w.ttys[a].in_n.to_u64() } else if k == F_SIGNAL { w.procs[me(w)].sigs.to_u64() }
+        else if k == F_EPOLL { let n: u64 = 0; for x in w.files[f].list { if w.files[x.file.to_u64()].refs != 0 { n += (ready_mark(w, x.file.to_u64(), 0) >> 8).to_u64() } }; n } else if k == F_SO { w.socks[w.files[f].a].total } else { w.files[f].a }
+    have | (sum.to_u32() & 0xffffff) << 8
+}
+/// Of the epolls that watch a pipe with EPOLLEXCLUSIVE one is told; for the others it counts as told.
+fn taken_by(mut w: World, e: u64, f: u64, mark: u32) {
+    for k in 1..w.files.len() {
+        if k == e || w.files[k].refs == 0 || w.files[k].kind != F_EPOLL { continue }
+        for i in 0..w.files[k].list.len() { if w.files[k].list[i].file.to_u64() == f && w.files[k].list[i].events & 0x10000000 != 0 { w.files[k].list[i].last = mark } }
+    }
+}
+/// When a watched file became ready: by its place if it has one, else when something first came since somebody looked, or since it was told or set.
+@inline fn came_when(w: World, x: Watch) -> u64 {
+    if x.seat != 0 { return x.seat }
+    let f = x.file.to_u64(); let k = w.files[f].kind
+    if k == F_SO { let s = w.files[f].a; return std.num.max(if x.events & 4 != 0 && w.socks[s].stirred <= x.told { w.socks[s].eased } else { w.socks[s].stirred }, x.told) }
+    if k == F_READ_END || k == F_WRITE_END || k == F_BOTH || k == F_PAIR {
+        let a = w.files[f].a; let came = w.pipes[a].first
+        return std.num.max(if k == F_WRITE_END { w.pipes[a].eased } else if k != F_READ_END && x.events & 4 != 0 && came <= x.told { w.pipes[if k == F_PAIR { w.files[f].b } else { a }].eased } else { came }, x.told)
+    }
+    if k == F_COUNT || k == F_NET && net_logs() { return std.num.max(if x.events & 4 != 0 && w.files[f].held <= x.told { w.files[f].seen_to } else { w.files[f].held }, x.told) }
+    // a timer, a child, a terminal: nobody wrote down when; it was after everybody looked last, and is taken as just now
+    w.arrived + 1
+}
+/// The place of one that is set anew: something came since it was last told or anybody looked, or it had one. 0: it has none, and gets one now if it is ready.
+fn place_now(w: World, x: Watch) -> u64 {
+    if x.seat != 0 || x.events & 0xffff == 0 { return x.seat }
+    let k = w.files[x.file.to_u64()].kind
+    if k != F_SO && !takes_turns(k) && k != F_COUNT && (k != F_NET || !net_logs()) { return 0 }
+    let c = came_when(w, x)
+    if c > x.told && c > w.looked { c } else { 0 }
+}
+@inline fn takes_turns(k: u8) -> bool { k == F_READ_END || k == F_WRITE_END || k == F_BOTH || k == F_PAIR }
+/// What of a watched file is ready and not told yet; 0 for nothing.
+/// `mark`: how it stands now, for one that hears of changes.
+@inline fn watch_now(mut w: World, e: u64, i: u64, x: Watch, mut mark: u32) -> u32 needs { K, std.Unsafe } {
+    let f = x.file.to_u64()
+    let have = ready_for(mut w, f, x.events & 4 != 0) & x.events & 0xffff
+    if x.events & 0x90000000 != 0 { return watch_change(mut w, e, i, x, have, mut mark) }
+    have
+}
+/// It was looked at and nothing is ready: its place is gone.
+fn seat_left(mut w: World, e: u64, i: u64, was: u64) { w.files[e].list[i].told = was; w.files[e].list[i].seat = 0 }
+/// The same for one that only wants to hear of changes (bit 31), or shares a pipe with others (bit 28).
+fn watch_change(mut w: World, e: u64, i: u64, x: Watch, have: u32, mut mark: u32) -> u32 {
+    let f = x.file.to_u64(); let k = w.files[f].kind
+    let edge = x.events & 0x80000000 != 0
+    if !edge && !takes_turns(k) { return have }
+    if by_change(k) { mark = have; if have & ~x.last == 0 { w.files[e].list[i].last = have; return 0 }; return have }
+    mark = ready_mark(w, f, have)
+    if mark == x.last { return 0 }
+    if edge && no_news(k, have, mark, x.last) { w.files[e].list[i].last = mark; return 0 }
+    if have == 0 && edge { w.files[e].list[i].last = mark }
+    have
+}
+/// After it was told: what counts as told, and for whom. `mark` is what watch_now said.
+fn watch_told(mut w: World, e: u64, i: u64, mark: u32) needs { K, std.Unsafe } {
+    let x = w.files[e].list[i]
+    let f = x.file.to_u64(); let k = w.files[f].kind
+    let edge = x.events & 0x80000000 != 0
+    if edge { w.files[e].list[i].last = mark }
+    if x.events & 0x10000000 != 0 && takes_turns(k) { taken_by(mut w, e, f, mark) }
+    // told once: nothing more, not even that the other end is gone, until it is set anew
+    if x.events & 0x40000000 != 0 { w.files[e].list[i].events = x.events & 0xf0000000 }
+    if k == F_TEXT { told_mounts(mut w, f); if edge { let now_ = ready(mut w, f) & x.events & 0xffff; w.files[e].list[i].last = ready_mark(w, f, now_) } }
+}
+/// One that is ready: its row, what is ready, and the upper bits of what was asked for.
+@inline fn hit_of(i: u64, have: u32, events: u32) -> u64 { i | have.to_u64() << 32 | (events >> 27).to_u64() << 48 }
+/// When only the first few were looked at, `looked` does not move on: then what is told or left has to forget by itself when something first came.
+fn came_forget(mut w: World, f: u64) {
+    let k = w.files[f].kind; let a = w.files[f].a
+    if k == F_SO { w.socks[a].stirred = 0; w.socks[a].eased = 0 } else if takes_turns(k) { w.pipes[a].first = 0; w.pipes[if k == F_PAIR { w.files[f].b } else { a }].eased = 0 } else if k == F_COUNT || k == F_NET && net_logs() { w.files[f].held = 0; w.files[f].seen_to = 0 }
+}
+/// Those that were ready last time and had no room, first come first (they stand backwards in `opts`: place, row). True when they fill `most`; nobody else can be before them.
+fn left_over(mut w: World, e: u64, most: u64, mut hits: Vec<(u64, u64, u64)>) -> bool needs { K, std.Unsafe } {
+    while hits.len() < most {
+        let .Some(o) = w.files[e].opts.try_pop() else { break }
+        let i = o.1.to_u64()
+        if i >= w.files[e].list.len() || w.files[e].list[i].seat != o.0 { break } // the rows moved
+        let x = w.files[e].list[i]
+        if w.files[x.file.to_u64()].refs == 0 { break }
+        let mark: u32 = 0
+        let have = watch_now(mut w, e, i, x, mut mark)
+        if have != 0 { hits.push((o.0, hit_of(i, have, x.events), x.data)) } else { seat_left(mut w, e, i, o.0); came_forget(mut w, x.file.to_u64()) }
+    }
+    if hits.len() == most { return true }
+    hits.clear(); w.files[e].opts.clear()
+    false
+}
+/// Writes what epoll_wait says about one file to the program, whole or not at all.
+@inline fn event_put(mut w: World, to: u64, have: u32, data: u64) -> bool needs { K, std.Unsafe } {
+    if to % PG > PG - EVENT { return (EVENT_DATA != 8 || put32(mut w, to + 4, 0)) && put32(mut w, to, have) && put64(mut w, to + EVENT_DATA, data) }
+    let h = user(mut w, to, true)
+    if h == 0 { return false }
+    event_set(h, have, data)
+    true
+}
+@inline fn event_set(h: u64, have: u32, data: u64) needs { std.Unsafe } { if EVENT_DATA == 8 { w32(h + 4, 0) }; w32(h, have); w64(h + EVENT_DATA, data) }
+/// Told, it goes to the end of those that are ready, or is out of them until something new comes (bits 30 and 31).
+@inline fn told_now(mut w: World, e: u64, i: u64, last: bool) { w.arrived += 1; if last { w.files[e].list[i].told = w.arrived; w.files[e].list[i].seat = 0 } else { w.files[e].list[i].seat = w.arrived } }
+/// Edge-triggered watches (bit 31) report once per change of readiness, and again after new bytes came in.
+/// Told in the order they became ready. Who was told and is still ready goes to the end, so all get their turn when there is not room for everybody.
+fn sys_epoll_wait(mut w: World, ep: u64, va: u64, most: u64, wait: Option<u64>) -> i64 needs { K, std.Unsafe } {
+    let e = open_of(w, ep)
+    if e == 0 { return -9 }
+    if w.files[e].kind != F_EPOLL || most == 0 || most > 0x7fffffff { return -22 }
+    let timer: u64 = 0
+    let gone = false
+    eyes_net(mut w, e) // before those left over from last time are told: what came meanwhile stands behind them, but before the next
+    if w.files[e].opts.len() > 0 { let n = epoll_many(mut w, e, va, most, 0, 0, 0, 0, ALL); if n != 0 { return n } }
+    // most often a single one is ready
+    let one_: u64 = 0; let have: u32 = 0; let mark: u32 = 0; let events: u32 = 0; let data: u64 = 0
+    let lapsed: u64 = 0 // had a place, and nothing is ready
+    let eye = if w.files[e].list.len() > FEW { eyes_look(mut w, e) } else { ALL }
+    let rows = eyes_n(w, e, eye)
+    for j in 0..rows {
+        let i = eyes_at(w, eye, j)
+        let x = w.files[e].list[i]
+        if w.files[x.file.to_u64()].refs == 0 { gone = true; continue }
+        let m: u32 = 0
+        let r = watch_now(mut w, e, i, x, mut m)
+        if r == 0 { eyes_none(mut w, eye, i); if x.seat != 0 { if most >= w.files[e].list.len() { seat_left(mut w, e, i, x.seat) } else { lapsed += 1 } }; continue }
+        if have != 0 { return epoll_many(mut w, e, va, most, j, hit_of(one_, have, events), data, lapsed, eye) }
+        one_ = i; have = r; mark = m; events = x.events; data = x.data
+    }
+    if most == 1 && have != 0 && w.files[e].list.len() > 1 { return epoll_many(mut w, e, va, most, rows, hit_of(one_, have, events), data, lapsed, eye) }
+    w.looked = w.arrived
+    if lapsed > 0 { for j in 0..rows { let i = eyes_at(w, eye, j); let was = w.files[e].list[i].seat; if was != 0 && !(have != 0 && i == one_) { seat_left(mut w, e, i, was) } } }
+    if have != 0 {
+        if !event_put(mut w, va, have, data) { return -14 }
+        if w.files[e].list.len() > 1 { told_now(mut w, e, one_, events & 0xc0000000 != 0) } // a single one has no order
+        if events & 0xd8000000 != 0 { if events & 0x58000000 == 0 { w.files[e].list[one_].last = mark } else { watch_told(mut w, e, one_, mark) } }
+    }
+    let n: i64 = if have != 0 { 1 } else { 0 }
+    // a file that was closed everywhere leaves by itself
+    if gone { let live: Vec<Watch> = []; for x in w.files[e].list { if w.files[x.file.to_u64()].refs > 0 { live.push(x) } }; w.files[e].list = live; eyes_lost(mut w, e) }
+    if n > 0 || time_up(w) || wait == .Some(0) { return n }
+    if w.net { net_want(mut w, e, 0) }
+    timer_deadline(w, e, mut timer)
+    hold_on(mut w, wait, timer)
+}
+
+/// The same when several are ready: `one` was the first, and the search goes on at the row that is `from_`th of those worth a look (`eye`: eyes.blood). Or, with no first one, only those that had no room last time: 0 when they do not fill `most`.
+/// Linux looks at them in their order and stops when `most` are told: who stands behind that keeps his place, even with nothing to tell just now.
+fn epoll_many(mut w: World, e: u64, va: u64, most: u64, from_: u64, one: u64, one_data: u64, lapsed0: u64, eye: u64) -> i64 needs { K, std.Unsafe } {
+    let lapsed = lapsed0
+    let hits: Vec<(u64, u64, u64)> = []
+    if one == 0 {
+        if w.files[e].opts.len() < most { w.files[e].opts.clear(); return 0 }
+        if !left_over(mut w, e, most, mut hits) { return 0 }
+    } else {
+        let y = w.files[e].list[one & 0xffffffff]
+        let last_ = came_when(w, y)
+        hits.push((last_, one, one_data))
+        let back: u64 = 0; let turn: u64 = 0 // how often one came before the one in front of it, and where
+        let rows = eyes_n(w, e, eye)
+        for j in from_..rows {
+            let i = eyes_at(w, eye, j)
+            let x = w.files[e].list[i]
+            if w.files[x.file.to_u64()].refs == 0 { continue } // leaves when somebody asks next
+            let mark: u32 = 0
+            let have = watch_now(mut w, e, i, x, mut mark)
+            if have == 0 { eyes_none(mut w, eye, i); if x.seat != 0 { if most >= w.files[e].list.len() { seat_left(mut w, e, i, x.seat) } else { lapsed += 1 } }; continue }
+            let came = came_when(w, x)
+            if came < last_ { back += 1; turn = hits.len() }
+            last_ = came
+            hits.push((came, hit_of(i, have, x.events), x.data))
+        }
+        if hits.len() >= most && most < w.files[e].list.len() || lapsed > 0 {
+            let p: u64 = 0; let told = hits.len()
+            for j in 0..rows {
+                let i = eyes_at(w, eye, j)
+                if p < told && hits[p].1 & 0xffffffff == i { p += 1; continue }
+                let x = w.files[e].list[i]
+                if told < most { if x.seat != 0 { seat_left(mut w, e, i, x.seat) }; continue }
+                let c = place_now(w, x)
+                if c != 0 { hits.push((c, hit_of(i, 0, x.events), x.data)); back = 2 }
+            }
+        }
+        // taking turns, the rows stand in order but for one place
+        if back == 1 && last_ <= hits[0].0 { let a: Vec<(u64, u64, u64)> = hits[turn..].to_vec(); for k in 0..turn { a.push(hits[k]) }; hits = a } else if back > 0 { hits.sort() }
+    }
+    if one != 0 && w.eyes[w.files[e].a - 1].twins {
+        // of two names for one file the one added last hears first, as from Linux's list of those who wait
+        let j: u64 = 0
+        while j + 1 < hits.len() {
+            let m = j + 1; let f = w.files[e].list[hits[j].1 & 0xffffffff].file
+            while m < hits.len() && hits[m].0 == hits[j].0 && w.files[e].list[hits[m].1 & 0xffffffff].file == f { m += 1 }
+            for q in 0..(m - j) / 2 { let y = hits[j + q]; hits[j + q] = hits[m - 1 - q]; hits[m - 1 - q] = y }
+            j = m
+        }
+    }
+    let many = hits.len()
+    let few = one == 0 || many >= most && most < w.files[e].list.len() // those behind were not looked at
+    if !few { w.looked = w.arrived }
+    let j: u64 = 0
+    let n: u64 = 0
+    let to = va
+    let h: u64 = 0 // where `to` lies for us: asked once for each page
+    while j < many && n < most {
+        let hit = hits[j].1; let data = hits[j].2
+        let i = hit & 0xffffffff; let have = (hit >> 32 & 0xffff).to_u32()
+        if few { let f = w.files[e].list[i].file.to_u64(); came_forget(mut w, f); if have == 0 { seat_left(mut w, e, i, hits[j].0); j += 1; continue } }
+        j += 1
+        if h != 0 && to % PG >= EVENT && to % PG <= PG - EVENT { event_set(h, have, data) } else {
+            if !event_put(mut w, to, have, data) { w.files[e].opts.clear(); return if n > 0 { n.to_i64() } else { -14 } }
+            h = if to % PG <= PG - EVENT { user(mut w, to, true) } else { 0 }
+        }
+        if h != 0 { h += EVENT }
+        to = to.wrapping_add(EVENT)
+        told_now(mut w, e, i, hit >> 51 & 3 != 0)
+        if hit >> 48 & 27 != 0 { h = 0; let x = w.files[e].list[i]; let mark = if by_change(w.files[x.file.to_u64()].kind) { have } else { ready_mark(w, x.file.to_u64(), have) }; watch_told(mut w, e, i, mark) }
+        n += 1
+    }
+    // who had no room is told next time, before the others
+    if many > j { let k = many; while k > j { k -= 1; let i = hits[k].1 & 0xffffffff; w.files[e].list[i].seat = hits[k].0; w.files[e].opts.push((hits[k].0, i.to_u32())) } }
+    n.to_i64()
+}
+
+@derive(Copy) pub struct Lock { ino: u32, owner: u64, write: bool, from_: u64, to: u64, whole: bool }
+/// Who holds a lock now that this one would have to wait for.
+fn held_up(w: World, q: Lock) -> Option<u64> {
+    for l in w.locks { if l.ino == q.ino && l.whole == q.whole && l.owner != q.owner && l.from_ < q.to && q.from_ < l.to && (l.write || q.write) { return .Some(l.owner) } }
+    .None
+}
+/// Takes, changes or gives up a lock on [a, b). Owners are processes for fcntl and open files for flock.
+/// The locks of one owner on a file stand together, by where they begin; two of a kind that touch are one.
+fn lock_file(mut w: World, ino: u32, owner: u64, kind: u64, a: u64, b: u64, whole: bool, wait: bool) -> i64 needs { K, std.Unsafe } {
+    if kind != 2 { shuts_off(mut w) }
+    let t = w.cur
+    w.tasks[t].lock_on = false
+    if kind != 2 { for l in w.locks { if l.ino == ino && l.whole == whole && l.owner != owner && l.from_ < b && a < l.to && (l.write || kind == 1) {
+        if !wait { return -11 }
+        if !whole && owner >> 63 == 0 {
+            // whom it waits for, whom that one waits for, and so on: back to us means for ever
+            let who = l.owner
+            for _ in 0..10 {
+                if who == owner { return -35 }
+                if who >> 63 != 0 { break }
+                // whoever let go in the meantime holds nobody up, even while the one that waited has not run again to see it
+                let next: Option<u64> = .None
+                for x in w.tasks { if x.state != 2 && x.proc == who && x.lock_on { next = held_up(w, x.lock_want); if next.is_some() { break } } }
+                let .Some(o) = next else { break }
+                who = o
+            }
+            w.tasks[t].lock_on = true
+            w.tasks[t].lock_want = Lock { ino, owner, write: kind == 1, from_: a, to: b, whole }
+        }
+        return BLOCK
+    } } }
+    let out: Vec<Lock> = []
+    let from_ = a; let to = b
+    for l in w.locks {
+        if l.ino != ino || l.owner != owner || l.whole != whole { out.push(l); continue }
+        if kind != 2 && l.write == (kind == 1) && l.to >= a && l.from_ <= b { from_ = std.num.min(from_, l.from_); to = std.num.max(to, l.to); continue }
+        if l.to <= a || l.from_ >= b { out.push(l); continue }
+        if l.from_ < a { out.push(Lock { to: a, ..l }) }
+        if l.to > b { out.push(Lock { from_: b, ..l }) }
+    }
+    if kind != 2 {
+        let at_ = out.len()
+        for i in 0..out.len() { let l = out[i]; if l.ino == ino && l.owner == owner && l.whole == whole { if l.from_ > from_ { at_ = i; break }; at_ = i + 1 } }
+        out.push(Lock { ino, owner, write: kind == 1, from_, to, whole })
+        let k = out.len() - 1
+        while k > at_ { let x = out[k - 1]; out[k - 1] = out[k]; out[k] = x; k -= 1 }
+    }
+    w.locks = out
+    w.events += 1
+    0
+}
+fn sys_fcntl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsafe } {
+    let f = open_of(w, fd)
+    if f == 0 { return -9 }
+    let p = me(w)
+    let i = fd & 0xffffffff
+    match cmd {
+        0 | 1030 => { if v >= w.procs[p].nofile { return -22 }; w.files[f].refs += 1; fd_new(mut w, f, cmd == 1030, v) }
+        1 => if w.procs[p].fds[i].cloexec { 1 } else { 0 },
+        2 => { w.procs[p].fds[i].cloexec = v & 1 != 0; 0 }
+        3 => w.files[f].flags.to_i64(),
+        4 => {
+            if (v ^ w.files[f].flags.to_u64()) & 0x2000 != 0 { async_set(mut w, f, fd, v & 0x2000 != 0) }
+            file_shut(mut w, f)
+            w.files[f].flags = w.files[f].flags & ~O_SET | v.to_u32() & O_SET
+            0
+        }
+        5 | 6 | 7 | 36 | 37 | 38 => {
+            let ino = w.files[f].ino
+            let .Some(head_) = get32(mut w, v) else { return -14 }
+            let .Some(start) = get64(mut w, v + 8) else { return -14 }
+            let .Some(len) = get64(mut w, v + 16) else { return -14 }
+            let .Some(pid_) = get32(mut w, v + 24) else { return -14 }
+            let kind = (head_ & 0xffff).to_u64()
+            // what is asked is looked at before the file is
+            if cmd >= 36 && pid_ != 0 { return -22 }
+            if kind > 2 || (cmd == 5 && kind == 2) { return -22 }
+            let base = match head_ >> 16 { 0 => 0, 1 => w.pos_of(f), 2 => if ino == 0 { 0 } else { w.node(ino).size }, _ => { return -22 } }
+            let at_ = start.to_i64()
+            if at_ > 0 && base.to_i64() > 0x7fffffffffffffff - at_ { return -75 }
+            let first = base.to_i64() + at_
+            if first < 0 { return -22 }
+            let a = first.to_u64()
+            let b: u64 = 0x7fffffffffffffff
+            if len.to_i64() > 0 {
+                if len - 1 > 0x7fffffffffffffff - a { return -75 }
+                b = std.num.min(a + len, 0x7fffffffffffffff)
+            } else if len.to_i64() < 0 {
+                // a length below nothing: what lies before
+                if first + len.to_i64() < 0 { return -22 }
+                b = a
+                a = (first + len.to_i64()).to_u64()
+            }
+            ino = lock_no(w, f)
+            let owner = if cmd >= 36 { 0x8000000000000000 + f } else { p }
+            if cmd == 5 || cmd == 36 {
+                for l in w.locks { if l.ino == ino && !l.whole && l.owner != owner && l.from_ < b && a < l.to && (l.write || kind == 1) {
+                    let pid = if l.owner < w.procs.len() { w.procs[l.owner].pid } else { 0xffffffff }
+                    return if put32(mut w, v, if l.write { 1 } else { 0 }) && put64(mut w, v + 8, l.from_) && put64(mut w, v + 16, if l.to == 0x7fffffffffffffff { 0 } else { l.to - l.from_ }) && put32(mut w, v + 24, pid) { 0 } else { -14 }
+                } }
+                return if put32(mut w, v, head_ & 0xffff0000 | 2) { 0 } else { -14 }
+            }
+            if kind == 1 && w.files[f].flags & 3 == 0 { return -9 }
+            if kind == 0 && w.files[f].flags & 3 == 1 { return -9 }
+            lock_file(mut w, ino, owner, kind, a, b, false, cmd == 7 || cmd == 38)
+        }
+        1031 => { let k = w.files[f].kind; if k != F_READ_END && k != F_WRITE_END && k != F_BOTH { return -9 }; let q = w.files[f].a; pipe_shut(mut w, q); let want = v & 0xffffffff; if want > 0x80000000 { return -22 }; let room: u64 = 4096; while room < want { room *= 2 }; if room > w.pipes[q].room && room > setting(w, "/proc/sys/fs/pipe-max-size", 1048576) && !right_in(w, 0, 24) { return -1 }; if room < waiting(w, q) { return -16 }; if room > 268435456 { return -12 }; w.pipes[q].room = room; noted(mut w, pipe_key(q)); room.to_i64() }
+        1032 => { let k = w.files[f].kind; if k != F_READ_END && k != F_WRITE_END && k != F_BOTH { return -9 }; w.pipes[w.files[f].a].room.to_i64() }
+        1033 => { let ino = w.files[f].ino; if ino == 0 || w.node(ino).seals == 0 { return -22 }; let n = w.node(ino); if w.files[f].flags & 3 == 0 { return -1 }; if v & ~0x3fu64 != 0 { return -22 }; if n.seals & 1 != 0 { return -1 }; if v & 8 != 0 && n.seals & 8 == 0 && w.mms.any({ m => m.maps.any({ r => r.ino == ino && r.flags & (SHARED | NO_WRITE) == SHARED }) }) { return -16 }; n.seals = n.seals | v.to_u32() | (if v & 32 != 0 && n.mode & 0x49 != 0 { 30 } else { 0 }); w.set_node(ino, n); 0 }
+        1034 => { let ino = w.files[f].ino; if ino == 0 || w.node(ino).seals == 0 { return -22 }; (w.node(ino).seals & 63).to_i64() }
+        8 | 9 | 10 | 11 | 15 | 16 => fcntl_more(mut w, f, fd, cmd, v)
+        1024 | 1025 | 1026 | 1027 | 1028 | 1035 | 1036 => fcntl_more(mut w, f, fd, cmd, v)
+        _ => -22 // no Linux has it
+    }
+}
+fn sys_ioctl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsafe } {
+    let f = open_of(w, fd)
+    if f == 0 { return -9 }
+    let c = cmd & 0xffffffff
+    if w.files[f].barred & 2 != 0 && !asks_free(c) { return -13 }
+    let k = w.files[f].kind
+    if k == F_VSDEV && c == 0x7b9 { return if put32(mut w, v, if w.vs.cid != 0 { w.vs.cid.to_u32() } else { 0xffffffff }) { 0 } else { -14 } }
+    if k == F_UFDEV && c != 0x5421 && c != 0x5450 && c != 0x5451 { return if c == 0xaa00 { sys_userfaultfd(mut w, v) } else { -22 } }
+    if k == F_TUN && c != 0x5421 && c != 0x5450 && c != 0x5451 && c != 0x5452 { return tun_ioctl(mut w, f, c, v) }
+    if k == F_RANDOM { if c != 0x5421 && c != 0x5450 && c != 0x5451 { return random_ioctl(mut w, c, v) } }
+    if k == F_TEXT && c == 0xc0686611 && w.files[f].ino & PROC != 0 && pr_what(w.files[f].ino) >= P_TEXT && pr_what(w.files[f].ino) - P_TEXT < TEXTS.len().to_u32() && TEXTS[(pr_what(w.files[f].ino) - P_TEXT).to_u64()].1 == "maps" { return map_query(mut w, pr_pid(w.files[f].ino), v) }
+    if k == F_TEXT && (c >> 8 == 0xb7 || c == 0x8008b705) { return ns_ioctl(mut w, f, c, v) }
+    if c >> 8 == 0x89 && (k == F_NLINK || k == F_SO) { if six_ioctl(mut w, f, c, v) is .Some(r) { return r } }
+    if c >> 4 >= 0x891 && c >> 8 == 0x89 && (k == F_NLINK || (k == F_SO && w.socks[w.files[f].a].ns != 0)) { return lo_ioctl(mut w, c, v) }
+    if k == F_NET && c >> 8 == 0x89 { return if w.sp.nets[0].links.len() > 0 { lo_ioctl(mut w, c, v) } else { -25 } }
+    if k == F_NET && c == 0x541b { let r = K.recvfrom(w.files[f].a.to_i32(), w.bounce, 65536, 0x82, 0, 0); return if put32(mut w, v, if r > 0 { r.to_u32() } else { 0 }) { 0 } else { -14 } }
+    if k == F_SO && (c == 0x541b || c == 0x5411 || c >> 8 == 0x89) { let s = w.files[f].a; return so_ioctl(mut w, s, c, v) }
+    if c == 0x541b && k != F_PTM && k != F_TTY {
+        let n = if k == F_EARS { ears_left(w, f) } else if k == F_READ_END || k == F_WRITE_END || k == F_BOTH || k == F_PAIR { waiting(w, w.files[f].a) } else if k == F_REG { let s = w.node(w.files[f].ino).size; s - std.num.min(s, w.pos_of(f)) } else { return -25 }
+        return if put32(mut w, v, n.to_u32()) { 0 } else { -14 }
+    }
+    if c == 0x5421 { let .Some(on) = get32(mut w, v) else { return -14 }; w.files[f].flags = w.files[f].flags & ~O_NONBLOCK | (if on != 0 { O_NONBLOCK } else { 0 }); return 0 }
+    if c == 0x5451 || c == 0x5450 { let p = me(w); w.procs[p].fds[fd & 0xffffffff].cloexec = c == 0x5451; return 0 }
+    if c == 0x5452 { let .Some(on) = get32(mut w, v) else { return -14 }; if k == F_REG || k == F_DIR { return -25 }; async_set(mut w, f, fd, on != 0); return 0 }
+    if c == 0x5460 { return if k != F_REG && k != F_DIR { -25 } else if put64(mut w, v, w.node(w.files[f].ino).size) { 0 } else { -14 } }
+    if c == 2 { return if put32(mut w, v, 4096) { 0 } else { -14 } }
+    if c == 1 && k == F_REG { return if right_in(w, 0, 17) { -22 } else { -1 } }
+    if c == 0xc0045877 || c == 0xc0045878 { let i = w.files[f].ino; let o = fs_owner(mut w, i); return if !right_in(w, o, 21) { -1 } else if c == 0xc0045878 { -22 } else { -95 } }
+    if (k == F_PTM || k == F_TTY) { return tty_ioctl(mut w, f, c, v, fd) }
+    if k == F_UFFD { return uf_ioctl(mut w, f, c, v) }
+    if k == F_CAGE { return cage_ioctl(mut w, f, c, v) }
+    if k == F_PERF { return perf_ioctl(mut w, f, c, v) }
+    if k == F_PIDFD && c & 0xc000ffff == 0xc000ff0b { return pidfd_info(mut w, f, v, c >> 16 & 0x3fff) }
+    if k == F_LOOP && c != 0x5421 && c != 0x5450 && c != 0x5451 && c != 0x5452 { return loop_ask(mut w, f, c, v) }
+    if k == F_LOOPS { return loops_ask(mut w, c, v) }
+    if c >> 8 == 0x54 || c & 0xff00 == 0x5400 { return -25 } // terminals: nothing here is one
+    if c == 0x40049409 || c == 0x4020940d { return -95 }
+    if c == 0x80086601 || c == 0x40086602 || c == 0x801c581f || c == 0x401c5820 { return marks_ask(mut w, f, c, v) }
+    if c == 0xc020660b { return -95 }
+    -25 // no Linux file knows it
+}
+fn sys_statfs(mut w: World, va: u64, ino: u32) -> i64 needs { K, std.Unsafe } {
+    let s = w.small + 512
+    let _ = K.fill(s, 0, 120)
+    let proc_ = ino & PROC != 0
+    let kind = if w.mounted && w.at_m != 0 { w.sbs[w.mnts[w.at_m.to_u64()].sb.to_u64()].kind.clone() } else if proc_ { "proc" } else { "overlay" }
+    w64(s, magic_of(kind)); w64(s + 8, 4096)
+    if !proc_ { w64(s + 16, 1048576); w64(s + 24, 786432); w64(s + 32, 786432); w64(s + 40, 1048576); w64(s + 48, 1000000) }
+    if kind == "tmpfs" || kind == "devtmpfs" || kind == "ramfs" { let b = w.mnts[w.at_m.to_u64()].sb.to_u64(); let x = w.sbs[b].room; let y = w.sbs[b].heads; w64(s + 16, x); w64(s + 24, if x == 0 { 0 } else { x - std.num.min(x, w.sbs[b].used) }); w64(s + 32, r64(s + 24)); w64(s + 40, y); w64(s + 48, if y == 0 { 0 } else { y - std.num.min(y, w.sbs[b].files) }) }
+    w64(s + 56, if proc_ { 0 } else { FSID }); w64(s + 64, 255); w64(s + 72, 4096); w64(s + 80, 4128)
+    if w.mounted && w.at_m != 0 { let q = w.mnts[w.at_m.to_u64()]; w64(s + 80, 0x20 | (q.flags & 15).to_u64() | (if read_only(w, w.at_m) { 1 } else { 0 }) | (if q.flags & M_NOATIME != 0 { 0x400 } else { 0 }) | (if q.flags & M_NODIR != 0 { 0x800 } else { 0 }) | (if q.flags & (M_NOATIME | M_STRICT) == 0 { 0x1000 } else { 0 }) | (if q.flags & M_NOLINKS != 0 { 0x2000 } else { 0 })) }
+    if to_user(mut w, va, s, 120) { 0 } else { -14 }
+}

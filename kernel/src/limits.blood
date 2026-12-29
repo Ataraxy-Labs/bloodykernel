@@ -1,0 +1,247 @@
+/// What a group of programs may use: memory, and time on the processor.
+///
+/// Every page of a program, and every page of a file that only exists in memory, is on the account of the group that touched it first,
+/// and of the groups around that one. When there is no room left the biggest program of the group is ended, as Linux does. Pages of files
+/// that would be on a disk are left out: Linux takes those back whenever it needs the room.
+namespace kern
+
+fn grp_at(w: World, f: u64) -> u64 { w.side.grp + f * 4 }
+/// Puts a new page on the account of the running program's group.
+fn pay(mut w: World, f: u64, file: bool) needs { std.Unsafe } {
+    if !w.counting || w.cur >= w.tasks.len() { return }
+    pay_as(mut w, f, file, w.procs[me(w)].own.group)
+}
+fn pay_as(mut w: World, f: u64, file: bool, g0: u32) needs { std.Unsafe } {
+    let g = g0
+    if g == 0 { return }
+    w32(grp_at(w, f), g | (if file { 0x80000000 } else { 0 }))
+    while g != 0 {
+        let k = g.to_u64()
+        w.sp.groups[k].used += 1
+        if file { w.sp.groups[k].files += 1 }
+        if w.sp.groups[k].used > w.sp.groups[k].top { w.sp.groups[k].top = w.sp.groups[k].used }
+        if w.sp.groups[k].peaks.len() > 0 { let u = w.sp.groups[k].used; for i in 0..w.sp.groups[k].peaks.len() { if w.sp.groups[k].peaks[i].1 < u { w.sp.groups[k].peaks[i].1 = u } } }
+        g = w.sp.groups[k].up
+    }
+}
+fn unpay(mut w: World, f: u64, clear: bool) needs { std.Unsafe } {
+    let x = r32(grp_at(w, f))
+    if x == 0 { return }
+    if clear { w32(grp_at(w, f), 0) }
+    let g = x & 0x7fffffff
+    while g != 0 {
+        let k = g.to_u64()
+        if k >= w.sp.groups.len() { return }
+        if w.sp.groups[k].used > 0 { w.sp.groups[k].used -= 1 }
+        if x >> 31 == 1 && w.sp.groups[k].files > 0 { w.sp.groups[k].files -= 1 }
+        g = w.sp.groups[k].up
+    }
+}
+/// What lies in a pipe or between two sockets is memory of the group whose program wrote first into the empty one.
+@inline fn pipe_pays(mut w: World, p: u64) { if w.counting || w.pipes[p].paid != 0 { pipe_pays_now(mut w, p) } }
+fn pipe_pays_now(mut w: World, p: u64) {
+    let want = (w.pipes[p].data.len() + PG - 1) / PG
+    let had = w.pipes[p].paid
+    if want == had { return }
+    if had == 0 { w.pipes[p].payer = if w.cur < w.tasks.len() { w.procs[me(w)].own.group } else { 0 } }
+    let g = w.pipes[p].payer
+    if g != 0 { bill(mut w, g, had, want); w.pipes[p].paid = want }
+}
+/// The same for what waits in a socket: between two programs whoever sends pays, for the network the group the socket was made in.
+@inline fn sock_pays(mut w: World, s: u64) { if w.counting || w.socks[s].paid != 0 { sock_pays_now(mut w, s) } }
+fn sock_pays_now(mut w: World, s: u64) {
+    let want = (w.socks[s].have + PG - 1) / PG
+    let had = w.socks[s].paid
+    if want == had { return }
+    if had == 0 { w.socks[s].payer = if w.socks[s].fam == UNIX && w.cur < w.tasks.len() { w.procs[me(w)].own.group } else { w.socks[s].home } }
+    let g = w.socks[s].payer
+    if g != 0 { bill(mut w, g, had, want); w.socks[s].paid = want }
+}
+/// A group and those above it held `had` pages for something and hold `want` now.
+fn bill(mut w: World, g0: u32, had: u64, want: u64) {
+    let g = g0
+    while g != 0 {
+        let k = g.to_u64()
+        let all = w.sp.groups[k].used + want
+        let u = all - std.num.min(had, all)
+        w.sp.groups[k].used = u
+        if u > w.sp.groups[k].top { w.sp.groups[k].top = u }
+        for i in 0..w.sp.groups[k].peaks.len() { if w.sp.groups[k].peaks[i].1 < u { w.sp.groups[k].peaks[i].1 = u } }
+        g = w.sp.groups[k].up
+    }
+}
+/// Whether `n` more bytes may come into a pipe or a socket. A program of a full group may have to go for it, and gets the processor to do so; false only when there is none that may be made to.
+@inline fn pipe_may(mut w: World, p: u64, n: u64) -> bool needs { K, std.Unsafe } { !w.counting || more_may(mut w, w.pipes[p].data.len() + n, w.pipes[p].paid) }
+@inline fn sock_may(mut w: World, s: u64, n: u64) -> bool needs { K, std.Unsafe } { !w.counting || more_may(mut w, w.socks[s].have + n, w.socks[s].paid) }
+fn more_may(mut w: World, bytes: u64, paid: u64) -> bool needs { K, std.Unsafe } {
+    let g = w.procs[me(w)].own.group
+    let all = (bytes + PG - 1) / PG
+    if g == 0 || all <= paid { return true }
+    let more = all - paid
+    if afford(mut w, more, false) != 0 { w.yielded = true; return true }
+    while g != 0 {
+        let k = g.to_u64()
+        if w.sp.groups[k].mem[0] != NO_END && (w.sp.groups[k].used + more) * PG > w.sp.groups[k].mem[0] {
+            let some_ = false
+            for i in 1..w.procs.len() { if w.procs[i].state == 0 && w.procs[i].has_mm && group_within(w, w.procs[i].own.group, g) && (dying(w, i) || oom_adj_of(w, w.procs[i].no) != -1000) { some_ = true; break } }
+            if !some_ { return false }
+        }
+        g = w.sp.groups[k].up
+    }
+    true
+}
+/// The same for a page of a file, unless the file would be on a disk.
+fn pay_file(mut w: World, f: u64, ino: u32) needs { K, std.Unsafe } { if w.counting && only_memory(w, ino) { let _ = afford(mut w, 1, false); pay(mut w, f, true) } }
+fn only_memory(w: World, ino: u32) -> bool needs { std.Unsafe } {
+    let i = ino
+    let steps: u64 = 0
+    while steps < 4096 {
+        steps += 1
+        let n = w.nodes.get(i.to_u64())
+        if n.host != 0 { return false }
+        if n.dent == 0 { break }
+        i = w.dents.get(n.dent.to_u64()).parent
+    }
+    if i == ino { return true } // shared memory without a name
+    if i == w.root { return false }
+    for s in w.sbs { if s.root == i { return s.kind == "tmpfs" || s.kind == "devtmpfs" } }
+    false
+}
+/// Whether the running program's group may have `n` more pages: 0 yes, 1 this program has to end for it, 2 another one has to.
+fn afford(mut w: World, n: u64, wait: bool) -> u32 needs { K, std.Unsafe } {
+    if !w.counting { return 0 }
+    let p = me(w)
+    let g = w.procs[p].own.group
+    if g != 0 { over_high(mut w, g, n) }
+    while g != 0 {
+        let k = g.to_u64()
+        // above memory.high pages are written out, and nothing else happens
+        if w.sp.groups[k].mem[1] != NO_END && (w.sp.groups[k].used + n) * PG > w.sp.groups[k].mem[1] { let _ = swap_soon(mut w, g) }
+        if w.sp.groups[k].mem[0] != NO_END && (w.sp.groups[k].used + n) * PG > w.sp.groups[k].mem[0] {
+            if swap_soon(mut w, g) { g = w.sp.groups[k].up; continue }
+            if dying(w, p) { return if wait { 1 } else { 0 } }
+            // somebody is on the way out already: what it had will be free in a moment
+            for i in 1..w.procs.len() { if w.procs[i].state == 0 && w.procs[i].has_mm && group_within(w, w.procs[i].own.group, g) && dying(w, i) { return 2 } }
+            tell_group(mut w, g, 0)
+            if !make_room(mut w, g) { return 0 }
+            return if dying(w, p) { 1 } else { 2 }
+        }
+        g = w.sp.groups[k].up
+    }
+    0
+}
+/// Whether the running program's group is full, for pages that are only taken along.
+fn afford_quiet(w: World) -> bool { let g = w.procs[me(w)].own.group; while g != 0 { let k = g.to_u64(); if w.sp.groups[k].mem[0] != NO_END && (w.sp.groups[k].used + 1) * PG > w.sp.groups[k].mem[0] { return true }; g = w.sp.groups[k].up }; false }
+fn dying(w: World, p: u64) -> bool { if w.procs[p].pending & bit(9) != 0 { return true }; for t in w.tasks { if t.proc == p && t.state != 2 && t.pending & bit(9) != 0 { return true } }; false }
+/// Counts something that happened to a group: 0 full, 1 out of memory, 2 a program ended for it, 3 all of a group ended for it.
+fn tell_group(mut w: World, g0: u32, what: u64) needs { K, std.Unsafe } {
+    let g = g0
+    while g != 0 { let k = g.to_u64(); w.sp.groups[k].events[what] += 1; if w.listen { group_changed(mut w, g, "memory.events") }; g = w.sp.groups[k].up }
+    w.events += 1
+}
+fn group_changed(mut w: World, g: u32, name: str) needs { K, std.Unsafe } { let d = w.sp.groups[g.to_u64()].dir; if d != 0 { let i = lookup(mut w, d, std.bytes.of_str(name)); if i != 0 { tell(mut w, i, 2) } } }
+/// Ends the biggest program of a group. False when there is none that may be ended.
+fn make_room(mut w: World, g: u32) -> bool needs { K, std.Unsafe } {
+    tell_group(mut w, g, 1)
+    let whole = w.sp.groups[g.to_u64()].mem[0] / PG
+    let best: u64 = 0
+    let most: i64 = -0x7fffffffffffffff
+    for i in 1..w.procs.len() {
+        if w.procs[i].state != 0 || !w.procs[i].has_mm || !group_within(w, w.procs[i].own.group, g) || dying(w, i) { continue }
+        let adj = oom_adj_of(w, w.procs[i].no)
+        if adj == -1000 { continue }
+        let m = w.procs[i].mm
+        let size = in_use(w, m).to_i64() + adj * (whole / 1000).to_i64()
+        if size > most { most = size; best = i }
+    }
+    if best == 0 { return false }
+    if w.tf.any { let t = w.cur; tf_spot(mut w, t, "oom_kill_process") }
+    oom_says(mut w, g, best)
+    let home = w.procs[best].own.group
+    // memory.oom.group: the outermost group up to the full one that wants to go as a whole
+    let all: u32 = 0
+    let x = home
+    while true { if w.sp.groups[x.to_u64()].together { all = x }; if x == g || x == 0 { break }; x = w.sp.groups[x.to_u64()].up }
+    let mm = w.procs[best].mm
+    if all != 0 { tell_group(mut w, all, 3) }
+    if all != 0 { let p = group_path(w, all, 0); oom_killed(mut w, best, false); klog_say(mut w, 6, "Tasks in $p are going to be killed due to memory.oom.group set") }
+    if all != 0 { tell_group(mut w, home, 2) } // Linux counts the one it chose, and then all of them
+    for i in 1..w.procs.len() {
+        if w.procs[i].state != 0 || !w.procs[i].has_mm { continue }
+        let same = w.procs[i].mm == mm
+        if !same && !(all != 0 && group_within(w, w.procs[i].own.group, all) && oom_adj_of(w, w.procs[i].no) != -1000) { continue }
+        if i == best || (all != 0 && !same) { oom_killed(mut w, i, false) }
+        if i == best || !same { let its = w.procs[i].own.group; tell_group(mut w, its, 2) }
+        signal_proc(mut w, i, Info { sig: 9, code: 128, pid: 0, value: 0, addr: 0 })
+    }
+    true
+}
+/// A limit was set below what is in use.
+fn shrink(mut w: World, g: u32) needs { K, std.Unsafe } { let k = g.to_u64(); w.sp.groups[k].stuck = 0; if w.sp.groups[k].mem[0] != NO_END && w.sp.groups[k].used > w.sp.groups[k].mem[0] / PG && swap_soon(mut w, g) { return }; shrink_now(mut w, g) }
+fn shrink_now(mut w: World, g: u32) needs { K, std.Unsafe } {
+    let k = g.to_u64()
+    let gone: u64 = 0
+    while w.sp.groups[k].mem[0] != NO_END && w.sp.groups[k].used > gone + w.sp.groups[k].mem[0] / PG {
+        let before: Vec<u64> = []
+        for i in 1..w.procs.len() { if w.procs[i].state == 0 && !dying(w, i) { before.push(i) } }
+        if !make_room(mut w, g) { return }
+        for i in before { if dying(w, i) { let m = w.procs[i].mm; gone += in_use(w, m) } }
+    }
+}
+
+// ---- time on the processor
+
+/// Puts running time on the accounts of a group and those around it.
+fn pay_time(mut w: World, g0: u32, d: u64) {
+    let g = g0
+    while true {
+        let k = g.to_u64()
+        w.sp.groups[k].time += d
+        if w.sp.groups[k].quota != NO_END {
+            if w.sp.groups[k].left_at == 0 { w.sp.groups[k].left_at = w.cap_now + w.sp.groups[k].period; w.sp.groups[k].spent = 0; w.sp.groups[k].turns += 1 }
+            w.sp.groups[k].spent += d
+            if w.sp.groups[k].spent >= w.sp.groups[k].quota.saturating_add(w.sp.groups[k].saved) && w.sp.groups[k].shut == 0 { w.sp.groups[k].shut = std.num.max(w.cap_now, 1); w.sp.groups[k].stops += 1; w.poke = true }
+        }
+        if g == 0 { return }
+        g = w.sp.groups[k].up
+    }
+}
+/// Whether a task sits out the rest of its group's period.
+fn benched(w: World, t: u64) -> bool {
+    if !w.capped { return false }
+    let g = w.procs[w.tasks[t].proc].own.group
+    let out = w.tasks[t].rest > w.cap_now
+    while !out && g != 0 { let k = g.to_u64(); if w.sp.groups[k].shut != 0 { out = true }; g = w.sp.groups[k].up }
+    out && !dying(w, w.tasks[t].proc)
+}
+/// Starts new periods where the old ones are over. When the next one begins that somebody waits for, or `next` if that is sooner.
+fn new_periods(mut w: World, now: u64, next0: u64) -> u64 needs { K, std.Unsafe } {
+    w.cap_now = now
+    let next = next0
+    if w.rests_on { next = rests_over(mut w, now, next) }
+    if w.strains { if strain_due(w, now) { strain_look(mut w, now) }; if w.gongs.len() > 0 { next = strain_bells(mut w, now, next) } }
+    for k in 1..w.sp.groups.len() {
+        if w.sp.groups[k].left_at == 0 { continue }
+        if now >= w.sp.groups[k].left_at {
+            let per = w.sp.groups[k].period
+            let n = (now - w.sp.groups[k].left_at) / per + 1
+            let quota = w.sp.groups[k].quota
+            let was = w.sp.groups[k].spent
+            let end = w.sp.groups[k].left_at
+            // what it took too much of comes off the next one
+            // and what it left of this one may be kept, up to cpu.max.burst
+            let saved = w.sp.groups[k].saved
+            if quota != NO_END && was > quota && saved > 0 { w.sp.groups[k].bursts += 1; w.sp.groups[k].burst_time += std.num.min(was - quota, saved) }
+            if quota != NO_END { w.sp.groups[k].saved = std.num.min((quota.saturating_mul(n) + saved).saturating_sub(was), w.sp.groups[k].burst) }
+            let back = if quota == NO_END { was } else { quota.saturating_mul(n).saturating_add(saved) }
+            w.sp.groups[k].spent = was - std.num.min(was, back)
+            let open_ = quota == NO_END || w.sp.groups[k].spent < quota.saturating_add(w.sp.groups[k].saved)
+            if w.sp.groups[k].shut != 0 && open_ { w.sp.groups[k].out += now - std.num.min(now, w.sp.groups[k].shut); w.sp.groups[k].shut = 0; w.events += 1 }
+            if was == 0 { w.sp.groups[k].left_at = 0; continue }
+            w.sp.groups[k].left_at = end + n * per
+            w.sp.groups[k].turns += 1
+        }
+        if w.sp.groups[k].shut != 0 && (next == 0 || w.sp.groups[k].left_at < next) { next = w.sp.groups[k].left_at }
+    }
+    next
+}

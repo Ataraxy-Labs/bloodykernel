@@ -1,0 +1,273 @@
+/// Who has to look when something happens. Every event used to make every waiting program ask its question again, which with a few hundred
+/// sleepers cost more than everything else a switch does. A call that begins to wait now says what could end the wait (`ears_open`), events of
+/// one pipe or socket say which (`touched`, `so_stir`), and all others (`events += 1` alone) are wide: they reach everybody, as before.
+/// So a new kind of event is right without knowing any of this, and a new kind of wait hears everything until somebody makes it narrow.
+namespace kern
+
+@inline fn pipe_bell(p: u64) -> u64 { p & 63 }
+@inline fn sock_bell(s: u64) -> u64 { (s + 32) & 63 }
+/// A counter's (eventfd). Only eight of the 64: who waits for a counter must not look as if he waited for every pipe (cares in cards.blood).
+@inline fn count_bell(f: u64) -> u64 { 56 | f & 7 }
+/// A counter was written or read. Node does that at every piece of work a thread hands back, and as a wide event it made every sleeper of the machine look.
+@inline fn count_rung(mut w: World, f: u64) { if w.count_bells { rung(mut w, count_bell(f)) } else { aside(mut w) } }
+/// An event that only matters to those who wait for this bell.
+@inline fn rung(mut w: World, k: u64) { w.events += 1; w.tight += 1; w.bells[k] = w.events }
+@inline fn touched(mut w: World, p: u64) { noted(mut w, pipe_key(p)); let k = pipe_bell(p); rung(mut w, k); w.touch = p; w.touch_at = w.events }
+/// Inotify's and a ring's: the same eight as the counters', for the same reason.
+@inline fn word_bell(f: u64) -> u64 { 56 | f & 7 }
+@inline fn ring_bell(r: u64) -> u64 { 56 | r & 7 }
+/// For those who wait for this bell alone; but an epoll that remembers which of its files were ready (eyes.blood) goes through all of them, as after a wide event.
+@inline fn rung_all(mut w: World, k: u64) { rung(mut w, k); w.flood += 1 }
+/// A signal, a birth or an end: by itself it changes nothing about any pipe, socket, counter, ring or inotify. What an ending program closes rings for itself.
+@inline fn not_here(mut w: World) { w.events += 1; if w.named_on { w.else_n += 1 } }
+/// The wide events that concern a sleeper: all, or for one whose things all have bells those that are not `not_here`.
+@inline fn wide_of(w: World, named: bool) -> u64 { w.events - w.tight - (if named { w.else_n } else { 0 }) }
+/// Whether everything that can make this file ready rings its bell or is a wide event other than `not_here`.
+fn named_of(w: World, f: u64, want: u32) -> bool {
+    let k = w.files[f].kind
+    k == F_READ_END || k == F_WRITE_END || k == F_BOTH || k == F_PAIR || k == F_SO || k == F_COUNT || (w.lean_bells && (k == F_EARS || (k == F_URING && want & 0x304 == 0)))
+}
+/// ears_of for a call that lies down: also notes whether all of them are such files.
+fn ears_at(mut w: World, f: u64, want: u32) -> Option<u64> { if !named_of(w, f, want) { w.names_all = false }; ears_of(w, f, want) }
+/// Whether anything happened that this waiting task has to look at.
+fn heard_any(w: World, i: u64) -> bool {
+    let t = w.tasks[i]
+    if t.seen == w.events || t.narrow == 2 { return false }
+    if t.narrow == 0 || wide_of(w, t.named) != t.seen_wide { return true }
+    let m = t.ears
+    // from one bell to the next: most wait for a single one, and this is asked of everybody who waits at every switch
+    while m != 0 { if w.bells[m.trailing_zeros()] > t.seen { return true }; m = m & (m - 1) }
+    false
+}
+/// The bells of an open file for somebody who waits for `want` (as poll says it). Nothing when any event may matter.
+fn ears_of(w: World, f: u64, want: u32) -> Option<u64> {
+    let k = w.files[f].kind
+    if k == F_READ_END || k == F_WRITE_END || k == F_BOTH { return .Some(1u64 << pipe_bell(w.files[f].a)) }
+    if k == F_PAIR { return .Some(1u64 << pipe_bell(w.files[f].a) | 1u64 << pipe_bell(w.files[f].b)) }
+    // room to send letters is in the other's hands, and who that is can change
+    if k == F_SO { return if want & 0x304 != 0 && w.socks[w.files[f].a].typ != 1 { .None } else { .Some(1u64 << sock_bell(w.files[f].a)) } }
+    // a ring's answer (cqe) and a word from inotify (ear_push) are wide events. Without this, a loop that watches one of them (Node's does) asked again at every byte in any pipe
+    if w.lean_bells && (k == F_EARS || (k == F_URING && want & 0x304 == 0)) { return .Some(if !w.named_on { 0 } else if k == F_EARS { 1u64 << word_bell(f) } else { 1u64 << ring_bell(w.files[f].a) }) }
+    if k == F_COUNT { return .Some(if w.count_bells { 1u64 << count_bell(f) } else { 0 }) }
+    if k == F_TIMER || k == F_SIGNAL || k == F_PIDFD { return .Some(0) }
+    .None
+}
+/// Task `t` begins to wait in call `nr`.
+fn ears_open(mut w: World, t: u64, nr: u64) needs { K, std.Unsafe } {
+    // while a filter's question is open it waits for the answer, whatever the call itself would wait for: then it hears everything
+    let asks_ = w.tasks[t].asking != 0
+    w.names_all = w.named_on && !asks_
+    w.tasks[t].kids_at = if w.waits_on && !asks_ && (nr == 260 || nr == 95) { w.reaps + 1 } else { 0 }
+    let e: Option<u64> = if asks_ { .None } else { ears_for(mut w, nr) }
+    w.tasks[t].narrow = if e is .Some(m) { if m == NO_EARS { 2 } else { 1 } } else { 0 }
+    w.tasks[t].ears = if e is .Some(m) { m } else { 0 }
+    // without a single bell it waits for something else, a child for example
+    let named = w.names_all && w.tasks[t].narrow == 1 && w.tasks[t].ears != 0
+    w.tasks[t].named = named
+    w.tasks[t].seen_wide = wide_of(w, named)
+}
+const NO_EARS: u64 = 0xffffffffffffffff
+fn ears_for(mut w: World, nr: u64) -> Option<u64> needs { K, std.Unsafe } {
+    if w.tracing || w.fans.len() > 0 || w.uf_ranges.len() > 0 || w.saves.len() > 0 { return .None }
+    let a = arg(w, 0)
+    if nr == 101 || nr == 115 || nr == 133 { return .Some(NO_EARS) }
+    if nr == 260 || nr == 95 { return .Some(0) }
+    if nr == 63 || nr == 65 || nr == 64 || nr == 66 || nr == 207 || nr == 212 || nr == 202 || nr == 242 {
+        let f = open_of(w, a)
+        return if f == 0 { .None } else { ears_at(mut w, f, if nr == 64 || nr == 66 { 4 } else { 1 }) }
+    }
+    if nr == 73 || nr == 1007 {
+        let n = arg(w, 1) & 0xffffffff
+        if n == 0 { return .Some(NO_EARS) }
+        if n > 64 { return .None }
+        let all: u64 = 0
+        for i in 0..n {
+            let .Some(x) = get64(mut w, a.wrapping_add(i * 8)) else { return .None }
+            if x & 0x80000000 != 0 { continue }
+            let f = open_of(w, x & 0xffffffff)
+            if f == 0 { return .None }
+            let .Some(m) = ears_at(mut w, f, (x >> 32 & 0xffff).to_u32()) else { return .None }
+            all = all | m
+        }
+        return if all == NO_EARS { .None } else { .Some(all) }
+    }
+    if nr == 72 || nr == 1023 {
+        let n = a & 0xffffffff
+        if n > 1024 { return .None }
+        let all: u64 = 0; let any = false
+        for s in 0..3u64 {
+            let set = arg(w, s + 1)
+            if set == 0 { continue }
+            for i in 0..(n + 63) / 64 {
+                let .Some(bits) = get64(mut w, set.wrapping_add(i * 8)) else { return .None }
+                if bits == 0 { continue }
+                for k in 0..64u64 {
+                    if bits >> k & 1 == 0 || i * 64 + k >= n { continue }
+                    let f = open_of(w, i * 64 + k)
+                    if f == 0 { return .None }
+                    let .Some(m) = ears_at(mut w, f, if s == 0 { 1 } else if s == 1 { 4 } else { 2 }) else { return .None }
+                    all = all | m; any = true
+                }
+            }
+        }
+        return if !any { .Some(NO_EARS) } else if all == NO_EARS { .None } else { .Some(all) }
+    }
+    if nr == 22 || nr == 441 {
+        let e = open_of(w, a)
+        if e == 0 { return .None }
+        let n = eyes_old(w, e)
+        if n != ALL { if w.eyes[n].unnamed { w.names_all = false }; return if w.eyes[n].deaf || w.eyes[n].ears == NO_EARS { .None } else { .Some(w.eyes[n].ears) } }
+        if w.files[e].list.len() > 256 { return .None }
+        let all: u64 = 0
+        for x in w.files[e].list { let .Some(m) = ears_at(mut w, x.file.to_u64(), x.events) else { return .None }; all = all | m }
+        return if all == NO_EARS { .None } else { .Some(all) }
+    }
+    .None
+}
+
+/// Whether `near` still says who is worth a look. Everything that could change that for a task outside it moves `stir` or a wide event, or is its time.
+@inline fn near_holds(w: World, now: u64) -> bool { !w.tracing && w.near_stir == w.stir && w.near_wide == w.events - w.tight && (w.near_next == 0 || now < w.near_next) }
+/// The next program from `from_` on that only waits for a processor, plus one. 0 when anything else may have to be done first: then `choose` looks at everything, as it also does whenever the timer rings.
+@overflow(wrap) fn next_ready(w: World, from_: u64) -> u64 needs { K } {
+    if w.ranks || w.sampling || w.timed_on || w.cpu_on || w.holding > 0 || w.ops.len() > 0 || w.capped || w.wants || w.fixed || w.ended || (!w.timer_on && !w.rang_calm) || w.stopped.len() > 0 { return 0 }
+    let now = turn_clock(w)
+    // a machine whose first program has the console always has a desk. It is looked at by `choose_seat`: at least once a millisecond, and at once when something waits to be written there
+    if w.desk != 0 && (!w.lean_desk || now >= w.desk_at + 1000000 || w.ttys[w.desk - 1].out.len() > 0) { return 0 }
+    if !near_holds(w, now) { return 0 }
+    let own = own_first(w, now)
+    if own != 0 { return if w.tasks[own - 1].state == 0 { own } else { 0 } }
+    let n = w.near.len()
+    let p = near_at(w, from_)
+    let left = n
+    while left > 0 {
+        if p >= n { p = 0 }
+        let i = w.near[p].to_u64()
+        if sync_kept(w, i, now) { p += 1; left -= 1; continue }
+        if w.tasks[i].state != 0 { if w.tasks[i].state != 1 || stirred(w, i, now) { return 0 } }
+        else if !w.tasks[i].frozen && (!w.many || (w.tasks[i].on == 0 || w.tasks[i].on.to_u64() == w.who + 1) && may_run(w, i, w.who)) { return i + 1 }
+        p += 1; left -= 1
+    }
+    0
+}
+/// Whether `alarms` would find nothing due and change nothing: nobody waits for a time but who is in `near`, and those `stirred` asks itself.
+@inline fn no_alarms(mut w: World) -> bool needs { K } { near_holds(w, 0) && w.near_next == 0 && w.held == 0 && w.holding == 0 && !w.cpu_on && !w.blocks3 && !timed(mut w) && cold_still(w) }
+fn near_look(mut w: World, now: u64) {
+    // it still holds. But who fell asleep since is in it, too, and everybody who looks for work passes them: with several, it is made anew now and then
+    if near_holds(w, now) { w.near_used += 1; if w.near_used < 32 || w.near.len() <= 8 || !(w.lean_wakes || w.lean_still) { return } }
+    w.near_used = 0
+    if w.signs && w.signs_on { w.signs_n += 1; if w.signs_n & 15 == 0 { w.signs = signs_any(w) } }
+    w.near.clear()
+    w.near_input = false
+    let next: u64 = 0
+    for i in 0..w.tasks.len() {
+        if w.tasks[i].state == 2 { continue }
+        if w.tasks[i].state == 1 && !w.tasks[i].frozen && !w.tasks[i].paged && (w.tasks[i].narrow == 2 || (w.tasks[i].narrow == 1 && w.tasks[i].ears == 0) || w.tasks[i].futex_bits != 0) && !stirred(w, i, now) {
+            let d = w.tasks[i].deadline
+            if d != 0 && (next == 0 || d < next) { next = d }
+            if !w.near_input && waits_input(w, i) { w.near_input = true }
+            continue
+        }
+        w.near.push(i.to_u32())
+    }
+    w.near_stir = w.stir; w.near_wide = w.events - w.tight; w.near_next = next; w.near_made += 1
+}
+/// Where in `near` a round that begins at task `from_` starts, and how many are left of it once `from_` is reached again.
+/// Task `i` was woken by a call of its own kind (a futex). Nothing else about anybody has changed: it goes into `near`, and whoever looks for news (`still_at`) sees `wakes`.
+fn woke_one(mut w: World, i: u64) {
+    if !w.lean_wakes { w.stir += 1; return }
+    w.wakes += 1
+    if w.near_stir != w.stir { return } // `near` is made anew anyway
+    let p = w.near.len()
+    for k in 0..w.near.len() { if w.near[k].to_u64() == i { return } }
+    w.near.push(i.to_u32())
+    while p > 0 && w.near[p - 1] > w.near[p] { let x = w.near[p - 1]; w.near[p - 1] = w.near[p]; w.near[p] = x; p -= 1 }
+    w.near_made += 1
+}
+fn near_at(w: World, from_: u64) -> u64 { let p: u64 = 0; while p < w.near.len() && w.near[p].to_u64() < from_ { p += 1 }; p }
+/// After task `i` had its turn `near` was made anew: how many of a round that began at `start` are still to come.
+fn near_left(w: World, start: u64, i: u64) -> u64 {
+    let n = w.tasks.len()
+    let gone = (i + n - start) % n
+    let left: u64 = 0
+    for x in w.near { if (x.to_u64() + n - start) % n > gone { left += 1 } }
+    left
+}
+/// Whether an alarm or timer runs anywhere; once none does, nobody looks until a call that could set one.
+fn timed(mut w: World) -> bool {
+    if !w.timed_on { return false }
+    for p in w.procs { if p.state != 0 { continue }; if p.alarm != 0 { return true }; for x in p.timers { if x.at != 0 && !is_cpu(x.clock) { return true } } }
+    w.timed_on = false
+    false
+}
+
+/// Something happened that sleeper `i` may have waited for. Most often it was not: a wide event reaches all who listen to any file, and the end of any program all who wait for a child.
+/// For three kinds of calls that is seen from here, without changing to the program, which would take its registers in and out, its space's lock and the call from its start: waiting at an
+/// epoll, reading from an empty pipe, waiting for a child. True: it would go on sleeping, and everything is written down as if it had been asked. False: ask it; also whenever anything is
+/// unusual, for this may only ever say less than the call itself.
+fn sleeps_on(mut w: World, i: u64, now: u64) -> bool needs { K, std.Unsafe } {
+    if !w.many || w.tracing || w.trace || w.tf.any || w.fans.len() > 0 || w.uf_ranges.len() > 0 || w.saves.len() > 0 || w.keeps || w.fixed { return false }
+    if w.tasks[i].state != 1 || w.tasks[i].on != 0 || w.tasks[i].regs.len() < 9 { return false }
+    if w.tasks[i].woken || w.tasks[i].trap || w.tasks[i].paged || w.tasks[i].away || w.tasks[i].vfork || w.tasks[i].tr || w.tasks[i].fill_to != 0 || w.tasks[i].futex_bits != 0 || w.tasks[i].own_files { return false }
+    let d = w.tasks[i].deadline
+    if d != 0 && now >= d || due(w, i) != 0 { return false }
+    let p = w.tasks[i].proc
+    if w.sp.any && (w.procs[p].own.pid | w.procs[p].own.user) != 0 { return false }
+    let from_ = held_from(w)
+    let nr = w.tasks[i].regs[8]; let a = w.tasks[i].regs[0]; let b = w.tasks[i].regs[1]
+    let ears: u64 = 0; let wide = false; let named = w.named_on
+    if nr == 22 || nr == 441 {
+        let e = slot_of(w, p, a & 0xffffffff)
+        if e == 0 || w.files[e].kind != F_EPOLL || w.files[e].opts.len() > 0 || w.files[e].list.len() == 0 || w.files[e].list.len() > 32 { return false }
+        for j in 0..w.files[e].list.len() {
+            let x = w.files[e].list[j]; let f = x.file.to_u64()
+            if w.files[f].refs == 0 || x.seat != 0 { return false }
+            if !named_of(w, f, x.events) { named = false }
+            let k = w.files[f].kind
+            if k == F_SO { let s = w.files[f].a; if w.socks[s].silent != 0 || w.socks[s].outer.len() > 0 || w.socks[s].fam == PACKET { return false } }
+            else if w.edge_on && k == F_SIGNAL {
+                // whose signals: the sleeper's, not those of the program whose turn it is
+                if x.events & 0x90000000 != 0 || (w.tasks[i].pending | w.procs[p].pending) & w.files[f].a != 0 { return false }
+                continue
+            } else if w.edge_on && k == F_TIMER {
+                // set since then to ring earlier than this one would wake: it has to work out its time anew
+                if w.files[f].want & 4 != 0 || w.files[f].a != 0 && (d == 0 || w.files[f].a < d) { return false }
+            }
+            else if w.edge_on && k == F_PIDFD {}
+            else if k != F_COUNT && k != F_READ_END && k != F_WRITE_END && k != F_BOTH && k != F_PAIR && k != F_EARS { return false }
+            // who only wants to hear of changes sleeps on over what he was told: the loop of Node never empties its counter, so that one is ready for ever
+            if w.edge_on { let m: u32 = 0; if watch_now(mut w, e, j, x, mut m) != 0 { return false } }
+            else if ready_for(mut w, f, x.events & 4 != 0) & x.events & 0xffff != 0 { return false }
+            if ears_of(w, f, x.events) is .Some(m) { ears = ears | m } else { wide = true }
+        }
+        w.looked = w.arrived
+    } else if nr == 63 {
+        let f = slot_of(w, p, a & 0xffffffff)
+        if f == 0 || w.files[f].kind != F_READ_END || w.files[f].flags & O_NONBLOCK != 0 { return false }
+        if ready_for(mut w, f, false) != 0 || w.pipes[w.files[f].a].writers == 0 { return false }
+        if ears_of(w, f, 1) is .Some(m) { ears = m } else { wide = true }
+    } else if nr == 260 || nr == 95 {
+        // the same choice as find_child and find_news make; any news at all is left to them
+        if nr == 95 && a > 2 { return false }
+        let which: i64 = if nr == 260 { a.to_i32().to_i64() } else if a == 0 { -1 } else if a == 1 { b.to_i64() } else if b == 0 { 0 } else { -(b.to_i64()) }
+        let me_ = w.procs[p].pid; let g = w.procs[p].pgid
+        let any = false
+        for j in 1..w.procs.len() {
+            if w.procs[j].ppid != me_ || w.procs[j].state == 2 { continue }
+            if (which > 0 && w.procs[j].pid.to_i64() != which) || (which == 0 && w.procs[j].pgid != g) || (which < -1 && w.procs[j].pgid.to_i64() != -which) { continue }
+            if w.procs[j].state != 0 || w.procs[j].news != 0 { return false }
+            any = true
+        }
+        if !any { return false }
+    } else { return false }
+    if ears == NO_EARS { wide = true }
+    w.tasks[i].narrow = if wide { 0 } else { 1 }
+    w.tasks[i].ears = if wide { 0 } else { ears }
+    named = named && !wide && ears != 0
+    w.tasks[i].named = named
+    w.tasks[i].seen_wide = wide_of(w, named)
+    w.tasks[i].seen = w.events
+    w.tasks[i].held = 0
+    w.tasks[i].kids_at = if w.waits_on && (nr == 260 || nr == 95) { w.reaps + 1 } else { 0 }
+    held_part(mut w, 11, from_)
+    true
+}

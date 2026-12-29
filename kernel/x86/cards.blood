@@ -1,0 +1,626 @@
+/// read, write and lseek without the one lock: a plain file whose pages are in memory, and a pipe that has bytes or room and nobody asleep over it.
+///
+/// Three kinds of cards lie in memory that never moves or goes away, so that they can be looked at without World: one for an open file (its place), one for the pages of
+/// a file (how long it is and where its table lies), one for a pipe (its bytes). And a board for each process says which open file a descriptor is.
+/// A card is OUT when what it says holds instead of World. Only whoever has the one lock puts a card out, and only at the end of a turn (`calls_tell`). Whoever has the
+/// one lock and is about to look at or change what a card says takes it back first (`file_shut`, `pages_shut`, `pipe_shut`): it waits until nobody uses the card, brings
+/// home what changed, and from then until the end of the turn World is right again.
+///
+/// Locks, in the order they may be taken: 1. the one lock. 2. a space's lock (near.blood). 3. the lock of an open file's card or of a pipe's. 4. the readers' count of a file's pages.
+/// - Without the one lock nobody ever waits: what is taken is only tried, and who doesn't get it goes the long way. So whoever has the one lock may wait for any of them.
+/// - With the one lock 3 and 4 are taken for a few instructions and given back at once, never two together, and none is held at the end of a turn.
+///
+/// How a descriptor stays what it is while it is used: whoever closes it first empties its place on the board and then takes the card back. The other way round here: first the
+/// card's lock, then the board is read again. One of the two sees the other.
+/// Broken rules for tests (calls_tease=N): 1 the board is not read again, 2 a file that changes keeps its card, 3 the place moves without the card's lock,
+/// 4 a pipe goes out though somebody sleeps over it, 5 a card is taken back without waiting; 9 breaks nothing and counts,
+/// 11 the table of a long file is read without asking whether that part of it exists: the kernel stops.
+/// What it takes is noted as the kernel's time, as in near.blood. The four sums of /proc/PID/io are added at the seat's next turn.
+namespace kern
+
+/// Words of a seat's page.
+const S_CALLS: u64 = 576 // whose calls may be answered: the number of the process plus one; 0: nobody's
+const S_CARDS: u64 = 584
+const S_CTEASE: u64 = 592
+const S_ACTS: u64 = 672 // whose signals the next word is about (the number no other process has), 0: nobody's
+const S_PLAIN: u64 = 680 // a bit for each signal nothing was ever said about
+const S_ACTN: u64 = 688 // how often that had changed
+const S_ZEROS: u64 = 79104 // 32 bytes that stay 0
+const N_ACTION: u64 = 13
+const S_DID: u64 = 600 // reads, bytes read, writes, bytes written
+/// How many of each there are; what doesn't fit goes the long way.
+const C_FILES: u64 = 8192
+const C_TABLES: u64 = 4096
+const C_PROCS: u64 = 128
+const C_PIPES: u64 = 64
+const C_FDS: u64 = 512
+const RING: u64 = 65536
+const CARD_BYTES: u64 = 64
+/// Where they lie: files, pages, pipes, then 128 boards of 4 KB.
+const A_PAGES: u64 = 524288
+const A_PIPES: u64 = 786432
+const A_BOARDS: u64 = 790528
+/// Behind them, for each card of a file's pages, the 144 bytes a stat gives.
+const A_FACTS: u64 = 1314816
+/// A word that never changes after the start: as few files and tables have cards as before (cards=few).
+const A_FEW: u64 = 1974264
+/// Words of a card: its lock (of a file's pages: only the top bit, for who takes it back; who reads says so in S_READS of its seat), whether it is out.
+const C_OUT: u64 = 8
+const F_WHAT: u64 = 16 // 1 a plain file, 4 one that is only written: its place, its facts and that it is no terminal, 2 the end of a pipe that is read, 3 the one that is written
+const F_POS: u64 = 24
+const F_KEY: u64 = 32 // where the table of its pages lies, or the number of the pipe
+const F_INO: u64 = 40
+const F_MORE: u64 = 48 // 1: only read, so a road may close it; from bit 8 on the mount it was opened through
+const P_KEY: u64 = 8 // the table the card is about; 0 none
+const P_INO: u64 = 16
+const P_SIZE: u64 = 24
+const P_ROOM: u64 = 32
+const P_FACTS: u64 = 40 // whether the 144 bytes are right
+const Q_HEAD: u64 = 16
+const Q_TAIL: u64 = 24
+const Q_FIRST: u64 = 32 // the tail when it went out
+const Q_AT: u64 = 40
+/// As x86 numbers them: nothing has turned them into ours yet.
+const N_IOCTL: u64 = 16
+const N_OPEN: u64 = 2
+const N_OPENAT: u64 = 257
+const N_SEEK: u64 = 8
+const N_READ: u64 = 0
+const N_PREAD: u64 = 17
+const N_PWRITE: u64 = 18
+const S_ROADS: u64 = 79248 // bits: 1 pread, and buffers larger than what is left of the file; 2 lseek of a pipe
+const AT_PLACE: u64 = 0xffffffffffffffff
+const N_WRITE: u64 = 1
+const N_STAT: u64 = 5
+const STAT_BYTES: u64 = 144
+const LONG: i64 = -99999
+const GOING: u32 = 0x80000000
+
+@inline fn card_file(a: u64, f: u64) -> u64 { a + f * CARD_BYTES }
+@inline fn card_pages(a: u64, table: u64) -> u64 needs { std.Unsafe } { a + A_PAGES + table_no(a, table) * CARD_BYTES }
+@inline fn facts_at(a: u64, table: u64) -> u64 needs { std.Unsafe } { a + A_FACTS + table_no(a, table) * STAT_BYTES }
+/// Which card a table has. Tables of small files lie in rows, at the same distance from each other: all bits of the address have a say, or many files would share few cards.
+@overflow(wrap) @inline fn table_no(a: u64, table: u64) -> u64 needs { std.Unsafe } { if r64(a + A_FEW) != 0 { (table >> 4) % 1024 } else { (table >> 4) * 0x9e3779b97f4a7c15 >> 52 } }
+@inline fn files_most(w: World) -> u64 { if w.cards_few { 1024 } else { C_FILES } }
+/// Somebody begins to listen. What the roads have opened becomes World's, and no road opens or closes a file from here on (`opens_ready`); the other seats' next turn lets them answer the rest again.
+fn ears_begin(mut w: World) needs { K, std.Unsafe } {
+    if w.cards == 0 { return }
+    for i in 0..w.seats.len() { w64(w.seats[i].page + S_CALLS, 0) }
+    std.sync.fence(.SeqCst)
+    opens_all(mut w)
+    pipes_home(mut w)
+}
+@inline fn card_pipe(a: u64, p: u64) -> u64 { a + A_PIPES + p * CARD_BYTES }
+@inline fn board_at(a: u64, p: u64, fd: u64) -> u64 { a + A_BOARDS + (p % C_PROCS * C_FDS + fd) * 8 }
+
+// ---- with the one lock
+
+/// What stands for the bytes of a file: its table, or for an empty one a number no table has.
+@inline fn bytes_key(n: Node, ino: u32) -> u64 { if n.pages != 0 { n.pages } else { 1u64 << 62 | ino.to_u64() << 4 } }
+/// What the card of a file's bytes says is about to change.
+fn bytes_shut(w: World, ino: u32) needs { K, std.Unsafe } { if w.cards != 0 { let n = w.nodes.get(ino.to_u64()); if n.pages != 0 { pages_shut(w, n.pages) } else if n.kind == N_FILE { let key = bytes_key(n, ino); let c = card_pages(w.cards, key); if r64(c + P_KEY) == key && w.calls_tease != 2 { pages_out(w, c); let _ = K.swap32(GOING, 0, c) } } } }
+/// Takes a card's lock from somebody who will not have it for long.
+fn card_lock(w: World, c: u64) needs { K, std.Unsafe } { if w.calls_tease == 5 { return }; while !K.swap32(0, 1, c) { let _ = K.add(0, c + 56) } }
+fn card_free(w: World, c: u64) needs { K, std.Unsafe } { if w.calls_tease == 5 { return }; let _ = K.swap32(1, 0, c) }
+
+/// The place of an open file. Kinds that never have a card (timers, the log, netlink, inotify, processes) may use `pos` itself.
+fn World.pos_of(mut w: World, f: u64) -> u64 needs { K, std.Unsafe } { if w.cards != 0 { file_shut(mut w, f) }; w.files[f].pos }
+fn World.pos_to(mut w: World, f: u64, v: u64) needs { K, std.Unsafe } { if w.cards != 0 { file_shut(mut w, f) }; w.files[f].pos = v }
+/// World says again where this open file stands, what it is and which file it means.
+fn file_shut(mut w: World, f: u64) needs { K, std.Unsafe } {
+    if w.cards == 0 || f >= C_FILES { return }
+    let c = card_file(w.cards, f)
+    if r64(c + C_OUT) == 0 { return }
+    card_lock(w, c)
+    if r64(c + F_WHAT) == 1 || r64(c + F_WHAT) == 4 { w.files[f].pos = r64(c + F_POS) }
+    w64(c + C_OUT, 0)
+    card_free(w, c)
+}
+/// The table at this address, or the length of the file it belongs to, is about to change, or a page is about to leave it. Nobody reads through it when this comes back.
+fn pages_shut(w: World, table: u64) needs { K, std.Unsafe } {
+    if w.cards == 0 || table == 0 { return }
+    gen_up(w, gen_table(table))
+    if w.calls_tease == 2 { return }
+    let c = card_pages(w.cards, table)
+    if r64(c + P_KEY) != table { return }
+    pages_out(w, c)
+    let _ = K.swap32(GOING, 0, c)
+}
+/// Nobody reads through this card any more, and nobody begins to until its word is 0.
+fn pages_out(w: World, c: u64) needs { K, std.Unsafe } {
+    while true { let v = r32(c); if K.swap32(v, v | GOING, c) { break } }
+    if w.calls_tease != 5 { let no = (c - w.cards) / CARD_BYTES + 1; for k in 0..w.seats.len() { while K.add(0, w.seats[k].page + S_READS).to_u64() == no {} } } else { w32(c, GOING) }
+    w64(c + P_KEY, 0); w64(c + P_FACTS, 0)
+}
+/// The bytes of a pipe are back in World, and stay there for the rest of the turn.
+fn pipe_shut(mut w: World, p: u64) needs { K, std.Unsafe } {
+    if w.cards == 0 || p >= C_PIPES { return }
+    let c = card_pipe(w.cards, p)
+    if r64(c + C_OUT) == 0 { return }
+    card_lock(w, c)
+    let head = r64(c + Q_HEAD); let tail = r64(c + Q_TAIL)
+    let i = head
+    while i < tail {
+        let n = std.num.min(tail - i, RING - i % RING)
+        let part = raw_bytes(r64(c + Q_AT) + i % RING, n)
+        w.pipes[p].data.push_bytes(part)
+        i += n
+    }
+    pipe_pays(mut w, p)
+    w.pipes[p].total += tail - r64(c + Q_FIRST)
+    // nobody used it while it was out, as when two programs hand one byte to and fro: it stays in for longer each time
+    if r64(c + Q_OWE) != 0 {} else if head == 0 && tail == r64(c + Q_FIRST) { let n = std.num.min(w.pipes[p].shy * 2 + 1, 255); w.pipes[p].shy = n; w.pipes[p].stays = n } else { w.pipes[p].shy = 0 }
+    let owed = r64(c + Q_OWE) != 0
+    w64(c + Q_OWE, 0)
+    w64(c + C_OUT, 0)
+    card_free(w, c)
+    // who sleeps over it hears of it now (owe.blood)
+    if owed && tail != r64(c + Q_FIRST) { pipe_came(mut w, p); touched(mut w, p) }
+}
+/// Memory is short: the rings go back. A card that is not out is read by nobody: the roads take its lock and look at C_OUT before they look where the ring lies.
+fn rings_back(mut w: World) needs { K, std.Unsafe } {
+    if w.cards == 0 { return }
+    pipes_home(mut w)
+    for p in 0..C_PIPES { let c = card_pipe(w.cards, p); let m = r64(c + Q_AT); if m != 0 && r64(c + C_OUT) == 0 { card_lock(w, c); w64(c + Q_AT, 0); card_free(w, c); let _ = K.munmap(m, RING) } }
+}
+/// The first ring: from here on pipes stay in.
+fn pipes_home(mut w: World) needs { K, std.Unsafe } { if w.cards != 0 { for p in 0..std.num.min(w.pipes.len(), C_PIPES) { pipe_shut(mut w, p) } } }
+/// How much a pipe holds while its card is out; for those who only ask.
+@inline fn pipe_out_now(w: World, p: u64) -> Option<u64> needs { std.Unsafe } {
+    if w.cards == 0 || p >= C_PIPES { return .None }
+    let c = card_pipe(w.cards, p)
+    if r64(c + C_OUT) == 0 { return .None }
+    let head = r64(c + Q_HEAD) // the head first: read the other way round, it could be past the tail
+    .Some(r64(c + Q_TAIL) - head)
+}
+/// Descriptor `i` of process `p` is about to mean something else. Before the file is dropped.
+@inline fn board_off(w: World, p: u64, i: u64) needs { std.Unsafe } { if w.cards != 0 && i < C_FDS { let b = board_at(w.cards, p, i); if r64(b) >> 32 == p { w64(b, 0) } } }
+fn board_wipe(w: World, p: u64) needs { std.Unsafe } { if w.cards != 0 { for i in 0..C_FDS { board_off(w, p, i) } } }
+
+/// Whether task `i` sleeps and may want to hear of pipe `p`.
+@inline fn cares(w: World, i: u64, p: u64) -> bool { i < w.tasks.len() && w.tasks[i].state == 1 && w.tasks[i].narrow != 2 && (w.tasks[i].narrow == 0 || w.tasks[i].ears >> pipe_bell(p) & 1 != 0) }
+/// Nobody sleeps over this pipe. The last one who did is asked first: mostly it still does.
+fn pipe_lonely(mut w: World, p: u64) -> bool {
+    if w.calls_tease == 4 { return true }
+    let l = w.pipes[p].sleeper.to_u64()
+    if cares(w, l, p) { return false }
+    for i in 0..w.tasks.len() { if cares(w, i, p) { w.pipes[p].sleeper = i.to_u32(); return false } }
+    true
+}
+/// Anything that counts, watches, records or serves reads and writes, for all programs.
+fn calls_odd(w: World) -> bool {
+    !w.calls_on || (if w.ears_fall { w.ears_use } else { w.listen }) || w.fans.len() > 0 || w.counting || w.rec_on || w.fixed || w.forked || w.trace || w.tracing || w.saves.len() > 0 || w.ended || w.sampling || w.tf.any
+        || w.perfs.len() > 0 || w.asyncs.len() > 0 || w.fan_asks.len() > 0 || w.fan_views.len() > 0 || w.ranks || w.uf_ranges.len() > 0 || w.uf_held || disks_odd(w)
+}
+/// Files that somebody else serves, whose room is counted in clusters, whose pages may be out on a disk, or that look different through each mount.
+@inline fn disks_odd(w: World) -> bool { w.disks.user || w.disks.served.len() > 0 || w.disks.fats.len() > 0 || w.swaps.len() > 0 || w.idmaps.len() > 0 }
+/// How much room file `s` of a disk takes is about to change, or did, and nobody sets its node for that. A stat tells it, so the card goes.
+fn disk_moved(w: World, s: u64) needs { K, std.Unsafe } {
+    if w.cards == 0 { return }
+    let i = w.disks.kept[s].node
+    if i != 0 { gen_up(w, gen_node(i)); bytes_shut(w, i) }
+}
+/// Before the program of this seat goes on after a whole turn, or in another's place: whose calls may be answered. The other seats keep theirs only if what this turn
+/// changed (`stir`) did not make them rare.
+fn calls_open(mut w: World, k: u64) needs { K, std.Unsafe } {
+    if w.cards == 0 { return }
+    // whatever makes a program or the whole machine rare moves `stir`
+    let me_ = if w.loaded { w.tasks[w.cur].proc + 1 } else { 0 }
+    if w.calls_stir == w.stir && !disks_odd(w) && me_ != 0 && calls_plain(w, w.cur) && r64(w.seats[k].page + S_CALLS) == me_ { names_open(mut w, k, true); calls_tell(mut w); return }
+    w.calls_stir = w.stir
+    if w.group_on && w.shares_fall && !shares_any(w) { w.group_on = false }
+    if calls_odd(w) { for i in 0..w.seats.len() { w64(w.seats[i].page + S_CALLS, 0) }; return }
+    for i in 0..w.seats.len() {
+        if i == k || r64(w.seats[i].page + S_CALLS) == 0 { continue }
+        let t = w.seats[i].cur
+        if !calls_plain(w, t) { w64(w.seats[i].page + S_CALLS, 0) }
+    }
+    let page = w.seats[k].page
+    if !w.loaded || !calls_plain(w, w.cur) { w64(page + S_CALLS, 0); return }
+    w64(page + S_CARDS, w.cards); w64(page + S_CTEASE, w.calls_tease)
+    w64(page + S_ROADS, (if w.pread_on { 1 } else { 0 }) | (if w.nopipe_on { 2 } else { 0 }) | (if w.statx_on { 4 } else { 0 }) | (if w.longer_on { 8 } else { 0 }) | (if w.fstat_on { 16 } else { 0 }))
+    w64(page + S_SIEVE, w.sieve); w64(page + S_SIEVEM, w.sieve_m)
+    w64(page + S_CALLS, w.tasks[w.cur].proc + 1); w64(page + S_NAMES, w.names); w64(page + S_NOTES, w.notes_n)
+    names_open(mut w, k, false)
+    calls_tell(mut w)
+}
+/// A filter looks at every call of this task.
+@inline fn judged_too(w: World, t: u64) -> bool { w.filters_on && (w.tasks[t].cage.len() > 0 || w.procs[w.tasks[t].proc].filters.len() > 0 || w.procs[w.tasks[t].proc].strict) }
+fn calls_plain(w: World, t: u64) -> bool {
+    t < w.tasks.len() && !(w.tasks[t].tr || w.procs[w.tasks[t].proc].split_up || judged_too(w, t) || w.tasks[t].own_files || w.tasks[t].own_fs || w.tasks[t].own_ns || w.tasks[t].own_calls[0] != 0 || w.procs[w.tasks[t].proc].files_with != 0
+        || (w.sp.any && (w.procs[w.tasks[t].proc].own.pid | w.procs[w.tasks[t].proc].own.user) != 0))
+}
+/// Which signals of this program are as they were born. What it does about them changes only in its own turns, and each time `acts_n` moves; so this is said only of a
+/// program that never had a second thread and shares its signals with nobody (CLONE_SIGHAND). Asked about by every child of posix_spawn, for all 64.
+fn acts_tell(w: World, f: u64) needs { std.Unsafe } {
+    let q = w.seats[w.who].page
+    let p = w.tasks[w.cur].proc
+    let id = w.procs[p].serial
+    if id == 0 || w.procs[p].acts_with != 0 || w.mms[w.procs[p].mm].threads { w64(q + S_ACTS, 0); return }
+    if r64(q + S_ACTS) == id && (r64(q + S_ACTN) == w.procs[p].acts_n || w.calls_tease == 8) { return }
+    w64(q + S_ACTS, 0)
+    if !w.sigs_on || r64(f + X_CALL) == 0 || r64(f + X_AX) & 0xffffffff != N_ACTION { return }
+    let m: u64 = 0
+    for s in 1..65u64 { let a = w.procs[p].acts[s]; if a.handler | a.flags | a.restorer | a.mask == 0 { m = m | 1u64 << (s - 1) } }
+    w64(q + S_PLAIN, m); w64(q + S_ACTN, w.procs[p].acts_n); w64(q + S_ACTS, id)
+}
+/// The program goes on after a call that this file could have answered: what was missing is put out, for the next time.
+fn calls_tell(mut w: World) needs { K, std.Unsafe } {
+    let f = w.c.frame
+    if w.cards != 0 { acts_tell(w, f); opens_ready(mut w); small_tell(w); owe_tell(mut w) }
+    if w.cards == 0 || r64(f + X_CALL) == 0 { return }
+    let x = r64(f + X_AX) & 0xffffffff
+    if x == N_STATAT && w.fstat_on && r64(f + X_10) & 0xfffff7ff == 0x1000 { x = N_STAT }
+    if x != N_READ && x != N_WRITE && x != N_SEEK && x != N_STAT && x != N_IOCTL && x != N_OPEN && x != N_OPENAT && x != N_STATX && (!w.pread_on || (x != N_PREAD && x != N_PWRITE)) { return }
+    let p = w.tasks[w.cur].proc
+    // the first word of a call that is over holds its answer: the new descriptor of an open. What was asked stands beside it
+    let fd = if x == N_OPEN || x == N_OPENAT { r64(f) } else { r64(f + X_DI) & 0xffffffff }
+    if fd >= C_FDS { return }
+    let i = slot_of(w, p, fd)
+    if i == 0 || i >= files_most(w) || !file_tell(mut w, i) { return }
+    // whoever opens a file mostly asks how long it is next
+    if (x == N_STAT || (w.empties_on && (x == N_OPEN || x == N_OPENAT))) && w.files[i].kind == F_REG { facts_tell(mut w, i) }
+    w64(board_at(w.cards, p, fd), p << 32 | i)
+}
+/// What a stat says of an open file, until the file or its pages change.
+fn facts_tell(mut w: World, i: u64) needs { K, std.Unsafe } {
+    let ino = w.files[i].ino
+    let n = w.nodes.get(ino.to_u64())
+    let q = card_pages(w.cards, bytes_key(n, ino))
+    if r64(q + P_FACTS) != 0 || r64(q + P_KEY) != bytes_key(n, ino) { return }
+    w.at_m = if w.mounted { w.files[i].m } else { 0 }
+    stat_words(mut w, facts_at(w.cards, bytes_key(n, ino)), n, ino_of(w, ino, n), ino)
+    std.sync.fence(.Release)
+    w64(q + P_FACTS, 1)
+}
+fn file_tell(mut w: World, i: u64) -> bool needs { K, std.Unsafe } {
+    let kind = w.files[i].kind
+    let c = card_file(w.cards, i)
+    if kind == F_READ_END || kind == F_WRITE_END {
+        let p = w.files[i].a
+        if p >= C_PIPES || !pipe_tell(mut w, p) { return false }
+        if r64(c + C_OUT) == 0 { card_put(w, c, if kind == F_READ_END { 2 } else { 3 }, 0, p, 0) }
+        return true
+    }
+    // direct reads (0x10000) want their address and length checked
+    if kind != F_REG || w.files[i].b == SECRET || w.files[i].b == QUIET || (w.files[i].flags & 3 == 1 && !w.empties_on) || w.files[i].flags & (O_PATH | 0x10000) != 0 { return false }
+    let ino = w.files[i].ino
+    if ino == 0 || ino & PROC != 0 { return false }
+    let n = w.nodes.get(ino.to_u64())
+    if !n.known || n.kind != N_FILE || n.host != 0 || n.pipe != 0 || (if n.pages == 0 { !w.empties_on } else { n.by != w.id }) { return false }
+    let key = bytes_key(n, ino)
+    let q = card_pages(w.cards, key)
+    if r64(q + P_KEY) != key {
+        // another file's card may lie here: it goes
+        pages_out(w, q)
+        w64(q + P_INO, ino.to_u64()); w64(q + P_SIZE, n.size); w64(q + P_ROOM, n.room); w64(q + P_KEY, key)
+        let _ = K.swap32(GOING, 0, q)
+    }
+    if r64(c + C_OUT) != 0 && r64(c + F_KEY) != key { file_shut(mut w, i) }
+    if r64(c + C_OUT) == 0 { card_put(w, c, if w.files[i].flags & 3 == 1 { 4 } else { 1 }, w.files[i].pos, key, ino.to_u64()); w64(c + F_MORE, (if w.files[i].flags & 3 == 0 { 1 } else { 0 }) | w.files[i].m.to_u64() << 8) }
+    true
+}
+fn card_put(w: World, c: u64, what: u64, pos: u64, key: u64, ino: u64) needs { K, std.Unsafe } {
+    card_lock(w, c)
+    w64(c + F_WHAT, what); w64(c + F_POS, pos); w64(c + F_KEY, key); w64(c + F_INO, ino); w64(c + C_OUT, 1)
+    card_free(w, c)
+}
+/// Puts the bytes of a pipe out, when they are few: what is copied here is copied once more than on the long way.
+fn pipe_tell(mut w: World, p: u64) -> bool needs { K, std.Unsafe } {
+    let c = card_pipe(w.cards, p)
+    if r64(c + C_OUT) != 0 { return r64(c + Q_OWE) == 0 }
+    if w.pipes[p].stays > 0 { w.pipes[p].stays -= 1; return false }
+    pipe_goes(mut w, p, 0)
+}
+/// `owe`: 0, or the seat + 1 that gets it although somebody sleeps over it (owe.blood), and then only if somebody does.
+fn pipe_goes(mut w: World, p: u64, owe: u64) -> bool needs { K, std.Unsafe } {
+    let c = card_pipe(w.cards, p)
+    let n = w.pipes[p].data.len() - w.pipes[p].from_
+    // an epoll tells of pipes in the order the bytes came, which nobody writes down here
+    // nor does a ring that waits for one sleep where `pipe_lonely` looks
+    if w.urings.len() > 0 || (w.listen && w.pipes[p].named) || w.pipes[p].packet || w.pipes[p].heard || w.pipes[p].readers == 0 || w.pipes[p].writers == 0 || w.pipes[p].room != RING || n > PG || w.pipes[p].gifts.len() > 0 || w.pipes[p].lent.len() > 0 || pipe_lonely(mut w, p) != (owe == 0) { return false }
+    if r64(c + Q_AT) == 0 { if room_near(w) { return false }; let m = if w.calls_tease == 10 { K.pages(RING) } else { K.pages_if(RING) }; if m == 0 { return false }; w64(c + Q_AT, m) }
+    let a = w.pipes[p].from_
+    card_lock(w, c)
+    if n > 0 { let _ = K.copy_in(r64(c + Q_AT), w.pipes[p].data[a..a + n], n) }
+    w.pipes[p].data.clear(); w.pipes[p].from_ = 0; pipe_pays(mut w, p)
+    w64(c + Q_HEAD, 0); w64(c + Q_TAIL, n); w64(c + Q_FIRST, n); w64(c + Q_OWE, owe); w64(c + C_OUT, 1)
+    card_free(w, c)
+    true
+}
+/// Counts what this seat answered. Its program is still the one that asked.
+fn calls_back(mut w: World, k: u64) needs { std.Unsafe } {
+    if w.cards == 0 || w.cur >= w.tasks.len() { return }
+    let q = w.seats[k].page + S_DID
+    let g = w.seats[k].page + S_NAMED
+    if r64(g) != 0 { w.names_n += r64(g); w64(g, 0) }
+    if r64(q) | r64(q + 16) == 0 { return }
+    let p = w.tasks[w.cur].proc
+    w.procs[p].syscr += r64(q); w.procs[p].rchar += r64(q + 8); w.procs[p].syscw += r64(q + 16); w.procs[p].wchar += r64(q + 24)
+    w.calls_n += r64(q) + r64(q + 16)
+    for i in 0..4u64 { w64(q + i * 8, 0) }
+}
+
+// ---- without the one lock from here on
+
+/// Answers the call in frame `f` of the seat with this page. False: it is for the long way, and nothing has happened that asking again would not do over.
+fn near_call(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
+    let who = r64(page + S_CALLS)
+    if who == 0 || r64(f + X_CALL) != 1 { return false }
+    let x = r64(f + X_AX) & 0xffffffff
+    let fd = r64(f + X_DI) & 0xffffffff
+    if x == N_SIGMASK || x == N_YIELD || x == N_FUTEX || x == N_CLOCK || x == N_RANDOM { return small_near(page, f, x) }
+    if x == N_ACTION {
+        let g = fd
+        if r64(page + S_ACTS) == 0 || g == 0 || g > 64 || r64(page + S_PLAIN) >> (g - 1) & 1 == 0 || r64(f + X_SI) != 0 || r64(f + X_DX) == 0 || r64(f + X_10) != 8 { return false }
+        let s = r64(page + S_SPACE)
+        if s == 0 || !K.swap32(0, 1, s) { return false }
+        w64(page + S_NEAR, 1)
+        let ok = user_near(page, s, r64(f + X_DX), 0, page + S_ZEROS, 32, true)
+        w64(page + S_NEAR, 0)
+        let _ = K.swap32(1, 0, s)
+        if !ok { return false }
+        w64(f, 0); w64(f + F_DO, 0)
+        return true
+    }
+    // newfstatat with an empty name and the flag for that is how the C library asks what fstat asks
+    if x == N_STATAT && r64(f + X_10) & 0xfffff7ff == 0x1000 {
+        let s = r64(page + S_SPACE)
+        if s == 0 || r64(page + S_ROADS) & 16 == 0 || fd >= C_FDS || r64(f + X_SI) == 0 { return false }
+        let a = r64(page + S_CARDS)
+        let b = board_at(a, who - 1, fd)
+        let e = r64(b)
+        if e == 0 || e >> 32 != who - 1 { return false }
+        let c = card_file(a, e & 0xffffffff)
+        if r64(c + C_OUT) == 0 || !K.swap32(0, 1, s) { return false }
+        w64(page + S_NEAR, 1)
+        let rc = LONG
+        let t = page + S_PATH
+        if user_near(page, s, r64(f + X_SI), 0, t, 1, false) && r8(t) == 0 { rc = facts_near(page, a, b, e, c, s, r64(f + X_DX)) }
+        w64(page + S_NEAR, 0)
+        let _ = K.swap32(1, 0, s)
+        if rc == LONG { return false }
+        w64(f, rc.to_u64())
+        w64(f + F_DO, 0)
+        return true
+    }
+    if x == N_STATAT || x == N_STAT4 || x == N_LSTAT || x == N_ACCESS || x == N_ACCESSAT || ((x == N_OPEN || x == N_OPENAT) && r64(page + S_OPENS) != 0) {
+        let s = r64(page + S_SPACE)
+        if s == 0 || r64(page + S_NAMES) == 0 || !K.swap32(0, 1, s) { return false }
+        w64(page + S_NEAR, 1)
+        let rc = if x == N_OPEN || x == N_OPENAT { open_near(page, f, s, x) } else { names_near(page, f, s, x) }
+        w64(page + S_NEAR, 0)
+        let _ = K.swap32(1, 0, s)
+        if rc == LONG { return false }
+        w64(f, rc.to_u64())
+        w64(f + F_DO, 0)
+        return true
+    }
+    if x == N_STATX {
+        let s = r64(page + S_SPACE)
+        if s == 0 || r64(page + S_ROADS) & 4 == 0 || !K.swap32(0, 1, s) { return false }
+        w64(page + S_NEAR, 1)
+        let rc = statx_near(page, f, who, s)
+        w64(page + S_NEAR, 0)
+        let _ = K.swap32(1, 0, s)
+        if rc == LONG { return false }
+        w64(f, rc.to_u64())
+        w64(f + F_DO, 0)
+        return true
+    }
+    if x != N_READ && x != N_WRITE && x != N_SEEK && x != N_STAT && x != N_IOCTL && x != N_CLOSE && x != N_PREAD || fd >= C_FDS { return false }
+    let more_ = r64(page + S_ROADS)
+    if x == N_PREAD && more_ & 1 == 0 { return false }
+    let a = r64(page + S_CARDS)
+    let b = board_at(a, who - 1, fd)
+    let e = r64(b)
+    if e == 0 || e >> 32 != who - 1 { return false }
+    let c = card_file(a, e & 0xffffffff)
+    if r64(c + C_OUT) == 0 { return false }
+    let what = r64(c + F_WHAT)
+    let n = r64(f + X_DX)
+    let rc = LONG
+    if x == N_CLOSE {
+        // with several threads the numbers lie on the space's card, under its lock
+        if r64(page + S_OPENS) & 4 == 0 { rc = shut_near(page, b, e, c, fd, page + S_FREEN) } else {
+            let s = r64(page + S_SPACE)
+            if s == 0 || !K.swap32(0, 1, s) { return false }
+            w64(page + S_NEAR, 1)
+            if r64(s + C_NUMWHO) == r64(page + S_SERIAL) { rc = shut_near(page, b, e, c, fd, s + C_NUMN) }
+            w64(page + S_NEAR, 0)
+            let _ = K.swap32(1, 0, s)
+        }
+    } else if x == N_IOCTL {
+        // whether a plain file is a terminal
+        if (what != 1 && what != 4) || r64(f + X_SI) & 0xffffffff != 0x5401 { return false }
+        rc = -25
+    } else if x == N_SEEK && (what == 2 || what == 3) {
+        // a pipe has no place, and is one as long as the descriptor means it: that is looked at last
+        if more_ & 2 == 0 || n & 0xffffffff > 2 { return false }
+        std.sync.fence(.Acquire)
+        if !still(page, b, e, c) { return false }
+        rc = -29
+    } else if x == N_SEEK {
+        if (what != 1 && what != 4) || n & 0xffffffff > 2 { return false }
+        rc = place_near(page, a, b, e, c, r64(f + X_SI), n & 0xffffffff)
+    } else {
+        // the space's lock keeps the program's pages where they are while they are copied to or from
+        let s = r64(page + S_SPACE)
+        if s == 0 || (if x == N_STAT { what != 1 && what != 4 } else if x == N_PREAD { what != 1 || n == 0 || r64(f + X_10) >= MOST } else if what == 4 { true } else { n == 0 || (n > RING && (what != 1 || more_ & 1 == 0)) || (x == N_READ) == (what == 3) }) { return false }
+        if !K.swap32(0, 1, s) { return false }
+        w64(page + S_NEAR, 1)
+        rc = if x == N_STAT { facts_near(page, a, b, e, c, s, r64(f + X_SI)) } else if what == 1 { file_near(page, a, b, e, c, s, r64(f + X_SI), n, if x == N_PREAD { r64(f + X_10) } else { AT_PLACE }) } else { pipe_near(page, a, b, e, c, s, r64(f + X_SI), n, x == N_WRITE) }
+        w64(page + S_NEAR, 0)
+        let _ = K.swap32(1, 0, s)
+        if rc != LONG && x != N_STAT { let q = page + S_DID + (if x == N_WRITE { 16 } else { 0 }); w64(q, r64(q) + 1); w64(q + 8, r64(q + 8) + rc.to_u64()) }
+    }
+    if rc == LONG { return false }
+    w64(f, rc.to_u64())
+    w64(f + F_DO, 0)
+    true
+}
+/// Whether the descriptor still means this open file, and its card is out. With the lock that whoever closes it has to take.
+@inline fn still(page: u64, b: u64, e: u64, c: u64) -> bool needs { std.Unsafe } { r64(page + S_CTEASE) == 1 || (r64(b) == e && r64(c + C_OUT) != 0) }
+/// lseek from the start, from here, or from the end.
+@overflow(wrap) fn place_near(page: u64, a: u64, b: u64, e: u64, c: u64, off: u64, how: u64) -> i64 needs { K, std.Unsafe } {
+    let mine = K.swap32(0, 1, c)
+    if !mine && r64(page + S_CTEASE) != 3 { return LONG }
+    let rc = LONG
+    if still(page, b, e, c) && (r64(c + F_WHAT) == 1 || r64(c + F_WHAT) == 4) {
+        let from_ = if how == 0 { 0 } else if how == 1 { r64(c + F_POS) } else { size_near(page, a, r64(c + F_KEY), r64(c + F_INO)) }
+        let to = from_ + off
+        // what is negative or too far gets its error on the long way
+        if from_ < MOST && to < MOST { w64(c + F_POS, to); rc = to.to_i64() }
+    }
+    if mine { let _ = K.swap32(1, 0, c) }
+    rc
+}
+/// This seat reads through the card at `q`, if it is about this table of this file. First it says so, then it looks whether somebody is taking the card back; who does that marks
+/// the card first and then looks at all seats. Both with a barrier between, so one of the two sees the other. Nothing that several processors read is written here.
+fn pages_in_use(page: u64, a: u64, q: u64, key: u64, ino: u64) -> bool needs { K, std.Unsafe } {
+    let no = ((q - a) / CARD_BYTES + 1).to_u32()
+    if !K.swap32(0, no, page + S_READS) { return false }
+    if r32(q) & GOING == 0 && r64(q + P_KEY) == key && r64(q + P_INO) == ino { return true }
+    pages_left_be(page)
+    false
+}
+fn pages_left_be(page: u64) needs { std.Unsafe } { std.sync.fence(.Release); w32(page + S_READS, 0) }
+fn size_near(page: u64, a: u64, key: u64, ino: u64) -> u64 needs { K, std.Unsafe } {
+    let q = card_pages(a, key)
+    if !pages_in_use(page, a, q, key, ino) { return MOST }
+    let n = r64(q + P_SIZE)
+    pages_left_be(page)
+    n
+}
+/// `at_`: where to read, or AT_PLACE: where the file stands, which then moves.
+fn file_near(page: u64, a: u64, b: u64, e: u64, c: u64, s: u64, va: u64, n: u64, at_: u64) -> i64 needs { K, std.Unsafe } {
+    let mine = K.swap32(0, 1, c)
+    if !mine && r64(page + S_CTEASE) != 3 { return LONG }
+    let rc = LONG
+    if still(page, b, e, c) && r64(c + F_WHAT) == 1 {
+        let key = r64(c + F_KEY)
+        let q = card_pages(a, key)
+        if pages_in_use(page, a, q, key, r64(c + F_INO)) {
+            let pos = if at_ == AT_PLACE { r64(c + F_POS) } else { at_ }
+            rc = file_copy(page, s, key, r64(q + P_SIZE), r64(q + P_ROOM), pos, va, n)
+            pages_left_be(page)
+            if rc > 0 && at_ == AT_PLACE { w64(c + F_POS, pos + rc.to_u64()) }
+        }
+    }
+    if mine { let _ = K.swap32(1, 0, c) }
+    rc
+}
+/// The 144 bytes of a stat, to the program.
+fn facts_near(page: u64, a: u64, b: u64, e: u64, c: u64, s: u64, va: u64) -> i64 needs { K, std.Unsafe } {
+    if !K.swap32(0, 1, c) { return LONG }
+    let rc = LONG
+    if still(page, b, e, c) && (r64(c + F_WHAT) == 1 || r64(c + F_WHAT) == 4) {
+        let key = r64(c + F_KEY)
+        let q = card_pages(a, key)
+        if pages_in_use(page, a, q, key, r64(c + F_INO)) {
+            if r64(q + P_FACTS) != 0 { std.sync.fence(.Acquire); if user_near(page, s, va, 0, facts_at(a, key), STAT_BYTES, true) { rc = 0 } }
+            pages_left_be(page)
+        }
+    }
+    let _ = K.swap32(1, 0, c)
+    rc
+}
+/// Copies from the pages of a file to the program. A page that isn't there, on either side, is for the long way, which then copies everything again.
+fn file_copy(page: u64, s: u64, table: u64, size: u64, room: u64, pos: u64, va: u64, want: u64) -> i64 needs { K, std.Unsafe } {
+    if pos >= size { return 0 }
+    let n = std.num.min(want, size - pos)
+    if n > (if r64(page + S_ROADS) & 8 != 0 { RING * 4 } else { RING }) { return LONG } // the space and the card are not held for longer than that
+    let host = r64(page + S_KEEP + K_HOST)
+    let done: u64 = 0
+    let seen: u64 = 0
+    while done < n {
+        let i = (pos + done) / PG
+        if i >= room { return LONG }
+        if room == FAR { return LONG }
+        // as in `pg`: a long file has its table in two steps
+        let p = i * 4 + table
+        // a part of the table where no page of the file was ever entered may not exist itself, and only who has the one lock may make it
+        let asks = r64(page + S_CTEASE) != 11
+        if room > FLAT { let y = table + i / 1024 * 8; if asks && K.there(y) == 0 { return LONG }; let t = r64(y); if t == 0 { return LONG }; p = t + i % 1024 * 4 }
+        if asks && p / PG != seen { if K.there(p) == 0 { return LONG }; seen = p / PG }
+        let g = r32(p).to_u64()
+        if g == 0 { return LONG }
+        let k = std.num.min(n - done, PG - (pos + done) % PG)
+        if !user_near(page, s, va, done, host + g * PG + (pos + done) % PG, k, true) { return LONG }
+        done += k
+    }
+    n.to_i64()
+}
+/// Copies `k` bytes between `at_` and the program's memory from `va + done` on.
+@overflow(wrap) fn user_near(page: u64, s: u64, va: u64, done: u64, at_: u64, k: u64, to_it: bool) -> bool needs { K, std.Unsafe } {
+    let gone: u64 = 0
+    while gone < k {
+        let x = va + done + gone
+        let h = spot_near(page + S_KEEP, s, x, to_it)
+        if h == 0 { return false }
+        let m = std.num.min(k - gone, PG - x % PG)
+        let _ = if to_it { K.copy(h, at_ + gone, m) } else { K.copy(at_ + gone, h, m) }
+        gone += m
+    }
+    true
+}
+/// Where the byte at `va` of the program lies; 0 when the program could not touch it right now itself. A page that was never there is made, as its own touch would.
+fn spot_near(q: u64, s: u64, va: u64, write: bool) -> u64 needs { K, std.Unsafe } {
+    let h = walk_near(q, s, va, write)
+    if h > 1 { return h }
+    // only where nothing was: the processor may still remember a page that was there before, and nobody would tell it
+    if h == 0 || !near_page(q, s, va, write) { return 0 }
+    let g = walk_near(q, s, va, write)
+    if g > 1 { g } else { 0 }
+}
+/// 0: not to be touched, 1: nothing there yet.
+@overflow(wrap) fn walk_near(q: u64, s: u64, va: u64, write: bool) -> u64 needs { std.Unsafe } {
+    if va >= LIMIT { return 0 }
+    let host = r64(q + K_HOST)
+    let h = host - RAM
+    let e4 = r64(host + r64(s + C_ROOT) * PG + (va >> 39 & (GIGS / 512 - 1)) * 8)
+    if e4 & 1 == 0 { return 1 }
+    let e3 = r64(h + (e4 & 0xfffffffff000) + (va >> 30 & 511) * 8)
+    if e3 & 1 == 0 { return 1 }
+    let e2 = r64(h + (e3 & 0xfffffffff000) + (va >> 21 & 511) * 8)
+    if e2 & 1 == 0 { return 1 }
+    // a table that two programs share since a fork is not written through
+    if write && e2 & E_WRITE == 0 { return 0 }
+    let wide = is_wide(e2)
+    let e = if wide { e2 } else { r64(h + (e2 & 0xfffffffff000) + (va >> 12 & 511) * 8) }
+    if e == 0 { return 1 }
+    // pages of a file several programs write have to be marked as written; keys are asked about on the long way
+    if e & 1 == 0 || e & E_USER == 0 || (!wide && e & E_MET == 0) || (write && (is_ro(e) || e & E_SHARED != 0)) || e >> 59 & 15 != 0 { return 0 }
+    if wide { h + (e & 0xffffffe00000) + va % 0x200000 } else { h + (e & 0xfffffffff000) + va % PG }
+}
+fn pipe_near(page: u64, a: u64, b: u64, e: u64, c: u64, s: u64, va: u64, n: u64, writes: bool) -> i64 needs { K, std.Unsafe } {
+    let p = r64(c + F_KEY)
+    if p >= C_PIPES { return LONG }
+    let q = card_pipe(a, p)
+    // whoever closes an end takes the pipe back, so its lock stands for the open file's too
+    if !K.swap32(0, 1, q) { return LONG }
+    let rc = LONG
+    if still(page, b, e, c) && r64(c + F_KEY) == p && r64(c + F_WHAT) == (if writes { 3 } else { 2 }) && r64(q + C_OUT) != 0 {
+        // somebody sleeps over it: only the seat that will tell him
+        let owe = r64(q + Q_OWE)
+        let head = r64(q + Q_HEAD); let tail = r64(q + Q_TAIL)
+        // empty or full, or so full that a reader has to say that there is room again: somebody may have to sleep or be told
+        let k = if writes { if n <= RING - (tail - head) { n } else { 0 } } else if tail - head + PG > RING { 0 } else { std.num.min(n, tail - head) }
+        if k > 0 && (owe == 0 || owe == r64(page + S_CPU) + 1) && ring_near(page, s, r64(q + Q_AT), if writes { tail } else { head }, va, k, !writes) {
+            if writes && owe != 0 && r64(page + S_OWE_AT) == 0 { w64(page + S_OWE_AT, K.ticks()) }
+            if writes { w64(q + Q_TAIL, tail + k) } else { w64(q + Q_HEAD, head + k) }
+            rc = k.to_i64()
+        }
+    }
+    let _ = K.swap32(1, 0, q)
+    rc
+}
+fn ring_near(page: u64, s: u64, ring: u64, from_: u64, va: u64, n: u64, to_it: bool) -> bool needs { K, std.Unsafe } {
+    let done: u64 = 0
+    while done < n {
+        let k = std.num.min(n - done, RING - (from_ + done) % RING)
+        if !user_near(page, s, va, done, ring + (from_ + done) % RING, k, to_it) { return false }
+        done += k
+    }
+    true
+}

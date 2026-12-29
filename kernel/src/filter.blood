@@ -1,0 +1,1133 @@
+/// nf_tables: the rules `iptables` and `nft` keep in the kernel, one set for each network.
+///
+/// Tables, chains, rules and sets are stored as they were sent and handed back the same. A connection, or a datagram, is then walked through
+/// the chains it would pass on a real Linux (`passes`), as a packet that has only what rules ask about: addresses, ports, devices and its state.
+/// A rule with something in it that isn't known here is refused when it is made, never kept and ignored. Counters stay at zero.
+namespace kern
+
+pub struct NfTable { fam: u8, name: str, h: u64, flags: Vec<u8>, note: Vec<u8> }
+pub struct NfChain { fam: u8, table: str, name: str, h: u64, hook: i64 = -1, prio: i32 = 0, typ: str = "filter", drop_: bool = false, note: Vec<u8> }
+pub struct NfRule { fam: u8, table: str, chain: str, h: u64, does: Vec<u8>, compat: Vec<u8>, note: Vec<u8> }
+pub struct NfSet { fam: u8, table: str, name: str, h: u64, id: Vec<u8>, says: Vec<(u32, Vec<u8>)>, all: Vec<Vec<u8>>, flags: u32 = 0 }
+pub struct Fw { tables: Vec<NfTable>, chains: Vec<NfChain>, rules: Vec<NfRule>, sets: Vec<NfSet>, gen: u32 = 1, last: u64 = 0, old: Vec<OldTable>, ids: Vec<u32> = [], now: u64 = 0 }
+fn no_fw() -> Fw { Fw { tables: [], chains: [], rules: [], sets: [], old: [] } }
+
+fn be32(v: u32) -> Vec<u8> { let o: Vec<u8> = []; put_be(mut o, v.to_u64(), 4); o }
+fn be64(v: u64) -> Vec<u8> { let o: Vec<u8> = []; put_be(mut o, v, 8); o }
+fn be_in(a: Vec<(u32, Vec<u8>)>, k: u32) -> u64 { if attr_of(a, k) is .Some(v) { be(v, 0, std.num.min(v.len(), 8)) } else { 0 } }
+fn zs(s: str) -> Vec<u8> { let o = std.bytes.of_str(s); o.push(0); o }
+fn nf_nest(mut b: Vec<u8>, kind: u16, v: Vec<u8>) { nl_attr(mut b, kind | 0x8000, v) }
+fn nf_put(mut w: World, f: u64, kind: u32, multi: bool, seq: u32, fam: u8, gen: u32, body: Vec<u8>) { let b: Vec<u8> = [fam, 0, (gen >> 8 & 255).to_u8(), (gen & 255).to_u8()]; b.push_bytes(body); nl_put(mut w, f, 0xa00 | kind, if multi { 2 } else { 0 }, seq, b) }
+
+fn nf_table_msg(x: NfTable, uses: u64) -> Vec<u8> { let b: Vec<u8> = []; nl_attr(mut b, 1, zs(x.name)); nl_attr(mut b, 2, x.flags.clone()); nl_attr(mut b, 3, be32(uses.to_u32())); nl_attr(mut b, 4, be64(x.h)); if x.note.len() > 0 { nl_attr(mut b, 6, x.note.clone()) }; b }
+fn nf_chain_msg(x: NfChain, uses: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    nl_attr(mut b, 1, zs(x.table)); nl_attr(mut b, 2, be64(x.h)); nl_attr(mut b, 3, zs(x.name))
+    if x.hook >= 0 {
+        let h: Vec<u8> = []
+        nl_attr(mut h, 1, be32(x.hook.to_u32())); nl_attr(mut h, 2, be32(x.prio.to_u32()))
+        nf_nest(mut b, 4, h); nl_attr(mut b, 5, be32(if x.drop_ { 0 } else { 1 })); nl_attr(mut b, 7, zs(x.typ)); nl_attr(mut b, 10, be32(1))
+        let c: Vec<u8> = []; nl_attr(mut c, 1, be64(0)); nl_attr(mut c, 2, be64(0)); nf_nest(mut b, 8, c)
+    }
+    nl_attr(mut b, 6, be32(uses.to_u32()))
+    if x.note.len() > 0 { nl_attr(mut b, 12, x.note.clone()) }
+    b
+}
+fn nf_rule_msg(x: NfRule, before: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    nl_attr(mut b, 1, zs(x.table)); nl_attr(mut b, 2, zs(x.chain)); nl_attr(mut b, 3, be64(x.h))
+    if before != 0 { nl_attr(mut b, 6, be64(before)) }
+    nf_nest(mut b, 4, x.does.clone())
+    if x.compat.len() > 0 { nf_nest(mut b, 5, x.compat.clone()) }
+    if x.note.len() > 0 { nl_attr(mut b, 7, x.note.clone()) }
+    b
+}
+/// The parts of a rule: (name, what it was given).
+fn nf_parts(does: Vec<u8>) -> Vec<(str, Vec<(u32, Vec<u8>)>)> {
+    let o: Vec<(str, Vec<(u32, Vec<u8>)>)> = []
+    for x in nl_attrs(does, 0) { let a = nl_attrs(x.1, 0); o.push((name_in(a, 1), nl_attrs(attr_of(a, 2) ?? [], 0))) }
+    o
+}
+/// The chain a verdict goes to, and its code.
+fn nf_verdict(data: Vec<u8>, mut to: str) -> i32 { let v = nl_attrs(attr_of(nl_attrs(data, 0), 2) ?? [], 0); to = name_in(v, 2); (be_in(v, 1) & 0xffffffff).to_u32().to_i32() }
+/// A number of a rule: 32 bits, the first four bytes of what was given.
+fn n32(a: Vec<(u32, Vec<u8>)>, k: u32) -> u64 { if attr_of(a, k) is .Some(v) { be(v, 0, std.num.min(v.len(), 4)) } else { 0 } }
+/// Whether `l` bytes fit in the registers from `r` on. Register 0 is the verdict: only a value that is written may go there.
+fn reg_ok(r: u64, l: u64) -> i32 { if r > 23 || (r > 4 && r < 8) { return -34 }; if r == 0 || l == 0 { return -22 }; if reg_at(r) + l > 80 { -34 } else { 0 } }
+fn word_ok(a: Vec<(u32, Vec<u8>)>, k: u32) -> i32 { if attr_of(a, k) is .Some(v) { if v.len() < 4 { -34 } else { 0 } } else { -22 } }
+fn value_in(a: Vec<(u32, Vec<u8>)>, k: u32) -> Vec<u8> { attr_of(nl_attrs(attr_of(a, k) ?? [], 0), 1) ?? [] }
+/// What an expression says about itself. The error, or 0.
+fn nf_says(what: str, a: Vec<(u32, Vec<u8>)>) -> i32 {
+    for k in 1..8u32 { if attr_of(a, k) is .Some(v) { if v.len() < 4 && !(what == "match" || what == "target" || (what == "lookup" && k == 1) || what == "log" || ((what == "ct" || what == "reject") && k > 1) || what == "nat") { return -34 } } }
+    if what == "payload" {
+        for k in 2..5u32 { let e = word_ok(a, k); if e != 0 { return e } }
+        if n32(a, 2) > 3 { return -95 }
+        if n32(a, 3) > 255 || n32(a, 4) > 255 { return -34 }
+        return reg_ok(n32(a, if attr_of(a, 5).is_some() { 5 } else { 1 }), n32(a, 4))
+    }
+    if what == "meta" { let e = word_ok(a, 2); if e != 0 { return e }; let k = n32(a, 2); return reg_ok(n32(a, if attr_of(a, 3).is_some() { 3 } else { 1 }), if k == 6 || k == 7 { 16 } else if k == 1 || k == 8 || k == 9 { 2 } else if k == 15 || k == 16 { 1 } else { 4 }) }
+    if what == "cmp" { let e = word_ok(a, 2); if e != 0 { return e }; if n32(a, 2) > 5 { return -22 }; return reg_ok(n32(a, 1), value_in(a, 3).len()) }
+    if what == "range" { let e = word_ok(a, 2); if e != 0 { return e }; let l = value_in(a, 3).len(); if n32(a, 2) > 1 || value_in(a, 4).len() != l { return -22 }; return reg_ok(n32(a, 1), l) }
+    if what == "bitwise" {
+        let e = word_ok(a, 3); if e != 0 { return e }
+        let l = n32(a, 3)
+        if l > 255 { return -34 }
+        for k in 1..3u32 { let r = reg_ok(n32(a, k), l); if r != 0 { return r } }
+        for k in 4..6u32 { if attr_of(a, k).is_some() && (value_in(a, k).len() != l || l > 16) { return if value_in(a, k).len() > 16 { -75 } else { -22 } } }
+        return 0
+    }
+    if what == "immediate" { if attr_of(a, 1).is_none() || attr_of(a, 2).is_none() { return -22 }; let d = nl_attrs(attr_of(a, 2) ?? [], 0); let v = value_in(a, 2)
+        if v.len() > 16 { return -75 }
+        if (attr_of(d, 2).is_some()) != (n32(a, 1) == 0) { return if n32(a, 1) & 0xff > 23 { -34 } else { -22 } }
+        if n32(a, 1) != 0 { return reg_ok(n32(a, 1), v.len()) }
+        let c = attr_of(d, 2) ?? []; let q = nl_attrs(c, 0)
+        if attr_of(q, 2) is .Some(t) { if t.len() == 0 { return -34 } }
+        let e = word_ok(q, 1); if e != 0 { return e }
+        let k = n32(q, 1).to_u32().to_i32()
+        return if k == 0 || k == 1 || k == 3 || (k < 0 && k >= -5) { 0 } else { -22 }
+    }
+    if what == "lookup" { let e = word_ok(a, 2); if e != 0 { return e }; let r = reg_ok(n32(a, 2), 1); if r != 0 { return r }; if attr_of(a, 3).is_some() && n32(a, 3) != 0 { return reg_ok(n32(a, 3), 1) }; return 0 }
+    if what == "ct" { let e = word_ok(a, 2); if e != 0 { return e }; 
+        // zones, counts and helpers of connections aren't kept: refused, not passed over
+        let k = n32(a, 2); let puts = attr_of(a, 4).is_some()
+        if puts { if k > 23 { return -95 }; if attr_of(a, 3).is_some() || (k != 3 && k != 13 && k != 18) { return -95 } }
+        else if !(k <= 3 || (k >= 7 && k <= 13) || (k >= 19 && k <= 22)) { return -95 }
+        else if k != 7 && k != 10 && (k >= 8 && k <= 12 || k >= 19) != attr_of(a, 3).is_some() { return -22 }
+        if attr_of(a, 3) is .Some(v) { if v.len() != 1 || v[0] > 1 { return -22 } }
+        return reg_ok(n32(a, if puts { 4 } else { 1 }), if k == 13 { 16 } else { 1 })
+    }
+    if what == "fib" { let e = word_ok(a, 2); if e != 0 { return e }; return reg_ok(n32(a, 1), 4) }
+    if what == "nat" { let e = word_ok(a, 1); if e != 0 { return e }; for k in 3..7u32 { if attr_of(a, k).is_some() { let r = reg_ok(n32(a, k), if k < 5 { if n32(a, 2) == 2 { 4 } else { 16 } } else { 2 }); if r != 0 { return r } } }; return 0 }
+    if what == "redir" || what == "masq" { for k in 1..4u32 { if attr_of(a, k).is_some() && !(k == (if what == "redir" { 3 } else { 1 })) { let r = reg_ok(n32(a, k), 2); if r != 0 { return r } } }; return 0 }
+    if what == "numgen" {
+        for k in [2u32, 3u32] { let e = word_ok(a, k); if e != 0 { return e } }
+        let m = n32(a, 2); let o = n32(a, 4)
+        if m == 0 { return -34 }
+        if o + m - 1 > 0xffffffff { return -75 }
+        if n32(a, 3) > 1 { return -95 }
+        return reg_ok(n32(a, 1), 4)
+    }
+    if what == "match" || what == "target" {
+        let t = name_in(a, 1); let l = (attr_of(a, 3) ?? []).len(); let rev = n32(a, 2)
+        // as long as what iptables gives for that name and revision, rounded up to eight
+        if (t == "set" && (rev > 4 || what != "match")) || (t == "SET" && (rev > 3 || what != "target")) { return -2 }
+        let need: u64 = if t == "set" { if rev == 0 { 32 } else if rev < 3 { 8 } else { 48 } } else if t == "SET" { if rev == 0 { 64 } else if rev < 3 { rev * 8 } else { 24 } } else if t == "conntrack" { if rev < 2 { 152 } else { 160 } } else if t == "addrtype" { if rev == 0 { 16 } else { 8 } } else if t == "tcp" || t == "mark" { 16 } else if t == "udp" { 16 } else if t == "icmp" || t == "icmp6" { 8 } else if t == "multiport" { if rev == 0 { 32 } else { 48 } } else if t == "state" { 8 } else if t == "statistic" || t == "owner" { 24 } else if t == "recent" { if rev == 0 { 216 } else { 232 } } else if t == "iprange" { 72 } else if t == "connmark" || t == "CONNMARK" { 16 } else if t == "CT" { if rev == 0 { 40 } else { 72 } } else if (t == "DNAT" && rev == 0) || ((t == "SNAT" || t == "REDIRECT" || t == "MASQUERADE") && rev == 0) { 24 } else if t == "DNAT" { 40 } else if t == "SNAT" { 40 } else { 0 }
+        if what == "match" { if (t == "conntrack" && (rev == 0 || rev > 3)) || (one_of(t, "tcp udp icmp icmp6") && rev > 0) || (t == "addrtype" && rev > 1) || (t == "state" && rev > 0) || (one_of(t, "comment statistic") && rev > 0) || (one_of(t, "mark multiport owner iprange connmark") && rev != 1) || (t == "recent" && rev > 1) { return -2 } }
+        if t == "conntrack" && rev == 3 { need = 168 }
+        if (what == "match" && need > 0 && l != need) || l < need { return -22 }
+        if t == "NETMAP" { if what != "target" || rev != 0 { return -2 }; if l != 24 && l != 40 || (l == 24 && le_at(attr_of(a, 3) ?? [], 0, 4) != 1) || le_at(attr_of(a, 3) ?? [], if l == 24 { 4 } else { 0 }, 4) & 1 == 0 { return -22 } }
+        if t == "CT" { let b = attr_of(a, 3) ?? []; for i in 2..(if rev == 0 { 28u64 } else { 60u64 }) { if (i < 4 || i >= 12) && i < b.len() && b[i] != 0 { return -95 } } } // zones, helpers and timeouts of connections
+        if what == "target" && ((t == "CONNMARK" && (rev == 0 || rev > 2)) || (t == "CT" && rev > 2)) { return -2 }
+        if what == "match" && !xt_ok(t, attr_of(a, 3) ?? []) { return -22 }
+    }
+    0
+}
+/// A rule may name a set only by the number it has in this batch, as a set without a name of its own has no other yet: from now on by its name.
+fn nf_named(fw: Fw, fam: u8, table: str, does: Vec<u8>) -> Vec<u8> {
+    let o: Vec<u8> = []
+    for x in nl_attrs(does, 0) {
+        let a = nl_attrs(x.1, 0); let what = name_in(a, 1)
+        let at_: u32 = if what == "lookup" { 4 } else if what == "dynset" { 2 } else { 0 }
+        let d = nl_attrs(attr_of(a, 2) ?? [], 0)
+        let id = if at_ == 0 { [] } else { attr_of(d, at_) ?? [] }
+        let name = ""
+        if id.len() > 0 { for y in fw.sets { if y.fam == fam && y.table == table && y.id == id { name = y.name.clone() } } }
+        if name == "" { nf_nest(mut o, 1, x.1.clone()); continue }
+        let q: Vec<u8> = []; let e: Vec<u8> = []
+        nl_attr(mut q, 1, zs(name))
+        for y in d { if y.0 != 1 && y.0 != at_ { nl_attr(mut q, y.0.to_u16() | (if what == "dynset" && (y.0 == 7 || y.0 == 10) { 0x8000 } else { 0 }), y.1.clone()) } }
+        nl_attr(mut e, 1, zs(what)); nf_nest(mut e, 2, q); nf_nest(mut o, 1, e)
+    }
+    o
+}
+/// Sets without a name of their own go with the last rule that asks them.
+fn nf_orphans(mut fw: Fw) {
+    if !fw.sets.any({ x => x.flags & 1 != 0 }) { return }
+    let used: Vec<(u8, str, str)> = []
+    for r in fw.rules { for x in nf_parts(r.does) { if x.0 == "lookup" || x.0 == "dynset" { used.push((r.fam, r.table.clone(), name_in(x.1, 1))) } } }
+    fw.sets.retain({ x => x.flags & 1 == 0 || used.any({ u => u.0 == x.fam && u.1 == x.table && u.2 == x.name }) })
+}
+/// Whether a rule, or members of a set, lead to another chain.
+fn nf_goes(b: Vec<u8>, rule: bool) -> bool {
+    if rule { for x in nf_parts(b) { if x.0 == "immediate" && n32(x.1, 1) == 0 { let to = ""; let c = nf_verdict(attr_of(x.1, 2) ?? [], mut to); if c == -3 || c == -4 { return true } } } } else { for g in nl_attrs(b, 0) { if attr_of(nl_attrs(g.1, 0), 2).is_some() { return true } } }
+    false
+}
+/// Which chain that is, from 1; 0 for none.
+fn chain_no(fw: Fw, f: u8, t: str, c: str) -> u64 { for i in 0..fw.chains.len() { if fw.chains[i].fam == f && fw.chains[i].table == t && fw.chains[i].name == c { return i + 1 } }; 0 }
+/// Which chain leads to which, counted from 0.
+fn nf_ways(fw: Fw) -> Vec<(u64, u64)> {
+    let go: Vec<(u64, u64)> = []
+    for r in fw.rules { for x in nf_parts(r.does) { if x.0 == "immediate" && n32(x.1, 1) == 0 { let to = ""; let c = nf_verdict(attr_of(x.1, 2) ?? [], mut to); if c == -3 || c == -4 { let i = chain_no(fw, r.fam, r.table, r.chain); let j = chain_no(fw, r.fam, r.table, to); if i > 0 && j > 0 { go.push((i - 1, j - 1)) } } } } }
+    for s in fw.sets { for g in s.all { if attr_of(nl_attrs(g, 0), 2) is .Some(d) { let to = ""; let c = nf_verdict(d, mut to); if c == -3 || c == -4 { let j = chain_no(fw, s.fam, s.table, to); if j > 0 { for r in fw.rules { if r.fam == s.fam && r.table == s.table { for x in nf_parts(r.does) { if x.0 == "lookup" && name_in(x.1, 1) == s.name { let i = chain_no(fw, r.fam, r.table, r.chain); if i > 0 { go.push((i - 1, j - 1)) } } } } } } } } } }
+    go
+}
+/// Whether a rule asks whose socket it is where packets have none yet: Linux knows that only on the way out.
+fn nf_misplaced(fw: Fw) -> bool {
+    let asks: Vec<bool> = Vec.filled(fw.chains.len(), false)
+    for r in fw.rules { for x in nf_parts(r.does) { if x.0 == "match" && name_in(x.1, 1) == "owner" { let i = chain_no(fw, r.fam, r.table, r.chain); if i > 0 { asks[i - 1] = true } } } }
+    if !asks.any({ x => x }) { return false }
+    let go = nf_ways(fw)
+    let seen: Vec<bool> = Vec.filled(fw.chains.len(), false)
+    let todo: Vec<u64> = []
+    for i in 0..fw.chains.len() { let h = fw.chains[i].hook; if h >= 0 && h != 3 && h != 4 { todo.push(i) } }
+    while todo.try_pop() is .Some(i) {
+        if seen[i] { continue }
+        seen[i] = true
+        if asks[i] { return true }
+        for x in go { if x.0 == i { todo.push(x.1) } }
+    }
+    false
+}
+fn nf_asks(b: Vec<u8>) -> bool { for x in nf_parts(b) { if x.0 == "match" && name_in(x.1, 1) == "owner" { return true } }; false }
+/// No chain may lead back to itself, nor further than 16 jumps deep.
+fn nf_loops(fw: Fw) -> bool {
+    let go = nf_ways(fw)
+    if go.len() == 0 { return false }
+    // chains in the order they lead to each other: those left over go in a circle
+    let n = fw.chains.len()
+    let into: Vec<u64> = Vec.filled(n, 0); let deep: Vec<i64> = Vec.filled(n, -1); let ways: Vec<Vec<u64>> = []
+    for i in 0..n { ways.push([]); if fw.chains[i].hook >= 0 { deep[i] = 0 } }
+    for x in go { into[x.1] += 1; ways[x.0].push(x.1) }
+    let free: Vec<u64> = []; let done: u64 = 0
+    for i in 0..n { if into[i] == 0 { free.push(i) } }
+    while free.try_pop() is .Some(i) {
+        done += 1
+        if deep[i] >= 16 { return true }
+        for j in ways[i].clone() { if deep[i] >= 0 && deep[j] < deep[i] + 1 { deep[j] = deep[i] + 1 }; into[j] -= 1; if into[j] == 0 { free.push(j) } }
+    }
+    done < n
+}
+fn nf_known(fw: Fw, fam: u8, table: str, does: Vec<u8>) -> i32 {
+    for x in nf_parts(does) {
+        let what = x.0.clone()
+        if what == "match" { if !one_of(name_in(x.1, 1), "conntrack addrtype tcp udp icmp icmp6 comment mark multiport state statistic recent owner iprange connmark set") { return -2 } }
+        else if what == "target" { if !one_of(name_in(x.1, 1), "DNAT SNAT MASQUERADE REJECT LOG MARK REDIRECT NETMAP TCPMSS CHECKSUM CONNMARK CT SET") { return -2 }; if table != "nat" && one_of(name_in(x.1, 1), "DNAT SNAT MASQUERADE REDIRECT NETMAP") { return -22 } }
+        else if !one_of(what, "payload meta cmp bitwise immediate counter lookup nat masq redir reject limit log ct fib range numgen dynset") { return -2 }
+        if what == "immediate" && be_in(x.1, 1) == 0 { let to = ""; let c = nf_verdict(attr_of(x.1, 2) ?? [], mut to); if (c == -3 || c == -4) && !fw.chains.any({ y => y.fam == fam && y.table == table && y.name == to }) { return -2 } }
+        if what == "lookup" { let s = name_in(x.1, 1); let id = attr_of(x.1, 4) ?? []; if !fw.sets.any({ y => y.fam == fam && y.table == table && (y.name == s || (id.len() > 0 && y.id == id)) }) { return -2 } }
+        let bad = nf_says(what, x.1)
+        if bad != 0 { return bad }
+        if what == "dynset" { let e = dyn_ok(fw, fam, table, x.1); if e != 0 { return e } }
+        if what == "match" || what == "target" { let t = name_in(x.1, 1); let e = if one_of(t, "set SET") && n32(x.1, 2) == 0 && fam != 2 { -2 } else { set_rule(fw.ids, table, t, n32(x.1, 2), attr_of(x.1, 3) ?? []) }; if e != 0 { return e } }
+    }
+    0
+}
+fn nf_jumps(fw: Fw, fam: u8, table: str, chain: str) -> u64 {
+    let n: u64 = 0
+    for r in fw.rules { if r.fam == fam && r.table == table { for x in nf_parts(r.does) { if x.0 == "immediate" && be_in(x.1, 1) == 0 { let to = ""; let _ = nf_verdict(attr_of(x.1, 2) ?? [], mut to); if to == chain { n += 1 } } } } }
+    n
+}
+/// One change. The error, or 0.
+fn nf_change(mut fw: Fw, kind: u32, flags: u32, fam: u8, a: Vec<(u32, Vec<u8>)>) -> i32 {
+    let t = name_in(a, 1)
+    let make = flags & 0x400 != 0; let only = flags & 0x200 != 0
+    if kind > 0 && kind != 2 && kind != 26 && !fw.tables.any({ x => x.fam == fam && x.name == t }) { return if kind >= 26 { 0 } else { -2 } }
+    match kind {
+        0 => {
+            if fw.tables.any({ x => x.fam == fam && x.name == t }) { return if only { -17 } else { 0 } }
+            fw.last += 1
+            fw.tables.push(NfTable { fam, name: t, h: fw.last, flags: attr_of(a, 2) ?? be32(0), note: attr_of(a, 6) ?? [] })
+            0
+        }
+        2 | 26 => {
+            let h = be_in(a, 4)
+            let hit = false
+            for x in fw.tables.clone() { if (x.fam == fam || fam == 0) && (x.name == t || (t == "" && (h == 0 || x.h == h))) {
+                hit = true
+                let y = x.fam; let n = x.name.clone()
+                fw.tables.retain({ q => q.fam != y || q.name != n }); fw.chains.retain({ q => q.fam != y || q.table != n }); fw.rules.retain({ q => q.fam != y || q.table != n }); fw.sets.retain({ q => q.fam != y || q.table != n })
+            } }
+            if hit || kind == 26 { 0 } else { -2 }
+        }
+        3 => {
+            let h = be_in(a, 2); let name = name_in(a, 3)
+            for i in 0..fw.chains.len() { if fw.chains[i].fam == fam && fw.chains[i].table == t && (if h != 0 { fw.chains[i].h == h } else { fw.chains[i].name == name }) {
+                if only { return -17 }
+                if attr_of(a, 5).is_some() { fw.chains[i].drop_ = be_in(a, 5) == 0 }
+                if h != 0 && name != "" && name != fw.chains[i].name { let old = fw.chains[i].name.clone(); if nf_jumps(fw, fam, t, old) > 0 { return -95 }; for k in 0..fw.rules.len() { if fw.rules[k].fam == fam && fw.rules[k].table == t && fw.rules[k].chain == old { fw.rules[k].chain = name.clone() } }; fw.chains[i].name = name.clone() }
+                return 0
+            } }
+            if !make && h != 0 { return -2 }
+            fw.last += 1
+            let c = NfChain { fam, table: t, name, h: fw.last, note: attr_of(a, 12) ?? [] }
+            if attr_of(a, 4) is .Some(hk) { let q = nl_attrs(hk, 0); c.hook = be_in(q, 1).to_i64(); c.prio = (be_in(q, 2) & 0xffffffff).to_u32().to_i32(); if attr_of(a, 7).is_some() { c.typ = name_in(a, 7) }; if attr_of(a, 5).is_some() { c.drop_ = be_in(a, 5) == 0 } }
+            fw.chains.push(move c)
+            0
+        }
+        5 | 27 => {
+            let h = be_in(a, 2); let name = name_in(a, 3)
+            for i in 0..fw.chains.len() { if fw.chains[i].fam == fam && fw.chains[i].table == t && (if h != 0 { fw.chains[i].h == h } else { fw.chains[i].name == name }) {
+                let n = fw.chains[i].name.clone()
+                if flags & 0x100 != 0 && fw.rules.any({ r => r.fam == fam && r.table == t && r.chain == n }) { return -16 }
+                fw.rules.retain({ r => r.fam != fam || r.table != t || r.chain != n })
+                if nf_jumps(fw, fam, t, n) > 0 { return -16 }
+                let _ = fw.chains.try_remove(i)
+                return 0
+            } }
+            if kind == 27 { 0 } else { -2 }
+        }
+        6 => {
+            let c = name_in(a, 2)
+            if !fw.chains.any({ x => x.fam == fam && x.table == t && x.name == c }) { return -2 }
+            let does = nf_named(fw, fam, t, attr_of(a, 4) ?? [])
+            let rc = nf_known(fw, fam, t, does)
+            if rc < 0 { return rc }
+            fw.last += 1
+            let r = NfRule { fam, table: t.clone(), chain: c.clone(), h: fw.last, does, compat: attr_of(a, 5) ?? [], note: attr_of(a, 7) ?? [] }
+            let h = be_in(a, 3); let pos = be_in(a, 6)
+            if h != 0 { for i in 0..fw.rules.len() { if fw.rules[i].h == h && fw.rules[i].fam == fam && fw.rules[i].table == t { if only { return -17 }; if flags & 0x100 == 0 { return -95 }; fw.rules[i] = move r; return 0 } }; return -2 }
+            if !make { return -22 }
+            let at_ = if flags & 0x800 != 0 { fw.rules.len() } else { let k = fw.rules.len(); for i in 0..fw.rules.len() { if fw.rules[i].fam == fam && fw.rules[i].table == t && fw.rules[i].chain == c { k = i; break } }; k }
+            if pos != 0 { let hit = false; for i in 0..fw.rules.len() { if fw.rules[i].h == pos { at_ = if flags & 0x800 != 0 { i + 1 } else { i }; hit = true } }; if !hit { return -2 } }
+            fw.rules.push(move r)
+            let i = fw.rules.len() - 1
+            while i > at_ { let x = fw.rules[i].clone(); fw.rules[i] = fw.rules[i - 1].clone(); fw.rules[i - 1] = move x; i -= 1 }
+            0
+        }
+        8 | 28 => {
+            let c = name_in(a, 2); let h = be_in(a, 3)
+            if c != "" && !fw.chains.any({ x => x.fam == fam && x.table == t && x.name == c }) { return if kind == 28 { 0 } else { -2 } }
+            let n = fw.rules.len()
+            fw.rules.retain({ r => !(r.fam == fam && r.table == t && (c == "" || r.chain == c) && (h == 0 || r.h == h)) })
+            if h != 0 && fw.rules.len() == n && kind == 8 { -2 } else { 0 }
+        }
+        9 => {
+            let name = name_in(a, 2)
+            if fw.sets.any({ x => x.fam == fam && x.table == t && x.name == name }) { return if only { -17 } else { 0 } }
+            name = nf_free(fw, name)
+            fw.last += 1
+            let says: Vec<(u32, Vec<u8>)> = []
+            for x in a { if x.0 > 2 && x.0 != 10 && x.0 != 16 { says.push(x.clone()) } }
+            fw.sets.push(NfSet { fam, table: t, name, h: fw.last, id: attr_of(a, 10) ?? [], says, all: [], flags: be_in(a, 3).to_u32() })
+            0
+        }
+        11 | 29 => {
+            let name = name_in(a, 2); let h = be_in(a, 16)
+            let n = fw.sets.len()
+            for r in fw.rules { if r.fam == fam && r.table == t { for x in nf_parts(r.does) { if (x.0 == "lookup" || x.0 == "dynset") && name != "" && name_in(x.1, 1) == name { return -16 } } } }
+            fw.sets.retain({ x => !(x.fam == fam && x.table == t && (if h != 0 { x.h == h } else { x.name == name })) })
+            if fw.sets.len() == n && kind == 11 { -2 } else { 0 }
+        }
+        12 | 14 | 30 => {
+            let name = name_in(a, 2); let id = attr_of(a, 4) ?? []
+            for i in 0..fw.sets.len() { if fw.sets[i].fam == fam && fw.sets[i].table == t && (fw.sets[i].name == name || (id.len() > 0 && fw.sets[i].id == id)) {
+                let given = nl_attrs(attr_of(a, 3) ?? [], 0)
+                if kind == 14 && given.len() == 0 { fw.sets[i].all = [] }
+                for g in given {
+                    let key = nf_key(g.1)
+                    let old: Option<u64> = .None
+                    for k in 0..fw.sets[i].all.len() { if nf_key(fw.sets[i].all[k]) == key { old = .Some(k) } }
+                    let made = g.1.clone()
+                    if kind == 12 {
+                        let e = el_time(fw.sets[i], mut made, fw.now); if e != 0 { return e }
+                        if old is .Some(k) { if el_gone(fw.sets[i].all[k], fw.now) { let _ = fw.sets[i].all.try_remove(k); old = .None } }
+                        let most = be_in(nl_attrs(attr_of(fw.sets[i].says, 9) ?? [], 0), 1)
+                        if old.is_none() && most != 0 && fw.sets[i].all.len() >= most { let t = fw.now; fw.sets[i].all.retain({ x => !el_gone(x, t) }); if fw.sets[i].all.len() >= most { return -23 } }
+                    }
+                    if kind == 12 { if old.is_some() { if only { return -17 } } else { fw.sets[i].all.push(move made) } } else if old is .Some(k) { let _ = fw.sets[i].all.try_remove(k) } else if kind == 14 { return -2 }
+                }
+                return 0
+            } }
+            -2
+        }
+        _ => -95
+    }
+}
+/// When a member goes is kept with it, as a part nobody else uses.
+const EL_TILL: u32 = 100
+fn el_till(e: Vec<u8>) -> u64 { be_in(nl_attrs(e, 0), EL_TILL) }
+fn el_gone(e: Vec<u8>, now: u64) -> bool { let t = el_till(e); t != 0 && now >= t }
+/// Works out when a new member goes. The error, or 0.
+fn el_time(s: NfSet, mut e: Vec<u8>, now: u64) -> i32 {
+    let a = nl_attrs(e, 0)
+    let own = attr_of(a, 4).is_some()
+    if attr_of(a, EL_TILL).is_some() { return -22 }
+    if own && s.flags & 0x10 == 0 { return -22 }
+    if s.flags & 0x10 == 0 || be_in(a, 3) & 1 != 0 { return 0 }
+    let ms = if own { be_in(a, 4) } else { be_in(s.says, 11) }
+    if ms == 0 { return 0 }
+    let left = if attr_of(a, 5).is_some() { be_in(a, 5) } else { ms }
+    if left > ms { return -34 }
+    while e.len() % 4 != 0 { e.push(0) }
+    nl_attr(mut e, EL_TILL.to_u16(), be64(now + std.num.min(left, 0xffffffffff) * 1000000))
+    0
+}
+/// A member as it is handed back: with the time it has left.
+fn el_shown(e: Vec<u8>, now: u64) -> Vec<u8> {
+    let t = el_till(e)
+    if t == 0 { return e.clone() }
+    let o: Vec<u8> = []
+    for x in nl_attrs(e, 0) { if x.0 != EL_TILL && x.0 != 5 { nl_attr(mut o, x.0.to_u16() | (if one_of("${x.0}", "1 2 7 10 11") { 0x8000 } else { 0 }), x.1.clone()) } }
+    nl_attr(mut o, 5, be64(t.saturating_sub(now) / 1000000))
+    o
+}
+/// May a rule fill that set?
+fn dyn_ok(fw: Fw, fam: u8, table: str, a: Vec<(u32, Vec<u8>)>) -> i32 {
+    if attr_of(a, 1).is_none() || attr_of(a, 3).is_none() || attr_of(a, 4).is_none() { return -22 }
+    let s = name_in(a, 1); let id = attr_of(a, 2) ?? []
+    for y in fw.sets { if y.fam == fam && y.table == table && (y.name == s || (id.len() > 0 && y.id == id)) {
+        if y.flags & 2 != 0 { return -16 }
+        if n32(a, 3) > 2 || y.flags & 4 != 0 { return -95 }
+        if n32(a, 3) == 1 && y.flags & 0x10 == 0 { return -95 }
+        if be_in(a, 6) != 0 && y.flags & 0x10 == 0 { return -95 }
+        let e = reg_ok(n32(a, 4), be_in(y.says, 5)); if e != 0 { return e }
+        if attr_of(a, 5).is_some() { if y.flags & 8 == 0 { return -95 }; if be_in(y.says, 6) & 0xffffff00 == 0xffffff00 { return -95 }; let e = reg_ok(n32(a, 5), be_in(y.says, 7)); if e != 0 { return e } }
+        else if y.flags & 8 != 0 { return -22 }
+        // what is counted for each member: only what changes nothing for a packet
+        let more: Vec<Vec<u8>> = []
+        if attr_of(a, 7) is .Some(v) { more.push(v) }
+        if attr_of(a, 10) is .Some(v) { for q in nl_attrs(v, 0) { more.push(q.1.clone()) } }
+        for q in more { if name_in(nl_attrs(q, 0), 1) != "counter" { return -2 } }
+        return 0
+    } }
+    -2
+}
+/// What this packet did to that member before: 1 there, 2 taken away, 0 nothing.
+fn dyn_did(p: Pkt, n: u64, fam: u8, table: str, set: str, key: Vec<u8>) -> u32 { let r: u32 = 0; for x in p.dyns { if x.net == n && x.fam == fam && x.table == table && x.set == set && x.key == key { r = if x.op == 2 { 2 } else { 1 } } }; r }
+/// `add`, `update` or `delete` in a rule. False: the rule ends here.
+fn dyn_do(w: World, n: u64, fam: u8, table: str, a: Vec<(u32, Vec<u8>)>, g: Vec<u8>, mut p: Pkt) -> bool {
+    let set = name_in(a, 1); let op = n32(a, 3); let not = n32(a, 9) & 1 != 0
+    for y in w.sp.nets[n].fw.sets { if y.fam == fam && y.table == table && y.name == set {
+        let key = reg_get(g, n32(a, 4), be_in(y.says, 5))
+        let did = dyn_did(p, n, fam, table, set, key)
+        let there = did == 1; let used: u64 = 0
+        for q in y.all { if el_gone(q, p.dice) { continue }; used += 1; if did == 0 { let k = nf_key(q); let _ = k.try_pop(); if k == key { there = true } } }
+        for x in p.dyns { if x.net == n && x.set == set && x.op != 2 { used += 1 } }
+        p.steps += (y.all.len() / 4).to_u32()
+        if op == 2 { if there { p.dyns.push(DynDo { net: n, fam, table: table.clone(), set, op, key, data: [], time: 0 }) }; return there != not }
+        let most = be_in(nl_attrs(attr_of(y.says, 9) ?? [], 0), 1)
+        if most == 0 { most = 65535 }
+        if !there && used >= most { return not }
+        if !there || op == 1 { p.dyns.push(DynDo { net: n, fam, table: table.clone(), set, op, key, data: if attr_of(a, 5).is_some() { reg_get(g, n32(a, 5), be_in(y.says, 7)) } else { [] }, time: if attr_of(a, 6).is_some() && be_in(a, 6) != 0 { be_in(a, 6) } else { be_in(y.says, 11) } }) }
+        return !not
+    } }
+    not
+}
+/// After the walk: what the packet did to the sets of its rules stays.
+fn dyn_keep(mut w: World, p: Pkt) {
+    for x in p.dyns {
+        if x.net >= w.sp.nets.len() { continue }
+        for i in 0..w.sp.nets[x.net].fw.sets.len() {
+            let y = w.sp.nets[x.net].fw.sets[i]
+            if y.fam != x.fam || y.table != x.table || y.name != x.set { continue }
+            let own = y.flags & 0x10 != 0 && x.time != be_in(y.says, 11)
+            let t = p.dice
+            let key = x.key.clone()
+            let had: Option<u64> = .None
+            w.sp.nets[x.net].fw.sets[i].all.retain({ q => !el_gone(q, t) })
+            for k in 0..w.sp.nets[x.net].fw.sets[i].all.len() { let q = nf_key(w.sp.nets[x.net].fw.sets[i].all[k]); let _ = q.try_pop(); if q == key { had = .Some(k) } }
+            if had is .Some(k) { if x.op == 0 { continue }; let _ = w.sp.nets[x.net].fw.sets[i].all.try_remove(k) }
+            if x.op == 2 { continue }
+            let e: Vec<u8> = []; let v: Vec<u8> = []
+            nl_attr(mut v, 1, x.key.clone()); nf_nest(mut e, 1, v)
+            if x.data.len() > 0 { let d: Vec<u8> = []; nl_attr(mut d, 1, x.data.clone()); nf_nest(mut e, 2, d) }
+            if own { nl_attr(mut e, 4, be64(x.time)) }
+            if w.sp.nets[x.net].fw.sets[i].flags & 0x10 != 0 && x.time != 0 { nl_attr(mut e, EL_TILL.to_u16(), be64(t + std.num.min(x.time, 0xffffffffff) * 1000000)) }
+            w.sp.nets[x.net].fw.sets[i].all.push(move e)
+        }
+    }
+}
+/// What tells one member of a set from another: its key, and whether it ends a range.
+fn nf_key(e: Vec<u8>) -> Vec<u8> { let a = nl_attrs(e, 0); let k = attr_of(nl_attrs(attr_of(a, 1) ?? [], 0), 1) ?? []; k.push((be_in(a, 3) & 1).to_u8()); k }
+fn nf_free(fw: Fw, want: str) -> str { if !want.contains("%d") { return want.clone() }; let k: u64 = 0; while true { let s = want.replace("%d", "$k"); if !fw.sets.any({ x => x.name == s }) { return s }; k += 1 }; "" }
+
+/// What a program sent on a netfilter socket.
+fn nf_take(mut w: World, f: u64, b: Vec<u8>) -> i64 needs { K } {
+    let n = w.files[f].netns.to_u64()
+    let may = right_in(w, w.sp.nets[n].owner, 12)
+    let i: u64 = 0
+    let batch = false; let failed = false; let changed = false
+    let before = no_fw()
+    let jump: Vec<u8> = [] // the last that leads to another chain
+    while i + 16 <= b.len() {
+        let len = nl_get(b, i).to_u64()
+        if len < 16 || i + len > b.len() { break }
+        let m: Vec<u8> = b[i..i + len].to_vec()
+        i += (len + 3) / 4 * 4
+        let kind = nl_get(m, 4) & 0xffff; let flags = nl_get(m, 4) >> 16; let seq = nl_get(m, 8)
+        if !may { nl_error(mut w, f, seq, -1, m); if kind == 16 { return b.len().to_i64() }; continue }
+        if kind == 3 || m.len() < 20 { continue }
+        let a = nl_attrs(m, 20)
+        let fam = m[16]
+        if kind == 16 {
+            if attr_of(a, 1).is_some() && be_in(a, 1) != w.sp.nets[n].fw.gen.to_u64() { nl_error(mut w, f, seq, -85, m); return b.len().to_i64() }
+            batch = true; before = w.sp.nets[n].fw.clone(); if flags & 4 != 0 { nl_error(mut w, f, seq, 0, m) }; continue
+        }
+        if kind == 17 { if changed && !failed && nf_loops(w.sp.nets[n].fw) { failed = true; let q = nl_get(jump, 8); nl_error(mut w, f, q, -31, jump) }; if changed && !failed && nf_misplaced(w.sp.nets[n].fw) { failed = true; let q = nl_get(jump, 8); nl_error(mut w, f, q, -22, jump) }; if flags & 4 != 0 { nl_error(mut w, f, seq, 0, m) }; break }
+        if kind == 0xb00 { // which revision of an extension: all that are known
+            let o: Vec<u8> = [fam, 0, 0, 0]
+            let name = name_in(a, 1)
+            if !one_of(name, "conntrack addrtype tcp udp icmp icmp6 comment mark multiport state statistic recent owner iprange connmark set DNAT SNAT MASQUERADE REJECT LOG MARK REDIRECT NETMAP TCPMSS CHECKSUM CONNMARK CT SET") { nl_error(mut w, f, seq, -2, m); continue }
+            nl_attr(mut o, 1, zs(name)); nl_attr(mut o, 2, attr_of(a, 2) ?? be32(0)); nl_attr(mut o, 3, attr_of(a, 3) ?? be32(0))
+            nl_put(mut w, f, 0xb00, 0, seq, o)
+            if flags & 4 != 0 { nl_error(mut w, f, seq, 0, m) }
+            continue
+        }
+        let dump = flags & 0x300 == 0x300
+        if kind >> 8 == 1 { if dump { nl_put(mut w, f, 3, 2, seq, le32(0)) } else { nl_error(mut w, f, seq, if kind == 0x102 { 0 } else { -2 }, m) }; continue } // connections being followed: none are shown
+        if kind >> 8 == 6 { set_take_msg(mut w, f, n, m, quiet_clock(w)); continue }
+        if kind >> 8 != 10 { nl_error(mut w, f, seq, -22, m); continue }
+        let k = kind & 255
+        let gen = w.sp.nets[n].fw.gen
+        if k == 16 { let o: Vec<u8> = []; nl_attr(mut o, 1, be32(gen)); nl_attr(mut o, 2, be32(w.procs[me(w)].pid)); nl_attr(mut o, 3, b"kern\0"); nf_put(mut w, f, 15, false, seq, fam, gen, o); if flags & 4 != 0 { nl_error(mut w, f, seq, 0, m) }; continue }
+        if k == 1 || k == 4 || k == 7 || k == 10 || k == 13 || k == 19 || k == 21 || k == 23 || k == 25 {
+            let fw = w.sp.nets[n].fw.clone()
+            let t = name_in(a, 1)
+            let sent: u64 = 0
+            if k == 1 { for x in fw.tables { if (fam == 0 || x.fam == fam) && (dump || x.name == t) { let u = fw.chains.count({ c => c.fam == x.fam && c.table == x.name }); nf_put(mut w, f, 0, dump, seq, x.fam, gen, nf_table_msg(x, u)); sent += 1 } } }
+            if k == 4 { let c = name_in(a, 3); for x in fw.chains { if (fam == 0 || x.fam == fam) && (t == "" || x.table == t) && (dump && c == "" || x.name == c) { let u = fw.rules.count({ r => r.fam == x.fam && r.table == x.table && r.chain == x.name }) + nf_jumps(fw, x.fam, x.table, x.name); nf_put(mut w, f, 3, dump, seq, x.fam, gen, nf_chain_msg(x, u)); sent += 1 } } }
+            if k == 7 || k == 25 {
+                let c = name_in(a, 2); let h = be_in(a, 3)
+                // chain by chain, each rule naming the one before it
+                for y in fw.chains { if (fam != 0 && y.fam != fam) || (t != "" && y.table != t) || (c != "" && y.name != c) { continue }; let last: u64 = 0; for x in fw.rules { if x.fam == y.fam && x.table == y.table && x.chain == y.name { if dump || x.h == h { nf_put(mut w, f, 6, dump, seq, x.fam, gen, nf_rule_msg(x, last)); sent += 1 }; last = x.h } } }
+            }
+            if k == 10 || k == 13 { let s = name_in(a, 2); for x in fw.sets { if (fam != 0 && x.fam != fam) || (t != "" && x.table != t) || (s != "" && x.name != s) { continue }
+                let o: Vec<u8> = []
+                nl_attr(mut o, 1, zs(x.table)); nl_attr(mut o, 2, zs(x.name))
+                if k == 10 { nl_attr(mut o, 16, be64(x.h)); for q in x.says { nl_attr(mut o, q.0.to_u16() | (if q.0 == 9 || q.0 == 17 || q.0 == 18 { 0x8000 } else { 0 }), q.1.clone()) } } else { let e: Vec<u8> = []; let t = quiet_clock(w); for q in x.all { if !el_gone(q, t) { nf_nest(mut e, 1, el_shown(q, t)) } }; nf_nest(mut o, 3, e) }
+                nf_put(mut w, f, if k == 10 { 9 } else { 12 }, dump, seq, x.fam, gen, o); sent += 1
+            } }
+            if dump { nl_put(mut w, f, 3, 2, seq, le32(0)) } else if sent == 0 { nl_error(mut w, f, seq, -2, m) } else if flags & 4 != 0 { nl_error(mut w, f, seq, 0, m) }
+            continue
+        }
+        if !batch { nl_error(mut w, f, seq, -22, m); continue }
+        w.sp.nets[n].fw.now = quiet_clock(w)
+        let e = nf_change(mut w.sp.nets[n].fw, k, flags, fam, a)
+        changed = true
+        if e != 0 { failed = true } else if (k == 6 || k == 12) && (nf_goes(attr_of(a, if k == 6 { 4 } else { 3 }) ?? [], k == 6) || jump.len() == 0 || (k == 6 && nf_asks(attr_of(a, 4) ?? []))) { jump = m.clone() }
+        if e != 0 || flags & 4 != 0 { nl_error(mut w, f, seq, e, m) }
+    }
+    if changed && !failed && nf_loops(w.sp.nets[n].fw) { failed = true; let q = nl_get(jump, 8); nl_error(mut w, f, q, -31, jump) }; if changed && !failed && nf_misplaced(w.sp.nets[n].fw) { failed = true; let q = nl_get(jump, 8); nl_error(mut w, f, q, -22, jump) }
+    if changed && !failed { recent_sync(mut w, n) }
+    if failed { w.sp.nets[n].fw = move before } else if changed { nf_orphans(mut w.sp.nets[n].fw); w.sp.nets[n].fw.gen += 1; for k in 0..w.sp.nets[n].fw.sets.len() { w.sp.nets[n].fw.sets[k].id = [] }; w.nets_on = true }
+    b.len().to_i64()
+}
+
+// ---- walking through the rules
+
+/// What `add @set { .. }` in a rule did, done when the walk is over. op: 0 adds, 1 adds or begins its time anew, 2 takes away.
+pub struct DynDo { net: u64, fam: u8, table: str, set: str, op: u64, key: Vec<u8>, data: Vec<u8>, time: u64 }
+/// What is known about something on its way. State: 8 new, 2 part of something already let through.
+pub struct Pkt { hook: i64 = 3,
+    /// the connection as it began, before any address was changed, its labels, and its mark in the network it began in
+    o_src: Ad = Ad {}, o_dst: Ad = Ad {}, labels: Vec<u8> = [], kept: u32 = 0,
+    proto: u32, src: Ad, dst: Ad, first: Ad = Ad {}, iif: str = "", oif: str = "", iix: u32 = 0, oix: u32 = 0, mark: u32 = 0, turned: u32 = 0, masq: bool = false, steps: u32 = 0, src_set: bool = false, dst_set: bool = false,
+    /// the rule being looked at, and what "every nth" has counted on this packet's way: kept when the walk is over
+    rule: u64 = 0, nth: Vec<(u64, u32)> = [], dice: u64 = 0,
+    /// the lists of "recent" it met, as they are after it; its connection's mark; not followed at all; and whose socket it is from
+    recents: Vec<Recent> = [], sets: Vec<SetDo> = [], dyns: Vec<DynDo> = [], cmark: u32 = 0, loose: bool = false, sock: bool = false, uid: u32 = 0, gid: u32 = 0 }
+const PASS: i64 = 0
+const DROPPED: i64 = 1
+const REFUSED: i64 = 2
+
+fn port_bytes(p: u32) -> Vec<u8> { [(p >> 8 & 255).to_u8(), (p & 255).to_u8()] }
+fn dev16(s: str) -> Vec<u8> { let b = std.bytes.of_str(s); while b.len() < 16 { b.push(0) }; b }
+/// Past the end for a register there is not.
+fn reg_at(r: u64) -> u64 { if r > 23 { 96 } else if r >= 8 { (r - 8) * 4 + 16 } else { r * 16 } }
+fn reg_put(mut g: Vec<u8>, r: u64, v: Vec<u8>) { let a = reg_at(r); for i in 0..v.len() { if a + i < g.len() { g[a + i] = v[i] } } }
+fn reg_get(g: Vec<u8>, r: u64, n: u64) -> Vec<u8> { let a = reg_at(r); let o: Vec<u8> = []; for i in 0..std.num.min(n, 256) { o.push(if a + i < g.len() { g[a + i] } else { 0 }) }; o }
+fn cmp_bytes(a: Vec<u8>, b: Vec<u8>) -> i32 { for i in 0..std.num.min(a.len(), b.len()) { if a[i] < b[i] { return -1 }; if a[i] > b[i] { return 1 } }; 0 }
+/// The packet's own header, as far as it goes.
+fn pkt_head(p: Pkt, base: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    if base == 1 {
+        if is_v4(p.dst) { o = [0x45, 0, 0, 60, 0, 0, 0x40, 0, 64, p.proto.to_u8(), 0, 0]; o.push_bytes(bytes_of(p.src)); o.push_bytes(bytes_of(p.dst)) }
+        else { o = [0x60, 0, 0, 0, 0, 40, p.proto.to_u8(), 64]; o.push_bytes(bytes_of(p.src)); o.push_bytes(bytes_of(p.dst)) }
+    }
+    if base == 2 { o = port_bytes(p.src.port); o.push_bytes(port_bytes(p.dst.port)); if p.proto == 6 { o.push_bytes([0, 0, 0, 1, 0, 0, 0, 0, 0xa0, 2, 0xff, 0xff, 0, 0, 0, 0]) } else { o.push_bytes([0, 40, 0, 0]) } }
+    o
+}
+fn addr_type(w: World, n: u64, a: Ad) -> u32 {
+    if is_here(w, n.to_u32(), a) { return 2 }
+    if is_v4(a) { let h = a.lo >> 24 & 255; if a.lo & 0xffffffff == 0xffffffff { return 3 }; if h >= 224 && h < 240 { return 5 }; for x in w.sp.nets[n].ips { if x.fam == 2 && x.cast.len() == 4 && be(x.cast, 0, 4) == a.lo & 0xffffffff { return 3 } } }
+    1
+}
+fn le_at(b: Vec<u8>, i: u64, n: u64) -> u64 { let v: u64 = 0; for k in 0..n { if i + k < b.len() { v = v | b[i + k].to_u64() << (k * 8) } }; v }
+fn masked(a: Vec<u8>, want: Vec<u8>, mask: Vec<u8>) -> bool { for i in 0..a.len() { if (a[i] ^ want[i]) & mask[i] != 0 { return false } }; true }
+/// `n` bytes from `i` on; zeros where there are none.
+fn some_of(b: Vec<u8>, i: u64, n: u64) -> Vec<u8> { let o: Vec<u8> = []; for k in i..i + n { o.push(if k < b.len() { b[k] } else { 0 }) }; o }
+/// An extension's opinion, from the bytes iptables gave it.
+/// What an extension says to its options.
+fn xt_ok(t: str, b: Vec<u8>) -> bool {
+    if t == "statistic" { return le_at(b, 0, 2) < 2 && le_at(b, 2, 2) < 2 }
+    if t == "owner" { return le_at(b, 16, 1) & ~15u64 == 0 }
+    if t == "recent" {
+        let set = le_at(b, 8, 1); let secs = le_at(b, 0, 4); let hits = le_at(b, 4, 4)
+        let kinds = (set & 1) + (set >> 1 & 1) + (set >> 2 & 1) + (set >> 3 & 1)
+        let name = c_word(some_of(b, 10, 200))
+        if set & ~63u64 != 0 || kinds != 1 || (set & 10 != 0 && (secs != 0 || hits != 0 || set & 0x20 != 0)) || (set & 0x20 != 0 && secs == 0) || hits >= 65536 { return false }
+        return name.len() > 0 && name.len() < 200 && !name.contains("/") && name != "." && name != ".."
+    }
+    true
+}
+/// One address of a list of "recent": `at` counts its stamps round and round.
+pub struct Seen { b: Vec<u8>, ttl: u32, at: u64, stamps: Vec<u64> }
+/// A list: how many stamps an address keeps, less one; the addresses, the one not seen for longest first.
+pub struct Recent { net: u64, name: str, mask: Vec<u8>, room: u64, all: Vec<Seen> }
+fn copy_recent(x: Recent) -> Recent { let all: Vec<Seen> = []; for y in x.all { all.push(Seen { b: y.b.clone(), ttl: y.ttl, at: y.at, stamps: y.stamps.clone() }) }; Recent { net: x.net, name: x.name.clone(), mask: x.mask.clone(), room: x.room, all } }
+fn copy_recents(v: Vec<Recent>) -> Vec<Recent> { let o: Vec<Recent> = []; for x in v { o.push(copy_recent(x)) }; o }
+/// Which lists the rules of a network name, with the mask of the first and the most stamps any of them asks for.
+fn recent_named(w: World, n: u64) -> Vec<(str, Vec<u8>, u64)> {
+    let o: Vec<(str, Vec<u8>, u64)> = []
+    let bodies: Vec<(u64, Vec<u8>)> = []
+    for r in w.sp.nets[n].fw.rules { for x in nf_parts(r.does) { if x.0 == "match" && name_in(x.1, 1) == "recent" { bodies.push((n32(x.1, 2), attr_of(x.1, 3) ?? [])) } } }
+    for t in w.sp.nets[n].fw.old {
+        let s = ot_shape(t.fam)
+        let at_: u64 = 0
+        while at_ + s.1 < t.b.len() {
+            let to = le_at(t.b, at_ + s.0, 2); let m = s.1
+            while m < to { let l = le_at(t.b, at_ + m, 2); if l < 32 { break }; if ot_name(t.b, at_ + m + 2, 29) == "recent" { bodies.push((le_at(t.b, at_ + m + 31, 1), some_of(t.b, at_ + m + 32, l - 32))) }; m += l }
+            let next = le_at(t.b, at_ + s.0 + 2, 2)
+            if next == 0 { break }
+            at_ += next
+        }
+    }
+    for x in bodies {
+        let name = c_word(some_of(x.1, 10, 200)); let hits = le_at(x.1, 4, 4)
+        let room: u64 = 32
+        if hits != 0 { room = 1; while room < hits { room = room * 2 } }
+        let had = false
+        for i in 0..o.len() { if o[i].0 == name { had = true; if room - 1 > o[i].2 { o[i].2 = room - 1 } } }
+        if !had { o.push((name, if x.0 == 0 { let all: Vec<u8> = []; while all.len() < 16 { all.push(255) }; all } else { some_of(x.1, 212, 16) }, room - 1)) }
+    }
+    o
+}
+/// After the rules changed: a list nobody names any more is gone, and one that has to remember more begins anew.
+fn recent_sync(mut w: World, n: u64) {
+    if !w.recents.any({ x => x.net == n }) { return }
+    let named = recent_named(w, n)
+    let kept: Vec<Recent> = []
+    for x in w.recents {
+        if x.net != n { kept.push(copy_recent(x)); continue }
+        for y in named { if y.0 == x.name { let z = copy_recent(x); if y.2 > z.room { z.room = y.2; z.all = [] }; kept.push(z) } }
+    }
+    w.recents = kept
+}
+/// The list as this packet leaves it so far.
+fn recent_at(w: World, n: u64, name: str, mut p: Pkt) -> u64 {
+    for i in 0..p.recents.len() { if p.recents[i].net == n && p.recents[i].name == name { return i } }
+    for x in w.recents { if x.net == n && x.name == name { p.recents.push(copy_recent(x)); return p.recents.len() - 1 } }
+    let mask: Vec<u8> = []; let room: u64 = 31
+    while mask.len() < 16 { mask.push(255) }
+    for y in recent_named(w, n) { if y.0 == name { mask = y.1.clone(); room = y.2 } }
+    p.recents.push(Recent { net: n, name: name.clone(), mask, room, all: [] })
+    p.recents.len() - 1
+}
+/// Milliseconds as Linux counts them, from five minutes before zero.
+fn jiffies(w: World, t: u64) -> u64 { 4294667296 + t.saturating_sub(w.boot) / 1000000 }
+fn stamp_new(mut t: Recent, b: Vec<u8>, ttl: u32, now: u64) { if t.all.len() >= 100 { t.all.drop_front(1) }; t.all.push(Seen { b: b.clone(), ttl, at: 1, stamps: [now] }) }
+/// Seen again: a stamp more, and it is the last to be forgotten.
+fn stamp_more(mut t: Recent, k: u64, now: u64) {
+    let e = Seen { b: t.all[k].b.clone(), ttl: t.all[k].ttl, at: t.all[k].at & t.room, stamps: t.all[k].stamps.clone() }
+    if e.at < e.stamps.len() { e.stamps[e.at] = now } else { e.stamps.push(now) }
+    e.at += 1
+    let _ = t.all.try_remove(k)
+    t.all.push(e)
+}
+fn recent_match(w: World, n: u64, mut p: Pkt, b: Vec<u8>) -> bool {
+    let secs = le_at(b, 0, 4); let hits = le_at(b, 4, 4); let set = le_at(b, 8, 1)
+    let yes = le_at(b, 9, 1) != 0
+    let i = recent_at(w, n, c_word(some_of(b, 10, 200)), mut p)
+    let a = bytes_of(if le_at(b, 210, 1) == 1 { p.dst } else { p.src })
+    for k in 0..a.len() { a[k] = a[k] & p.recents[i].mask[k] }
+    let now = jiffies(w, p.dice)
+    let ttl: u32 = 64
+    let e: Option<u64> = .None
+    for k in 0..p.recents[i].all.len() { if p.recents[i].all[k].b == a && (set & 16 == 0 || p.recents[i].all[k].ttl == 0 || p.recents[i].all[k].ttl == ttl) { e = .Some(k) } }
+    let .Some(k) = e else {
+        if set & 2 == 0 { return yes }
+        stamp_new(mut p.recents[i], a, ttl, now)
+        return !yes
+    }
+    if set & 2 != 0 { p.recents[i].all[k].ttl = ttl; stamp_more(mut p.recents[i], k, now); return !yes }
+    if set & 8 != 0 { let _ = p.recents[i].all.try_remove(k); return !yes }
+    let least = now.saturating_sub(secs * 1000)
+    let seen: u64 = 0
+    let r = yes
+    for x in p.recents[i].all[k].stamps { if secs != 0 && x < least { continue }; seen += 1; if hits == 0 || seen >= hits { r = !yes; break } }
+    let more = set & 4 != 0 && r
+    // --reap: the one not seen for longest goes when its time is over
+    if set & 32 != 0 && !(k == 0 && more) {
+        let o = p.recents[i].all[0].at - 1
+        if p.recents[i].all[0].stamps[o] < least { let _ = p.recents[i].all.try_remove(0); if k == 0 { return r }; k -= 1 }
+    }
+    if more { p.recents[i].all[k].ttl = ttl; stamp_more(mut p.recents[i], k, now) }
+    r
+}
+fn recent_text(w: World, net: u64, name: str) -> str {
+    let s = ""
+    for x in w.recents { if x.net == net && x.name == name { for e in x.all {
+        let a = if e.b.len() == 4 { "${e.b[0]}.${e.b[1]}.${e.b[2]}.${e.b[3]}" } else { let q = ""; for i in 0..8u64 { if i > 0 { q.push(":") }; q.push(hx(be(e.b, i * 2, 2), 4, false)) }; q }
+        s.push("src=$a ttl: ${e.ttl} last_seen: ${e.stamps[(e.at - 1) & x.room]} oldest_pkt: ${e.at}")
+        for i in 0..e.stamps.len() { s.push(if i > 0 { ", ${e.stamps[i]}" } else { " ${e.stamps[i]}" }) }
+        s.push("\n")
+    } } }
+    s
+}
+/// "1.2.3.4" or "1:2::3".
+fn ip_read(s: str) -> Option<Vec<u8>> {
+    let o: Vec<u8> = []
+    if !s.contains(":") {
+        for x in s.split(".") { let .Some(v) = whole32(x, false) else { return .None }; if v > 255 { return .None }; o.push(v.to_u8()) }
+        return if o.len() == 4 { .Some(o) } else { .None }
+    }
+    let sides = s.split("::")
+    if sides.len() > 2 { return .None }
+    let two: Vec<Vec<u8>> = []
+    for side in sides {
+        let q: Vec<u8> = []
+        if side != "" { for x in side.split(":") {
+            let v: u64 = 0
+            if x.len() == 0 || x.len() > 4 { return .None }
+            for c in std.bytes.of_str(x) { let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 99 }; if d == 99 { return .None }; v = v * 16 + d.to_u64() }
+            q.push((v >> 8).to_u8()); q.push((v & 255).to_u8())
+        } }
+        two.push(q)
+    }
+    if two.len() == 1 { return if two[0].len() == 16 { .Some(two[0].clone()) } else { .None } }
+    if two[0].len() + two[1].len() > 14 { return .None }
+    o.push_bytes(two[0]); while o.len() < 16 - two[1].len() { o.push(0) }; o.push_bytes(two[1])
+    .Some(o)
+}
+/// What is written to /proc/net/xt_recent/NAME: "+address", "-address", or "/" for all.
+fn recent_write(mut w: World, net: u64, name: str, line: str) -> i64 needs { K } {
+    let now = jiffies(w, quiet_clock(w))
+    let p = Pkt { proto: 0, src: Ad {}, dst: Ad {} }
+    let i = recent_at(w, net, name, mut p)
+    if line.starts_with("/") { p.recents[i].all = [] } else {
+        if !line.starts_with("+") && !line.starts_with("-") { return -22 }
+        let .Some(a) = ip_read(std.text.from_utf8_lossy(std.bytes.of_str(line)[1..])) else { return -22 }
+        let e: Option<u64> = .None
+        for k in 0..p.recents[i].all.len() { if p.recents[i].all[k].b == a { e = .Some(k) } }
+        if e is .Some(k) { if line.starts_with("+") { stamp_more(mut p.recents[i], k, now) } else { let _ = p.recents[i].all.try_remove(k) } } else if line.starts_with("+") { stamp_new(mut p.recents[i], a, 0, now) }
+    }
+    nth_keep(mut w, p)
+    0
+}
+/// Whether an address lies between two.
+fn between(a: Vec<u8>, lo: Vec<u8>, hi: Vec<u8>) -> bool { cmp_bytes(a, lo) >= 0 && cmp_bytes(a, hi) <= 0 }
+/// What "every nth" counted goes on for the next packet.
+fn nth_keep(mut w: World, p: Pkt) {
+    if p.dyns.len() > 0 { dyn_keep(mut w, p) }
+    if p.sets.len() > 0 { sets_keep(mut w, p) }
+    for x in p.recents { let had = false; for i in 0..w.recents.len() { if w.recents[i].net == x.net && w.recents[i].name == x.name { w.recents[i] = copy_recent(x); had = true } }; if !had { w.recents.push(copy_recent(x)) } }
+    for x in p.nth {
+        let had = false
+        for i in 0..w.nth.len() { if w.nth[i].0 == x.0 { w.nth[i] = x; had = true } }
+        if !had { if w.nth.len() >= 1024 { w.nth.drop_front(256) }; w.nth.push(x) }
+    }
+}
+fn xt_match(w: World, n: u64, mut p: Pkt, name: str, rev: u64, b: Vec<u8>, state: u32) -> bool {
+    if name == "comment" { return true }
+    if name == "recent" { return recent_match(w, n, mut p, b) }
+    if name == "set" { return set_match(w, n, mut p, rev, b) }
+    if name == "owner" {
+        let how = le_at(b, 16, 1); let not = le_at(b, 17, 1)
+        if !p.sock { return how == not }
+        if how & not & 4 != 0 { return false }
+        let u = uid_seen(w, p.uid).to_u64(); let g = gid_seen(w, p.gid).to_u64()
+        if how & 1 != 0 && (u >= le_at(b, 0, 4) && u <= le_at(b, 4, 4)) == (not & 1 != 0) { return false }
+        if how & 2 != 0 {
+            let hit = g >= le_at(b, 8, 4) && g <= le_at(b, 12, 4)
+            if how & 8 != 0 { for x in w.procs[me(w)].groups { let y = gid_seen(w, x).to_u64(); if y >= le_at(b, 8, 4) && y <= le_at(b, 12, 4) { hit = true } } }
+            if hit == (not & 2 != 0) { return false }
+        }
+        return true
+    }
+    if name == "iprange" {
+        let fl = le_at(b, 64, 1); let s = bytes_of(p.src); let d = bytes_of(p.dst); let l = s.len()
+        if fl & 1 != 0 && between(s, some_of(b, 0, l), some_of(b, 16, l)) == (fl & 16 != 0) { return false }
+        if fl & 2 != 0 && between(d, some_of(b, 32, l), some_of(b, 48, l)) == (fl & 32 != 0) { return false }
+        return true
+    }
+    if name == "connmark" { return (p.cmark & le_at(b, 4, 4).to_u32() == le_at(b, 0, 4).to_u32()) != (le_at(b, 8, 1) != 0) }
+    if name == "statistic" {
+        let no = le_at(b, 2, 2) & 1 != 0
+        if le_at(b, 0, 2) == 0 { return (mix(mix(p.dice, p.src.port.to_u64() << 32 | p.dst.port.to_u64() << 8 | p.proto.to_u64()), p.steps.to_u64()) >> 20 & 0x7fffffff < le_at(b, 4, 4)) != no }
+        let key = mix(p.rule, n)
+        let had = le_at(b, 12, 4).to_u32()
+        for x in w.nth { if x.0 == key { had = x.1 } }
+        for x in p.nth { if x.0 == key { had = x.1 } }
+        let now = if had == le_at(b, 4, 4).to_u32() { 0 } else { had.wrapping_add(1) }
+        p.nth.push((key, now))
+        return (now == 0) != no
+    }
+    if name == "state" { return le_at(b, 0, 4).to_u32() & (if state == 256 { 64 } else { state }) != 0 }
+    if name == "mark" { return (p.mark & le_at(b, 4, 4).to_u32() == le_at(b, 0, 4).to_u32()) != (le_at(b, 8, 1) != 0) }
+    // the only ones walked through the rules are questions: echo requests
+    if name == "icmp" || name == "icmp6" { let k: u64 = if name == "icmp" { 8 } else { 128 }; let t = le_at(b, 0, 1); return p.proto == (if name == "icmp" { 1 } else { 58 }) && ((t == 255 && name == "icmp") || (t == k && le_at(b, 1, 1) == 0)) != (le_at(b, 3, 1) & 1 != 0) }
+    if name == "tcp" || name == "udp" {
+        if p.proto != (if name == "tcp" { 6 } else { 17 }) { return false }
+        let inv = le_at(b, if name == "tcp" { 11 } else { 8 }, 1)
+        let s = p.src.port.to_u64(); let d = p.dst.port.to_u64()
+        if (s >= le_at(b, 0, 2) && s <= le_at(b, 2, 2)) == (inv & 1 != 0) || (d >= le_at(b, 4, 2) && d <= le_at(b, 6, 2)) == (inv & 2 != 0) { return false }
+        if name == "tcp" { if le_at(b, 8, 1) != 0 { return inv & 8 != 0 }; if (2 & le_at(b, 9, 1) == le_at(b, 10, 1)) == (inv & 4 != 0) { return false } }
+        return true
+    }
+    if name == "multiport" {
+        if p.proto != 6 && p.proto != 17 { return false }
+        let hit = false
+        let k = le_at(b, 1, 1); let i: u64 = 0
+        while i < k {
+            let lo = le_at(b, 2 + i * 2, 2); let hi = lo
+            if rev > 0 && le_at(b, 32 + i, 1) != 0 { i += 1; hi = le_at(b, 2 + i * 2, 2) }
+            let how = le_at(b, 0, 1)
+            for x in [(p.src.port.to_u64(), 1u64), (p.dst.port.to_u64(), 0u64)] { if how != x.1 && x.0 >= lo && x.0 <= hi { hit = true } }
+            i += 1
+        }
+        return hit != (rev > 0 && le_at(b, 47, 1) != 0)
+    }
+    if name == "addrtype" {
+        let s = le_at(b, 0, 2); let d = le_at(b, 2, 2); let fl = le_at(b, 4, 4)
+        if rev == 0 { fl = (if le_at(b, 4, 4) != 0 { 1 } else { 0 }) | (if le_at(b, 8, 4) != 0 { 2 } else { 0 }) }
+        if s != 0 && (s >> addr_type(w, n, p.src).to_u64() & 1 != 0) == (fl & 1 != 0) { return false }
+        if d != 0 && (d >> addr_type(w, n, p.dst).to_u64() & 1 != 0) == (fl & 2 != 0) { return false }
+        return true
+    }
+    if name == "conntrack" {
+        let what = le_at(b, 146, 2); let inv = le_at(b, 148, 2)
+        let st = le_at(b, 150, if rev == 1 { 1 } else { 2 })
+        if what & 1 != 0 && ((st & (state | p.turned).to_u64()) != 0) == (inv & 1 != 0) { return false }
+        if what & 2 != 0 && (le_at(b, 136, 2) == p.proto.to_u64()) == (inv & 2 != 0) { return false }
+        if what & 4 != 0 && masked(bytes_of(p.src), some_of(b, 0, bytes_of(p.src).len()), some_of(b, 16, bytes_of(p.src).len())) == (inv & 4 != 0) { return false }
+        if what & 8 != 0 && masked(bytes_of(p.first), some_of(b, 32, bytes_of(p.first).len()), some_of(b, 48, bytes_of(p.first).len())) == (inv & 8 != 0) { return false }
+        return true
+    }
+    false
+}
+/// A new address or port for one side, from a range (the first of it).
+fn turn(mut p: Pkt, dst: bool, ip: Vec<u8>, port: u32) {
+    let a = if dst { p.dst } else { p.src }
+    if ip.len() > 0 && be(ip, 0, ip.len() / 2) | be(ip, ip.len() / 2, ip.len() / 2) != 0 { a = Ad { port: a.port, ..ad_of(ip) } }
+    if port != 0 { a = Ad { port, ..a } }
+    if dst { p.dst = a; p.dst_set = true; p.turned = p.turned | 0x80 } else { p.src = a; p.src_set = true; p.turned = p.turned | 0x40 }
+}
+const NEXT: i64 = -100
+const BACK: i64 = -101
+/// From here on a number in `passes` is a table of the older iptables.
+const OLD_T: u64 = 1 << 32
+fn shifted(v: u32, left_: bool, by: u64) -> u32 { if left_ { (v.to_u64() << by & 0xffffffff).to_u32() } else { v >> by.to_u32() } }
+/// What an extension does with a packet that fits. NEXT: the walk goes on.
+fn xt_target(w: World, n: u64, t: str, rev: u64, b: Vec<u8>, mut p: Pkt) -> i64 {
+    if t == "MASQUERADE" { p.masq = true; return PASS }
+    if t == "SET" { set_target(w, n, mut p, rev, b); return NEXT }
+    if t == "REJECT" { return REFUSED }
+    if t == "MARK" { p.mark = if rev >= 2 { p.mark & ~le_at(b, 4, 4).to_u32() ^ le_at(b, 0, 4).to_u32() } else { le_at(b, 0, 4).to_u32() } }
+    if t == "CT" { if le_at(b, 0, 2) & 3 != 0 { p.loose = true } }
+    if t == "CONNMARK" {
+        let v = le_at(b, 0, 4).to_u32(); let m = le_at(b, 4, 4).to_u32(); let q = le_at(b, 8, 4).to_u32()
+        let how = le_at(b, if rev == 1 { 12 } else { 14 }, 1)
+        let left_ = rev == 1 || le_at(b, 12, 1) == 0; let by = if rev == 1 { 0 } else { le_at(b, 13, 1) & 31 }
+        if how == 0 { let x = p.cmark & ~m ^ v; p.cmark = shifted(x, left_, by) }
+        else if how == 1 { let x = shifted(p.mark & q, left_, by); p.cmark = p.cmark & ~m ^ x }
+        else if how == 2 { let x = shifted(p.cmark & m, left_, by); p.mark = p.mark & ~q ^ x }
+    }
+    if t == "NETMAP" {
+        // the network's part of the address becomes another, the rest stays
+        let old = b.len() < 40; let to_dst = p.hook == 0 || p.hook == 3
+        let ip = bytes_of(if to_dst { p.dst } else { p.src }); let k = ip.len(); let at_: u64 = if old { 8 } else { 4 }
+        if k != (if old { 4 } else { 16 }) { return NEXT }
+        for i in 0..k { let net = ~(b[at_ + i] ^ b[at_ + k + i]); ip[i] = ip[i] & ~net | b[at_ + i] & net }
+        turn(mut p, to_dst, ip, 0)
+        return PASS
+    }
+    if t == "DNAT" || t == "SNAT" || t == "REDIRECT" {
+        // an old range counts its ranges first and has short addresses
+        let old = b.len() < 40
+        let fl = le_at(b, if old { 4 } else { 0 }, 4)
+        let ip: Vec<u8> = if t == "REDIRECT" { nf_own(w, n, p) } else if fl & 1 == 0 { [] } else if old { some_of(b, 8, 4) } else { some_of(b, 4, bytes_of(p.dst).len()) }
+        let q = if old { 16u64 } else { 36u64 }
+        turn(mut p, t != "SNAT", ip, if fl & 2 != 0 && q + 2 <= b.len() { be(b, q, 2).to_u32() } else { 0 })
+        return PASS
+    }
+    NEXT
+}
+/// What a rule hears of a packet's connection. nf_tables counts the states as xt does: 2 established, 8 new; status 0x20 when the destination was changed, 0x10 the source.
+fn ct_say(p: Pkt, k: u64, way: u64, state: u32) -> Vec<u8> {
+    let back = state == 2
+    // the way there as it began; the way back is what the other end answers to
+    let there = way == 0
+    let src = if there { p.o_src } else if back { p.src } else { p.dst }
+    let dst = if there { p.o_dst } else if back { p.dst } else { p.src }
+    match k {
+        0 => le32(if state == 256 { 64 } else { state })
+        1 => [if back { 1 } else { 0 }]
+        2 => le32((if p.turned & 0x80 != 0 { 0x20u32 } else { 0u32 }) | (if p.turned & 0x40 != 0 { 0x10u32 } else { 0u32 }) | (if back { 2u32 } else { 0u32 }))
+        3 => le32(p.cmark)
+        7 => [if is_v4(p.dst) { 2 } else { 10 }]
+        8 | 19 | 21 => bytes_of(src)
+        9 | 20 | 22 => bytes_of(dst)
+        10 => [(p.proto & 255).to_u8()]
+        11 => [(src.port >> 8).to_u8(), (src.port & 255).to_u8()]
+        12 => [(dst.port >> 8).to_u8(), (dst.port & 255).to_u8()]
+        13 => if p.labels.len() == 16 { p.labels.clone() } else { zeros(16) }
+        _ => zeros(4)
+    }
+}
+/// One chain of a table, and those it jumps to.
+fn nf_walk(w: World, n: u64, fam: u8, table: str, chain: str, mut p: Pkt, state: u32, deep: u64) -> i64 {
+    if deep > 16 { return DROPPED }
+    for ri in 0..w.sp.nets[n].fw.rules.len() {
+        // all of it happens while the machine waits: chains that jump to chains many times over end somewhere
+        p.steps += 1
+        if p.steps > 1000000 { return DROPPED }
+        if w.sp.nets[n].fw.rules[ri].fam != fam || w.sp.nets[n].fw.rules[ri].table != table || w.sp.nets[n].fw.rules[ri].chain != chain { continue }
+        p.steps += 30
+        let g: Vec<u8> = zeros(96)
+        let out: i64 = NEXT
+        for x in nf_parts(w.sp.nets[n].fw.rules[ri].does) {
+            let a = x.1.clone()
+            let e = x.0.clone()
+            let ok = true
+            if e == "payload" {
+                if attr_of(a, 5).is_some() { continue }
+                let h = pkt_head(p, n32(a, 2)); let o = n32(a, 3); let l = n32(a, 4)
+                if o + l > h.len() { ok = false } else { reg_put(mut g, n32(a, 1), h[o..o + l].to_vec()) }
+            } else if e == "meta" {
+                let k = n32(a, 2)
+                if attr_of(a, 3).is_some() { if k == 3 { p.mark = le_at(reg_get(g, n32(a, 3), 4), 0, 4).to_u32() }; continue }
+                reg_put(mut g, n32(a, 1), if k == 1 { if is_v4(p.dst) { [8, 0] } else { [0x86, 0xdd] } } else if k == 3 { le32(p.mark) } else if k == 4 { le32(p.iix) } else if k == 5 { le32(p.oix) } else if k == 6 { dev16(p.iif) } else if k == 7 { dev16(p.oif) } else if k == 15 { [if is_v4(p.dst) { 2 } else { 10 }, 0, 0, 0] } else if k == 16 { [p.proto.to_u8(), 0, 0, 0] } else { zeros(4) })
+            } else if e == "cmp" {
+                let v = attr_of(nl_attrs(attr_of(a, 3) ?? [], 0), 1) ?? []
+                let c = cmp_bytes(reg_get(g, n32(a, 1), v.len()), v)
+                let op = n32(a, 2)
+                ok = if op == 0 { c == 0 } else if op == 1 { c != 0 } else if op == 2 { c < 0 } else if op == 3 { c <= 0 } else if op == 4 { c > 0 } else { c >= 0 }
+            } else if e == "range" {
+                let lo = attr_of(nl_attrs(attr_of(a, 3) ?? [], 0), 1) ?? []; let hi = attr_of(nl_attrs(attr_of(a, 4) ?? [], 0), 1) ?? []
+                let v = reg_get(g, n32(a, 1), lo.len())
+                ok = (cmp_bytes(v, lo) >= 0 && cmp_bytes(v, hi) <= 0) == (n32(a, 2) == 0)
+            } else if e == "bitwise" {
+                let l = std.num.min(n32(a, 3), 256)
+                let v = reg_get(g, n32(a, 1), l)
+                let m = attr_of(nl_attrs(attr_of(a, 4) ?? [], 0), 1) ?? zeros(l); let q = attr_of(nl_attrs(attr_of(a, 5) ?? [], 0), 1) ?? zeros(l)
+                for i in 0..l { if i < m.len() && i < q.len() { v[i] = v[i] & m[i] ^ q[i] } }
+                reg_put(mut g, n32(a, 2), v)
+            } else if e == "ct" {
+                let k = n32(a, 2)
+                if attr_of(a, 4).is_some() {
+                    if k == 3 { p.cmark = le_at(reg_get(g, n32(a, 4), 4), 0, 4).to_u32() }
+                    if k == 13 { let v = reg_get(g, n32(a, 4), 16); let was = p.labels.clone(); p.labels = []; for i in 0..16 { p.labels.push(v[i] | (if was.len() == 16 { was[i] } else { 0 })) } }
+                    continue
+                }
+                reg_put(mut g, n32(a, 1), ct_say(p, k, n32(a, 3), state))
+            } else if e == "fib" {
+                let fl = n32(a, 3); let r = n32(a, 2)
+                reg_put(mut g, n32(a, 1), if r == 3 { le32(addr_type(w, n, if fl & 1 != 0 { p.src } else { p.dst })) } else { le32(p.iix) })
+            } else if e == "lookup" {
+                let s = name_in(a, 1)
+                let hit = false
+                for y in w.sp.nets[n].fw.sets { if y.fam == fam && y.table == table && y.name == s {
+                    let best: Vec<u8> = []; let el: Vec<u8> = []
+                    if p.dyns.len() > 0 && attr_of(a, 3).is_none() { let v = reg_get(g, n32(a, 2), be_in(y.says, 5)); let d = dyn_did(p, n, fam, table, s, v); if d != 0 { hit = d == 1; continue } }
+                    for q in y.all {
+                        if y.flags & 0x10 != 0 && el_gone(q, p.dice) { continue }
+                        let k = nf_key(q)
+                        let end = k.try_pop() == .Some(1u8)
+                        let v = reg_get(g, n32(a, 2), k.len())
+                        if y.flags & 4 == 0 { if v == k { hit = true; el = q.clone() } } else if attr_of(nl_attrs(q, 0), 10) is .Some(top_) { if cmp_bytes(v, k) >= 0 && cmp_bytes(v, attr_of(nl_attrs(top_, 0), 1) ?? []) <= 0 { hit = true; el = q.clone() } }
+                        else if cmp_bytes(v, k) >= 0 && (best.len() == 0 || cmp_bytes(k, best) > 0 || (cmp_bytes(k, best) == 0 && !end)) { best = k; hit = !end; el = q.clone() }
+                    }
+                    if hit && attr_of(a, 3).is_some() {
+                        let d = attr_of(nl_attrs(el, 0), 2) ?? []
+                        if n32(a, 3) == 0 { let to = ""; let c = nf_verdict(d, mut to); out = nf_go(w, n, fam, table, c, to, mut p, state, deep) } else { reg_put(mut g, n32(a, 3), attr_of(nl_attrs(d, 0), 1) ?? []) }
+                    }
+                } }
+                ok = hit != (n32(a, 5) & 1 != 0)
+            } else if e == "numgen" {
+                let m = n32(a, 2); let v: u64 = 0
+                if n32(a, 3) == 1 { v = (mix(mix(p.dice, p.src.port.to_u64() << 32 | p.dst.port.to_u64() << 8 | p.proto.to_u64()), p.steps.to_u64()) >> 20 & 0xffffffff) * m >> 32 }
+                else {
+                    let key = mix(mix(w.sp.nets[n].fw.rules[ri].h, n), 77)
+                    for x in w.nth { if x.0 == key { v = (x.1.to_u64() + 1) % m } }
+                    for x in p.nth { if x.0 == key { v = (x.1.to_u64() + 1) % m } }
+                    p.nth.push((key, v.to_u32()))
+                }
+                reg_put(mut g, n32(a, 1), le32((v + n32(a, 4)).to_u32()))
+            } else if e == "dynset" { ok = dyn_do(w, n, fam, table, a, g, mut p)
+            } else if e == "match" { p.rule = w.sp.nets[n].fw.rules[ri].h; ok = xt_match(w, n, mut p, name_in(a, 1), n32(a, 2), attr_of(a, 3) ?? [], state) }
+            else if e == "immediate" {
+                if n32(a, 1) == 0 { let to = ""; let c = nf_verdict(attr_of(a, 2) ?? [], mut to); out = nf_go(w, n, fam, table, c, to, mut p, state, deep) } else { reg_put(mut g, n32(a, 1), attr_of(nl_attrs(attr_of(a, 2) ?? [], 0), 1) ?? []) }
+            } else if e == "nat" {
+                let ip: Vec<u8> = if attr_of(a, 3).is_some() { reg_get(g, n32(a, 3), if n32(a, 2) == 2 { 4 } else { 16 }) } else { [] }
+                turn(mut p, n32(a, 1) == 1, ip, if attr_of(a, 5).is_some() { be(reg_get(g, n32(a, 5), 2), 0, 2).to_u32() } else { 0 }); out = PASS
+            } else if e == "masq" { p.masq = true; out = PASS }
+            else if e == "redir" { let me_: Vec<u8> = nf_own(w, n, p); turn(mut p, true, me_, if attr_of(a, 1).is_some() { be(reg_get(g, n32(a, 1), 2), 0, 2).to_u32() } else { 0 }); out = PASS }
+            else if e == "reject" { out = REFUSED }
+            else if e == "target" {
+                let r = xt_target(w, n, name_in(a, 1), n32(a, 2), attr_of(a, 3) ?? [], mut p); if r != NEXT { out = r }
+            }
+            if !ok || out != NEXT { break }
+        }
+        if out == BACK { return NEXT }
+        if out != NEXT { return out }
+    }
+    NEXT
+}
+fn nf_own(w: World, n: u64, p: Pkt) -> Vec<u8> { if p.iix == 0 { return bytes_of(near(p.dst)) }; for x in w.sp.nets[n].ips { if x.link == p.iix && x.b.len() == bytes_of(p.dst).len() { return x.b.clone() } }; bytes_of(near(p.dst)) }
+fn nf_go(w: World, n: u64, fam: u8, table: str, code: i32, to: str, mut p: Pkt, state: u32, deep: u64) -> i64 {
+    if code == 1 { return PASS }; if code == -2 { return NEXT }; if code == 0 || code == 3 { return DROPPED }; if code == -5 { return BACK }; if code == -1 { return NEXT }
+    let r = nf_walk(w, n, fam, table, to, mut p, state, deep + 1)
+    if r == NEXT && code == -4 { BACK } else { r }
+}
+/// All chains at one hook, in the order of their priority. hook: 0 coming in, 1 for this machine, 2 passing through, 3 from this machine, 4 leaving.
+fn passes(w: World, n: u64, hook: i64, mut p: Pkt, state0: u32) -> i64 {
+    p.hook = hook
+    let state = state0
+    if w.sp.nets[n].fw.chains.len() == 0 && w.sp.nets[n].fw.old.len() == 0 { return PASS }
+    let v4 = is_v4(p.dst)
+    let todo: Vec<(i32, u64)> = []
+    for i in 0..w.sp.nets[n].fw.chains.len() { let c = w.sp.nets[n].fw.chains[i]; if c.hook == hook && (c.fam == 1 || c.fam == (if v4 { 2 } else { 10 })) { todo.push((c.prio, i)) } }
+    for i in 0..w.sp.nets[n].fw.old.len() { let t = w.sp.nets[n].fw.old[i]; if t.fam == (if v4 { 2 } else { 10 }) && ot_hooks(t.name) >> hook.to_u64() & 1 != 0 { todo.push((ot_prio(t.name, hook), i + OLD_T)) } }
+    while todo.len() > 0 {
+        let k: u64 = 0
+        for j in 1..todo.len() { if todo[j].0 < todo[k].0 { k = j } }
+        let i = todo[k].1
+        if p.loose { state = 256 }
+        let _ = todo.try_remove(k)
+        if i >= OLD_T {
+            if w.sp.nets[n].fw.old[i - OLD_T].name == "nat" && (state != 8 || (if hook == 0 || hook == 3 { p.dst_set } else { p.src_set || p.masq })) { continue }
+            let r = ot_walk(w, n, i - OLD_T, hook.to_u64(), mut p, state)
+            if r != PASS { return r }
+            continue
+        }
+        let c = w.sp.nets[n].fw.chains[i]
+        // addresses are only decided for the first of a connection, and once for each side
+        if c.typ == "nat" && (state != 8 || (if hook == 0 || hook == 3 { p.dst_set } else { p.src_set || p.masq })) { continue }
+        let r = nf_walk(w, n, c.fam, c.table, c.name, mut p, state, 0)
+        if r == DROPPED || r == REFUSED { return r }
+        if (r == NEXT || r == BACK) && c.drop_ { return DROPPED }
+    }
+    PASS
+}
+
+// ---- on the way
+
+/// UDP that went somewhere else, or with other addresses than it says: what comes back takes the same way without asking again.
+@derive(Copy) pub struct Flow { net: u32, from_: Ad, to: Ad, far: u32, seen: Ad, dst: Ad }
+fn same_ad(a: Ad, b: Ad) -> bool { a.hi == b.hi && a.lo == b.lo && a.port == b.port }
+fn flow_note(mut w: World, x: Flow) {
+    for i in 0..w.flows.len() { let y = w.flows[i]; if y.far == x.far && same_ad(y.seen, x.seen) && same_ad(y.dst, x.dst) { w.flows[i] = x; return } }
+    if w.flows.len() >= 512 { let _ = w.flows.try_remove(0) }
+    w.flows.push(x)
+}
+/// The way back, when this answers something.
+fn flow_back(w: World, net: u32, from_: Ad, to: Ad) -> Option<Flow> { for y in w.flows { if y.far == net && same_ad(y.seen, to) && y.dst.port == from_.port && (is_any(from_) || (from_.hi == y.dst.hi && from_.lo == y.dst.lo)) { return .Some(y) } }; .None }
+fn first_ip(w: World, n: u64, link: u32, a: Ad) -> Option<Ad> { for x in w.sp.nets[n].ips { if x.link == link && (x.b.len() == 4) == is_v4(a) { return .Some(ad_of(x.b)) } }; .None }
+fn leave_by(w: World, n: u64, mut p: Pkt, link: u32) -> i64 {
+    p.oix = link
+    p.oif = if link == 1 { "lo" } else if link_at(w, n, link) is .Some(i) { w.sp.nets[n].links[i].name.clone() } else { "" }
+    0
+}
+/// Follows something new from network `n0` to where it is taken in: the number of that network, with `p` as it looks there; OUTSIDE; or an error.
+/// Without rules it is net_reach, with the addresses left alone.
+fn net_pass(w: World, n0: u32, mut p: Pkt) -> i64 { net_walk(w, n0, 0, mut p) }
+/// The same for a packet that came in by device `iix`.
+fn net_from(w: World, n0: u32, iix: u32, mut p: Pkt) -> i64 { net_walk(w, n0, iix, mut p) }
+fn net_walk(w: World, n0: u32, iix: u32, mut p: Pkt) -> i64 {
+    if p.proto != 6 || iix != 0 || !w.nets_on { return net_way(w, n0, iix, mut p) }
+    let dst = p.dst
+    let r = net_way(w, n0, iix, mut p)
+    if r < 0 || r.to_u64() >= w.sp.nets.len() || answered(w, n0.to_u64(), r.to_u64(), dst, p) { r } else { -110 }
+}
+/// Does the answer to a connection's first packet get back? It is looked at where it leaves and where it arrives, not in networks on the way.
+fn answered(w: World, n0: u64, n: u64, dst: Ad, p: Pkt) -> bool {
+    if w.sp.nets[n].fw.chains.len() + w.sp.nets[n].fw.old.len() + w.sp.nets[n0].fw.chains.len() + w.sp.nets[n0].fw.old.len() == 0 { return true }
+    let a = Pkt { proto: 6, src: p.dst, dst: p.src, first: p.src, oif: p.iif.clone(), oix: p.iix, o_src: p.o_src, o_dst: p.o_dst, cmark: p.cmark, labels: p.labels.clone(), turned: p.turned }
+    if passes(w, n, 3, mut a, 2) != PASS || passes(w, n, 4, mut a, 2) != PASS { return false }
+    let me_ = Ad {}
+    let _ = net_reach(w, n0.to_u32(), dst, mut me_)
+    let b = Pkt { proto: 6, src: dst, dst: Ad { port: p.src.port, ..me_ }, first: me_, iif: "lo", iix: 1, o_src: Ad { port: p.src.port, ..me_ }, o_dst: dst, cmark: p.kept }
+    if n == n0 { b.labels = p.labels.clone(); b.turned = p.turned; b.o_src = p.o_src }
+    if n != n0 { if way_to(w, n0, bytes_of(dst)) is .Some(v) { b.iix = v.link; b.iif = if link_at(w, n0, v.link) is .Some(i) { w.sp.nets[n0].links[i].name.clone() } else { "" } } }
+    passes(w, n0, 0, mut b, 2) == PASS && passes(w, n0, 1, mut b, 2) == PASS
+}
+fn net_way(w: World, n0: u32, iix: u32, mut p: Pkt) -> i64 {
+    let src = Ad {}
+    let k = net_reach(w, n0, p.dst, mut src)
+    if is_any(p.src) && k >= 0 { p.src = Ad { port: p.src.port, ..src } }
+    p.first = p.dst; p.o_src = p.src; p.o_dst = p.dst
+    let rules = false
+    if w.nets_on { for x in w.sp.nets { if x.fw.chains.len() > 0 || x.fw.old.len() > 0 { rules = true } } }
+    if !rules { return k }
+    if k == -101 || k == -22 { return k }
+    let n = n0.to_u64()
+    let hook: i64 = 3
+    if iix != 0 {
+        p.iix = iix; p.iif = if link_at(w, n, iix) is .Some(i) { w.sp.nets[n].links[i].name.clone() } else { "" }
+        let r = passes(w, n, 0, mut p, 8)
+        if r != PASS { return if r == REFUSED { -111 } else { -110 } }
+        hook = 0
+    }
+    for _ in 0..8 {
+        // which way out, as far as it is known before the rules have spoken
+        let here_ = is_here(w, n.to_u32(), p.dst)
+        let y: Option<Way> = if here_ { .None } else { way_to(w, n, bytes_of(p.dst)) }
+        let _ = leave_by(w, n, mut p, if here_ { 1 } else if y is .Some(v) { v.link } else { 0 })
+        if hook == 3 {
+            let was = p.dst
+            let r = passes(w, n, 3, mut p, 8)
+            if r != PASS { return if r == REFUSED { -111 } else { -110 } }
+            // 127.x stays inside unless the way out is told otherwise
+            if !same_ad(was, p.dst) && is_v4(p.src) && p.src.lo >> 24 & 255 == 127 && !is_here(w, n.to_u32(), p.dst) && (if n == 0 { setting(w, "/proc/sys/net/ipv4/conf/all/route_localnet", 0) } else { setting_in(w, n.to_u32(), "/proc/sys/net/ipv4/conf/all/route_localnet", 0) }) == 0 { return -110 }
+            if !same_ad(was, p.dst) { here_ = is_here(w, n.to_u32(), p.dst); y = if here_ { .None } else { way_to(w, n, bytes_of(p.dst)) }; let _ = leave_by(w, n, mut p, if here_ { 1 } else if y is .Some(v) { v.link } else { 0 }) }
+        } else if !here_ {
+            let r = passes(w, n, 2, mut p, 8)
+            if r != PASS { return if r == REFUSED { -111 } else { -110 } }
+        }
+        if !here_ || hook == 3 {
+            let r = passes(w, n, 4, mut p, 8)
+            if r != PASS { return if r == REFUSED { -111 } else { -110 } }
+            if p.masq && p.oix != 1 { if first_ip(w, n, p.oix, p.dst) is .Some(a) { p.src = Ad { port: p.src.port, ..a } } }
+        }
+        if here_ {
+            if hook == 3 { p.kept = p.cmark; p.iif = "lo"; p.iix = 1; p.oif = ""; p.oix = 0 }
+            p.oif = ""; p.oix = 0
+            let r = passes(w, n, 1, mut p, 8)
+            return if r == REFUSED { -111 } else if r != PASS { -110 } else { n.to_i64() }
+        }
+        let .Some(v) = y else { return if n == 0 && w.net && w.all { OUTSIDE } else { -113 } }
+        if by_card(w, n, v.link) { return OUTSIDE }
+        let hop = if v.gw.len() > 0 { ad_of(v.gw) } else { p.dst }
+        let next: Option<(u64, u32)> = .None
+        for x in wire(w, n, v.link) { if next.is_none() && is_here(w, x.0.to_u32(), hop) { next = .Some(x) } }
+        let .Some(q) = next else { return if by_tun(w, n, v.link) { OUTSIDE } else if leads_out(w, n, v.link) { into(n, v.link) } else { -113 } }
+        if n == n0.to_u64() { p.kept = p.cmark }
+        n = q.0
+        // another network keeps its own account of what it turned
+        p.turned = 0; p.masq = false; p.cmark = 0; p.loose = false; p.sock = false; p.src_set = false; p.dst_set = false; p.mark = 0; p.labels = []; p.first = p.dst; p.o_src = p.src; p.o_dst = p.dst; p.oif = ""; p.oix = 0
+        p.iix = q.1; p.iif = if link_at(w, n, q.1) is .Some(i) { w.sp.nets[n].links[i].name.clone() } else { "" }
+        let r = passes(w, n, 0, mut p, 8)
+        if r != PASS { return if r == REFUSED { -111 } else { -110 } }
+        hook = 0
+    }
+    -113
+}
+
+// ---- what /proc says of the connections that rules follow
+/// Whether anything in a network asks for its connections to be followed.
+fn ct_on(w: World, n: u64) -> bool {
+    let fw = w.sp.nets[n].fw
+    for c in fw.chains { if c.typ == "nat" { return true } }
+    for r in fw.rules { for x in nf_parts(r.does) { if x.0 == "ct" || (x.0 == "match" && one_of(name_in(x.1, 1), "conntrack state connmark")) || (x.0 == "target" && name_in(x.1, 1) == "CONNMARK") { return true } } }
+    fw.old.any({ t => t.name == "nat" || std.text.from_utf8_lossy(t.b).contains("conntrack") || std.text.from_utf8_lossy(t.b).contains("connmark") || std.text.from_utf8_lossy(t.b).contains("CONNMARK") })
+}
+fn ct_addr(a: Ad) -> str { if is_v4(a) { return ip_text(a) }; let b = bytes_of(a); let s = ""; for i in 0..16 { if i > 0 && i % 2 == 0 { s.push(":") }; s.push(hx(b[i].to_u64(), 2, false)) }; s }
+fn ct_ends(a: Ad, b: Ad) -> str { "src=${ct_addr(a)} dst=${ct_addr(b)} sport=${a.port} dport=${b.port}" }
+fn ct_table(w: World, n: u64) -> Vec<str> {
+    let o: Vec<str> = []
+    if !ct_on(w, n) { return o }
+    for i in 0..w.socks.len() {
+        let s = w.socks[i]
+        if !s.live || !s.began || s.typ != 1 || s.peer == 0 { continue }
+        let y = w.socks[s.peer - 1]
+        if s.ns.to_u64() != n && y.ns.to_u64() != n { continue }
+        let whole = !(s.rd || s.wr || y.rd || y.wr) // these say what was shut
+        let secs = ct_time(w, n, if whole { "nf_conntrack_tcp_timeout_established" } else { "nf_conntrack_tcp_timeout_close_wait" }, if whole { 432000 } else { 60 })
+        // a network on the way or at the far end sees the addresses as they arrive there
+        let first = if s.ns.to_u64() == n { ct_ends(s.me, s.to) } else { ct_ends(y.to, y.me) }
+        o.push("ipv${if is_v4(s.to) { "4     2" } else { "6     10" }} tcp      6 $secs ${if whole { "ESTABLISHED" } else { "CLOSE_WAIT" }} $first ${ct_ends(y.me, y.to)} [ASSURED] mark=${if s.ns.to_u64() == n { s.cmark } else { 0 }} zone=0 use=2")
+    }
+    for x in w.flows { if x.net.to_u64() == n || x.far.to_u64() == n { o.push("ipv${if is_v4(x.to) { "4     2" } else { "6     10" }} udp      17 ${ct_time(w, n, "nf_conntrack_udp_timeout", 30)} ${if x.net.to_u64() == n { ct_ends(x.from_, x.to) } else { ct_ends(x.seen, x.dst) }} ${ct_ends(x.dst, x.seen)} mark=0 zone=0 use=2") } }
+    o
+}
+fn ct_time(w: World, n: u64, name: str, d: u64) -> u64 { let p = "/proc/sys/net/netfilter/$name"; if n == 0 { setting(w, p, d) } else { setting_in(w, n.to_u32(), p, d) } }

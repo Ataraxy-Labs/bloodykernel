@@ -1,0 +1,195 @@
+/// The rows of an epoll that are worth a look. Epoll_wait used to ask every watched file each time, so a server paid for all its quiet connections
+/// whenever one of them spoke. Now pipes, sockets and counters write their name down when something changes (`noted`), and a wait asks only those
+/// that did since the last one, and those that were ready then: being ready lasts until somebody looks and finds nothing.
+/// Whatever does not write its name down is safe all the same: a wide event (see ears.blood) makes everybody look at everything, as before, unless
+/// it is known to change none of the kinds that do (`apart`), and the other kinds of files are asked every time (`odd`).
+namespace kern
+
+pub struct Eyes { file: u32, ok: bool = false, gen: u64 = 0
+    /// how many names had been written down and how many wide events there were when it was last brought up to date
+    at_: u64 = 0, wide: u64 = 0
+    /// the first row of each chain (twice the row, and which of its two names; 0: none), and the rows
+    heads: Vec<u32>, looks: Vec<EyeRow>
+    /// the rows worth a look, in order
+    hot: Vec<u32>
+    /// the bells of all rows together, or that one has none (ears.blood)
+    ears: u64 = 0, deaf: bool = false,
+    /// a signal, a birth or an end can change one of them without its bell
+    unnamed: bool = false
+    /// some are connections to the outside
+    nets: bool = false
+    /// one file is watched under two names
+    twins: bool = false }
+/// up: 0 not in `hot`, 1 in it, 2 in it and nothing was found.
+@derive(Copy) pub struct EyeRow { k1: u32 = 0, k2: u32 = 0, n1: u32 = 0, n2: u32 = 0, up: u8 = 0, odd: bool = false }
+
+/// Up to so many rows it is cheaper to ask all.
+const FEW: u64 = 8
+const RANG: u64 = 1024
+@inline fn pipe_key(p: u64) -> u32 { (p << 2 | 1).to_u32() }
+@inline fn sock_key(s: u64) -> u32 { (s << 2 | 2).to_u32() }
+@inline fn count_key(f: u64) -> u32 { (f << 2 | 3).to_u32() }
+/// `h` is the network's own number for it, never 0.
+@inline fn net_key(h: u64) -> u32 { (h << 2).to_u32() }
+/// Something changed about this one.
+@inline fn noted(mut w: World, k: u32) { if w.has_epoll { w.rang[w.rang_n & (RANG - 1)] = k; w.rang_n += 1 } }
+/// A wide event that changes no pipe, socket or counter which hasn't written its name down.
+@inline fn aside(mut w: World) { w.events += 1; w.apart += 1 }
+/// A socket's own calls (shutdown, listen, options, a new connect) change it without any arrival; its other end may have more or less room.
+fn sock_noted(mut w: World, s: u64) { noted(mut w, sock_key(s)); if s < w.socks.len() && w.socks[s].peer != 0 { let o = w.socks[s].peer - 1; noted(mut w, sock_key(o)) } }
+
+@inline fn wide_now(w: World) -> u64 { w.events - w.tight - w.apart + w.flood }
+@inline fn eyes_chain(k: u32, n: u64) -> u64 { (k.to_u64() * 0x9e3779b1 >> 12) & (n - 1) }
+/// The names a watched file goes by; 0 in `a`: it has to be asked every time.
+fn eyes_names(w: World, x: Watch, mut a: u32, mut b: u32) {
+    let f = x.file.to_u64(); let k = w.files[f].kind
+    a = 0; b = 0
+    if k == F_READ_END || k == F_WRITE_END || k == F_BOTH { a = pipe_key(w.files[f].a) }
+    else if k == F_PAIR { a = pipe_key(w.files[f].a); b = pipe_key(w.files[f].b) }
+    else if k == F_COUNT { a = count_key(f) }
+    else if k == F_NET { if net_logs() { a = net_key(w.files[f].a) } }
+    else if k == F_SO {
+        let s = w.files[f].a; let fam = w.socks[s].fam
+        // room to send letters is in the other's hands, and who that is can change
+        if (w.socks[s].typ == 1 || x.events & 0x304 == 0) && fam != PACKET && fam != VSOCK && fam != NETLINK { a = sock_key(s) }
+    }
+}
+/// Whether a row stays worth a look though nothing was found: its time may come, or the outside answers for it.
+@inline fn eyes_stay(w: World, x: Watch) -> bool {
+    if x.seat != 0 { return true }
+    let f = x.file.to_u64()
+    if w.files[f].kind != F_SO { return false }
+    let s = w.files[f].a
+    w.socks[s].silent != 0 || w.socks[s].outer.len() > 0
+}
+/// The place of an epoll's eyes, made when it has none.
+fn eyes_of(mut w: World, e: u64) -> u64 {
+    let a = w.files[e].a
+    if a != 0 && a <= w.eyes.len() && w.eyes[a - 1].file.to_u64() == e { return a - 1 }
+    let n = w.eyes.len()
+    for i in 0..n { if w.eyes[i].file == 0 { n = i; break } }
+    if n == w.eyes.len() { w.eyes.push(Eyes { file: e.to_u32(), heads: [], looks: [], hot: [] }) } else { w.eyes[n] = Eyes { file: e.to_u32(), heads: [], looks: [], hot: [] } }
+    w.files[e].a = n + 1
+    n
+}
+/// Whether the eyes know the rows as they are; else all are asked.
+@inline fn eyes_true(w: World, e: u64) -> bool {
+    let a = w.files[e].a
+    a != 0 && a <= w.eyes.len() && w.eyes[a - 1].file.to_u64() == e && w.eyes[a - 1].ok && w.eyes[a - 1].gen == w.eyes_gen && w.eyes[a - 1].looks.len() == w.files[e].list.len()
+}
+/// The rows moved: everything is worked out anew when somebody waits next.
+fn eyes_lost(mut w: World, e: u64) { let a = w.files[e].a; if a != 0 && a <= w.eyes.len() && w.eyes[a - 1].file.to_u64() == e { w.eyes[a - 1].ok = false } }
+fn eyes_closed(mut w: World, e: u64) { let a = w.files[e].a; if a != 0 && a <= w.eyes.len() && w.eyes[a - 1].file.to_u64() == e { w.eyes[a - 1] = Eyes { file: 0, heads: [], looks: [], hot: [] } }; w.files[e].a = 0 }
+/// One more row at the end.
+fn eyes_row(mut w: World, n: u64, x: Watch) {
+    let l = EyeRow { up: 1 }
+    let a: u32 = 0; let b: u32 = 0
+    eyes_names(w, x, mut a, mut b)
+    let i = w.eyes[n].looks.len(); let m = w.eyes[n].heads.len()
+    l.k1 = a; l.k2 = b; l.odd = a == 0
+    if a != 0 { let c = eyes_chain(a, m); l.n1 = w.eyes[n].heads[c]; w.eyes[n].heads[c] = (i * 2 + 2).to_u32() }
+    if b != 0 { let c = eyes_chain(b, m); l.n2 = w.eyes[n].heads[c]; w.eyes[n].heads[c] = (i * 2 + 3).to_u32() }
+    w.eyes[n].looks.push(l)
+    w.eyes[n].hot.push(i.to_u32())
+    if !named_of(w, x.file.to_u64(), x.events) { w.eyes[n].unnamed = true }
+    if ears_of(w, x.file.to_u64(), x.events) is .Some(k) { w.eyes[n].ears = w.eyes[n].ears | k } else { w.eyes[n].deaf = true }
+}
+fn eyes_make(mut w: World, e: u64) -> u64 {
+    let n = eyes_of(mut w, e)
+    let m: u64 = 32
+    while m < w.files[e].list.len() * 2 { m *= 2 }
+    let heads: Vec<u32> = []
+    for _ in 0..m { heads.push(0) }
+    w.eyes[n].heads = move heads
+    w.eyes[n].looks.clear(); w.eyes[n].hot.clear(); w.eyes[n].ears = 0; w.eyes[n].deaf = false; w.eyes[n].unnamed = false
+    for i in 0..w.files[e].list.len() { let x = w.files[e].list[i]; eyes_row(mut w, n, x) }
+    w.eyes[n].ok = true; w.eyes[n].gen = w.eyes_gen; w.eyes[n].at_ = w.rang_n; w.eyes[n].wide = wide_now(w)
+    n
+}
+@inline fn eyes_up(mut w: World, n: u64, i: u64) { let u = w.eyes[n].looks[i].up; if u == 0 { w.eyes[n].hot.push(i.to_u32()) }; if u != 1 { w.eyes[n].looks[i].up = 1 } }
+/// Row `i` was added (at the end) or set anew.
+fn eyes_set(mut w: World, e: u64, i: u64, added: bool) {
+    let a = w.files[e].a
+    if a == 0 || a > w.eyes.len() || w.eyes[a - 1].file.to_u64() != e || !w.eyes[a - 1].ok { return }
+    let n = a - 1
+    let x = w.files[e].list[i]
+    if added { if w.eyes[n].looks.len() != i || (i + 1) > w.eyes[n].heads.len() { w.eyes[n].ok = false } else { eyes_row(mut w, n, x) }; return }
+    if i >= w.eyes[n].looks.len() { w.eyes[n].ok = false; return }
+    // with other events it may go by other names
+    let k: u32 = 0; let b: u32 = 0
+    eyes_names(w, x, mut k, mut b)
+    if k != w.eyes[n].looks[i].k1 || b != w.eyes[n].looks[i].k2 { w.eyes[n].ok = false; return }
+    if !named_of(w, x.file.to_u64(), x.events) { w.eyes[n].unnamed = true }
+    if ears_of(w, x.file.to_u64(), x.events) is .Some(m) { w.eyes[n].ears = w.eyes[n].ears | m } else { w.eyes[n].deaf = true }
+    eyes_up(mut w, n, i)
+}
+/// Brings `hot` up to date for an epoll with more than a few rows. The answer is where its eyes are.
+fn eyes_look(mut w: World, e: u64) -> u64 needs { K, std.Unsafe } {
+    if !eyes_true(w, e) { return eyes_make(mut w, e) }
+    let n = w.files[e].a - 1
+    let len = w.eyes[n].looks.len()
+    let wide = wide_now(w)
+    let from_ = w.eyes[n].at_; let to = w.rang_n
+    w.eyes[n].at_ = to
+    if wide != w.eyes[n].wide || to - from_ > RANG || to - from_ > len * 2 {
+        w.eyes[n].wide = wide
+        w.eyes[n].hot.clear()
+        for i in 0..len { w.eyes[n].hot.push(i.to_u32()); w.eyes[n].looks[i].up = 1 }
+        return n
+    }
+    // those where nothing was found leave
+    let kept: u64 = 0; let last_: u32 = 0; let mixed = false
+    for j in 0..w.eyes[n].hot.len() {
+        let i = w.eyes[n].hot[j]; let l = w.eyes[n].looks[i.to_u64()]
+        if l.up == 2 && !l.odd && !eyes_stay(w, w.files[e].list[i.to_u64()]) { w.eyes[n].looks[i.to_u64()].up = 0; continue }
+        if i < last_ { mixed = true }
+        last_ = i
+        w.eyes[n].hot[kept] = i; kept += 1
+    }
+    w.eyes[n].hot.truncate(kept)
+    let m = w.eyes[n].heads.len()
+    for t in from_..to {
+        let k = w.rang[t & (RANG - 1)]
+        let c = w.eyes[n].heads[eyes_chain(k, m)]
+        while c != 0 {
+            let i = (c.to_u64() - 2) / 2; let l = w.eyes[n].looks[i]
+            if c & 1 == 0 { if l.k1 == k { eyes_up(mut w, n, i) }; c = l.n1 } else { if l.k2 == k { eyes_up(mut w, n, i) }; c = l.n2 }
+        }
+    }
+    for j in kept..w.eyes[n].hot.len() { let i = w.eyes[n].hot[j]; if i < last_ { mixed = true }; last_ = i }
+    if mixed { w.eyes[n].hot.sort() }
+    n
+}
+/// How many rows somebody has to go through who wants all that may be ready, or that has a time of its own, and the `j`th of them.
+@inline fn eyes_n(w: World, e: u64, n: u64) -> u64 { if n == ALL { w.files[e].list.len() } else { w.eyes[n].hot.len() } }
+@inline fn eyes_at(w: World, n: u64, j: u64) -> u64 { if n == ALL { j } else { w.eyes[n].hot[j].to_u64() } }
+@inline fn eyes_none(mut w: World, n: u64, i: u64) { if n != ALL { w.eyes[n].looks[i].up = 2 } }
+const ALL: u64 = 0xffffffffffffffff
+/// The same without bringing anything up to date, for those who only care about the rows that are never left out.
+@inline fn eyes_old(w: World, e: u64) -> u64 { if w.files[e].list.len() > FEW && eyes_true(w, e) { w.files[e].a - 1 } else { ALL } }
+/// Gives every epoll its place in `eyes`, so that whoever wants all epolls need not go through all open files.
+fn eyes_again(mut w: World) { w.eyes.clear(); for f in 1..w.files.len() { if w.files[f].kind == F_EPOLL && w.files[f].refs > 0 { w.files[f].a = 0; let _ = eyes_of(mut w, f) } } }
+/// An outside connection changed: bit 0, something came or ended; bit 1, there is room again.
+fn net_came(mut w: World, h: u64, what: u64) {
+    noted(mut w, net_key(h))
+    let i = h & 0xffffff
+    if what == 0 || i >= w.net_files.len() { return }
+    let f = w.net_files[i].to_u64()
+    if f >= w.files.len() || w.files[f].kind != F_NET || w.files[f].a != h { return }
+    w.files[f].turns = w.files[f].turns.wrapping_add(1); w.arrived += 1
+    if what & 1 != 0 && w.files[f].held <= w.looked { w.files[f].held = w.arrived }
+    if what & 2 != 0 && w.files[f].seen_to <= w.looked { w.files[f].seen_to = w.arrived }
+}
+/// Brings what came from outside to its files, for an epoll that watches some of those.
+fn eyes_net(mut w: World, e: u64) needs { K, std.Unsafe } {
+    let a = w.files[e].a
+    if a == 0 || a > w.eyes.len() || !w.eyes[a - 1].nets { return }
+    if net_changes(mut w) && w.net_any { net_heard(mut w) } // who sleeps for the same news must not miss them
+}
+/// An outside connection begins to be watched.
+fn eyes_far(mut w: World, e: u64, f: u64) {
+    let i = w.files[f].a & 0xffffff
+    while w.net_files.len() <= i { w.net_files.push(0) }
+    w.net_files[i] = f.to_u32()
+    let q = w.files[e].a - 1; w.eyes[q].nets = true; w.net_eyes = true
+}

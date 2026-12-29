@@ -1,0 +1,210 @@
+/// stat and access of a path without the one lock. What the long way answered is remembered, together with everything it stood on; as long as nothing of that changed
+/// the same question has the same answer. "No such file" is an answer like any other, and the one that is asked for most.
+///
+/// What an answer stands on, and who may change it (always with the one lock):
+/// - Every folder, link and file the path went through (`note_dep`), and the pages of the file. Each has a counter, some share one. `set_node`, `node_new` and
+///   `pages_shut` move it before they change anything; a name that comes or goes changes its folder's node.
+/// - Who asks: ids, rights, groups, the top and the current folder, the view of the mounts. All of that together has one number (`who_asks`), which lies in the seat's
+///   page. A call that may change it takes the number from every seat of that program before it does anything (`who_void`).
+/// - The mounts: calls that change them make all numbers void (`names_void`).
+/// Why the answer is right: the counters only grow. Each was still what it had been when it was read, so at the moment the first of them was read all of them were, and
+/// that moment lies within the call. Whoever has heard from a program that something changed has heard it after the counter moved.
+/// Ordering: an answer is written between an odd and an even number in its first word, with barriers; whoever reads looks at that word before and after.
+namespace kern
+
+const S_WHO: u64 = 640
+const S_NAMES: u64 = 656
+const S_WHOSE: u64 = 664 // only for the broken rule 7
+const S_NAMED: u64 = 648 // answers given, for the count
+const S_PATH: u64 = 78848
+const PATH_MOST: u64 = 240
+const N_NODES: u64 = 32768 // counters for files and folders; behind them 4096 for tables
+const N_GENS: u64 = 36864
+const NOTE: u64 = 896
+const S_NOTES: u64 = 79120 // how many answers there is room for
+const N_WHO: u64 = 8
+const N_OP: u64 = 16
+const N_LEN: u64 = 24
+const N_RC: u64 = 32
+const N_DEPS: u64 = 40
+const N_LIST: u64 = 48 // counter, value; at most 20
+const N_PATH: u64 = 384
+const N_FACTS: u64 = 624
+
+/// As x86 numbers them: stat, lstat, access and the three that name a folder.
+const N_STAT4: u64 = 4
+const N_LSTAT: u64 = 6
+const N_ACCESS: u64 = 21
+const N_STATAT: u64 = 262
+const N_ACCESSAT: u64 = 269
+const NO_DIR: u64 = 0xffffff9c
+
+@inline fn gen_node(ino: u32) -> u64 { (ino.to_u64() ^ ino.to_u64() >> 15) & 32767 }
+@inline fn gen_table(t: u64) -> u64 { N_NODES + ((t >> 4 ^ t >> 16) & 4095) }
+@inline fn gen_up(w: World, g: u64) needs { std.Unsafe } { if w.names != 0 { let p = w.names + g * 8; w64(p, r64(p) + 1); std.sync.fence(.SeqCst) } }
+@inline fn note_dep(mut w: World, ino: u32) { if w.noting && ino != 0 { if ino & PROC != 0 { w.noting = false } else { w.deps.push(gen_node(ino)) } } }
+@overflow(wrap) @inline fn note_hash(h: u64, c: u64) -> u64 { (h ^ c) * 0x100000001b3 }
+/// Where the answer with this number lies; 0 when nothing was ever written near there. Behind the counters stands a word for every 64 answers: their 48 KB, made when the first
+/// of them is written (with the lock, cleared before the word says where) and never given back.
+@inline fn note_at(a: u64, h: u64, n: u64) -> u64 needs { std.Unsafe } { let i = (h ^ h >> 29) % n; let p = r64(a + N_GENS * 8 + i / 64 * 8); if p == 0 { 0 } else { p + i % 64 * NOTE } }
+fn note_made(mut w: World, h: u64) -> u64 needs { K, std.Unsafe } {
+    let e = note_at(w.names, h, w.notes_n)
+    if e != 0 || room_near(w) { return e }
+    let p = K.pages_if(64 * NOTE)
+    if p == 0 { return 0 }
+    std.sync.fence(.SeqCst)
+    w64(w.names + N_GENS * 8 + (h ^ h >> 29) % w.notes_n / 64 * 8, p)
+    note_at(w.names, h, w.notes_n)
+}
+/// Room for 2048 answers (1.5 MB), four times that where there are 4 GB or more.
+fn names_room(mut w: World) -> u64 needs { K } { if w.notes_n == 0 { w.notes_n = if w.disks.total >= 1048576 * 9 / 10 { 8192 } else { 2048 } }; K.pages((N_GENS * 8 + w.notes_n / 64 * 8 + PG - 1) / PG * PG) }
+
+/// Calls that change who a program is, or where it is.
+@inline fn who_moves(nr: u64) -> bool { nr == 49 || nr == 50 || nr == 51 || nr == 91 || nr >= 143 && nr <= 152 || nr == 159 || nr == 167 || nr == 221 || nr == 281 }
+fn who_void(mut w: World) needs { std.Unsafe } { if w.calls_tease == 7 { return }; let p = w.tasks[w.cur].proc; w.procs[p].who = 0; for i in 0..w.seats.len() { if i == w.who || w.seats[i].loaded && w.seats[i].cur < w.tasks.len() && w.tasks[w.seats[i].cur].proc == p { w64(w.seats[i].page + S_WHO, 0) } } }
+fn names_void(mut w: World) needs { K, std.Unsafe } { if w.names == 0 { return }; whos_void(mut w); opens_all(mut w) }
+/// No number of anybody means anything any more: a view or a user space got a place that was another one's, or its users got names.
+fn whos_void(mut w: World) needs { std.Unsafe } { if w.names == 0 { return }; w.whos.clear(); w.who_turn += 1; for i in 0..w.seats.len() { w64(w.seats[i].page + S_WHO, 0) } }
+/// The number of everything about the program of this turn that an answer may stand on.
+fn who_asks(mut w: World) -> u64 needs { K, std.Unsafe } {
+    let p = w.procs[w.tasks[w.cur].proc]
+    let o = p.own
+    let v: Vec<u64> = [p.uid.to_u64(), p.gid.to_u64(), p.euid.to_u64(), p.egid.to_u64(), o.fsu.to_u64(), o.fsg.to_u64(), p.caps.to_u64(), p.permitted.to_u64(), o.hi.to_u64(), o.user.to_u64(), p.top.to_u64(), o.top_m.to_u64(), p.cwd.to_u64(), o.cwd_m.to_u64(), p.space, if o.full { 1 } else { 0 }]
+    for g in p.groups { v.push(g.to_u64()) }
+    let i = w.whos.len()
+    while i > 0 { i -= 1; if w.whos[i] == v { return w.who_turn << 32 | i + 1 } }
+    if w.whos.len() >= 256 { names_void(mut w) }
+    w.whos.push(move v)
+    w.who_turn << 32 | w.whos.len()
+}
+/// The end of a turn after which calls may be answered. `same`: nothing that moves `stir` happened, and it is still the same program.
+fn names_open(mut w: World, k: u64, same: bool) needs { K, std.Unsafe } {
+    if w.names == 0 { return }
+    let q = w.seats[k].page + S_WHO
+    if w.procs[w.tasks[w.cur].proc].split_up { w64(q, 0); return } // threads of one process may be told different things
+    // the same place in the list may be another process by now, with other rights: the seat's number has to be this one's own
+    if same && r64(q) != 0 && r64(q) == w.procs[w.tasks[w.cur].proc].who { return }
+    if !same && w.calls_tease == 7 && r64(q) != 0 && r64(w.seats[k].page + S_WHOSE) == w.tasks[w.cur].proc + 1 { return }
+    w64(w.seats[k].page + S_WHOSE, w.tasks[w.cur].proc + 1)
+    // the program keeps its number: a child has its parent's, being the same in all of this
+    let i = w.tasks[w.cur].proc
+    let me_ = w.procs[i].who
+    if me_ == 0 || me_ >> 32 != w.who_turn { me_ = who_asks(mut w); w.procs[i].who = me_ }
+    w64(q, me_)
+}
+
+/// The long way for these two calls: does them, and remembers.
+fn stat_told(mut w: World, dir: u64, va: u64, flags: u64, out: u64) -> i64 needs { K, std.Unsafe } {
+    if !note_may(w) || (flags != 0 && flags != 0x100) { return sys_stat(mut w, dir, va, flags, out, false) }
+    w.noting = true; w.deps.clear(); w.noted.clear(); w.at_ino = 0; w.miss_dir = 0
+    let rc = sys_stat(mut w, dir, va, flags, out, false)
+    if w.noting && !(rc == -2 && door_put(mut w, dir)) { note_put(mut w, if flags == 0 { 1 } else { 2 }, dir, rc) }
+    w.noting = false
+    rc
+}
+fn access_told(mut w: World, dir: u64, va: u64, mode: u32) -> i64 needs { K, std.Unsafe } {
+    if !note_may(w) || mode > 7 { return sys_access(mut w, dir, va, mode, 0) }
+    w.noting = true; w.deps.clear(); w.noted.clear(); w.at_ino = 0; w.miss_dir = 0
+    let rc = sys_access(mut w, dir, va, mode, 0)
+    if w.noting && !(rc == -2 && door_put(mut w, dir)) { note_put(mut w, 16 + mode.to_u64(), dir, rc) }
+    w.noting = false
+    rc
+}
+/// Whether what the long way finds out now may be remembered: only under the number of the one it is found out for. A sleeping call can be asked again on a seat whose page still speaks of somebody
+/// else, or of who this program was before it changed its rights elsewhere; and an entry of a ring may run with rights that are not its program's.
+fn note_may(w: World) -> bool needs { std.Unsafe } { w.names != 0 && !w.by_ring && w.who < w.seats.len() && r64(w.seats[w.who].page + S_WHO) == w.procs[w.tasks[w.cur].proc].who && (w.overs.len() == 0 || w.overs_on) && w.rules == 0 && r64(w.seats[w.who].page + S_WHO) != 0 && r64(w.seats[w.who].page + S_CALLS) == w.tasks[w.cur].proc + 1 }
+fn note_put(mut w: World, op: u64, dir: u64, rc: i64) needs { K, std.Unsafe } {
+    if rc != 0 && rc != -2 && rc != -20 && rc != -13 { return }
+    let n = w.noted.len()
+    if n == 0 || n >= PATH_MOST || w.deps.len() == 0 || (w.noted[0] != '/' && dir & 0xffffffff != 0xffffff9c) { return }
+    if rc == 0 {
+        // the last thing noted is what the answer is about
+        let x = w.nodes.get(w.at_ino.to_u64())
+        if w.at_ino == 0 || w.at_ino & PROC != 0 || (x.kind != N_FILE && x.kind != N_DIR && x.kind != N_LINK) || (x.same != 0 && op != OP_OPEN) || (x.ov != 0 && !w.overs_on) { return }
+        if x.pages != 0 { w.deps.push(gen_table(x.pages)) }
+        if op == OP_OPEN && x.kind != N_FILE { return }
+    }
+    let e = note_lay(mut w, op, n, rc)
+    if e == 0 { return }
+    if rc == 0 && (op < 16 || op & STX_PATH != 0) { let _ = K.copy(e + N_FACTS, w.small + 512, if op < 16 { STAT_BYTES } else { STATX_BYTES }) }
+    if rc == 0 && op == OP_OPEN { let i = w.at_ino; w64(e + N_FACTS + O_KEY, bytes_key(w.nodes.get(i.to_u64()), i)); w64(e + N_FACTS + O_INO, i.to_u64()); w64(e + N_FACTS + O_M, w.at_open_m.to_u64()) }
+    note_shown(e)
+}
+@inline fn note_shown(e: u64) needs { std.Unsafe } { std.sync.fence(.SeqCst); w64(e, r64(e) + 1) }
+/// Begins an answer: for the first `n` bytes of `noted`, standing on `deps`. Nobody reads it until `note_shown`. 0: there is no room, or it stands on too much.
+fn note_lay(mut w: World, op: u64, n: u64, rc: i64) -> u64 needs { K, std.Unsafe } {
+    let l: Vec<u64> = []
+    for d in w.deps { if !l.contains(d) { l.push(d) } }
+    if l.len() > 20 { return 0 }
+    let me_ = r64(w.seats[w.who].page + S_WHO)
+    let h = note_hash(note_hash(0xcbf29ce484222325, me_), op)
+    for i in 0..n { h = note_hash(h, w.noted[i].to_u64()) }
+    let e = note_made(mut w, h)
+    if e == 0 { return 0 }
+    let s = r64(e)
+    w64(e, s | 1)
+    std.sync.fence(.SeqCst)
+    w64(e + N_WHO, me_); w64(e + N_OP, op); w64(e + N_LEN, n); w64(e + N_RC, (0 - rc).to_u64()); w64(e + N_DEPS, l.len())
+    for i in 0..l.len() { w64(e + N_LIST + i * 16, l[i]); w64(e + N_LIST + i * 16 + 8, r64(w.names + l[i] * 8)) }
+    if n > 0 { let _ = K.copy_in(e + N_PATH, w.noted, n) }
+    e
+}
+
+// ---- without the one lock from here on
+
+/// Answers stat or access of a path from what is remembered. The space's lock is held.
+@overflow(wrap) fn names_near(page: u64, f: u64, s: u64, x: u64) -> i64 needs { K, std.Unsafe } {
+    let me_ = r64(page + S_WHO)
+    let a = r64(page + S_NAMES)
+    if me_ == 0 || a == 0 { return LONG }
+    // the calls without a folder mean the current one, and have their words one place further to the front
+    let at_ = x == N_STATAT || x == N_ACCESSAT
+    let dir = if at_ { r64(f + X_DI) & 0xffffffff } else { NO_DIR }
+    let va = if at_ { r64(f + X_SI) } else { r64(f + X_DI) }
+    let third = if at_ { r64(f + X_DX) } else { r64(f + X_SI) } // where the facts go, or which rights are asked about
+    let stats = x == N_STATAT || x == N_STAT4 || x == N_LSTAT
+    let op = if x == N_STAT4 { 1 } else if x == N_LSTAT { 2 } else if x == N_STATAT { let g = r64(f + X_10) & 0xffffffff; if g == 0 { 1 } else if g == 0x100 { 2 } else { return LONG } } else { let m = third & 0xffffffff; if m > 7 { return LONG }; 16 + m }
+    let was: u64 = 0
+    let e = note_find(page, s, a, me_, dir, va, op, mut was)
+    if e == 0 { return none_near(page, a, me_, dir) }
+    let rc = r64(e + N_RC)
+    if rc == 0 && stats && !user_near(page, s, third, 0, e + N_FACTS, STAT_BYTES, true) { return LONG }
+    std.sync.fence(.SeqCst)
+    if r64(e) != was { return LONG }
+    w64(page + S_NAMED, r64(page + S_NAMED) + 1)
+    0 - rc.to_i64()
+}
+/// Whether nothing an answer stands on has changed.
+fn note_good(a: u64, e: u64) -> bool needs { std.Unsafe } { let k = r64(e + N_DEPS); if k > 20 { return false }; for j in 0..k { if r64(a + r64(e + N_LIST + j * 16) % N_GENS * 8) != r64(e + N_LIST + j * 16 + 8) { return false } }; true }
+/// Where the answer to `op` for the path at `va` is, if it is still right; 0: nowhere. Whoever uses what is written there looks at its first word again after that: it has to be `was`.
+@overflow(wrap) fn note_find(page: u64, s: u64, a: u64, me_: u64, dir: u64, va: u64, op: u64, mut was: u64) -> u64 needs { K, std.Unsafe } {
+    let t = page + S_PATH
+    w64(page + S_PLEN, 0)
+    let h = note_hash(note_hash(0xcbf29ce484222325, me_), op)
+    let n: u64 = 0
+    let end = false
+    while !end {
+        if n >= PATH_MOST { return 0 }
+        let m = std.num.min(PATH_MOST - n, PG - (va + n) % PG)
+        if !user_near(page, s, va + n, 0, t + n, m, false) { return 0 }
+        let to = n + m
+        while n < to { let c = r8(t + n); if c == 0 { end = true; break }; h = note_hash(h, c.to_u64()); n += 1 }
+    }
+    if n == 0 || (r8(t) != '/' && dir != NO_DIR) { return 0 }
+    w64(page + S_PLEN, n)
+    note_seek(page, a, me_, op, h, n, mut was)
+}
+/// The same for what lies at S_PATH already: its first `n` bytes, whose hash is `h`.
+fn note_seek(page: u64, a: u64, me_: u64, op: u64, h: u64, n: u64, mut was: u64) -> u64 needs { K, std.Unsafe } {
+    let t = page + S_PATH
+    let e = note_at(a, h, std.num.max(r64(page + S_NOTES), 1))
+    if e == 0 { return 0 }
+    was = r64(e)
+    std.sync.fence(.SeqCst)
+    if was & 1 != 0 || was == 0 || r64(e + N_WHO) != me_ || r64(e + N_OP) != op || r64(e + N_LEN) != n { return 0 }
+    let i: u64 = 0
+    while i + 8 <= n { if r64(e + N_PATH + i) != r64(t + i) { return 0 }; i += 8 }
+    while i < n { if r8(e + N_PATH + i) != r8(t + i) { return 0 }; i += 1 }
+    if r64(page + S_CTEASE) != 6 && !note_good(a, e) { return 0 }
+    e
+}

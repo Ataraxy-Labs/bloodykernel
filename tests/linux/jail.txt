@@ -1,0 +1,10 @@
+chroot exe PYTHON cwd /w root / fd /w/file getcwd /w python in maps ['PYTHON'] maps all from the top True outside seen False
+chroot busybox /bin/busybox 0
+bind exe PYTHON cwd /w root / fd /w/file getcwd /w python in maps ['PYTHON'] maps all from the top True outside seen False
+bind busybox /bin/busybox 0
+layer 0
+layer exe PYTHON cwd /w root / fd /w/file getcwd /w python in maps ['PYTHON'] maps all from the top True outside seen False
+layer busybox /bin/busybox 0
+pivot exe PYTHON cwd /w root / fd /w/file getcwd /w python in maps ['PYTHON'] maps all from the top True outside seen False
+pivot busybox /bin/busybox 0
+links ['/bin/busybox', 'a shell from the links'] 0

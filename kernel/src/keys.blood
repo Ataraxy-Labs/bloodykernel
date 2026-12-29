@@ -1,0 +1,458 @@
+/// Keyrings: small secrets the kernel keeps for programs.
+namespace kern
+
+pub struct Key { id: u32, kind: u8, desc: Vec<u8>, data: Vec<u8>, links: Vec<u32>, perm: u32, uid: u32, gid: u32, until: u64 = 0, state: u8 = 0,
+    /// what may still be put in a ring: 0 all, 1 nothing, 2 only certificates somebody trusted signed, and the key they have to be signed with. This Linux has no certificates, so 2 is nothing as well.
+    closed: u8 = 0, by: u32 = 0 }
+/// `state`: 0 usable, 1 revoked, 2 asked for and not found, 9 free
+const K_NONE: u8 = 2
+const NOT_THERE: i64 = -2000 // looked for before and not found, which is worth knowing apart from never
+const K_RING: u8 = 2
+fn kind_name(k: u8) -> str { if k == 0 { "user" } else if k == 1 { "logon" } else if k == 2 { "keyring" } else { "big_key" } }
+fn kind_of(s: [u8]) -> Option<u8> { if s == b"user" { .Some(0) } else if s == b"logon" { .Some(1) } else if s == b"keyring" { .Some(2) } else if s == b"big_key" { .None } else { .None } }
+
+fn key_new(mut w: World, kind: u8, desc: Vec<u8>, data: Vec<u8>, perm: u32) -> u64 {
+    w.next_key += 1
+    if w.next_key % 64 == 0 { tidy_keys(mut w) }
+    let n = w.next_key
+    let id = (n.wrapping_mul(0x2545f491) ^ 0x1b873593) & 0x3fffffff | 0x4000000
+    while key_at(w, id).is_some() || id == 0 { id += 1 }
+    let p = w.procs[me(w)]
+    let new = Key { id, kind, desc: desc.clone(), data: data.clone(), links: [], perm, uid: fs_user(p), gid: fs_group(p) }
+    for i in 0..w.keys.len() { if w.keys[i].state == 9 { w.keys[i] = move new; return i } }
+    w.keys.push(move new)
+    w.keys.len() - 1
+}
+fn key_at(w: World, id: u32) -> Option<u64> { for i in 0..w.keys.len() { if w.keys[i].id == id && w.keys[i].state != 9 { return .Some(i) } }; .None }
+fn own_ring(mut w: World, kind: u32, who: u32, name: str, perm: u32, make: bool) -> i64 {
+    for x in w.key_rings { if x.0 == kind && x.1 == who { if key_at(w, x.2) is .Some(i) { return i.to_i64() } } }
+    if !make { return -126 }
+    let i = key_new(mut w, K_RING, std.bytes.of_str(name), [], perm)
+    if kind == 4 || kind == 5 { w.keys[i].gid = 65534 }
+    let id = w.keys[i].id
+    w.key_rings.push((kind, who, id))
+    i.to_i64()
+}
+fn session_ring(mut w: World) -> i64 {
+    let s = w.procs[me(w)].session
+    if s != 0 { if key_at(w, s) is .Some(i) { return i.to_i64() }; return -128 }
+    own_ring(mut w, 3, 0, "_ses", 0x3f030000, true)
+}
+/// The key a number stands for, small negative ones being the program's own rings.
+fn key_find(mut w: World, id: u32, make: bool, partial: bool) -> i64 needs { K } {
+    let i = key_look(mut w, id, make, partial)
+    if i >= 0 && !partial && w.keys[i.to_u64()].state == K_NONE { -126 } else { i }
+}
+/// The same, but one that was not found when asked for will do too.
+fn key_look(mut w: World, id: u32, make: bool, partial: bool) -> i64 needs { K } {
+    let p = me(w)
+    let i: i64 = 0
+    let uid = w.procs[p].uid
+    match id.to_i32() {
+        -1 => { let tid = w.tasks[w.cur].tid; i = own_ring(mut w, 1, tid, "_tid", 0x3f010000, make) }
+        -2 => { let pid = w.procs[p].pid; i = own_ring(mut w, 2, pid, "_pid", 0x3f010000, make) }
+        -3 => i = session_ring(mut w),
+        -4 => i = own_ring(mut w, 4, uid, "_uid.$uid", 0x1f3f0000, true),
+        -5 => { let u = own_ring(mut w, 4, uid, "_uid.$uid", 0x1f3f0000, true); i = own_ring(mut w, 5, uid, "_uid_ses.$uid", 0x1f3f0000, true); let k = w.keys[u.to_u64()].id; if !w.keys[i.to_u64()].links.contains(k) { w.keys[i.to_u64()].links.push(k) } }
+        -6 => return -22,
+        -7 | -8 => return -126,
+        _ => { if id.to_i32() <= 0 { return -22 }; let .Some(k) = key_at(w, id) else { return -126 }; i = k.to_i64() }
+    }
+    if i < 0 || partial { return i }
+    let k = w.keys[i.to_u64()]
+    if k.state == 1 { return -128 }
+    if k.until != 0 && quiet_clock(w) >= k.until { return -127 }
+    i
+}
+fn reaches(w: World, from_: u32, to: u32, depth: u64) -> bool {
+    if from_ == to { return true }
+    if depth > 6 { return false }
+    let .Some(i) = key_at(w, from_) else { return false }
+    for x in w.keys[i].links { if reaches(w, x, to, depth + 1) { return true } }
+    false
+}
+fn mine(mut w: World, i: u64) -> bool needs { K } {
+    let id = w.keys[i].id
+    // one that may not even be looked for is not held
+    let k = w.keys[i]
+    let e = fs_user(w.procs[me(w)])
+    if (k.perm >> 24 | (if k.uid == e { k.perm >> 16 } else { k.perm })) & 8 == 0 { return false }
+    for r in [0xffffffffu32, 0xfffffffeu32, 0xfffffffdu32] { let k = key_find(mut w, r, false, true); if k >= 0 { let from_ = w.keys[k.to_u64()].id; if reaches(w, from_, id, 0) { return true } } }
+    false
+}
+fn key_may(mut w: World, i: u64, want: u32) -> bool needs { K } {
+    let k = w.keys[i].perm
+    let p = me(w)
+    let bits = if w.keys[i].uid == fs_user(w.procs[p]) { k >> 16 } else if w.keys[i].gid == fs_group(w.procs[p]) || w.procs[p].groups.contains(w.keys[i].gid) { k >> 8 } else { k }
+    if mine(mut w, i) { bits = bits | k >> 24 }
+    bits & want == want
+}
+/// Looks through a ring and the rings in it.
+fn key_search(mut w: World, ring: u64, kind: u8, desc: Vec<u8>, depth: u64) -> i64 needs { K } {
+    if depth > 6 { return -126 }
+    let bad: i64 = -126
+    let list = w.keys[ring].links.clone()
+    for id in list { if key_at(w, id) is .Some(i) { if w.keys[i].kind == kind && w.keys[i].desc == desc {
+        if w.keys[i].state == 1 { bad = -128; continue }
+        if w.keys[i].state == K_NONE { bad = NOT_THERE; continue }
+        if w.keys[i].until != 0 && quiet_clock(w) >= w.keys[i].until { bad = -127; continue }
+        if key_may(mut w, i, 8) { return i.to_i64() }
+        bad = -13
+    } } }
+    for id in list { if key_at(w, id) is .Some(i) { if w.keys[i].kind == K_RING && w.keys[i].state == 0 { let r = key_search(mut w, i, kind, desc.clone(), depth + 1); if r >= 0 { return r }; if r != -126 { bad = r } } } }
+    bad
+}
+/// A ring knows its keys by kind and name.
+fn key_like(w: World, id: u32, i: u64) -> bool { if w.keys[i].id == id { return true }; if key_at(w, id) is .Some(k) { w.keys[k].kind == w.keys[i].kind && w.keys[k].desc == w.keys[i].desc } else { false } }
+fn key_unlink(mut w: World, ring: u64, i: u64) -> bool {
+    let left: Vec<u32> = []
+    for x in w.keys[ring].links { if !key_like(w, x, i) { left.push(x) } }
+    let hit = left.len() < w.keys[ring].links.len()
+    w.keys[ring].links = left
+    hit
+}
+/// What a user's keys take: how many there are, and the bytes of their names and contents. A place in a ring takes 4.
+fn key_use(w: World, uid: u32) -> (u64, u64) {
+    let n: u64 = 0
+    let used: u64 = 0
+    for k in w.keys { if k.uid == uid && k.state != 9 { n += 1; used += k.desc.len() + 1 + k.data.len() + k.links.len() * 4 } }
+    (n, used)
+}
+fn key_most(w: World, uid: u32) -> (u64, u64) {
+    if uid == 0 { (setting(w, "/proc/sys/kernel/keys/root_maxkeys", 1000000), setting(w, "/proc/sys/kernel/keys/root_maxbytes", 25000000)) }
+    else { (setting(w, "/proc/sys/kernel/keys/maxkeys", 2000), setting(w, "/proc/sys/kernel/keys/maxbytes", 2000000)) }
+}
+/// Whether a key of this user's may not grow by that much.
+fn key_fat(w: World, uid: u32, more: u64) -> bool { more > 0 && key_use(w, uid).1 + more > key_most(w, uid).1 }
+/// /proc/key-users: only those the reader's user space knows.
+fn key_users(w: World) -> str {
+    let s = ""
+    let seen: Vec<u32> = []
+    for k in w.keys { if k.state != 9 && !seen.contains(k.uid) { seen.push(k.uid) } }
+    seen.sort()
+    for u in seen {
+        let as_ = uid_seen(w, u)
+        if as_ == 65534 && u != 65534 { continue }
+        let x = key_use(w, u); let m = key_most(w, u)
+        let id = "$as_"
+        while id.len() < 5 { id = " $id" }
+        let c = "${x.0}"
+        while c.len() < 5 { c = " $c" }
+        s = "$s$id: $c ${x.0}/${x.0} ${x.0}/${m.0} ${x.1}/${m.1}\n"
+    }
+    s
+}
+/// A program that takes another's place starts with no rings of its own. The session's stays.
+fn keys_exec(mut w: World, p: u64) { if w.key_rings.len() > 0 { let pid = w.procs[p].pid; let tid = w.tasks[w.cur].tid; w.key_rings.retain({ x => !(x.0 == 1 && x.1 == tid || x.0 == 2 && x.1 == pid) }) } }
+/// A thread of a program whose thread has a ring gets one too.
+fn keys_thread(mut w: World, i: u64) {
+    if w.key_rings.len() == 0 { return }
+    let tid = w.tasks[w.cur].tid
+    if w.key_rings.any({ x => x.0 == 1 && x.1 == tid }) { let n = w.tasks[i].tid; let _ = own_ring(mut w, 1, n, "_tid", 0x3f010000, true) }
+}
+fn key_link(mut w: World, ring: u64, i: u64) -> i64 {
+    if w.keys[ring].kind != K_RING { return -20 }
+    if w.keys[ring].closed != 0 { return if w.keys[ring].closed == 1 { -1 } else { -95 } }
+    let id = w.keys[i].id
+    if w.keys[i].kind == K_RING && reaches(w, id, w.keys[ring].id, 0) { return -35 }
+    let list = w.keys[ring].links.clone()
+    // another key of the same name makes room
+    let out: Vec<u32> = []
+    for x in list { if x == id { return 0 }; if key_at(w, x) is .Some(k) { if w.keys[k].kind == w.keys[i].kind && w.keys[k].desc == w.keys[i].desc { continue } }; out.push(x) }
+    if out.len() == list.len() && key_fat(w, w.keys[ring].uid, 4) { return -122 }
+    out.push(id)
+    w.keys[ring].links = out
+    0
+}
+fn key_bytes(mut w: World, va: u64, n: u64, mut out: Vec<u8>) -> bool needs { K, std.Unsafe } {
+    let k: u64 = 0
+    while k < n { let m = std.num.min(n - k, 4096); if !from_user(mut w, w.bounce, va.wrapping_add(k), m) { return false }; out.push_bytes(raw_bytes(w.bounce, m)); k += m }
+    true
+}
+/// Whether the user has as many keys, or as much in them, as one may.
+fn key_full(w: World, more: u64) -> bool {
+    let uid = fs_user(w.procs[me(w)])
+    let x = key_use(w, uid); let m = key_most(w, uid)
+    x.0 + 1 > m.0 || x.1 + more > m.1
+}
+/// The ring that gets what request_key finds when none was named.
+fn key_place(mut w: World) -> i64 needs { K } {
+    let how = pr_get(w, me(w), 2001, 0)
+    if how == 4 || how == 5 { return key_find(mut w, 0xffffffff - how.to_u32() + 1, true, false) }
+    if how <= 1 || how == 7 { let i = key_find(mut w, 0xffffffff, false, false); if i >= 0 { return i } }
+    if how != 3 { let i = key_find(mut w, 0xfffffffe, false, false); if i >= 0 { return i } }
+    key_find(mut w, 0xfffffffd, true, false)
+}
+fn payload_ok(kind: u8, n: u64) -> bool { if kind == 2 { n == 0 } else if kind == 3 { n > 0 && n <= 1048575 } else { n > 0 && n <= 32767 } }
+fn key_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 needs { K, std.Unsafe } {
+    if nr == 219 { return keyctl(mut w, a & 0xffffffff, b, c, d, e) }
+    let ty: Vec<u8> = []
+    let rc = get_text(mut w, a, 32, mut ty)
+    if rc < 0 { return if rc == -36 { -22 } else { rc } }
+    if ty.len() == 0 || ty[0] == '.' { return if ty.len() == 0 { -22 } else { -1 } }
+    let desc: Vec<u8> = []
+    rc = if b == 0 && nr == 217 { 0 } else { get_text(mut w, b, 4096, mut desc) }
+    if rc < 0 { return if rc == -36 { -22 } else { rc } }
+    if nr == 217 {
+        if d > 1048575 { return -22 }
+        if desc.len() > 0 && desc[0] == '.' && ty == b"keyring" { return -1 }
+        let data: Vec<u8> = []
+        if d > 0 && !key_bytes(mut w, c, d, mut data) { return -14 }
+        let r = key_find(mut w, e.to_u32(), true, false)
+        if r < 0 { return r }
+        let ring = r.to_u64()
+        if !key_may(mut w, ring, 4) { return -13 }
+        let .Some(kind) = kind_of(ty) else { return -19 }
+        if w.keys[ring].kind != K_RING { return -20 }
+        if desc.len() == 0 { return -22 }
+        if !payload_ok(kind, d) { return -22 }
+        if kind == 1 { let q = false; for i in 1..desc.len() { if desc[i] == ':' { q = true } }; if !q || desc[0] == ':' { return -22 } }
+        if w.keys[ring].closed != 0 { return if w.keys[ring].closed == 1 { -1 } else { -95 } }
+        if kind != K_RING { for id in w.keys[ring].links.clone() { if key_at(w, id) is .Some(i) { if w.keys[i].kind == kind && w.keys[i].desc == desc && (w.keys[i].state == 0 || w.keys[i].state == K_NONE) {
+            // what is in a ring somebody holds is held as well, and the user's own rings named by number are
+            let held = e.to_i32() < 0 && w.keys[i].perm >> 24 & 4 != 0
+            if !held && !key_may(mut w, i, 4) { return -13 }
+            let was = w.keys[i].data.len()
+            if data.len() > was && key_fat(w, w.keys[i].uid, data.len() - was) { return -122 }
+            w.keys[i].data = data; w.keys[i].until = 0; w.keys[i].state = 0
+            return id.to_i64()
+        } } } }
+        if key_full(w, desc.len() + 1 + data.len()) { return -122 }
+        let i = key_new(mut w, kind, desc, data, if kind == 1 { 0x3d010000 } else { 0x3f010000 })
+        rc = key_link(mut w, ring, i)
+        if rc < 0 { w.keys[i].state = 9; w.keys[i].data = []; return rc }
+        return w.keys[i].id.to_i64()
+    }
+    let info: Vec<u8> = []
+    if c != 0 { rc = get_text(mut w, c, 4096, mut info); if rc < 0 { return if rc == -36 { -22 } else { rc } } }
+    let to: i64 = -1
+    if d & 0xffffffff != 0 { to = key_find(mut w, d.to_u32(), true, false); if to < 0 { return to }; if !key_may(mut w, to.to_u64(), 4) { return -13 } }
+    let .Some(kind) = kind_of(ty) else { return -126 }
+    // one ring that simply has no such key says more than another whose key may not be used
+    let bad: i64 = 0
+    let none = false
+    for r in [0xffffffffu32, 0xfffffffeu32, 0xfffffffdu32] {
+        let k = key_find(mut w, r, false, false)
+        if k < 0 { continue }
+        let i = key_search(mut w, k.to_u64(), kind, desc.clone(), 0)
+        if i >= 0 { if to >= 0 { rc = key_link(mut w, to.to_u64(), i.to_u64()); if rc < 0 { return rc } }; return w.keys[i.to_u64()].id.to_i64() }
+        if i == -126 { none = true } else if bad != NOT_THERE { bad = i }
+    }
+    if bad != NOT_THERE && none || bad == 0 { bad = -126 }
+    if bad == NOT_THERE { return -126 }
+    if bad != -126 || c == 0 { return bad }
+    // a program would now be started to find it; there is none, so that it can't be found is remembered for a minute
+    if to < 0 {
+        to = key_place(mut w)
+        if to < 0 { return to }
+        if !key_may(mut w, to.to_u64(), 4) { return -13 }
+    }
+    if key_full(w, desc.len() + 1) { return -122 }
+    let i = key_new(mut w, kind, desc, [], if kind == 1 { 0x3d010000 } else { 0x3f010000 })
+    rc = key_link(mut w, to.to_u64(), i)
+    if rc < 0 { w.keys[i].state = 9; return rc }
+    w.keys[i].state = K_NONE; w.keys[i].until = quiet_clock(w) + 60000000000
+    -2
+}
+fn key_reply(mut w: World, va: u64, room: u64, s: Vec<u8>) -> i64 needs { K, std.Unsafe } {
+    if va != 0 && room >= s.len() && s.len() > 0 && !put_bytes(mut w, va, s) { return -14 }
+    s.len().to_i64()
+}
+fn keyctl(mut w: World, op: u64, b: u64, c: u64, d: u64, e: u64) -> i64 needs { K, std.Unsafe } {
+    let id = (b & 0xffffffff).to_u32()
+    let p = me(w)
+    match op {
+        0 => { let r = key_find(mut w, id, c & 0xffffffff != 0, false); if r < 0 { return r }; if !key_may(mut w, r.to_u64(), 8) { return -13 }; w.keys[r.to_u64()].id.to_i64() }
+        1 => {
+            let name: Vec<u8> = b"_ses".to_vec()
+            if b != 0 {
+                name = []
+                let rc = get_text(mut w, b, 4096, mut name)
+                if rc < 0 { return if rc == -36 { -22 } else { rc } }
+                if name.len() > 0 && name[0] == '.' { return -1 }
+                for i in 0..w.keys.len() { if w.keys[i].kind == K_RING && w.keys[i].state == 0 && w.keys[i].named_ses() && w.keys[i].desc == name && w.keys[i].uid == w.procs[p].euid { let k = w.keys[i].id; w.procs[p].session = k; return k.to_i64() } }
+            }
+            if key_full(w, name.len() + 1) { return -122 }
+            let i = key_new(mut w, K_RING, name, [], if b != 0 { 0x3f130000 } else { 0x3f030000 })
+            let k = w.keys[i].id
+            w.procs[p].session = k
+            k.to_i64()
+        }
+        2 => {
+            if d > PG { return -22 }
+            let data: Vec<u8> = []
+            if d > 0 && !key_bytes(mut w, c, d, mut data) { return -14 }
+            let r = key_find(mut w, id, false, false)
+            if r < 0 { return r }
+            let i = r.to_u64()
+            if !key_may(mut w, i, 4) { return -13 }
+            if w.keys[i].kind == K_RING { return -95 }
+            if !payload_ok(w.keys[i].kind, d) { return -22 }
+            let was = w.keys[i].data.len()
+            if d > was && key_fat(w, w.keys[i].uid, d - was) { return -122 }
+            w.keys[i].data = data; w.keys[i].until = 0; w.keys[i].state = 0
+            0
+        }
+        3 | 21 => {
+            let r = key_find(mut w, id, false, false)
+            if r < 0 { return r }
+            let i = r.to_u64()
+            if op == 3 && !key_may(mut w, i, 4) && !key_may(mut w, i, 32) { return -13 }
+            if op == 21 && !key_may(mut w, i, 8) { return -13 }
+            if op == 3 { w.keys[i].state = 1; w.keys[i].data = [] } else { let gone = w.keys[i].id; w.keys[i].state = 9; for k in 0..w.keys.len() { w.keys[k].links.retain({ x => x != gone }) } }
+            0
+        }
+        4 | 5 | 15 => {
+            let r = key_look(mut w, id, op != 15, false)
+            if r < 0 { return r }
+            let i = r.to_u64()
+            if op == 5 && c & ~0x3f3f3f3fu64 & 0xffffffff != 0 { return -22 }
+            if !key_may(mut w, i, 32) { return -13 }
+            if op == 5 { if w.keys[i].uid != fs_user(w.procs[p]) && !right_in(w, 0, 21) { return -13 }; w.keys[i].perm = c.to_u32() } else if op == 15 { let s = c & 0xffffffff; w.keys[i].until = if s == 0 { 0 } else { quiet_clock(w) + s * 1000000000 } } else {
+                let uid = uid_real(w, c.to_u32()); let gid = gid_real(w, d.to_u32())
+                if (uid == 0xffffffff && c.to_u32() != uid) || (gid == 0xffffffff && d.to_u32() != gid) { return -22 }
+                // only the machine's root gives keys to others
+                if !right_in(w, 0, 21) && ((uid != 0xffffffff && uid != w.keys[i].uid) || (gid != 0xffffffff && gid != w.keys[i].gid && gid != fs_group(w.procs[p]) && !w.procs[p].groups.contains(gid))) { return -13 }
+                if uid != 0xffffffff && uid != w.keys[i].uid { let k = w.keys[i]; let x = key_use(w, uid); let m = key_most(w, uid); if x.0 + 1 > m.0 || x.1 + k.desc.len() + 1 + k.data.len() + k.links.len() * 4 > m.1 { return -122 } }
+                if uid != 0xffffffff { w.keys[i].uid = uid }
+                if gid != 0xffffffff { w.keys[i].gid = gid }
+            }
+            0
+        }
+        6 => {
+            let r = key_look(mut w, id, false, false)
+            if r < 0 { return r }
+            let i = r.to_u64()
+            if !key_may(mut w, i, 1) { return -13 }
+            let hx = hex8(w.keys[i].perm.to_u64())
+            let k = w.keys[i]
+            while hx.len() < 8 { hx = "0$hx" }
+            let s = std.bytes.of_str("${kind_name(k.kind)};${uid_seen(w, k.uid)};${gid_seen(w, k.gid)};$hx;")
+            s.push_bytes(k.desc)
+            s.push(0)
+            key_reply(mut w, c, d, s)
+        }
+        7 => { let r = key_find(mut w, id, true, false); if r < 0 { return r }; let i = r.to_u64(); if !key_may(mut w, i, 4) { return -13 }; if w.keys[i].kind != K_RING { return -20 }; w.keys[i].links = []; 0 }
+        8 | 9 | 30 => {
+            if op == 30 && e & 0xfffffffe != 0 { return -22 }
+            let r = key_find(mut w, c.to_u32(), op != 9, false)
+            if r < 0 { return r }
+            let ring = r.to_u64()
+            if !key_may(mut w, ring, 4) { return -13 }
+            let q = key_find(mut w, id, op != 9, op == 9)
+            if q < 0 { return q }
+            let i = q.to_u64()
+            if op != 9 && !key_may(mut w, i, 16) { return -13 }
+            if w.keys[ring].kind != K_RING { return -20 }
+            if op == 8 { return key_link(mut w, ring, i) }
+            let k = w.keys[i].id
+            if op == 9 { return if key_unlink(mut w, ring, i) { 0 } else { -2 } }
+            let z = key_find(mut w, d.to_u32(), true, false)
+            if z < 0 { return z }
+            let to = z.to_u64()
+            if !key_may(mut w, to, 4) { return -13 }
+            if !w.keys[ring].links.any({ x => key_like(w, x, i) }) { return -2 }
+            if to == ring { return 0 }
+            if w.keys[to].kind != K_RING { return -20 }
+            if e & 1 != 0 { for x in w.keys[to].links { if key_at(w, x) is .Some(y) { if w.keys[y].kind == w.keys[i].kind && w.keys[y].desc == w.keys[i].desc { return -17 } } } }
+            let rc = key_link(mut w, to, i)
+            if rc < 0 { return rc }
+            let _ = key_unlink(mut w, ring, i)
+            0
+        }
+        10 => {
+            let ty: Vec<u8> = []; let desc: Vec<u8> = []
+            let rc = get_text(mut w, c, 32, mut ty)
+            if rc < 0 { return if rc == -36 { -22 } else { rc } }
+            rc = get_text(mut w, d, 4096, mut desc)
+            if rc < 0 { return if rc == -36 { -22 } else { rc } }
+            let r = key_find(mut w, id, false, false)
+            if r < 0 { return r }
+            if !key_may(mut w, r.to_u64(), 8) { return -13 }
+            let to: i64 = -1
+            if e & 0xffffffff != 0 { to = key_find(mut w, e.to_u32(), true, false); if to < 0 { return to }; if !key_may(mut w, to.to_u64(), 4) { return -13 } }
+            let .Some(kind) = kind_of(ty) else { return -126 }
+            if w.keys[r.to_u64()].kind != K_RING { return -20 }
+            let i = key_search(mut w, r.to_u64(), kind, desc, 0)
+            if i < 0 { return if i == NOT_THERE { -126 } else { i } }
+            if to >= 0 { rc = key_link(mut w, to.to_u64(), i.to_u64()); if rc < 0 { return rc } }
+            w.keys[i.to_u64()].id.to_i64()
+        }
+        11 => {
+            let r = key_find(mut w, id, false, false)
+            if r < 0 { return r }
+            let i = r.to_u64()
+            if w.keys[i].state == K_NONE { return -126 }
+            if !key_may(mut w, i, 2) && !mine(mut w, i) { return -13 }
+            if w.keys[i].kind == 1 { return -95 }
+            let s = w.keys[i].data.clone()
+            if w.keys[i].kind == K_RING { s = []; for x in w.keys[i].links { for q in 0..4u32 { s.push((x >> (q * 8) & 255).to_u8()) } } }
+            key_reply(mut w, c, d, s)
+        }
+        19 => { let x = d & 0xffffffff; if x == 0 || x >= 4095 || (x >= 512 && x <= 514) || x == 516 { -22 } else { -1 } }
+        12 | 13 | 20 => -1,
+        14 => { let old = pr_get(w, p, 2001, 0); if id == 0xffffffff { return old.to_i64() }; if id > 7 || id == 6 { return -22 }; if id == 1 || id == 2 { let _ = key_find(mut w, 0xffffffff - id + 1, true, false) }; pr_put(mut w, p, 2001, id.to_u64()); old.to_i64() }
+        16 => if id == 0 { 0 } else if id.to_i32() < 0 { -22 } else { -126 },
+        17 => { let r = key_look(mut w, id, false, false); if r < 0 { return r }; if !key_may(mut w, r.to_u64(), 1) { return -126 }; key_reply(mut w, c, d, [0]) }
+        18 => { let up = w.procs[p].ppid; if up <= 1 { return -1 }; let s = session_ring(mut w); if s < 0 { return s }; let k = w.keys[s.to_u64()].id; if proc_index(w, up) is .Some(i) {
+                // the parent has to be the same user in every way, and both rings that user's
+                let e = w.procs[p].euid; let g = w.procs[p].egid; let q = w.procs[i]
+                if q.session == k { return 0 }
+                if q.uid != e || q.euid != e || q.suid != e || q.gid != g || q.egid != g || q.sgid != g || w.keys[s.to_u64()].uid != e { return -1 }
+                if q.session != 0 { if key_at(w, q.session) is .Some(z) { if w.keys[z].uid != e { return -1 } } }
+                w.procs[i].session = k
+            }; 0 }
+        22 => {
+            let r = key_find(mut w, c.to_u32(), true, false)
+            if r < 0 { return r }
+            if !key_may(mut w, r.to_u64(), 4) { return -13 }
+            let uid = if id == 0xffffffff { w.procs[p].uid } else { uid_real(w, id) }
+            if uid == 0xffffffff { return -22 }
+            // each user space keeps such rings of its own, so its root gets at none of those outside
+            if uid != w.procs[p].uid && uid != w.procs[p].euid && !has_right(w, 7) { return -1 }
+            let i = own_ring(mut w, 6 | w.procs[p].own.user << 8, uid, "_persistent.${uid_seen(w, uid)}", 0x3f1b0000, true)
+            let rc = key_link(mut w, r.to_u64(), i.to_u64())
+            if rc < 0 { rc } else { w.keys[i.to_u64()].id.to_i64() }
+        }
+        29 => {
+            let r = key_find(mut w, id, false, false)
+            if r < 0 { return r }
+            if !key_may(mut w, r.to_u64(), 32) { return -13 }
+            let ring = r.to_u64()
+            if (c == 0) != (d == 0) { return -22 }
+            let ty: Vec<u8> = []
+            let rule: Vec<u8> = []
+            if c != 0 {
+                let rc = get_text(mut w, c, 32, mut ty)
+                if rc < 0 { return if rc == -36 { -22 } else { rc } }
+                if ty.len() == 0 { return -22 }
+                if ty[0] == '.' { return -1 }
+                rc = get_text(mut w, d, 4096, mut rule)
+                if rc < 0 { return if rc == -36 { -22 } else { rc } }
+            }
+            if w.keys[ring].kind != K_RING { return -20 }
+            let by: u32 = 0
+            if c != 0 {
+                if ty != b"asymmetric" { return if kind_of(ty).is_some() || ty == b"big_key" { -2 } else { -126 } }
+                let q = std.text.from_utf8_lossy(rule).split(":")
+                if rule != b"builtin_trusted" && rule != b"builtin_and_secondary_trusted" {
+                    if q[0] != "key_or_keyring" || q.len() < 2 || q.len() > 3 || (q.len() == 3 && q[2] != "chain") { return -22 }
+                    let .Some(v) = signed_of(q[1]) else { return -22 }
+                    if v < -0x80000000 || v > 0x7fffffff { return -22 }
+                    if v <= 0 || key_at(w, v.to_u32()).is_none() { return -126 }
+                    by = v.to_u32()
+                }
+            }
+            if w.keys[ring].closed != 0 { return -17 }
+            // a ring that waits for itself would never take anything
+            let x = by
+            for _ in 0..64 { if x == w.keys[ring].id { return -35 }; if key_at(w, x) is .Some(k) { x = if w.keys[k].kind == K_RING { w.keys[k].by } else { 0 } } else { break } }
+            w.keys[ring].closed = if c == 0 { 1 } else { 2 }; w.keys[ring].by = by
+            0
+        }
+        // it knows itself, persistent rings, invalidate, restrict and move; names and tags are apart for each user space
+        31 => { let s: Vec<u8> = [0xe3u8, 0x03u8]; if b != 0 && c > 0 { let n = std.num.min(c, 2); let part: Vec<u8> = s[..n].to_vec(); if !put_bytes(mut w, b, part) { return -14 } }; 2 }
+        _ => -95
+    }
+}
+fn Key.named_ses(k: Key) -> bool { k.perm & 0x080808 != 0 }

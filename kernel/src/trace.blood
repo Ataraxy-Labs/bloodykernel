@@ -1,0 +1,679 @@
+/// Debuggers: one program watching and steering another (ptrace), as strace and gdb do.
+/// A watched task stops at marked places. What is left to do when it goes on again is written down in `phase`.
+namespace kern
+
+/// The end of a watched thread, or of a watched program whose parent is somebody else, kept until the watcher has asked.
+@derive(Copy) pub struct Note { by: u32, tid: u32, pgid: u32, status: u32, first: bool }
+
+const PH_ENTER: u8 = 1 // before a call
+const PH_FILTER: u8 = 2 // the program's filter asked the watcher
+const PH_EXIT: u8 = 3 // before the exit call runs
+const PH_RET: u8 = 4 // a call is done, its answer is in `ret`
+const PH_LEAVE: u8 = 6 // after a call
+const PH_SIGNAL: u8 = 7
+const PH_EXEC: u8 = 8
+const PH_DIE: u8 = 9 // a signal ends it, `ret` says which
+const PH_PLAIN: u8 = 10
+
+fn watcher_told(mut w: World, by: u32, code: i32, pid: u32, value: u32) {
+    w.events += 1
+    if proc_index(w, by) is .Some(q) {
+        let a = w.procs[q].acts[17]
+        if a.handler != 1 && (a.flags & 1 == 0 || code < 4) { signal_proc(mut w, q, Info { sig: 17, code, pid, value: value.to_u64(), addr: 0 }) }
+    }
+}
+/// Stops a watched task here. False when nobody watches.
+fn park(mut w: World, t: u64, code: u32, phase: u8, info: Option<Info>) -> bool {
+    let by = w.tasks[t].by
+    if by == 0 { return false }
+    w.tasks[t].stop = code
+    w.tasks[t].told = false
+    w.tasks[t].frozen = true
+    w.tasks[t].phase = phase
+    w.tasks[t].inject = 0
+    w.tasks[t].said = info
+    let tid = w.tasks[t].tid
+    watcher_told(mut w, by, 4, tid, code & 127)
+    true
+}
+fn event(mut w: World, t: u64, kind: u32, msg: u64, phase: u8) -> bool {
+    if w.tasks[t].by == 0 { return false }
+    w.tasks[t].msg = msg
+    let pid = w.tasks[t].tid
+    park(mut w, t, 5 | kind << 8, phase, .Some(Info { sig: 5, code: (5 | kind << 8).to_i32(), pid, value: 0, addr: 0 }))
+}
+fn wants(w: World, t: u64, kind: u32) -> bool { w.tasks[t].by != 0 && w.tasks[t].opts >> kind & 1 != 0 }
+fn call_stop(mut w: World, enter: bool) needs { K, std.Unsafe } {
+    let t = w.cur
+    let f = w.c.frame
+    mark_stop(mut w, t, enter)
+    let code: u32 = if w.tasks[t].opts & 1 != 0 { 0x85 } else { 5 }
+    let pid = w.tasks[t].tid
+    w.tasks[t].msg = if enter { 1 } else { 2 }
+    let _ = park(mut w, t, code, if enter { PH_ENTER } else { PH_LEAVE }, .Some(Info { sig: 5, code: code.to_i32(), pid, value: 0, addr: 0 }))
+}
+
+/// A watched task is about to go on. True when the main loop has to look again.
+fn trace_go(mut w: World) -> bool needs { K, std.Unsafe } {
+    let t = w.cur
+    let p = w.tasks[t].proc
+    let f = w.c.frame
+    let ph = w.tasks[t].phase
+    if ph == 0 && w.tasks[t].by == 0 && !w.tasks[t].trap && w.tasks[t].again == 0 && w.tasks[t].back == 0 && w.tasks[t].cut == 0 { w.tasks[t].tr = false; return false }
+    if (w.tasks[t].pending | w.procs[p].pending) & bit(9) != 0 && ph != PH_DIE && ph != PH_EXIT { w.tasks[t].phase = 0; w.tasks[t].trap = false; return false }
+    if ph == PH_SIGNAL { return false }
+    w.tasks[t].phase = 0
+    if ph == PH_ENTER || ph == PH_LEAVE {
+        unmark_stop(w, t)
+        let s = w.tasks[t].inject
+        w.tasks[t].inject = 0
+        if s != 0 { signal_with(mut w, t, Info { sig: s, code: 128, pid: 0, value: 0, addr: 0 }) }
+    }
+    match ph {
+        1 => { trace_enter(mut w); return true }
+        2 => { w.tasks[t].sec_ok = true; trace_run(mut w); return true }
+        3 => { step(mut w); return true }
+        4 => { w64(f, w.tasks[t].ret); trace_done(mut w); return true }
+        6 => uncut_now(mut w, t),
+        8 => { trace_done(mut w); return true }
+        11 => { w.bye = 0; exit_task(mut w, t); return true }
+        9 => { let s = w.tasks[t].ret.to_u32(); let how = s | (if core_dump(mut w, w.tasks[t].said ?? Info { sig: s, code: 0, pid: 0, value: 0, addr: 0 }) { 128 } else { 0 }); exit_proc(mut w, p, how); return true }
+        _ => {}
+    }
+    if w.tasks[t].trap { return trace_trap(mut w) }
+    false
+}
+/// The last thing before a watched task runs. True when it is to do one instruction only.
+fn trace_start(mut w: World) -> bool needs { K, std.Unsafe } {
+    let t = w.cur
+    uncut_late(mut w, t)
+    let f = w.c.frame
+    if w.tasks[t].back != 0 && w.tasks[t].back_kind == 516 && w.tasks[t].again != 0 && r64(f + F_PC) == w.tasks[t].back { say_nr(f, RESTART) }
+    if w.tasks[t].by == 0 || (w.tasks[t].how != 2 && w.tasks[t].how != 4) { return false }
+    step_on(w, t)
+    w.tasks[t].dull = false
+    true
+}
+/// The stop of a whole program, or one the watcher asked for.
+fn trace_trap(mut w: World) -> bool needs { K, std.Unsafe } {
+    let t = w.cur
+    w.tasks[t].trap = false
+    if w.tasks[t].by == 0 { return false }
+    let h = w.procs[w.tasks[t].proc].halted
+    unwind(mut w, t)
+    w.tasks[t].nr = left_nr(w, t)
+    if w.tasks[t].seized {
+        let s = if h == 0 { 5 } else { h }
+        let pid = w.tasks[t].tid
+        w.tasks[t].msg = 0
+        return park(mut w, t, s | 128 << 8, PH_PLAIN, .Some(Info { sig: s, code: (s | 128 << 8).to_i32(), pid, value: 0, addr: 0 }))
+    }
+    if h == 0 { return false }
+    park(mut w, t, h, PH_PLAIN, .None)
+}
+/// A watched task asks for a call.
+fn trace_call(mut w: World) needs { K, std.Unsafe } {
+    let t = w.cur
+    w.tasks[t].nr = (said_nr(w.c.frame) & 0xffffffff).to_u32().to_i32()
+    call_opened(w)
+    w.tasks[t].skip = false
+    let how = w.tasks[t].how
+    if w.tasks[t].by != 0 && (how == 1 || how >= 3) { w.tasks[t].skip = how >= 3; call_stop(mut w, true); return }
+    trace_enter(mut w)
+}
+fn trace_enter(mut w: World) needs { K, std.Unsafe } {
+    let t = w.cur
+    let p = w.tasks[t].proc
+    let nr = w.tasks[t].nr
+    if nr == -1 || w.tasks[t].skip { trace_done(mut w); return }
+    if w.filters_on && caged(w, p) && wants(w, t, 7) {
+        let v = filter_says(w, nr.to_u32().to_u64())
+        if v & 0xffff0000 == 0x7ff00000 { let _ = event(mut w, t, 7, (v & 0xffff).to_u64(), PH_FILTER); return }
+    }
+    trace_run(mut w)
+}
+fn trace_run(mut w: World) needs { K, std.Unsafe } {
+    let t = w.cur
+    let f = w.c.frame
+    if w.tasks[t].nr == -1 { trace_done(mut w); return }
+    let nr = w.tasks[t].nr.to_u32().to_u64()
+    let real = nr
+    let again = w.tasks[t].again
+    if again != 0 && w.tasks[t].back == r64(f + F_PC).wrapping_sub(CALL_LEN) {
+        if nr == RESTART { real = again }
+        if nr == RESTART || nr == again { w.tasks[t].limit = w.tasks[t].again_limit }
+    }
+    w.tasks[t].again = 0
+    w.tasks[t].back = 0
+    if real != said_nr(f) { w.tasks[t].swapped = true; w.tasks[t].x8 = said_nr(f); say_nr(f, real) }
+    if is_end(nr) && wants(w, t, 6) { let v = (said_arg(w, 0) & 255) << 8; let _ = event(mut w, t, 6, v, PH_EXIT); return }
+    step(mut w)
+}
+/// The call is over and its answer is in place.
+fn trace_done(mut w: World) needs { K, std.Unsafe } {
+    let t = w.cur
+    let f = w.c.frame
+    if w.tasks[t].swapped { w.tasks[t].swapped = false; say_nr(f, w.tasks[t].x8) }
+    told_already(w)
+    w.tasks[t].sec_ok = false
+    if w.tasks[t].by == 0 { return }
+    let how = w.tasks[t].how
+    if how == 1 && !w.tasks[t].skip { call_stop(mut w, false) }
+    else if how == 2 || how == 4 { let pc = r64(f + F_PC); force(mut w, 5, STEP_CODE, pc); w.tasks[t].dull = STEP_DULL }
+}
+/// A call that made a program, or replaced one: the watcher hears of it before the call returns. True when the task stopped.
+fn trace_mid(mut w: World, t: u64, nr: u64, rc: i64, was: u8, old: u32) -> bool needs { K, std.Unsafe } {
+    let f = w.c.frame
+    if (nr == 221 || nr == 281) && rc == 0 {
+        w.tasks[t].swapped = false
+        calm(mut w, t)
+        if wants(w, t, 4) { return event(mut w, t, 4, old.to_u64(), PH_EXEC) }
+        if w.tasks[t].by != 0 && !w.tasks[t].seized { let pid = w.tasks[t].tid; signal_with(mut w, t, Info { sig: 5, code: 0, pid, value: 0, addr: 0 }) }
+        return false
+    }
+    if nr != 220 && nr != 435 { return false }
+    if was == 1 {
+        if rc <= 0 || !wants(w, t, 5) { return false }
+        calm(mut w, t)
+        no_answer(w)
+        w.tasks[t].ret = rc.to_u64()
+        return event(mut w, t, 5, rc.to_u64(), PH_RET)
+    }
+    let kid = if rc == BLOCK { w.tasks[t].done } else if rc > 0 { rc.to_u64() } else { return false }
+    let x0 = r64(f)
+    let flags = if nr == 220 { x0 } else { (get64(mut w, x0) ?? 0) & ~0xffu64 | (get64(mut w, x0.wrapping_add(32)) ?? 0) }
+    if w.tasks[t].by == 0 || flags & 0x800000 != 0 { return false }
+    let kind: u32 = if flags & 0x4000 != 0 { 2 } else if flags & 0xff != 17 { 3 } else { 1 }
+    let told = wants(w, t, kind)
+    if !told && flags & 0x2000 == 0 { return false }
+    for i in 0..w.tasks.len() { if w.tasks[i].tid.to_u64() == kid && w.tasks[i].state != 2 {
+        w.tasks[i].by = w.tasks[t].by; w.tasks[i].opts = w.tasks[t].opts; w.tasks[i].seized = w.tasks[t].seized; w.tasks[i].tr = true; w.tasks[i].nr = seen_nr(w, nr).to_i32()
+        if w.tasks[t].seized { w.tasks[i].trap = true; w.poke = true } else { signal_with(mut w, i, Info { sig: 19, code: 0, pid: 0, value: 0, addr: 0 }) }
+    } }
+    if !told { return false }
+    if rc == BLOCK { w.tasks[t].narrow = 0; w.tasks[t].state = 1; w.tasks[t].seen = w.events; no_answer(w); return event(mut w, t, kind, kid, 0) }
+    calm(mut w, t)
+    no_answer(w)
+    w.tasks[t].ret = kid
+    event(mut w, t, kind, kid, PH_RET)
+}
+/// A waiting call of a watched task is cut short. The watcher sees Linux's own notes about how it will start again.
+fn trace_cut(mut w: World, t: u64, nr: u64) needs { K, std.Unsafe } {
+    let f = w.c.frame
+    let own = seen_nr(w, nr)
+    let nr = plain_nr(nr)
+    let part = w.tasks[t].done
+    let limit = w.tasks[t].limit
+    let kind: u64 = if nr == 101 || nr == 115 { if nr == 115 && r64(f + 8) & 1 != 0 { 514 } else { 516 } } else if nr == 98 { if limit != 0 { 516 } else { 512 } } else if nr == 72 || nr == 73 || nr == 133 { 514 } else if never_again(nr) || nr == 193 || nr == 192 { 4 } else { 512 }
+    calm(mut w, t)
+    w.tasks[t].cut = 0
+    if part > 0 && (nr == 64 || nr == 66 || nr == 206 || (w.net && (nr == 211 || nr == 207))) { w64(f, part); trace_done(mut w); return }
+    if w.tasks[t].nr == -1 { w.tasks[t].nr = own.to_i32() }
+    w.tasks[t].x0 = first_word(f)
+    w64(f, 0u64.wrapping_sub(kind))
+    if kind != 4 { w.tasks[t].cut = kind }
+    if limit != 0 && kind >= 514 { w.tasks[t].again = own; w.tasks[t].again_limit = limit }
+    trace_done(mut w)
+    if !w.tasks[t].frozen { uncut_now(mut w, t) }
+}
+/// Back to just before the call, so that it runs again unless a handler says otherwise.
+fn uncut(mut w: World, t: u64) needs { std.Unsafe } {
+    let f = w.c.frame
+    let k = w.tasks[t].cut
+    w.tasks[t].cut = 0
+    if k == 0 || first_word(f) != 0u64.wrapping_sub(k) { return }
+    put_first(f, w.tasks[t].x0)
+    w.tasks[t].nr = -1
+    w64(f + F_PC, r64(f + F_PC).wrapping_sub(CALL_LEN))
+    w.tasks[t].back = r64(f + F_PC)
+    w.tasks[t].back_kind = k
+}
+/// The same for a call that was cut before anybody watched.
+fn unwind(mut w: World, t: u64) needs { std.Unsafe } {
+    if !w.tasks[t].restart { return }
+    w.tasks[t].restart = false
+    cut_short(mut w, t)
+}
+/// A handler is about to run: the call it interrupted ends with an error, unless the handler lets it start again.
+fn settle_call(mut w: World, t: u64, flags: u64) needs { std.Unsafe } {
+    let f = w.c.frame
+    if r64(f + F_PC) == w.tasks[t].back && !(w.tasks[t].back_kind == 512 && flags & 0x10000000 != 0) { put_first(f, 0xfffffffffffffffc); w64(f + F_PC, r64(f + F_PC).wrapping_add(CALL_LEN)); w.tasks[t].again = 0 }
+    w.tasks[t].back = 0
+}
+
+/// Lets a stopped task go.
+fn let_go(mut w: World, i: u64, how: u8, s: u32) {
+    w.tasks[i].stop = 0
+    w.tasks[i].frozen = false
+    w.tasks[i].listening = false
+    if w.tasks[i].said is .Some(x) { w.tasks[i].said_was = x }
+    w.tasks[i].said = .None
+    w.tasks[i].how = how
+    w.tasks[i].inject = s
+    w.events += 1
+}
+fn unwatch(mut w: World, i: u64, s: u32) {
+    let_go(mut w, i, 0, s)
+    w.tasks[i].by = 0; w.tasks[i].opts = 0; w.tasks[i].seized = false; w.tasks[i].trap = false
+    if w.procs[w.tasks[i].proc].halted != 0 { w.tasks[i].frozen = true }
+}
+/// The watcher itself ended.
+fn trace_over(mut w: World, pid: u32) needs { K, std.Unsafe } {
+    for i in 0..w.tasks.len() { if w.tasks[i].by == pid && w.tasks[i].state != 2 {
+        let kill = w.tasks[i].opts & 0x100000 != 0
+        let q = w.tasks[i].proc
+        unwatch(mut w, i, 0)
+        if kill { signal_proc(mut w, q, Info { sig: 9, code: 128, pid: 0, value: 0, addr: 0 }) }
+    } }
+    let k: u64 = 0
+    while k < w.leftovers.len() { if w.leftovers[k].by == pid { note_done(mut w, k) } else { k += 1 } }
+}
+fn note_done(mut w: World, k: u64) needs { K, std.Unsafe } {
+    let x = w.leftovers[k]
+    let _ = w.leftovers.try_remove(k)
+    if x.first { for q in 1..w.procs.len() { if w.procs[q].pid == x.tid && w.procs[q].state == 1 && w.procs[q].held { w.procs[q].held = false; tell_end(mut w, q); w.events += 1 } } }
+}
+/// What a watcher's wait finds: (number, status, still alive). `any` is set when there is something to wait for.
+fn trace_wait(mut w: World, which: i64, peek: bool, exits: bool, mut any: bool) -> Option<(u32, u32, bool)> needs { K, std.Unsafe } {
+    let my = w.procs[me(w)].pid
+    let g = w.procs[me(w)].pgid
+    for k in 0..w.leftovers.len() {
+        let x = w.leftovers[k]
+        if x.by != my || (which > 0 && x.tid.to_i64() != which) || (which == 0 && x.pgid != g) || (which < -1 && x.pgid.to_i64() != -which) { continue }
+        any = true
+        if !exits { continue }
+        if !peek { note_done(mut w, k) }
+        return .Some((x.tid, x.status, false))
+    }
+    for i in 0..w.tasks.len() {
+        if w.tasks[i].by != my || w.tasks[i].state == 2 { continue }
+        let pg = w.procs[w.tasks[i].proc].pgid
+        if (which > 0 && w.tasks[i].tid.to_i64() != which) || (which == 0 && pg != g) || (which < -1 && pg.to_i64() != -which) { continue }
+        any = true
+        if w.tasks[i].stop == 0 || w.tasks[i].told || w.tasks[i].listening { continue }
+        if !peek { w.tasks[i].told = true }
+        return .Some((w.tasks[i].tid, w.tasks[i].stop << 8 | 0x7f, true))
+    }
+    .None
+}
+
+/// Another program's memory, for its debugger: protection does not count, and writing makes a private copy. 0 when nothing is there.
+fn reach(mut w: World, m: u64, va: u64, write: bool) -> u64 needs { K, std.Unsafe } {
+    space_take(mut w, m)
+    if va >= LIMIT { return 0 }
+    let i = range_at(w, m, va)
+    if i == w.mms[m].maps.len() { return 0 }
+    let v = w.mms[m].maps[i]
+    if write && v.flags & SHARED != 0 && v.prot & W == 0 { return 0 }
+    let s = look(w, m, va)
+    if s != 0 { let e = r64(s); if e & 1 != 0 && e & E_MET != 0 && !(write && is_ro(e)) { return at(w, frame_of(e)) + va % PG } }
+    w.mms[m].maps[i].prot = v.prot | R | (if write { W } else { 0 })
+    let rc = fault(mut w, m, va, if write { 1 } else { 0 })
+    w.mms[m].maps[i].prot = v.prot
+    if rc != 0 { return 0 }
+    let q = look(w, m, va)
+    if q == 0 { return 0 }
+    let e = r64(q)
+    let q = slot(mut w, m, va)
+    w64(q, entry(frame_of(e), v.prot, !is_ro(e), v.flags & SHARED != 0) & ~E_MET | e & E_MET)
+    forget(w, m, va / PG * PG)
+    at(w, frame_of(e)) + va % PG
+}
+/// Copies up to a page's worth between another program and our own buffer. Returns how much worked.
+fn far_copy(mut w: World, m: u64, va: u64, ours: u64, n: u64, write: bool) -> u64 needs { K, std.Unsafe } {
+    let done: u64 = 0
+    while done < n {
+        let h = reach(mut w, m, va.wrapping_add(done), write)
+        if h == 0 { return done }
+        let k = std.num.min(n - done, PG - va.wrapping_add(done) % PG)
+        if write { let _ = K.copy(h, ours + done, k); K.code_changed(h, k) } else { let _ = K.copy(ours + done, h, k) }
+        done += k
+    }
+    done
+}
+/// What stands in another program's memory from one place to another, as far as it can be read.
+fn far_bytes(mut w: World, m: u64, from: u64, to: u64) -> Vec<u8> needs { K, std.Unsafe } {
+    let b: Vec<u8> = []
+    let at_ = from
+    while at_ < to {
+        let k = std.num.min(to - at_, PG)
+        let got = far_copy(mut w, m, at_, w.bounce, k, false)
+        b.push_bytes(raw_bytes(w.bounce, got))
+        at_ += k
+        if got < k { break }
+    }
+    b
+}
+/// A program's arguments as they stand in its memory now: many write what they are doing over them, for ps to show, and may go on into the environment.
+fn line_now(mut w: World, i: u64) -> Vec<u8> needs { K, std.Unsafe } {
+    let o = w.procs[i].own
+    if o.arg_at == 0 { return w.procs[i].line.clone() }
+    if o.arg_at >= o.env_at { return [] }
+    let m = w.procs[i].mm
+    let last = far_bytes(mut w, m, o.env_at - 1, o.env_at)
+    if last.len() == 0 || last[0] == 0 { return far_bytes(mut w, m, o.arg_at, o.env_at) }
+    let b = far_bytes(mut w, m, o.arg_at, o.arg_at + PG)
+    for k in 0..b.len() { if b[k] == 0 { b.truncate(k + 1); break } }
+    b
+}
+/// Reading and writing /proc/PID/mem.
+fn mem_file(mut w: World, f: u64, va: u64, n: u64, at_pos: Option<u64>, write: bool) -> i64 needs { K, std.Unsafe } {
+    let .Some(q) = proc_index(w, w.files[f].a.to_u32()) else { return 0 }
+    if w.procs[q].state != 0 || w.procs[q].life != w.files[f].b { return 0 } // the memory it was opened for is gone, by its end or by exec
+    let m = w.procs[q].mm
+    let pos = at_pos ?? w.pos_of(f)
+    let done: u64 = 0
+    while done < n {
+        let k = std.num.min(n - done, 65536)
+        if write && !from_user(mut w, w.bounce, va.wrapping_add(done), k) { return if done > 0 { done.to_i64() } else { -14 } }
+        let got = far_copy(mut w, m, pos.wrapping_add(done), w.bounce, k, write)
+        if !write && got > 0 && !to_user(mut w, va.wrapping_add(done), w.bounce, got) { return if done > 0 { done.to_i64() } else { -14 } }
+        done += got
+        if got < k { break }
+    }
+    if done == 0 && n > 0 { return -5 }
+    if at_pos.is_none() { w.pos_to(f, pos.wrapping_add(done)) }
+    done.to_i64()
+}
+
+fn info_fill(mut w: World, x: Info) needs { K, std.Unsafe } {
+    let s = w.small + 1024
+    let _ = K.fill(s, 0, 128)
+    w32(s, x.sig); w32(s + 8, x.code.to_u32())
+    if x.addr != 0 || ((x.sig == 11 || x.sig == 7) && x.code > 0 && x.code < 128) { w64(s + 16, x.addr) } else { w32(s + 16, x.pid); if x.sig == 17 || x.code < 0 { w64(s + 24, x.value) } }
+    if x.sig == 31 && x.code > 0 { trap_told(s, x.value) }
+}
+fn info_out(mut w: World, va: u64, x: Info) -> bool needs { K, std.Unsafe } { info_fill(mut w, x); to_user(mut w, va, w.small + 1024, 128) }
+/// Whether the current program may look into program `q`, as Linux's ptrace_may_access: every number of `q` is its own and `q` has no right that it lacks,
+/// or it has the right over the user space of `q`. `real`: a call asks, so its real numbers count; else a file of /proc, and those that files go by do.
+fn may_watch(w: World, q: u64, real: bool) -> bool {
+    let p = me(w)
+    if q == p { return true }
+    if w.walls_on { for x in w.procs[p].walls { if !w.procs[q].walls.any({ y => y.id == x.id }) { return false } }; for x in w.tasks[w.cur].walls { if !w.procs[q].walls.any({ y => y.id == x.id }) { return false } } }
+    if right_in(w, w.procs[q].own.user, 19) { return true }
+    let u = if real { w.procs[p].uid } else { w.procs[p].euid }
+    let g = if real { w.procs[p].gid } else { w.procs[p].egid }
+    if u != w.procs[q].uid || u != w.procs[q].euid || u != w.procs[q].suid || g != w.procs[q].gid || g != w.procs[q].egid || g != w.procs[q].sgid { return false }
+    if w.procs[q].dumpable != 1 || w.procs[q].own.user != w.procs[p].own.user { return false }
+    let his = if holds(w.procs[q]) { w.procs[q].permitted.to_u64() | w.procs[q].own.hip.to_u64() << 32 } else { 0 }
+    let ours_ = if holds(w.procs[p]) { (if real { w.procs[p].permitted } else { w.procs[p].caps }).to_u64() | (if real { w.procs[p].own.hip } else { w.procs[p].own.hi }).to_u64() << 32 } else { 0 }
+    his & ~ours_ == 0
+}
+/// Whether a program without the right to it follows this one, which then must not gain rights by running a set-id program.
+fn followed(w: World, p: u64) -> bool {
+    for t in w.tasks { if t.proc != p || t.by == 0 || t.state == 2 { continue }
+        if proc_index(w, t.by) is .Some(q) { if w.procs[q].euid == 0 && w.procs[q].own.user == w.procs[p].own.user && w.procs[q].caps >> 19 & 1 != 0 { continue } }
+        return true }
+    false
+}
+/// Whether the program lives in user space `u` or in one made inside it.
+fn user_within(w: World, u: u32) -> bool { let k = w.procs[me(w)].own.user; while true { if k == u { return true }; if k == 0 { return false }; k = w.sp.users[k.to_u64()].up }; false }
+
+fn sys_ptrace(mut w: World, op: u64, id: u64, addr: u64, data: u64) -> i64 needs { K, std.Unsafe } {
+    let p = me(w)
+    let my = w.procs[p].pid
+    w.tracing = true
+    if op == 0 {
+        let t = w.cur
+        if w.tasks[t].by != 0 { return -1 }
+        w.tasks[t].by = w.procs[p].ppid; w.tasks[t].tr = true; w.tasks[t].how = 0; w.tasks[t].nr = -1
+        return 0
+    }
+    let i = w.tasks.len()
+    for k in 0..w.tasks.len() { if w.tasks[k].tid.to_u64() == id && w.tasks[k].state != 2 { i = k } }
+    if i == w.tasks.len() { return -3 }
+    let q = w.tasks[i].proc
+    if op == 16 || op == 0x4206 {
+        if op == 0x4206 && (addr != 0 || data & ~0x3000ffu64 != 0) { return -5 }
+        if q == p || !may_watch(w, q, true) || w.tasks[i].by != 0 { return -1 }
+        w.tasks[i].by = my; w.tasks[i].tr = true; w.tasks[i].how = 0; w.tasks[i].seized = op == 0x4206; w.tasks[i].opts = if op == 16 { 0 } else { data.to_u32() }
+        if w.tasks[i].phase == 0 { w.tasks[i].nr = met_nr(w, i) }
+        let h = w.procs[q].halted
+        if q == 0 { if op == 16 { let _ = park(mut w, i, 19, 0, .None) }; return 0 } // the first process is ours, it has no program that could take a signal
+        if op == 16 { signal_with(mut w, i, Info { sig: 19, code: 128, pid: 0, value: 0, addr: 0 }) }
+        if h != 0 {
+            let tid = w.tasks[i].tid
+            let s = if op == 16 { h } else { h | 128 << 8 }
+            let ph = w.tasks[i].phase
+            let _ = park(mut w, i, s, if ph == 0 { 0 } else { ph }, if op == 16 { .None } else { .Some(Info { sig: h, code: s.to_i32(), pid: tid, value: 0, addr: 0 }) })
+        }
+        return 0
+    }
+    if w.tasks[i].by != my { return -3 }
+    if op == 8 { if w.tasks[i].stop != 0 { signal_proc(mut w, q, Info { sig: 9, code: 128, pid: 0, value: 0, addr: 0 }) }; return 0 }
+    if op == 0x4207 {
+        if !w.tasks[i].seized { return -5 }
+        w.tasks[i].trap = true; w.poke = true
+        if w.tasks[i].listening { let_go(mut w, i, 0, 0) }
+        w.events += 1
+        return 0
+    }
+    if w.tasks[i].stop == 0 || w.tasks[i].listening { return -3 }
+    let m = w.procs[q].mm
+    let s = w.small + 1024
+    match op {
+        1 | 2 => { if far_copy(mut w, m, addr, s, 8, false) < 8 { return -5 }; let v = r64(s); if put64(mut w, data, v) { 0 } else { -14 } }
+        4 | 5 => { w64(s, data); if far_copy(mut w, m, addr, s, 8, true) < 8 { -5 } else { 0 } }
+        7 | 24 | 9 | 31 | 32 => { if data > 64 { return -5 }; let_go(mut w, i, if op == 7 { 0 } else if op == 24 { 1 } else if op == 9 { 2 } else if op == 31 { 3 } else { 4 }, data.to_u32()); 0 }
+        17 => { if data > 64 { return -5 }; unwatch(mut w, i, data.to_u32()); 0 }
+        0x4208 => {
+            if !w.tasks[i].seized || w.tasks[i].stop >> 8 != 128 { return -5 }
+            w.tasks[i].listening = true
+            if w.tasks[i].trap { let_go(mut w, i, 0, 0) }
+            0
+        }
+        0x4200 => { if data & ~0x3000ffu64 != 0 { return -22 }; w.tasks[i].opts = data.to_u32(); 0 }
+        0x4201 => { let v = w.tasks[i].msg; if put64(mut w, data, v) { 0 } else { -14 } }
+        0x4202 => { let .Some(x) = w.tasks[i].said else { return -22 }; if info_out(mut w, data, x) { 0 } else { -14 } }
+        0x4203 => {
+            if !from_user(mut w, s, data, 128) { return -14 }
+            if w.tasks[i].said.is_none() { return -22 }
+            let code = r32(s + 8).to_i32()
+            let sig = r32(s)
+            let faulty = code > 0 && code < 128 && (sig == 11 || sig == 7 || sig == 5 || sig == 4 || sig == 8)
+            w.tasks[i].said = .Some(Info { sig, code, pid: if faulty { 0 } else { r32(s + 16) }, value: if faulty { 0 } else { r64(s + 24) }, addr: if faulty { r64(s + 16) } else { 0 } })
+            0
+        }
+        0x4209 => {
+            let .Some(off) = get64(mut w, addr) else { return -14 }
+            let .Some(fl) = get32(mut w, addr.wrapping_add(8)) else { return -14 }
+            let .Some(n) = get32(mut w, addr.wrapping_add(12)) else { return -14 }
+            if fl & ~1u32 != 0 || n.to_i32() < 0 { return -22 }
+            let list = if fl & 1 != 0 { w.procs[q].infos.clone() } else { w.tasks[i].infos.clone() }
+            let k: u64 = 0
+            while k < n.to_u64() && off < list.len() && k < list.len() - off { if !info_out(mut w, data.wrapping_add(k * 128), list[off + k]) { return if k > 0 { k.to_i64() } else { -14 } }; k += 1 }
+            k.to_i64()
+        }
+        0x420a => { if addr != 8 { return -22 }; let v = if w.tasks[i].has_old_mask { w.tasks[i].old_mask } else { w.tasks[i].mask }; if put64(mut w, data, v) { 0 } else { -14 } }
+        0x420b => { if addr != 8 { return -22 }; let .Some(v) = get64(mut w, data) else { return -14 }; new_mask(mut w, i, v & ~(bit(9) | bit(19))); w.tasks[i].has_old_mask = false; 0 }
+        0x420e => {
+            let _ = K.fill(s, 0, 88)
+            let r = w.tasks[i].regs.clone()
+            let kind = if w.tasks[i].said is .Some(x) { if x.code == 0x85 { w.tasks[i].msg } else if x.code == 0x705 { 3 } else { 0 } } else { 0 }
+            w8(s, kind.to_u8()); w32(s + 4, MACHINE_AUDIT.to_u32()); w64(s + 8, r[F_PC / 8]); w64(s + 16, r[F_SP / 8])
+            let n: u64 = 24
+            if kind == 1 || kind == 3 { w64(s + 24, w.tasks[i].nr.to_i64().to_u64()); for k in 0..6u64 { w64(s + 32 + k * 8, said_of(r, k)) }; n = 80 }
+            if kind == 3 { w32(s + 80, w.tasks[i].msg.to_u32()); n = 84 }
+            if kind == 2 { w64(s + 24, answer_in(r)); w8(s + 32, if answer_in(r) > 0xfffffffffffff000 { 1 } else { 0 }); n = 33 }
+            if !to_user(mut w, data, s, std.num.min(addr, n)) { return -14 }
+            n.to_i64()
+        }
+        0x4204 | 0x4205 => regs_set(mut w, i, op, addr, data),
+        _ => own_ptrace(mut w, i, op, addr, data)
+    }
+}
+
+const PH_GONE: u8 = 11 // another thread's exec ends it
+/// Watched threads say that they end before an exec goes on. True while one of them still waits for its watcher.
+fn exec_waits(mut w: World) -> bool {
+    let t = w.cur
+    let p = me(w)
+    let more = false
+    for i in 0..w.tasks.len() {
+        if i == t || w.tasks[i].proc != p || w.tasks[i].state == 2 || !wants(w, i, 6) { continue }
+        let ph = w.tasks[i].phase
+        if ph != PH_GONE && ph != PH_EXIT && ph != PH_DIE { let _ = event(mut w, i, 6, 0, PH_GONE) }
+        more = true
+    }
+    more
+}
+
+// ---- what is left of a program that crashed
+
+fn core_note(mut o: Vec<u8>, kind: u64, name: str, b: [u8]) {
+    put_le(mut o, name.len() + 1, 4); put_le(mut o, b.len(), 4); put_le(mut o, kind, 4)
+    o.push_bytes(std.bytes.of_str(name)); o.push(0)
+    while o.len() % 4 != 0 { o.push(0) }
+    o.push_bytes(b)
+    while o.len() % 4 != 0 { o.push(0) }
+}
+/// The name for the file, from the pattern in /proc/sys/kernel; empty when the pattern asks for a program, which nobody starts here.
+fn core_name(mut w: World, s: u32) -> Vec<u8> needs { K, std.Unsafe } {
+    let p = me(w)
+    let form: Vec<u8> = b"core".to_vec()
+    for k in w.knobs { if pr_what(k.0) == P_TABLE && table_at(k.0).0 == "/proc/sys/kernel/core_pattern" { form = std.bytes.of_str(std.text.from_utf8_lossy(k.1).trim()) } }
+    let o: Vec<u8> = []
+    if form.len() > 0 && (form[0] == '|' || form[0] == '@') { return o }
+    let i: u64 = 0
+    let pid_said = false
+    while i < form.len() {
+        let c = form[i]
+        i += 1
+        if c != '%' { o.push(c); continue }
+        if i >= form.len() { break }
+        let k = form[i]
+        i += 1
+        let v: Vec<u8> = match k {
+            '%' => b"%".to_vec(),
+            'p' => { pid_said = true; std.bytes.of_str("${pid_seen(w, w.procs[p].pid)}") }
+            'P' => std.bytes.of_str("${w.procs[p].pid}"),
+            'i' => std.bytes.of_str("${pid_seen(w, w.tasks[w.cur].tid)}"),
+            'I' => std.bytes.of_str("${w.tasks[w.cur].tid}"),
+            'u' => std.bytes.of_str("${w.procs[p].uid}"),
+            'g' => std.bytes.of_str("${w.procs[p].gid}"),
+            'd' => std.bytes.of_str("${w.procs[p].dumpable}"),
+            's' => std.bytes.of_str("$s"),
+            't' => std.bytes.of_str("${wall_clock(w) / 1000000000}"),
+            'c' => std.bytes.of_str("${limit_of(w, p, 4).0}"),
+            'h' => host_of(w, w.procs[p].own.uts),
+            'e' => std.bytes.of_str(w.tasks[w.cur].name),
+            'f' => { let q = path_of(w, w.procs[p].exe); let z = q.len(); while z > 0 && q[z - 1] != '/' { z -= 1 }; q[z..].to_vec() }
+            'E' => path_m(w, w.procs[p].own.exe_m, w.procs[p].exe),
+            _ => []
+        }
+        // what a program chose itself can't lead the file elsewhere
+        for x in v { o.push(if x == '/' && k != '%' { '!' } else { x }) }
+    }
+    if !pid_said && setting(w, "/proc/sys/kernel/core_uses_pid", 0) != 0 { o.push_bytes(std.bytes.of_str(".${pid_seen(w, w.procs[p].pid)}")) }
+    o
+}
+/// A signal ends the program: its memory and registers go to a file, if it is one of the signals that say something went wrong and the limits let it.
+fn core_dump(mut w: World, x: Info) -> bool needs { K, std.Unsafe } {
+    let s = x.sig
+    if s > 31 || bit(s) & (bit(3) | bit(4) | bit(5) | bit(6) | bit(7) | bit(8) | bit(11) | bit(24) | bit(25) | bit(31)) == 0 { return false }
+    let p = me(w)
+    let most = std.num.min(limit_of(w, p, 4).0, w.procs[p].fsize)
+    if most < 4096 || w.procs[p].dumpable != 1 || w.tasks.len() == 0 { return false }
+    let name = core_name(mut w, s)
+    if name.len() == 0 { return false }
+    let start = if name[0] == '/' { top(w) } else { w.start_m = w.procs[p].own.cwd_m; w.procs[p].cwd }
+    let t = nowhere()
+    t.keep = true
+    if walk(mut w, start, name, false, mut t) < 0 || t.slash || t.dir & PROC != 0 || t.name.len() == 0 { return false }
+    if read_only(w, t.dm) || w.node(t.dir).nlink == 0 { return false }
+    if walled_in(w) && !wall_ok(w, t.dir, t.dm, 256 | LL_WRITE) { return false }
+    // an old one goes, even a link: what it leads to is left alone
+    if t.ino != 0 && unlink_at(mut w, t) < 0 { return false }
+    if !may(w, w.node(t.dir), 3) || group_at(w, t.dir).is_some() || save_make(mut w, t.dir, t.name, N_FILE, 0x180 & ~w.procs[p].umask, []) < 0 || tm_full(w, t.dir) { return false }
+    let ino = make_node(mut w, t.dir, t.name, N_FILE, 0x180 & ~w.procs[p].umask)
+    if w.listen { tell(mut w, ino, 0x20) }
+    core_write(mut w, ino, x, most)
+    touch(mut w, ino)
+    true
+}
+fn core_write(mut w: World, ino: u32, x: Info, most: u64) needs { K, std.Unsafe } {
+    let p = me(w)
+    let q = w.procs[p].clone()
+    let m = q.mm
+    let maps = w.mms[m].maps.clone()
+    let o: Vec<u8> = []
+    let (pid, up, group, session) = (pid_seen(w, q.pid), pid_seen(w, q.ppid), pid_seen(w, q.pgid), pid_seen(w, q.sid))
+    // the thread the signal hit comes first
+    let list: Vec<u64> = [w.cur]
+    for i in 0..w.tasks.len() { if i != w.cur && w.tasks[i].proc == p && w.tasks[i].state != 2 { list.push(i) } }
+    for i in list {
+        let b: Vec<u8> = []
+        put_le(mut b, x.sig.to_u64(), 4); put_le(mut b, x.code.to_u32().to_u64(), 4); put_le(mut b, 0, 4); put_le(mut b, x.sig.to_u64(), 4)
+        b.push_u64_le(w.tasks[i].pending); b.push_u64_le(w.tasks[i].mask)
+        for v in [pid_seen(w, w.tasks[i].tid), up, group, session] { put_le(mut b, v.to_u64(), 4) }
+        for v in [q.cpu - q.sys, q.sys, q.cpu_kids - q.sys_kids, q.sys_kids] { b.push_u64_le(v / 1000000000); b.push_u64_le(v % 1000000000 / 1000) }
+        b.push_bytes(core_regs(w, i))
+        b.push_u64_le(1)
+        core_note(mut o, 1, "CORE", b)
+        if i == w.cur {
+            let c: Vec<u8> = [0, 'R', 0, 0]
+            while c.len() < 16 { c.push(0) }
+            for v in [uid_seen(w, q.uid), gid_seen(w, q.gid), pid, up, group, session] { put_le(mut c, v.to_u64(), 4) }
+            let a = std.bytes.of_str(w.tasks[i].name)
+            for k in 0..16u64 { c.push(if k < a.len() && k < 15 { a[k] } else { 0 }) }
+            for k in 0..80u64 { c.push(if k < q.line.len() && k < 79 { if q.line[k] == 0 { ' ' } else { q.line[k] } } else { 0 }) }
+            core_note(mut o, 3, "CORE", c)
+            info_fill(mut w, x)
+            let e = raw_bytes(w.small + 1024, 128)
+            core_note(mut o, 0x53494749, "CORE", e)
+            core_note(mut o, 6, "CORE", q.aux)
+            let d: Vec<u8> = []
+            let names: Vec<u8> = []
+            let n: u64 = 0
+            for v in maps { if v.ino != 0 && !is_code(w, v.ino) { n += 1; d.push_u64_le(v.start); d.push_u64_le(v.end); d.push_u64_le(v.off / PG); names.push_bytes(map_path(w, w.procs[p].mm, v.ino)); names.push(0) } }
+            let g: Vec<u8> = []
+            g.push_u64_le(n); g.push_u64_le(PG); g.push_bytes(d); g.push_bytes(names)
+            if g.len() < 4000000 { core_note(mut o, 0x46494c45, "CORE", g) }
+        }
+        vectors_home(mut w)
+        core_note(mut o, 2, "CORE", core_floats(w, i))
+    }
+    // where each part goes: the head, the notes, then memory from the next page on
+    let heads = 64 + (maps.len() + 1) * 56
+    let at_: u64 = (heads + o.len() + PG - 1) / PG * PG
+    let h: Vec<u8> = [0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    put_le(mut h, 4, 2); put_le(mut h, CORE_MACHINE, 2); put_le(mut h, 1, 4); h.push_u64_le(0); h.push_u64_le(64); h.push_u64_le(0)
+    put_le(mut h, 0, 4); put_le(mut h, 64, 2); put_le(mut h, 56, 2); put_le(mut h, maps.len() + 1, 2); put_le(mut h, 0, 2); put_le(mut h, 0, 2); put_le(mut h, 0, 2)
+    put_le(mut h, 4, 4); put_le(mut h, 0, 4); h.push_u64_le(heads); h.push_u64_le(0); h.push_u64_le(0); h.push_u64_le(o.len()); h.push_u64_le(0); h.push_u64_le(4)
+    let sizes: Vec<u64> = []
+    let to = at_
+    for v in maps {
+        // of a file only what was changed, and the first page, which says which file it is
+        let n = if v.flags & NO_DUMP != 0 { 0 } else if v.ino == 0 || (v.flags & SHARED == 0 && v.prot & W != 0) || (v.flags & SHARED != 0 && w.node(v.ino).nlink == 0) { v.end - v.start } else if v.off == 0 && v.flags & SHARED == 0 { PG } else { 0 }
+        sizes.push(n)
+        put_le(mut h, 1, 4); put_le(mut h, (if v.prot & R != 0 { 4u64 } else { 0 }) | (if v.prot & W != 0 { 2 } else { 0 }) | (if v.prot & X != 0 { 1 } else { 0 }), 4)
+        h.push_u64_le(to); h.push_u64_le(v.start); h.push_u64_le(0); h.push_u64_le(n); h.push_u64_le(v.end - v.start); h.push_u64_le(PG)
+        to += n
+    }
+    h.push_bytes(o)
+    if h.len() > most { return }
+    write_bytes(mut w, ino, 0, h)
+    let used = h.len()
+    to = at_
+    for i in 0..maps.len() {
+        let a = maps[i].start
+        let end = a + sizes[i]
+        while a < end {
+            let e = look(w, m, a)
+            // no table at all: two million bytes with nothing in them, or more
+            if e == 0 { a = std.num.min(end, past_empty(w, m, a)); continue }
+            if is_swp(r64(e)) { let i = range_at(w, m, a); if i < w.mms[m].maps.len() { let _ = swap_in(mut w, e, w.mms[m].maps[i].prot) } }
+            let v = r64(e)
+            if v & 1 != 0 {
+                if used + PG > most || to + (a - maps[i].start) + PG > std.num.min(MOST, w.procs[p].fsize) { return }
+                let b = raw_bytes(at(w, frame_of(v)), PG)
+                write_bytes(mut w, ino, to + (a - maps[i].start), b)
+                used += PG
+            }
+            a += PG
+        }
+        to += sizes[i]
+    }
+    // the file is as long as it says, even when it ends in nothing
+    if to > w.node(ino).size && to <= std.num.min(MOST, w.procs[p].fsize) { let n = w.node(ino); n.size = to; w.set_node(ino, n) }
+}

@@ -1,0 +1,29 @@
+start, look, change ['stop 19', (19, 0), ('none', 24), 0, b'the watc', 0, 'EIO', 0, b'ZZZZZZZh', 'EIO', 'EIO', 'EINVAL', 'EPERM', 'EPERM', 'EIO', 'EIO', 0, 'ESRCH', 'exit 90', 'ESRCH']
+calls [('stop 133', (5, 133), 1, 39, 18446744073709551578, 7, 'enter', ('0xc000003e', 39, 5)), ('stop 133', (5, 133), 2, 39, '', 7, 'leave', (33, True, 0)), 'exit 3']
+calls, plain [('stop 5', (5, 5), 1, 39, 18446744073709551578, 7, 'none', (24,)), ('stop 5', (5, 5), 2, 39, 3012, 7, 'none', (24,)), 'exit 3']
+  kid 3013 -38 True
+change a call exit 3
+kill ('killed 9', 'ESRCH')
+one instruction at a time raised ChildProcessError(10, 'No child process')
+signals ['stop 19', 'stop 10', (10, 0), 'stop 10', 'stop 15', 'stop 10', 'exit 22']
+signal details [0, 2048, 'EINVAL', 1, 12, 0, 0, 0, 'stop 12', (12, 0), True, 0, (10, -1), 0, 'killed 9']
+step into a handler ['stop 5', (5, 5), 0, 10, 'stop 5', (5, 2), 1, 0, 'exit 1']
+registers [216, 512, 1088, 80, 'EINVAL', 'EINVAL', 62, 0, True, 'EIO', 'killed 9']
+events [[('stop 5 event 1', 'pid'), ('stop 17', ''), ('stop 5 event 2', 'pid'), ('stop 5 event 5', 'pid'), ('stop 17', ''), ('stop 5 event 3', 'pid'), ('stop 5 event 4', 'old pid'), ('stop 5 event 6', 0), ('exit 0', '')], [('stop 19', ''), ('stop 5 event 6', 1024), ('exit 4', '')], [('stop 19', ''), ('stop 5 event 4', 'old pid'), ('stop 5 event 6', 0), ('exit 0', '')], [('stop 19', ''), ('stop 5 event 6', 0), ('exit 0', '')]]
+exec without options ['stop 19', 'stop 5', (5, 0), 0, 'exit 0']
+attach ['ESRCH', 0, 'stop 19', (19, 128), True, 't', 230, 0, 'exit 8', True, True, 'EPERM', 'ESRCH']
+cut short, no signal [0, 'stop 10', (0, '', True), ('stop 133', 'enter', 0), ('stop 133', 'leave', 0), ('stop 133', 'enter', 231), 'exit 3']
+cut short, handler exit 104
+cut short, goes on exit 3
+sleep goes on [0, 'stop 10', (35, '', True), ('stop 133', 'enter', 219), ('stop 133', 'leave', 219), ('stop 133', 'enter', 231), 'exit 2']
+sleep, handler exit 1
+what a cut call says ['stop 133', ('leave', 33, -514, 1), 'stop 10', 'stop 133', 230, 'stop 133', ('leave', 33, 0, 0), 'exit 6']
+seize [0, 0, 0, 'stop 5 event 128', (5, 32773), 0, 'stop 19', (19, 0), 0, 'stop 19 event 128', (19, 32787), 0, 'ESRCH', 0, ('stop 5 event 128', (5, 32773)), ('stop 18', (18, 0)), ('exit 8', 'ESRCH')]
+group stop ['stop 19', 'stop 19', 'EINVAL', 0, 'exit 8']
+threads ['stop 19', 3, 0, 0, 'stop 5 event 128', 0, 0, 'stop 5 event 128', 'exit', 'exit', 'exit 5']
+somebody else watches [b'exit 9', 'exit 9', 'killed 9']
+waitid [(4, 19), (4, 19), None, (4, 1541), (1, 7)]
+SIGCHLD ['stop 19', 1, 'exit 7', 2]
+memory as a file [b'the watched word', 1, b'Xead', b'read', 'EIO', True, b'watched', '0o100600', 0, 'exit 88']
+a filter asks ['stop 5 event 7', 55, (5, 1797), 'filter', 39, 55, 'exit 1', 'exit 2']
+what only x86 asks [(0, True), (0, True), (0, True), (0, b'\x00\x00\x00\x00\x00\x00\x00\x00'), (0, b'\x00\x00\x00\x00\x00\x00\x00\x00'), ('EIO', b'\x00\x00\x00\x00\x00\x00\x00\x00'), ('EIO', False), 0, 12345, 'EIO', 'EIO', 0, 'EIO', 'EIO', 0, True, 0, 0, b'\x7f\x03', b'\xa0\x1f\x00\x00', 0, 0, True, 'EINVAL', 0, 'EIO', 7, 0, 'EFAULT', 'killed 9']

@@ -1,0 +1,284 @@
+/// open and close of a plain file for reading without the one lock, and "there is no such file" for an open.
+///
+/// The long way remembers an open as it does a stat (names.blood, op 32): which file it was, which mount, and all it stood on. A road that finds this answer still right
+/// writes the open file on a card of its own seat and puts the lowest free descriptor on the board. World knows nothing of it. Most such files are looked at, read and closed
+/// again without World ever hearing of them. If anything else is asked first, they are brought into World like any other open file (`opens_in`).
+///
+/// Who may touch what:
+/// - The cards of a seat (PRIVS of them): the road of this seat, and whoever has the one lock, each with the card's lock. The road only tries it; who has the one lock may wait.
+/// - The free descriptors (S_FREE): written at the end of this seat's turns (`opens_ready`), then only by its roads. Only for a program with one thread that shares its
+///   descriptors with nobody: nobody else gives out numbers there.
+/// When World hears of them: at the start of every turn of the seat itself, so whatever the program does in the long way finds its files there; and before anybody with the
+/// one lock acts on who has a file open: a file without a name goes (`unlink_ino`, `release_ino`), an overlay copies one, mounts change (`names_void`), files that are gone are
+/// swept, a program ends, another one's descriptors are looked at (/proc, pidfd_getfd, kcmp), a lease is taken.
+/// Why no file goes away under a road: whoever takes away a name moves its folder's counter first and looks at the cards after that; the road puts its card out first and looks at
+/// the counters after that, both with a barrier between. So one of the two sees the other: either World hears of the file and it stays, or the road takes its card back and goes the
+/// long way.
+/// A program with several threads: its free descriptors lie on the card of its space (C_NUMN) under the space's lock, and so does the word that a road has opened or closed something (C_OUTS). Every
+/// turn of one of its threads has that lock from its start to its end, and so has a turn that asks a sleeping one; each first brings in what the roads of all seats did for this space and takes the
+/// numbers away (`opens_due`), and puts new ones out at its end. So no number is given out twice, and World knows the program's files whenever it does something for it.
+/// What World has open is closed like this: a card of the seat says so (C_OUT 2), the board is emptied, the number is free. World hears of it when it hears of the opens, before them. Until then
+/// it takes the file for open, which only delays what a close brings about. So only for a file that is read only, while the program has no locks and nobody has one on an open file (`shuts_off`), and
+/// nobody listens. A thread that is still waiting in a call on it keeps it (`keep_late`).
+/// Broken rules for tests: calls_tease=12 the counters are not looked at again, 13 nobody but the seat itself asks the cards.
+namespace kern
+
+/// Behind the facts of cards.blood: for each of 64 seats 8 cards of 128 bytes. The first half is as every open file's card.
+const A_PRIV: u64 = 1904640
+/// And a page that all seats read and hardly anybody writes (small.blood).
+const A_SAID: u64 = 1970176
+const A_FULL: u64 = 1974272
+const PRIV_FIRST: u64 = 29760 // A_PRIV / CARD_BYTES: the number such a card has on the board
+const PRIVS: u64 = 8
+const PRIV_SEATS: u64 = 64
+const V_FD: u64 = 64
+const V_M: u64 = 72
+const V_PROC: u64 = 80
+const V_SERIAL: u64 = 88
+const V_CLO: u64 = 96
+/// Words of a seat's page.
+const S_READS: u64 = 79136 // which card of a file's pages this seat reads through, counted from 1; 0: none
+const S_OUTS: u64 = 79144 // not 0 once a road has opened something since the seat's last turn
+const S_OPENS: u64 = 79152 // 1: answers about opens may be given, 2: files too
+const S_SERIAL: u64 = 79160
+const S_SEAT: u64 = 79200
+const S_FREEN: u64 = 79208
+const S_FREE: u64 = 79216
+const FREES: u64 = 4
+/// Words of a space's card, behind the ranges: whether a road opened or closed something since the last turn; how many numbers are free, which; whose they are.
+const C_OUTS: u64 = 3072
+const C_NUMN: u64 = 3080
+const C_NUMWHO: u64 = 3120
+const N_CLOSE: u64 = 3
+const OP_OPEN: u64 = 32
+/// What an open answer keeps where a stat keeps its facts.
+const O_KEY: u64 = 0
+const O_INO: u64 = 8
+const O_M: u64 = 16
+
+@inline fn priv_no(k: u64, i: u64) -> u64 { PRIV_FIRST + k * 16 + i * 2 }
+
+// ---- with the one lock
+
+/// The long way for openat: does it, and remembers. The flags are ours: close-on-exec and "large file" are all that may be there beside "for reading".
+fn open_told(mut w: World, dir: u64, va: u64, flags: u32, mode: u32) -> i64 needs { K, std.Unsafe } {
+    if !w.opens_on || !note_may(w) || flags & ~0xa0000u32 != 0 || w.leases.len() > 0 || walled_in(w) { return sys_openat(mut w, dir, va, flags, mode) }
+    w.noting = true; w.deps.clear(); w.noted.clear(); w.at_ino = 0; w.miss_dir = 0
+    let rc = sys_openat(mut w, dir, va, flags, mode)
+    if w.noting {
+        if rc == -2 && door_put(mut w, dir) {} else if rc < 0 { note_put(mut w, OP_OPEN, dir, rc) } else {
+            let p = me(w)
+            let i = slot_of(w, p, rc.to_u64())
+            if i != 0 && i < files_most(w) && w.files[i].kind == F_REG && file_tell(mut w, i) { w.at_ino = w.files[i].ino; w.at_open_m = w.files[i].m; note_put(mut w, OP_OPEN, dir, 0) }
+        }
+    }
+    w.noting = false
+    rc
+}
+/// The end of a turn: what the roads of this seat may open for its program, and the lowest free descriptors.
+fn opens_ready(mut w: World) needs { std.Unsafe } {
+    let k = w.who
+    if k >= w.seats.len() || k >= PRIV_SEATS { return }
+    let page = w.seats[k].page
+    w64(page + S_SHUTS, 0)
+    if !w.opens_on || w.names == 0 || !w.loaded || w.leases.len() > 0 || walled_in(w) { w64(page + S_OPENS, 0); return }
+    let p = w.tasks[w.cur].proc
+    if w.procs[p].serial == 0 || w.procs[p].files_with != 0 || (w.mms[w.procs[p].mm].threads && (!w.crew_on || !w.many || w.mms[w.procs[p].mm].card == 0)) || w.keeps || w.listen { w64(page + S_OPENS, 1); return } // who listens hears of the last close, so World has to know every open
+    let most = std.num.min(w.procs[p].nofile, C_FDS)
+    let crew = w.mms[w.procs[p].mm].threads
+    let l = if crew { w.mms[w.procs[p].mm].card + C_NUMN } else { page + S_FREEN }
+    let n: u64 = 0
+    let i = w.procs[p].fd_low
+    while n < FREES && i < most { if i >= w.procs[p].fds.len() || w.procs[p].fds[i].file == 0 { w64(l + 8 + n * 8, i); n += 1 }; i += 1 }
+    w64(l, n)
+    if crew { w64(l - C_NUMN + C_NUMWHO, w.procs[p].serial) }
+    w64(page + S_SERIAL, w.procs[p].serial); w64(page + S_SEAT, k)
+    w64(page + S_OPENS, if crew { 7 } else { 3 })
+    if w.shuts_on && w.locks.len() < 64 && !w.locks.any({ x => x.owner == p || x.owner >> 63 != 0 }) { w64(page + S_SHUTS, 1) }
+}
+/// Somebody takes a lock on a file: closing one means more from here on. What was closed becomes true now.
+fn shuts_off(mut w: World) needs { K, std.Unsafe } {
+    if w.cards == 0 || !w.many || !w.shuts_on { return }
+    for i in 0..w.seats.len() { if w.seats[i].page != 0 { w64(w.seats[i].page + S_SHUTS, 0) } }
+    opens_all(mut w)
+}
+/// This turn does something for a program of space `m`, whose lock it has.
+fn opens_due(mut w: World, m: u64) needs { K, std.Unsafe } {
+    if w.cards == 0 || !w.many || !w.mms[m].threads || w.mms[m].card == 0 { return }
+    let c = w.mms[m].card
+    if r64(c + C_NUMN) != 0 { w64(c + C_NUMN, 0) }
+    if r64(c + C_OUTS) == 0 { return }
+    w64(c + C_OUTS, 0)
+    for k in 0..w.seats.len() { shuts_in(mut w, k) }
+    for k in 0..w.seats.len() { opens_in(mut w, k) }
+}
+/// Threads of `p` that wait in a call on this descriptor have the file until they are over. Asked about by the call's own words alone, for the memory in view may be somebody else's: whoever waits
+/// for several files keeps this one too, which nobody notices.
+fn keep_late(mut w: World, p: u64, fd: u64) {
+    if !w.mms[w.procs[p].mm].threads { return }
+    let f = w.procs[p].fds[fd].file
+    for i in 0..w.tasks.len() {
+        if w.tasks[i].proc != p || w.tasks[i].state != 1 || w.tasks[i].own_files { continue }
+        let nr = w.tasks[i].regs[8]
+        let several = nr == 72 || nr == 73 || nr == 1007 || nr == 1023
+        if !several && w.tasks[i].regs[0] & 0xffffffff != fd && w.tasks[i].regs[1] & 0xffffffff != fd && w.tasks[i].regs[2] & 0xffffffff != fd { continue }
+        if w.tasks[i].kept.any({ x => x.0.to_u64() == fd }) { continue }
+        w.tasks[i].kept.push((fd.to_u32(), f)); w.files[f.to_u64()].refs += 1; w.keeps = true
+    }
+}
+/// What the roads of seat `k` have closed is closed in World.
+fn shuts_in(mut w: World, k: u64) needs { K, std.Unsafe } {
+    if w.cards == 0 || k >= w.seats.len() || k >= PRIV_SEATS { return }
+    let page = w.seats[k].page
+    if page == 0 || r64(page + S_OUTS) == 0 { return }
+    for i in 0..PRIVS {
+        let c = card_file(w.cards, priv_no(k, i))
+        if r64(c + C_OUT) != 2 { continue }
+        card_lock(w, c)
+        if r64(c + C_OUT) != 2 { card_free(w, c); continue }
+        let fd = r64(c + V_FD); let p = r64(c + V_PROC); let serial = r64(c + V_SERIAL)
+        w64(c + C_OUT, 0)
+        card_free(w, c)
+        // a program that has ended closed all it had
+        if p >= w.procs.len() || w.procs[p].state != 0 || w.procs[p].serial != serial || fd >= w.procs[p].fds.len() || w.procs[p].fds[fd].file == 0 { continue }
+        keep_late(mut w, p, fd)
+        let _ = fd_close(mut w, p, fd)
+    }
+}
+/// Brings what the roads of seat `k` have opened into World.
+fn opens_in(mut w: World, k: u64) needs { K, std.Unsafe } {
+    if w.cards == 0 || k >= w.seats.len() || k >= PRIV_SEATS { return }
+    let page = w.seats[k].page
+    if page == 0 || r64(page + S_OUTS) == 0 { return }
+    shuts_in(mut w, k)
+    for i in 0..PRIVS {
+        let no = priv_no(k, i)
+        let c = card_file(w.cards, no)
+        card_lock(w, c)
+        // the number may have been another file's, whose close World has not heard of: that first, while this card is still out and holds its file
+        while r64(c + C_OUT) == 1 {
+            let q = r64(c + V_PROC); let d = r64(c + V_FD)
+            if q >= w.procs.len() || w.procs[q].state != 0 || w.procs[q].serial != r64(c + V_SERIAL) || d >= w.procs[q].fds.len() || w.procs[q].fds[d].file == 0 { break }
+            card_free(w, c)
+            for j in 0..w.seats.len() { shuts_in(mut w, j) }
+            card_lock(w, c)
+        }
+        if r64(c + C_OUT) != 1 { card_free(w, c); continue }
+        let pos = r64(c + F_POS); let ino = r64(c + F_INO).to_u32(); let fd = r64(c + V_FD); let m = r64(c + V_M).to_u32()
+        let p = r64(c + V_PROC); let serial = r64(c + V_SERIAL); let clo = r64(c + V_CLO) != 0
+        w64(c + C_OUT, 0)
+        card_free(w, c)
+        // first of all the board: another program may get this one's place in the list, and must not find the card there
+        let b = board_at(w.cards, p, fd)
+        if r64(b) == p << 32 | no { w64(b, 0) }
+        // the program has ended meanwhile, and its files with it
+        if p >= w.procs.len() || w.procs[p].state != 0 || w.procs[p].serial != serial { continue }
+        let was = w.at_m
+        w.at_m = m
+        let f = file_new(mut w, F_REG, ino, 0x20000)
+        w.at_m = was
+        if w.mounted { w.files[f].m = m }
+        if w.sp.any { w.files[f].netns = w.procs[p].own.net }
+        w.files[f].pos = pos
+        while w.procs[p].fds.len() <= fd { w.procs[p].fds.push(Fd {}) }
+        w.procs[p].fds[fd] = Fd { file: f.to_u32(), cloexec: clo }
+    }
+    // only its own turn may say so: a road of another seat may be writing it right now
+    if k == w.who { w64(page + S_OUTS, 0) }
+}
+/// The same for all seats: who has which file open is about to matter.
+fn opens_all(mut w: World) needs { K, std.Unsafe } {
+    if w.cards == 0 || !w.many || !w.opens_on || w.calls_tease == 13 { return }
+    std.sync.fence(.SeqCst)
+    for k in 0..w.seats.len() { opens_in(mut w, k) }
+}
+
+// ---- without the one lock from here on
+
+/// Opens a file for reading, or says why not. The space's lock is held.
+fn open_near(page: u64, f: u64, s: u64, x: u64) -> i64 needs { K, std.Unsafe } {
+    let may_ = r64(page + S_OPENS)
+    let me_ = r64(page + S_WHO)
+    let a = r64(page + S_NAMES)
+    if may_ == 0 || me_ == 0 || a == 0 { return LONG }
+    let at_ = x == N_OPENAT
+    let flags = (if at_ { r64(f + X_DX) } else { r64(f + X_SI) }) & 0xffffffff
+    if flags & ~0x88000u64 != 0 { return LONG }
+    let was: u64 = 0
+    let e = note_find(page, s, a, me_, if at_ { r64(f + X_DI) & 0xffffffff } else { NO_DIR }, if at_ { r64(f + X_SI) } else { r64(f + X_DI) }, OP_OPEN, mut was)
+    if e == 0 { return none_near(page, a, me_, if at_ { r64(f + X_DI) & 0xffffffff } else { NO_DIR }) }
+    let rc = r64(e + N_RC)
+    if rc != 0 {
+        std.sync.fence(.SeqCst)
+        if r64(e) != was { return LONG }
+        w64(page + S_NAMED, r64(page + S_NAMED) + 1)
+        return 0 - rc.to_i64()
+    }
+    let crew = may_ & 4 != 0
+    let l = if crew { s + C_NUMN } else { page + S_FREEN }
+    if crew && r64(s + C_NUMWHO) != r64(page + S_SERIAL) { return LONG }
+    let n = r64(l)
+    if may_ & 2 == 0 || n == 0 || n > FREES { return LONG }
+    let g = r64(page + S_CARDS)
+    let who = r64(page + S_CALLS)
+    let k = r64(page + S_SEAT)
+    let i: u64 = 0
+    while i < PRIVS && r64(card_file(g, priv_no(k, i)) + C_OUT) != 0 { i += 1 }
+    if who == 0 || k >= PRIV_SEATS || i == PRIVS { return LONG }
+    let no = priv_no(k, i)
+    let c = card_file(g, no)
+    let fd = r64(l + 8)
+    w64(page + S_OUTS, 1)
+    if crew { w64(s + C_OUTS, 1) }
+    if !K.swap32(0, 1, c) { return LONG }
+    w64(c + F_WHAT, 1); w64(c + F_POS, 0); w64(c + F_KEY, r64(e + N_FACTS + O_KEY)); w64(c + F_INO, r64(e + N_FACTS + O_INO))
+    w64(c + V_FD, fd); w64(c + V_M, r64(e + N_FACTS + O_M)); w64(c + V_PROC, who - 1); w64(c + V_SERIAL, r64(page + S_SERIAL)); w64(c + V_CLO, flags & 0x80000); w64(c + F_MORE, r64(e + N_FACTS + O_M) << 8)
+    w64(c + C_OUT, 1)
+    let b = board_at(g, who - 1, fd)
+    w64(b, who - 1 << 32 | no)
+    std.sync.fence(.SeqCst)
+    // the card is out; only now is it certain that whoever takes the file away from here on sees it
+    let fine = r64(e) == was && r64(page + S_WHO) == me_ && r64(page + S_CALLS) == who && (r64(page + S_CTEASE) == 12 || note_good(a, e))
+    if !fine { w64(b, 0); w64(c + C_OUT, 0) }
+    let _ = K.swap32(1, 0, c)
+    if !fine { return LONG }
+    for j in 1..n { w64(l + j * 8, r64(l + 8 + j * 8)) }
+    w64(l, n - 1)
+    w64(page + S_NAMED, r64(page + S_NAMED) + 1)
+    fd.to_i64()
+}
+/// Closes what a road has opened, or writes down that a file World has open is closed. `l`: where the free numbers lie.
+fn shut_near(page: u64, b: u64, e: u64, c: u64, fd: u64, l: u64) -> i64 needs { K, std.Unsafe } {
+    let ours = e & 0xffffffff >= PRIV_FIRST
+    if r64(page + S_OPENS) & 2 == 0 || (!ours && r64(page + S_SHUTS) == 0) || !K.swap32(0, 1, c) { return LONG }
+    let fine = r64(b) == e && r64(c + C_OUT) != 0
+    if !fine {} else if ours { w64(b, 0); w64(c + C_OUT, 0) } else { fine = r64(c + F_WHAT) == 1 && r64(c + F_MORE) & 1 != 0 && shut_later(page, b, fd, l) }
+    let _ = K.swap32(1, 0, c)
+    if !fine { return LONG }
+    // the number is free again. All that are not in this list lie above all that ever were in it since the turn that made it
+    let n = std.num.min(r64(l), FREES)
+    let j = n
+    while j > 0 && r64(l + j * 8) > fd { if j < FREES { w64(l + 8 + j * 8, r64(l + j * 8)) }; j -= 1 }
+    if j < FREES { w64(l + 8 + j * 8, fd) }
+    w64(l, std.num.min(n + 1, FREES))
+    0
+}
+/// World will hear that this descriptor is closed. The card is out first and `S_SHUTS` is looked at after that; who takes that word away looks at the cards afterwards.
+fn shut_later(page: u64, b: u64, fd: u64, l: u64) -> bool needs { K, std.Unsafe } {
+    let g = r64(page + S_CARDS); let k = r64(page + S_SEAT); let who = r64(page + S_CALLS)
+    if k >= PRIV_SEATS || who == 0 { return false }
+    let i: u64 = 0
+    while i < PRIVS && r64(card_file(g, priv_no(k, i)) + C_OUT) != 0 { i += 1 }
+    if i == PRIVS { return false }
+    let c = card_file(g, priv_no(k, i))
+    w64(page + S_OUTS, 1)
+    if l != page + S_FREEN { w64(l - C_NUMN + C_OUTS, 1) }
+    if !K.swap32(0, 1, c) { return false }
+    w64(c + F_WHAT, 0); w64(c + V_FD, fd); w64(c + V_PROC, who - 1); w64(c + V_SERIAL, r64(page + S_SERIAL))
+    w64(c + C_OUT, 2)
+    std.sync.fence(.SeqCst)
+    let fine = r64(page + S_SHUTS) != 0 && r64(page + S_CALLS) == who
+    if fine { w64(b, 0) } else { w64(c + C_OUT, 0) }
+    let _ = K.swap32(1, 0, c)
+    fine
+}

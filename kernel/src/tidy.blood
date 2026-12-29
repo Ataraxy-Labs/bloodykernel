@@ -1,0 +1,453 @@
+/// What ended containers leave behind goes back: their mounts, what lay in their own file systems in memory, and their spaces of every kind.
+///
+/// Everything is found again from what is still in use (programs, open files, mounts), and what nobody leads to is freed and its number used again.
+namespace kern
+
+fn grow(mut v: Vec<bool>, i: u64) { while v.len() <= i { v.push(false) }; v[i] = true }
+fn tidy(mut w: World) needs { K, std.Unsafe } {
+    if !w.mounted && !w.sp.any { return }
+    w.sp.since = 0
+    if w.mounted { tidy_views(mut w); tidy_mounts(mut w) }
+    if w.sp.any { tidy_spaces(mut w) }
+}
+/// Keys nobody leads to any more are gone, and their rows are had again.
+fn tidy_keys(mut w: World) {
+    w.key_rings.retain({ x => match x.0 { 1 => w.tasks.any({ t => t.tid == x.1 && t.state != 2 }), 2 => w.procs.any({ p => p.pid == x.1 && p.state != 2 }), _ => true } })
+    let todo: Vec<u32> = []
+    for x in w.key_rings { todo.push(x.2) }
+    for p in w.procs { if p.state != 2 { todo.push(p.session) } }
+    let on: Vec<bool> = Vec.filled(w.keys.len(), false)
+    while todo.try_pop() is .Some(id) { if key_at(w, id) is .Some(i) { if !on[i] { on[i] = true; for x in w.keys[i].links { todo.push(x) } } } }
+    for i in 0..w.keys.len() { if !on[i] { w.keys[i].state = 9; w.keys[i].data = []; w.keys[i].links = [] } }
+}
+/// Views of the tree in use.
+fn views_used(w: World) -> Vec<bool> {
+    let on: Vec<bool> = [true]
+    for p in w.procs { if p.state == 0 { grow(mut on, p.space) } }
+    for t in w.tasks { if t.state != 2 && t.own_ns { grow(mut on, t.ns.space) } }
+    for i in 1..w.files.len() { if w.files[i].refs > 0 { if ns_file(w, i) is .Some(x) { if x.0 == 0 { grow(mut on, x.1.to_u64()) } } } }
+    let more = true
+    while more {
+        more = false
+        for q in w.mnts { if q.live && q.root & PROC != 0 && pr_what(q.root) == P_NSFILE && pr_fd(q.root) == 0 { let s = pr_pid(q.root).to_u64(); if (q.loose || (q.space < on.len() && on[q.space])) && !(s < on.len() && on[s]) { grow(mut on, s); more = true } } }
+    }
+    on
+}
+fn tidy_views(mut w: World) needs { K, std.Unsafe } {
+    let on = views_used(w)
+    for i in 1..w.mnts.len() {
+        let q = w.mnts[i].space
+        if w.mnts[i].live && !w.mnts[i].loose && !(q < on.len() && on[q]) { w.mnts[i].live = false; w.mnts[i].peer = 0; w.mnts[i].master = 0 }
+    }
+}
+/// Mounts somebody stands in or has open, though they may be out of sight.
+fn mounts_used(w: World) -> Vec<bool> {
+    let on: Vec<bool> = Vec.filled(w.mnts.len(), false)
+    for p in w.procs { if p.state == 0 { for m in [p.own.cwd_m, p.own.exe_m, p.own.top_m] { if m.to_u64() < on.len() { on[m.to_u64()] = true } } } }
+    for t in w.tasks { if t.state != 2 && t.own_fs { for m in [t.cwd_m, t.top_m] { if m.to_u64() < on.len() { on[m.to_u64()] = true } } } }
+    for f in w.files { if f.refs > 0 && f.ino != 0 && f.m.to_u64() < on.len() { on[f.m.to_u64()] = true } }
+    on
+}
+fn tidy_mounts(mut w: World) needs { K, std.Unsafe } {
+    opens_all(mut w)
+    let on = mounts_used(w)
+    // a tree without a place goes when nobody holds any part of it
+    for i in 5..w.mnts.len() {
+        if !w.mnts[i].live || !w.mnts[i].loose || w.mnts[i].up != 0 { continue }
+        let all = tree_of(w, i.to_u32())
+        if all.any({ x => on[x.to_u64()] }) { continue }
+        for x in all { w.mnts[x.to_u64()].live = false; w.mnts[x.to_u64()].peer = 0; w.mnts[x.to_u64()].master = 0 }
+    }
+    for i in 1..w.mnts.len() { if on[i] { let m = w.mnts[i].up.to_u64(); while m != 0 && !on[m] { on[m] = true; m = w.mnts[m].up.to_u64() } } }
+    for i in 5..w.mnts.len() {
+        if w.mnts[i].live || on[i] || w.mnts[i].sb == 0 { continue }
+        let r = w.mnts[i].root; let a = w.mnts[i].at
+        w.mnts[i] = Mnt { space: 0xffffffff, root: 0, sb: 0, live: false }
+        release_ino(mut w, r); release_ino(mut w, a)
+    }
+    while w.mnts.len() > 5 && w.mnts[w.mnts.len() - 1].sb == 0 && !w.mnts[w.mnts.len() - 1].live { w.mnts.truncate(w.mnts.len() - 1) }
+    if w.overs.len() > 0 { ov_sweep(mut w) }
+    let used: Vec<bool> = Vec.filled(w.sbs.len(), false)
+    for q in w.mnts { used[q.sb.to_u64()] = true }
+    let open_ = drafts_used(w)
+    for i in 0..w.drafts.len() { if open_[i] { used[w.drafts[i].sb.to_u64()] = true } }
+    for i in 5..w.sbs.len() {
+        if used[i] || w.sbs[i].kind == "" { continue }
+        let r = w.sbs[i].root
+        let term = w.sbs[i].kind == "devpts" && i > 4
+        if term && w.ttys.any({ y => y.live && y.dir == r }) { continue }
+        if term { let left: Vec<Pts> = []; for x in w.pts { if x.dir != r { left.push(x) } }; w.pts = left }
+        let mine = (term || w.sbs[i].kind == "tmpfs" || w.sbs[i].kind == "ramfs") && r & PROC == 0 && r != 0 && r != w.dev && r != w.root
+        // layers of an overlay stay as long as it does
+        if mine { for o in 0..w.overs.len() { if !w.overs[o].live { continue }; let k = w.nodes.get(w.overs[o].root.to_u64()).ov.to_u64() - 1; let all = w.folds[k].lows.clone(); if w.folds[k].up != 0 { all.push(w.folds[k].up) }; for l in all { if lies_in(w, l, r) { mine = false } } } }
+        if w.sbs[i].minor >> 20 != 0 { let under_ = false; for o in 0..w.overs.len() { if !w.overs[o].live { continue }; let k = w.nodes.get(w.overs[o].root.to_u64()).ov.to_u64() - 1; let all = w.folds[k].lows.clone(); if w.folds[k].up != 0 { all.push(w.folds[k].up) }; for l in all { if lies_in(w, l, r) { under_ = true } } }; if under_ { continue }; disk_left(mut w, r) }
+        if mine { empty(mut w, r) } else if (w.sbs[i].kind == "tmpfs" || w.sbs[i].kind == "ramfs") && r != w.dev { continue }
+        w.sbs[i] = Sb { kind: "", src: "", opts: "", minor: 0, root: 0 }
+    }
+}
+/// Everything in a file system that is gone: what nobody has open gives back its memory now, the rest when it is closed.
+fn empty(mut w: World, dir: u32) needs { K, std.Unsafe } {
+    let todo: Vec<u32> = [dir]
+    while todo.try_pop() is .Some(d) {
+        let n = w.node(d)
+        if n.loaded || n.host == 0 {
+            let e = n.first
+            while e != 0 { let x = w.dents.get(e.to_u64()); e = x.sib; if x.ino & PROC == 0 { let k = w.node(x.ino); k.sb = 0; if k.kind == N_DIR { todo.push(x.ino); w.set_node(x.ino, k) } else { k.nlink = 0; w.set_node(x.ino, k); if k.opens == 0 { drop_node(mut w, x.ino) } } } }
+        }
+        if w.attrs.len() > 0 && w.attrs.contains(d) { let _ = w.attrs.insert(d, []) }
+    }
+}
+/// `n` free places in a row for mounts of view `s`. Lists tell mounts by number, so they come after all that this view has.
+fn mnt_room(mut w: World, s: u64, n: u64) -> u64 {
+    let i: u64 = 5
+    for k in 1..w.mnts.len() { if w.mnts[k].sb != 0 && (w.mnts[k].space == s || s == 0xffffffff) { i = std.num.max(i, k + 1) } }
+    while i < w.mnts.len() {
+        let k: u64 = 0
+        while k < n && i + k < w.mnts.len() && w.mnts[i + k].sb == 0 && !w.mnts[i + k].live { k += 1 }
+        if k == n || i + k == w.mnts.len() { break }
+        i += k + 1
+    }
+    let at_ = std.num.min(i, w.mnts.len())
+    while w.mnts.len() < at_ + n { w.mnts.push(Mnt { space: 0xffffffff, root: 0, sb: 0, live: false }) }
+    at_
+}
+
+fn tidy_spaces(mut w: World) needs { K, std.Unsafe } {
+    let on: Vec<Vec<bool>> = []
+    for _ in 0..8 { on.push([true]) }
+    let grp: Vec<bool> = [true]
+    on[0] = views_used(w)
+    for p in w.procs { if p.state != 2 { let o = p.own; for x in [(1u64, o.user), (2, o.pid), (2, o.kids), (3, o.uts), (4, o.ipc), (5, o.net), (6, o.cg), (7, o.time), (7, o.later)] { grow(mut on[x.0], x.1.to_u64()) }; grow(mut grp, o.group.to_u64()) } }
+    for i in 1..w.files.len() { if w.files[i].refs > 0 { grow(mut on[5], w.files[i].netns.to_u64()); grow(mut on[1], w.files[i].by.user.to_u64()); grow(mut on[6], w.files[i].by.cg.to_u64()); if ns_file(w, i) is .Some(x) { grow(mut on[x.0.to_u64()], x.1.to_u64()) } } }
+    for t in w.tasks { if t.state != 2 && t.own_ns { let n = t.ns; for x in [(2u64, n.kids), (3, n.uts), (4, n.ipc), (5, n.net), (6, n.cg), (7, n.later)] { grow(mut on[x.0], x.1.to_u64()) } } }
+    for s in w.socks { if s.live { grow(mut on[5], s.ns.to_u64()) } }
+    for q in w.mnts { if q.sb != 0 && q.root & PROC != 0 && pr_what(q.root) == P_NSFILE { grow(mut on[pr_fd(q.root).to_u64()], pr_pid(q.root).to_u64()) } }
+    for s in w.sbs { if s.kind != "" { grow(mut on[1], s.user.to_u64()); grow(mut on[2], s.view.to_u64()) } }
+    let i = w.sp.pids.len()
+    while i > 0 { i -= 1; if has(on[2], i) { let s = i; while s != 0 { s = w.sp.pids[s].up.to_u64(); grow(mut on[2], s) } } }
+    for k in 0..w.sp.owners.len() { if has(on[0], k) { grow(mut on[1], w.sp.owners[k].to_u64()) } }
+    for k in 0..w.sp.pids.len() { if has(on[2], k) { grow(mut on[1], w.sp.pids[k].owner.to_u64()) } }
+    for k in 0..w.sp.uts.len() { if has(on[3], k) { grow(mut on[1], w.sp.uts[k].owner.to_u64()) } }
+    for k in 0..w.sp.ipcs.len() { if has(on[4], k) { grow(mut on[1], w.sp.ipcs[k].to_u64()) } }
+    for k in 0..w.sp.nets.len() { if has(on[5], k) { grow(mut on[1], w.sp.nets[k].owner.to_u64()) } }
+    for k in 0..w.sp.cgs.len() { if has(on[6], k) { grow(mut on[1], w.sp.cgs[k].owner.to_u64()); grow(mut grp, w.sp.cgs[k].group.to_u64()) } }
+    for k in 0..w.sp.times.len() { if has(on[7], k) { grow(mut on[1], w.sp.times[k].owner.to_u64()) } }
+    for k in 0..w.sp.users.len() { if has(on[1], k) { let u = k; while u != 0 { u = w.sp.users[u].up.to_u64(); grow(mut on[1], u) } } }
+    let sizes = [w.sp.owners.len(), w.sp.users.len(), w.sp.pids.len(), w.sp.uts.len(), w.sp.ipcs.len(), w.sp.nets.len(), w.sp.cgs.len(), w.sp.times.len()]
+    w.sp.spare = []
+    for k in 0..8u64 {
+        let free: Vec<u32> = []
+        let q = sizes[k]
+        while q > 1 { q -= 1; if !has(on[k], q) { free.push(q.to_u32()) } }
+        w.sp.spare.push(free)
+    }
+    w.key_rings.retain({ x => x.0 & 255 != 6 || has(on[1], (x.0 >> 8).to_u64()) })
+    if w.runs_by.len() > 0 { ms_tidy(mut w, on[1]) }
+    // what programs shared by number goes with its space
+    q_tidy(mut w, on[4])
+    if w.sp.things.len() > 0 { w.sp.things.retain({ t => has(on[4], t.1.to_u64()) }) }
+    if w.ipcs.len() > 0 { ipc_forget(mut w, on[4]) }
+    for k in 1..w.sp.times.len() { if !has(on[7], k) && w.sp.times[k].page != 0 { let i = w.sp.times[k].page; w.sp.times[k].page = 0; unlink_ino(mut w, i) } }
+    for k in 1..w.sp.pids.len() { if !has(on[2], k) { w.sp.pids[k].nums = [] } }
+    if w.nets_on { for k in 1..w.sp.nets.len() { if !has(on[5], k) { links_gone(mut w, k); w.sp.nets[k].ips = []; w.sp.nets[k].ways = []; w.sp.nets[k].queues = []; w.sp.nets[k].mp_paths = []; w.sp.nets[k].mp_take = 0; w.sp.nets[k].mp_more = 2; w.sp.nets[k].fw = no_fw(); w.sp.nets[k].next = 2 } } }
+    if w.flows.len() > 0 { w.flows.retain({ x => has(on[5], x.net.to_u64()) && has(on[5], x.far.to_u64()) }) }
+    if w.echoes.len() > 0 { w.echoes.retain({ x => has(on[5], x.ns.to_u64()) }) }
+    if w.nears.len() > 0 { w.nears.retain({ x => has(on[5], x.net.to_u64()) }) }
+    if w.recents.len() > 0 { w.recents.retain({ x => has(on[5], x.net) }) }
+    let more = true
+    while more { more = false; for k in 1..w.sp.groups.len() { let up = w.sp.groups[k].up.to_u64(); if (w.sp.groups[k].live || w.sp.groups[k].used > 0 || has(grp, k)) && !has(grp, up) { grow(mut grp, up); more = true } } }
+    w.sp.spare_groups = []
+    let g = w.sp.groups.len()
+    while g > 1 { g -= 1; if !w.sp.groups[g].live && w.sp.groups[g].used == 0 && !has(grp, g) { w.sp.spare_groups.push(g.to_u32()) } }
+}
+@inline fn has(v: Vec<bool>, i: u64) -> bool { i < v.len() && v[i] }
+
+/// Records of files and names nobody leads to any more are used again. What is in use is found from everything that can hold a file: programs, open files,
+/// mounts, watches and so on; from there down every folder, and up to where a file lies. It runs between two calls, once as many were made as are in use.
+fn tidy_files(mut w: World) needs { K, std.Unsafe } {
+    opens_all(mut w)
+    w.made = 0
+    if w.saves.len() > 0 || w.rec_on || w.forked || w.base_ino != 0 { return }
+    let on: Vec<bool> = Vec.filled(w.nodes.len, false)
+    let on_d: Vec<bool> = Vec.filled(w.dents.len, false)
+    let todo = files_held(w)
+    disk_held(mut w, mut todo)
+    for i in 1..w.nodes.len { let n = w.nodes.get(i); if n.opens > 0 && n.seq != GONE { todo.push(i.to_u32()) } }
+    let live: u64 = 0
+    while todo.try_pop() is .Some(i) {
+        if i == 0 || i & PROC != 0 || i.to_u64() >= on.len() || on[i.to_u64()] { continue }
+        on[i.to_u64()] = true
+        live += 1
+        let n = w.nodes.get(i.to_u64())
+        if n.seq == GONE { let b = std.bytes.of_str("kern: the number of a file that is gone, $i, is still in use\n"); let _ = K.write_all(2, b); continue }
+        todo.push(n.same)
+        if n.dent != 0 { on_d[n.dent.to_u64()] = true; todo.push(w.dents.get(n.dent.to_u64()).parent) }
+        if n.kind != N_DIR { continue }
+        todo.push(n.parent)
+        if n.ov != 0 { let f = n.ov.to_u64() - 1; todo.push(w.folds[f].up); for x in w.folds[f].lows { todo.push(x) } }
+        let e = n.first
+        while e != 0 { on_d[e.to_u64()] = true; let x = w.dents.get(e.to_u64()); todo.push(x.ino); e = x.sib }
+    }
+    for o in 0..w.overs.len() {
+        let gone: Vec<u32> = []
+        for k in w.overs[o].inns.keys() { let d = w.overs[o].inns.lookup(k) ?? 0; if !on[k.to_u64()] { gone.push(k) } else if d != 0 { on_d[d.to_u64()] = true } }
+        for k in gone { let _ = w.overs[o].inns.remove(k) }
+    }
+    if w.attrs.len() > 0 { let gone: Vec<u32> = []; for k in w.attrs.keys() { if k & PROC == 0 && !on[k.to_u64()] { gone.push(k) } }; for k in gone { let _ = w.attrs.remove(k) } }
+    w.hints.retain({ x => x.0 & PROC != 0 || x.0.to_u64() >= on.len() || on[x.0.to_u64()] })
+    disk_forget(mut w, on)
+    w.spare_dents.clear()
+    let i = w.dents.len
+    while i > 1 {
+        i -= 1
+        if on_d[i] { live += 1; continue }
+        let e = w.dents.get(i)
+        if e.seq != GONE {
+            // names of a file system that is gone can still be in their rows
+            let h = name_hash(w.heads_n, e.parent, raw_bytes(e.name, e.len.to_u64()))
+            let d = head(w, h)
+            if d.to_u64() == i { w.heads.put(mut w.heap, h, e.next) } else { while d != 0 { let q = w.dents.get(d.to_u64()); if q.next.to_u64() == i { q.next = e.next; w.dents.put(mut w.heap, d.to_u64(), q); break }; d = q.next } }
+            if e.name != 0 { w.heap.later(e.name, e.len.to_u64() + 1) }
+            w.dents.put(mut w.heap, i, Dent { parent: 0, ino: 0, next: 0, sib: 0, name: 0, len: 0, seq: GONE })
+        }
+        w.spare_dents.push(i.to_u32())
+    }
+    w.spare_nodes.clear()
+    i = w.nodes.len
+    while i > 1 {
+        i -= 1
+        if on[i] { continue }
+        let n = w.nodes.get(i)
+        if n.seq != GONE {
+            if n.pages != 0 { drop_node(mut w, i.to_u32()) }
+            if n.hfd >= 0 { let _ = K.close(n.hfd); w.host_fds = down_by(w.host_fds, 1) }
+            if n.link != 0 { w.heap.later(n.link, n.size + 1) }
+            if n.kind == N_FIFO && n.pipe != 0 { let q = n.pipe.to_u64() - 1; if q < w.pipes.len() && w.pipes[q].node.to_u64() == i { w.pipes[q].named = false; w.pipes[q].node = 0 } }
+            w.nodes.put(mut w.heap, i, Node { kind: 0, nlink: 0, seq: GONE, gen: n.gen })
+        }
+        w.spare_nodes.push(i.to_u32())
+    }
+    w.sweep_at = std.num.max(4096, live)
+    // folders of overlays that are gone, once no file says it is one of them
+    if w.overs.len() > 0 {
+        let has_: Vec<bool> = Vec.filled(w.folds.len(), false)
+        let busy: Vec<bool> = Vec.filled(w.overs.len(), false)
+        for i in 1..w.nodes.len { if on[i] { let n = w.nodes.get(i); if n.ov != 0 { has_[n.ov.to_u64() - 1] = true } } }
+        w.spare_folds.clear(); w.spare_overs.clear()
+        for k in 0..w.folds.len() {
+            let o = w.folds[k].over.to_u64()
+            if o < busy.len() && has_[k] { busy[o] = true } else { w.folds[k] = Fold { over: 0xffffffff, lows: [] }; w.spare_folds.push(k.to_u32()) }
+        }
+        for o in 0..w.overs.len() { if !busy[o] && !w.overs[o].live { w.spare_overs.push(o.to_u32()) } }
+    }
+}
+/// Every file something of ours leads to, apart from what lies in folders.
+fn files_held(w: World) -> Vec<u32> needs { std.Unsafe } {
+    let v: Vec<u32> = [w.root, w.dev, w.tramp]
+    for f in w.files { if f.refs > 0 { v.push(f.ino) } }
+    for m in w.mms { for r in m.maps { v.push(r.ino) } }
+    for p in w.procs { v.push(p.cwd); v.push(p.exe); v.push(p.top) }
+    for t in w.tasks { v.push(t.cwd); v.push(t.top) }
+    for m in w.mnts { v.push(m.at); v.push(m.root) }
+    for s in w.sbs { v.push(s.root) }
+    for o in w.overs { if o.live { v.push(o.root) } }
+    for s in w.shms { v.push(s.ino) }
+    for e in w.ears { v.push(e.ino) }
+    for f in w.fans { for m in f.marks { v.push(m.ino) }; for n in f.queue { v.push(n.ino) } }
+    for a in w.fan_asks { v.push(a.ino) }
+    for l in w.locks { if l.ino & ODD == 0 { v.push(l.ino) } }
+    for l in w.leases { v.push(l.ino) }
+    for l in w.rulesets { for r in l.rules { v.push(r.0) } }
+    for p in w.pts { v.push(p.dir); v.push(p.mx) }
+    for y in w.ttys { v.push(y.dir); v.push(y.ino) }
+    for r in w.urings { v.push(r.ino); v.push(r.ino_s); for g in r.groups { v.push(g.ino) } }
+    for g in w.sp.groups { v.push(g.dir) }
+    for t in w.sp.times { v.push(t.page) }
+    for x in w.runs_by { v.push(x.root) }
+    for p in w.pipes { if p.readers > 0 || p.writers > 0 { v.push(p.node) } }
+    for s in w.socks { v.push(s.ino) }
+    v
+}
+
+// ---- how much a file system in memory may hold
+
+/// The options size, nr_blocks and nr_inodes. Without them half of the machine's memory, as in Linux.
+fn tm_sized(mut w: World, s: u32, opts: str) needs { K, std.Unsafe } {
+    let i = s.to_u64()
+    let all = mem_total(w) / PG
+    if w.sbs[i].files == 0 { w.sbs[i].files = 1; w.sbs[i].room = all / 2; w.sbs[i].heads = all / 2; let r = w.sbs[i].root.to_u64(); let n = w.nodes.get(r); n.sb = s; w.nodes.put(mut w.heap, r, n); tm_spread(mut w, r.to_u32(), s) }
+    let z = Tm {}
+    let _ = tm_read(opts, all, mut z)
+    if z.room is .Some(x) { w.sbs[i].room = x }
+    if z.heads is .Some(x) { w.sbs[i].heads = x }
+}
+/// What the options say about the size: pages and names. Wrong ones, and those there are not, are refused.
+@derive(Copy) struct Tm { room: Option<u64> = .None, heads: Option<u64> = .None }
+fn tm_read(opts: str, all: u64, mut z: Tm) -> i64 {
+    if !opts_known(opts, "size nr_blocks nr_inodes mode uid gid huge mpol", "inode32 inode64 noswap") { return -22 }
+    for o in opts.split(",") {
+        let kv = o.split("=")
+        if kv.len() < 2 { continue }
+        if kv.len() > 2 && kv[0] != "mpol" { return -22 }
+        if one_of(kv[0], "size nr_blocks nr_inodes") {
+            let rest = ""
+            let n = amount(kv[1], mut rest)
+            if kv[0] == "size" && rest == "%" { n = (n << 12).wrapping_mul(all) / 100; rest = "" }
+            if rest != "" { return -22 }
+            // the largest there is, rounded up, is none at all
+            if kv[0] == "size" { z.room = .Some(n / PG + (if n % PG != 0 { 1 } else { 0 })) } else if n >> 63 != 0 || (kv[0] == "nr_inodes" && n >= 1 << 54) { return -22 } else if kv[0] == "nr_blocks" { z.room = .Some(std.num.min(n, 1 << 52)) } else { z.heads = .Some(n) }
+        }
+        if (kv[0] == "mode" && whole32(kv[1], true).is_none()) || (one_of(kv[0], "uid gid") && whole32(kv[1], false).is_none()) { return -22 }
+        if kv[0] == "huge" && !one_of(kv[1], "never always within_size advise") { return -22 }
+    }
+    0
+}
+/// Whether page `i` of a file may be there: it is, or there is room for one more.
+fn tm_page(mut w: World, ino: u32, i: u64) -> bool needs { std.Unsafe } {
+    let n = w.nodes.get(ino.to_u64())
+    let s = n.sb.to_u64()
+    w.sbs[s].room == 0 || w.sbs[s].used < w.sbs[s].room || i < n.room && n.pages != 0 && pg(n, i) != 0
+}
+/// Pages `a` to `b` of a file in memory that have their room but were never written. lseek calls them a hole. Too many pieces, and the file's count as data from then on.
+@derive(Copy) pub struct Aside { ino: u32, a: u64, b: u64 }
+const ASIDES: u64 = 4096
+fn aside_add(mut w: World, ino: u32, a: u64, b: u64) needs { K, std.Unsafe } { loan_shut(mut w, ino); if a < b && w.asides.len() < ASIDES { w.asides.push(Aside { ino, a, b }) } }
+/// Where the piece ends that page `i` lies in, 0 if in none.
+fn aside_end(w: World, ino: u32, i: u64) -> u64 { for x in w.asides { if x.ino == ino && i >= x.a && i < x.b { return x.b } }; 0 }
+/// Page `i` is data from now on.
+fn aside_used(mut w: World, ino: u32, i: u64) {
+    for k in 0..w.asides.len() {
+        let x = w.asides[k]
+        if x.ino != ino || i < x.a || i >= x.b { continue }
+        if i == x.a { w.asides[k].a = i + 1 } else { w.asides[k].b = i; if i + 1 < x.b { if w.asides.len() < ASIDES { w.asides.push(Aside { ino, a: i + 1, b: x.b }) } else { aside_gone(mut w, ino); return } } }
+        if w.asides[k].a >= w.asides[k].b { let _ = w.asides.try_remove(k) }
+        return
+    }
+}
+fn aside_gone(mut w: World, ino: u32) { w.asides.retain({ x => x.ino != ino }) }
+/// Of these pages nothing is noted any more. Room that is set aside a second time counts as data from then on, as in Linux, and what was cut off is noted anew.
+fn aside_cut(mut w: World, ino: u32, a: u64, b: u64) {
+    let l = std.mem.take(mut w.asides)
+    for x in l {
+        if x.ino != ino || x.b <= a || x.a >= b { w.asides.push(x); continue }
+        if x.a < a { w.asides.push(Aside { ino, a: x.a, b: a }) }
+        if x.b > b { w.asides.push(Aside { ino, a: b, b: x.b }) }
+    }
+}
+/// The holes among these pages, noted before they get their room.
+fn aside_find(mut w: World, ino: u32, a: u64, b: u64) -> Vec<Aside> needs { std.Unsafe } {
+    let l: Vec<Aside> = []
+    let i = a
+    while i < b { if !is_hole(w, ino, i) { i += 1; continue }; let c = i; while i < b && is_hole(w, ino, i) { i += 1 }; l.push(Aside { ino, a: c, b: i }) }
+    l
+}
+@inline fn is_hole(w: World, ino: u32, i: u64) -> bool needs { std.Unsafe } { if ino & PROC != 0 { return false }; let n = w.nodes.get(ino.to_u64()); i * PG >= n.host_len && (n.pages == 0 || i >= n.room || pg(n, i) == 0) && (w.lost.len() == 0 || !w.lost.contains(ino)) }
+// ---- holes seen through memory
+
+/// Whether page `i` is a hole of a file on a disk, so that looking at it needs no page. A file in memory gets its page by being looked at, as in Linux, and so does what has no name (shared memory, rings).
+fn hole_in(w: World, ino: u32, i: u64) -> bool needs { std.Unsafe } {
+    if !is_hole(w, ino, i) || w.rec_on || w.forked { return false }
+    disk_like(w.nodes.get(ino.to_u64())) && i * PG < w.nodes.get(ino.to_u64()).size
+}
+@inline fn disk_like(n: Node) -> bool { n.kind == N_FILE && n.disk == 0 && n.sb == 0 && n.host == 0 && n.seals == 0 && (n.dent != 0 || n.same != 0) }
+/// The page of zeros, for a place that shows a hole of `ino`. Whoever puts a page into that file calls `holes_away` first. One use of it is ours, so it is never anybody's own.
+fn zeros_for(mut w: World, ino: u32) -> u64 needs { K, std.Unsafe } {
+    if !w.holed.contains(ino) { w.holed.push(ino) }
+    if w.zeros == 0 { let f = file_frame(mut w); if w.was_dirty { let _ = K.fill(at(w, f), 0, PG) }; w.zeros = f }
+    w.zeros
+}
+/// Pages `a` to `b` of a file are no hole any more, or are past its end: every place that shows zeros for them must fault again.
+fn holes_away(mut w: World, ino: u32, a: u64, b: u64) needs { K, std.Unsafe } {
+    if w.holed.len() == 0 || !w.holed.contains(ino) { return }
+    let seen = false
+    for m in 0..w.mms.len() {
+        if w.mms[m].users == 0 { continue }
+        for i in 0..w.mms[m].maps.len() {
+            let v = w.mms[m].maps[i]
+            if v.ino != ino { continue }
+            seen = true
+            let p = std.num.max(a * PG, v.off)
+            let end = std.num.min(b * PG, v.off + (v.end - v.start))
+            if p >= end { continue }
+            space_take(mut w, m)
+            let va = v.start + p - v.off
+            let last = v.start + end - v.off
+            while va < last {
+                let q = look(w, m, va)
+                if q == 0 { va = past_empty(w, m, va); continue }
+                let e = r64(q)
+                if e & 1 != 0 && frame_of(e) == w.zeros { let mine = slot(mut w, m, va); w64(mine, 0); let z = w.zeros; drop_frame(mut w, z); forget(w, m, va) }
+                va += PG
+            }
+        }
+    }
+    if !seen { w.holed.retain({ x => x != ino }) }
+}
+/// Room for pages `a` to `b` of a file on a disk: only noted, as nothing is written there.
+fn set_aside(mut w: World, ino: u32, a: u64, b: u64) needs { K, std.Unsafe } {
+    aside_cut(mut w, ino, a, b)
+    let n = w.node(ino)
+    let i = std.num.max(a, pages_in(n.host_len))
+    let there = if n.pages == 0 { 0 } else { std.num.min(n.room, b) }
+    while i < b {
+        let k = if i >= there { b } else { let j = pg_next(n, i, there); if j < there { j } else { b } }
+        aside_add(mut w, ino, i, k)
+        i = k + 1
+    }
+}
+/// Pages from `a` on change their numbers by `c`: up, or down onto what was taken out.
+fn aside_move(mut w: World, ino: u32, a: u64, c: u64, up: bool) {
+    if w.asides.len() == 0 { return }
+    aside_cut(mut w, ino, a, if up { a } else { a + c })
+    let l = std.mem.take(mut w.asides)
+    for x in l {
+        if x.ino != ino || x.b <= a { w.asides.push(x) }
+        else if !up { w.asides.push(Aside { ino, a: x.a - c, b: x.b - c }) }
+        else if x.a >= a { w.asides.push(Aside { ino, a: x.a + c, b: x.b + c }) }
+        else { w.asides.push(Aside { ino, a: x.a, b: a }); w.asides.push(Aside { ino, a: a + c, b: x.b + c }) }
+    }
+}
+/// How many pages of a file on a disk are set aside and not written.
+fn aside_count(w: World, ino: u32, n: Node) -> u64 { if w.asides.len() == 0 || !disk_like(n) { return 0 }; let all: u64 = 0; for x in w.asides { if x.ino == ino { all += x.b - x.a } }; all }
+/// Pages `a` to `b` of a file, all of them or none.
+fn tm_take(mut w: World, ino: u32, a: u64, b: u64) -> bool needs { K, std.Unsafe } {
+    let s = w.node(ino).sb.to_u64()
+    let more: u64 = 0
+    for i in a..b { if is_hole(w, ino, i) { more += 1 } }
+    if w.sbs[s].room != 0 && w.sbs[s].used + more > w.sbs[s].room { return false }
+    if !room_for(mut w, more) { return false }
+    for i in a..b { if page_of(mut w, ino, i) == 0 { return false } }
+    true
+}
+/// Whether folder `dir` may hold one more file.
+fn tm_full(w: World, dir: u32) -> bool needs { std.Unsafe } { if dir & PROC != 0 { return false }; let s = w.nodes.get(dir.to_u64()).sb.to_u64(); s != 0 && w.sbs[s].heads != 0 && w.sbs[s].files >= w.sbs[s].heads }
+fn tm_adopt(mut w: World, n: Node) needs { std.Unsafe } {
+    let s = n.sb.to_u64()
+    w.sbs[s].files += 1
+    w.sbs[s].used += pages_held(n)
+}
+@inline fn tm_less(mut w: World, sb: u32) { let s = sb.to_u64(); if w.sbs[s].used > 0 { w.sbs[s].used -= 1 } }
+/// Another size for one that is there. Not less than it holds.
+fn tm_again(mut w: World, s: u64, opts: str) -> i64 needs { K, std.Unsafe } {
+    let room = w.sbs[s].room; let heads = w.sbs[s].heads
+    let z = Tm {}
+    let rc = tm_read(opts, mem_total(w) / PG, mut z)
+    if rc < 0 { return rc }
+    tm_sized(mut w, s.to_u32(), opts)
+    if (w.sbs[s].room != 0 && w.sbs[s].used > w.sbs[s].room) || (w.sbs[s].heads != 0 && w.sbs[s].files > w.sbs[s].heads) || (room == 0) != (w.sbs[s].room == 0) || (heads == 0) != (w.sbs[s].heads == 0) { w.sbs[s].room = room; w.sbs[s].heads = heads; return -22 }
+    let show = ""
+    if w.sbs[s].heads != heads { show.push(",nr_inodes=${w.sbs[s].heads}") }
+    if w.sbs[s].room != room { show.push(",size=${w.sbs[s].room * 4}k") }
+    for o in w.sbs[s].opts.split(",") { if o == "" || w.sbs[s].room != room && o.starts_with("size=") || w.sbs[s].heads != heads && o.starts_with("nr_inodes=") { continue }; show.push(",$o") }
+    if show.len() > 0 { w.sbs[s].opts = std.text.from_utf8_lossy(std.bytes.of_str(show)[1..]) }
+    0
+}
+/// What was in a folder before the file system had a size.
+fn tm_spread(mut w: World, root: u32, s: u32) needs { K, std.Unsafe } {
+    let todo: Vec<u32> = [root]
+    while todo.try_pop() is .Some(d) {
+        let e = w.nodes.get(d.to_u64()).first
+        while e != 0 { let x = w.dents.get(e.to_u64()); e = x.sib; if x.ino & PROC != 0 { continue }; let k = w.nodes.get(x.ino.to_u64()); if k.sb != 0 { continue }; k.sb = s; w.nodes.put(mut w.heap, x.ino.to_u64(), k); tm_adopt(mut w, k); if k.kind == N_DIR { todo.push(x.ino) } }
+    }
+}
+fn tm_gone(mut w: World, sb: u32) { let s = sb.to_u64(); if w.sbs[s].files > 0 { w.sbs[s].files -= 1 } }
