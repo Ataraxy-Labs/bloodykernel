@@ -34,9 +34,32 @@ fn lo_addr(x: (u32, Vec<u8>, u32)) -> Vec<u8> {
     b
 }
 fn lo_switch(mut w: World, n: u64, on: bool) {
-    if on && !w.sp.nets[n].on { for x in [(2u32, [127u8, 0, 0, 1].to_vec(), 8u32), (10u32, [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1].to_vec(), 128u32)] { let have = false; for y in w.sp.nets[n].addrs { if y.1 == x.1 { have = true } }; if !have { w.sp.nets[n].addrs.push(x.clone()) } } }
+    if on && (!w.sp.nets[n].on || w.sp.nets[n].raw) { for x in [(2u32, [127u8, 0, 0, 1].to_vec(), 8u32), (10u32, [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1].to_vec(), 128u32)] { let have = false; for y in w.sp.nets[n].addrs { if y.1 == x.1 { have = true } }; if !have { w.sp.nets[n].addrs.push(x.clone()) } } }
     if !on && w.sp.nets[n].on { pk_down(mut w, n, 1) }
     w.sp.nets[n].on = on
+    w.sp.nets[n].raw = false
+}
+/// ifconfig's way to turn the loopback device on or off (0x8914) and to give it an address (0x8916) and the size of its network (0x891c).
+fn lo_set(mut w: World, n: u64, c: u64, at_: u64) -> i64 needs { K, std.Unsafe } {
+    if !right_in(w, w.sp.nets[n].owner, 12) { return -1 }
+    if c == 0x8914 { let .Some(x) = get32(mut w, at_) else { return -14 }; lo_switch(mut w, n, x & 1 != 0); return 0 }
+    let .Some(a) = get64(mut w, at_) else { return -14 }
+    if a & 0xffff != 2 { return -22 }
+    let b = le32((a >> 32).to_u32())
+    let had: Option<u64> = .None
+    for i in 0..w.sp.nets[n].addrs.len() { if had.is_none() && w.sp.nets[n].addrs[i].0 == 2 { had = .Some(i) } }
+    if c == 0x891c {
+        let .Some(i) = had else { return -99 }
+        let len: u32 = 0
+        while len < 32 && b[(len / 8).to_u64()] >> (7 - len % 8).to_u8() & 1 != 0 { len += 1 }
+        if cut_to([255, 255, 255, 255], len) != b { return -22 }
+        w.sp.nets[n].addrs[i].2 = len
+        return 0
+    }
+    if b[0] >= 224 { return -22 }
+    if had is .Some(i) { if w.sp.nets[n].addrs[i].1 == b { return 0 }; let _ = w.sp.nets[n].addrs.try_remove(i) }
+    if b != [0u8, 0, 0, 0] { w.sp.nets[n].addrs.push((2, b.clone(), if b[0] < 128 { 8 } else if b[0] < 192 { 16 } else { 24 })) }
+    0
 }
 fn nl_take(mut w: World, f: u64, b: Vec<u8>) -> i64 needs { K, std.Unsafe } {
     if w.nets_on { tidy(mut w) } // devices of networks that ended
@@ -166,6 +189,7 @@ fn lo_ioctl(mut w: World, c: u64, v: u64) -> i64 needs { K, std.Unsafe } {
     match c {
         0x8913 => if put32(mut w, at_, if on { 0x49 } else { 8 }) { 0 } else { -14 },
         0x8914 => { if !right_in(w, w.sp.nets[n].owner, 12) { return -1 }; let .Some(x) = get32(mut w, at_) else { return -14 }; lo_switch(mut w, n, x & 1 != 0); 0 }
+        0x8916 | 0x891c => lo_set(mut w, n, c, at_),
         0x8933 => if put32(mut w, at_, 1) { 0 } else { -14 },
         0x8921 => { let m = w.sp.nets[n].lo_mtu; if put32(mut w, at_, m) { 0 } else { -14 } }
         0x8922 => { if !right_in(w, w.sp.nets[n].owner, 12) { return -1 }; let .Some(x) = get32(mut w, at_) else { return -14 }; if x.to_i32() < 0 { return -22 }; w.sp.nets[n].lo_mtu = x; 0 }

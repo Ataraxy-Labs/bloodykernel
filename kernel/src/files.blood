@@ -1630,10 +1630,12 @@ fn sys_poll(mut w: World, va: u64, n: u64, wait: Option<u64>) -> i64 needs { K, 
     if hits > 0 || time_up(w) || wait == .Some(0) { return hits }
     hold_on(mut w, wait, timer)
 }
-fn sys_select(mut w: World, n: u64, r: u64, wr: u64, ex: u64, wait: Option<u64>) -> i64 needs { K, std.Unsafe } {
-    if n > 65536 { return -22 }
-    let words = (n + 63) / 64
+fn sys_select(mut w: World, asked: u64, r: u64, wr: u64, ex: u64, wait: Option<u64>) -> i64 needs { K, std.Unsafe } {
+    if asked >> 31 != 0 { return -22 }
     let p = me(w)
+    // Linux looks no further than the table of open files reaches
+    let n = std.num.min(asked, std.num.max((w.procs[p].fds.len() + 63) / 64 * 64, 64))
+    let words = (n + 63) / 64
     let timed_ = false
     let sets = [r, wr, ex]
     let out: Vec<u64> = Vec.filled(words * 3, 0)

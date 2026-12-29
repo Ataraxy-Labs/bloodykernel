@@ -16,7 +16,9 @@ pub struct Users { up: u32, uid: u32, gid: u32, umap: Vec<(u32, u32, u32)>, gmap
     gives: bool = false }
 pub struct Pids { up: u32, owner: u32, first: u32 = 0, next: u32 = 1, dead: bool = false, nums: Vec<(u32, u32)> }
 pub struct Uts { host: Vec<u8>, domain: Vec<u8>, owner: u32 }
-pub struct Nets { owner: u32, on: bool = false, addrs: Vec<(u32, Vec<u8>, u32)>,
+pub struct Nets { owner: u32, on: bool = false,
+    /// the loopback device of the first network is on from the start, but has no addresses to show until somebody turns it on
+    raw: bool = false, addrs: Vec<(u32, Vec<u8>, u32)>,
     /// devices other than the loopback, their addresses, and the ways out (links.blood)
     links: Vec<Link>, ips: Vec<Ip>, ways: Vec<Way>, next: u32 = 2, lo_mtu: u32 = 65536, fw: Fw, queues: Vec<Queue>, mp_paths: Vec<MpPath>, mp_take: u32 = 0, mp_more: u32 = 2,
     /// sets of addresses (ipset.blood)
@@ -61,7 +63,7 @@ const NS_FIRST: [u64; 8] = [4026531841, 4026531837, 4026531836, 4026531838, 4026
 
 fn Spaces.first() -> Spaces {
     Spaces { owners: [0], users: [Users { up: 0, uid: 0, gid: 0, umap: [(0, 0, 0xffffffff)], gmap: [(0, 0, 0xffffffff)], uset: true, gset: true }], pids: [Pids { up: 0, owner: 0, nums: [] }], uts: [Uts { host: [], domain: [], owner: 0 }], ipcs: [0],
-        nets: [Nets { owner: 0, on: true, addrs: [], links: [], ips: [], ways: [], fw: no_fw(), queues: [], mp_paths: [] }], cgs: [Cgs { owner: 0, group: 0 }], times: [Times { owner: 0, used: true }], groups: [Group { up: 0, name: "", cpu: "max 100000", progs: [], strain: [], disks: [], peaks: [] }], codes: [], tables: [], progs: [], things: [], spare: [], spare_groups: [] }
+        nets: [Nets { owner: 0, on: true, raw: true, addrs: [], links: [], ips: [], ways: [], fw: no_fw(), queues: [], mp_paths: [] }], cgs: [Cgs { owner: 0, group: 0 }], times: [Times { owner: 0, used: true }], groups: [Group { up: 0, name: "", cpu: "max 100000", progs: [], strain: [], disks: [], peaks: [] }], codes: [], tables: [], progs: [], things: [], spare: [], spare_groups: [] }
 }
 
 // ---- rights

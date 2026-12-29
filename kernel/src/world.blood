@@ -215,6 +215,8 @@ pub struct World {
     fans: Vec<Fan>
     /// the kind of record a sendmsg names (tls.blood), and whether its socket makes records
     tls_kind: u8 = 0, ctl_tls: bool = false
+    /// what the sendmsg that runs says about its one datagram (sock.blood)
+    say: Say = Say {}
     fan_asks: Vec<FanAsk>
     next_ask: u32 = 0
     listen: bool = false
