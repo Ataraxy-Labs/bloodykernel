@@ -43,7 +43,9 @@ pub struct Disks { all: Vec<Disk>, kept: Vec<Kept>, hot: Vec<u32>, next: u64
     /// who waits for its write to be on the disk (lands.blood); how many of them nothing was done for yet, and since when
     lands: Vec<Land> = [], landing: u64 = 0, lands_at: u64 = 0,
     /// the disk whose flush was sent and is not waited for (its number + 1); the one that may do so in this update, and whether it owes a flush now; whether somebody heard since a processor last went to sleep
-    flight: u64 = 0, lone: u64 = 0, owes: bool = false, heard: bool = false
+    flight: u64 = 0, lone: u64 = 0, owes: bool = false, heard: bool = false,
+    /// an update that is in the journal while its flush is out (ice_next): how far it is, its number and place there, and copies of its blocks, for the ones in use may change meanwhile
+    ice: Ice = Ice {}
     /// how many pages had been handed out when the call began, plus one, 0 outside of calls; and whether it had to end because it used up what is kept for one
     call_from: u64 = 0, call_full: bool = false
     /// changed pages of which only some blocks were written, on disks with blocks smaller than a page: which file and page, a bit for each block. The others stay holes
@@ -694,12 +696,14 @@ fn d_sb_write(mut w: World, dn: u64) needs { K, std.Unsafe } {
     if w.disks.all[dn].sums { w32(q + 0x3fc, K.blk_crc(0xffffffff, q, 0x3fc)) }
     if disk_go(mut w, w.disks.all[dn].k, 1, 1024, q, 1024) != 0 || disk_flush(mut w, w.disks.all[dn].k) != 0 { w.disks.all[dn].broken = true }
 }
-fn d_jsb_write(mut w: World, dn: u64, start: u64) needs { K, std.Unsafe } {
+fn d_jsb_write(mut w: World, dn: u64, start: u64) needs { K, std.Unsafe } { let n = w.disks.all[dn].seq; d_jsb_put(mut w, dn, start, n, false) }
+/// `later`: its flush is the caller's.
+fn d_jsb_put(mut w: World, dn: u64, start: u64, seq: u32, later: bool) needs { K, std.Unsafe } {
     if !w.disks.all[dn].logs { return }
     let t = w.disks.all[dn].jsb
-    p32(t + 24, w.disks.all[dn].seq.to_u64()); p32(t + 28, start)
+    p32(t + 24, seq.to_u64()); p32(t + 28, start)
     if nb32(t + 40) & 0x18 != 0 { w32(t + 252, 0); p32(t + 252, K.blk_crc(0xffffffff, t, 1024).to_u64()) }
-    if disk_go(mut w, w.disks.all[dn].k, 1, w.disks.all[dn].log[0] * w.disks.all[dn].bs, t, 1024) != 0 || disk_flush(mut w, w.disks.all[dn].k) != 0 { w.disks.all[dn].broken = true }
+    if disk_go(mut w, w.disks.all[dn].k, 1, w.disks.all[dn].log[0] * w.disks.all[dn].bs, t, 1024) != 0 || (!later && disk_flush(mut w, w.disks.all[dn].k) != 0) { w.disks.all[dn].broken = true }
 }
 /// Reads the journal and puts every update that was finished in its place. How many, or -1.
 fn d_recover(mut w: World, dn: u64) -> i64 needs { K, std.Unsafe } { let bs = w.disks.all[dn].bs; let h = K.blk_get(bs); let d = K.blk_get(bs); let r = d_replay(mut w, dn, h, d); K.blk_give(h); K.blk_give(d); r }
@@ -1914,8 +1918,10 @@ fn d_commit(mut w: World, dn: u64) -> bool needs { K, std.Unsafe } {
         let _ = K.fill(h, 0, w.disks.all[dn].bs)
         p32(h, 0xc03b3998); p32(h + 4, 2); p32(h + 8, w.disks.all[dn].seq.to_u64()); p64(h + 0x30, now)
         if v3 { p32(h + 16, K.blk_crc(w.disks.all[dn].jseed, h, w.disks.all[dn].bs).to_u64()) }
-        if !heap_add(mut w, mut g, w.disks.all[dn].log[at_] * w.disks.all[dn].bs, h, w.disks.all[dn].bs) || !heap_out(mut w, mut g) || disk_flush(mut w, w.disks.all[dn].k) != 0 { return false }
+        if !heap_add(mut w, mut g, w.disks.all[dn].log[at_] * w.disks.all[dn].bs, h, w.disks.all[dn].bs) || !heap_out(mut w, mut g) { return false }
         K.blk_give(h); K.blk_give(c)
+        if short_ && w.disks.lone == dn + 1 && w.disks.all[dn].hot.len() <= ICE_MOST { K.blk_give(g.buf); ice_make(mut w, dn, first); return true }
+        if disk_flush(mut w, w.disks.all[dn].k) != 0 { return false }
         // this one sector makes the update real
         d_jsb_write(mut w, dn, first)
         if w.disks.all[dn].broken { return false }
@@ -1933,8 +1939,49 @@ fn d_commit(mut w: World, dn: u64) -> bool needs { K, std.Unsafe } {
     w.disks.all[dn].took.clear()
     !w.disks.all[dn].broken
 }
+/// As far as d_commit came without a flush: the rest is ice_next's. For everybody else this update is over; what changes from here on belongs to the next one, and no other begins, nor is
+/// anything else written to this disk, before this one is through (disk_sync_of). So blocks that it gave back may be given out again.
+fn ice_make(mut w: World, dn: u64, first: u64) needs { K, std.Unsafe } {
+    let bs = w.disks.all[dn].bs
+    let row: Vec<(u64, u64)> = []
+    for i in 0..w.disks.all[dn].hot.len() {
+        let b = w.disks.all[dn].hot[i]
+        let p = d_blk(mut w, dn, b)
+        w64(p - 16, 0)
+        let q = K.blk_get(bs)
+        let _ = K.copy(q, p, bs)
+        row.push((b, q))
+    }
+    w.disks.ice = Ice { step: 1, seq: w.disks.all[dn].seq, first, row }
+    w.disks.all[dn].seq = if w.disks.all[dn].seq == 0xffffffff { 1 } else { w.disks.all[dn].seq + 1 }
+    w.disks.all[dn].side = 1 - w.disks.all[dn].side
+    w.disks.all[dn].hot.clear()
+    w.disks.all[dn].held.clear()
+    w.disks.all[dn].took.clear()
+    w.disks.owes = true
+}
+/// After a flush: 0 there is nothing more to do, 1 the word that makes the update real is written and needs a flush too, or an error.
+fn ice_next(mut w: World, dn: u64) -> i64 needs { K, std.Unsafe } {
+    if w.disks.ice.step == 0 { return 0 }
+    if w.disks.ice.step == 1 {
+        w.disks.ice.step = 2
+        let first = w.disks.ice.first; let seq = w.disks.ice.seq
+        d_jsb_put(mut w, dn, first, seq, true)
+        w.disks.all[dn].logged = true
+        return if w.disks.all[dn].broken { -5 } else { 1 }
+    }
+    let g = Heap64 { k: w.disks.all[dn].k, buf: K.blk_get(65536) }
+    let bs = w.disks.all[dn].bs
+    let fine = true
+    for i in 0..w.disks.ice.row.len() { let x = w.disks.ice.row[i]; if fine && !heap_add(mut w, mut g, x.0 * bs, x.1, bs) { fine = false } }
+    if fine && !heap_out(mut w, mut g) { fine = false }
+    K.blk_give(g.buf)
+    ice_melt(mut w)
+    if fine { 0 } else { -5 }
+}
+fn ice_melt(mut w: World) needs { K } { for x in w.disks.ice.row { K.blk_give(x.1) }; w.disks.ice = Ice {} }
 /// What memory has of the bookkeeping, when none of it is changed.
-fn d_forget(mut w: World, dn: u64) needs { K, std.Unsafe } { let all: Vec<u64> = []; for p in w.disks.all[dn].cache.values() { all.push(p) }; for p in all { blk_room_over(mut w, p) }; w.disks.all[dn].cache.clear(); lumps_over(mut w) }
+fn d_forget(mut w: World, dn: u64) needs { K, std.Unsafe } { if w.disks.flight == dn + 1 { flight_ends(mut w, true) }; let all: Vec<u64> = []; for p in w.disks.all[dn].cache.values() { all.push(p) }; for p in all { blk_room_over(mut w, p) }; w.disks.all[dn].cache.clear(); lumps_over(mut w) }
 /// Off again: everything written, and the word that the journal need not be looked at.
 /// The last update is in its place for good, and the journal says so before anything else is written.
 fn d_settle(mut w: World, d: u64) needs { K, std.Unsafe } {
@@ -2014,7 +2061,7 @@ fn disk_call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             let k = disk_of(w, w.files[f].ino)
             if k == 0 { return if nr == 267 { 0 } else { front_plain(mut w, nr) } }
             // fdatasync asks for its file alone, as O_DSYNC does. fsync asks for everything: a new name of the file must be there too
-            if nr == 83 && w.files[f].kind == F_REG && w.disks.all[k - 1].us == 0 { return put_down(mut w, f, 0, 0, w.pos_of(f)) }
+            if nr != 267 && (w.files[f].kind == F_REG || nr == 82 && w.files[f].kind == F_DIR) && w.disks.all[k - 1].us == 0 { return put_down(mut w, f, if nr == 82 { LAND_ALL } else { 0 }, 0, w.pos_of(f)) }
             return disk_sync(mut w, k - 1)
         }
         227 => {

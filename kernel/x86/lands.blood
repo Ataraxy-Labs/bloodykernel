@@ -10,6 +10,11 @@ pub struct Land { tid: u32, d: u64, s: u64, light: bool, rc: i64, f: u64, ino: u
 /// In place of a file, for a program that waits here (TABLES is the other one).
 const LANDS: u32 = 0xfffffffe
 const LAND_WAIT: u64 = 200000
+/// As `how` of put_down: not the file alone, everything that waits for its disk (fsync).
+const LAND_ALL: u64 = 1 << 32
+/// More blocks than this are not copied: such an update is made with the lock in hand.
+const ICE_MOST: u64 = 64
+pub struct Ice { step: u32 = 0, seq: u32 = 0, first: u64 = 0, row: Vec<(u64, u64)> = [] }
 
 /// Where the bytes of an open file end up: the disk and its word for the file, through loop devices. False: in memory.
 fn land_place(w: World, f: u64, mut d: u64, mut s: u64) -> bool needs { std.Unsafe } {
@@ -50,6 +55,7 @@ fn put_down(mut w: World, f: u64, how: u64, rc: i64, at_: u64) -> i64 needs { K,
     let light = how & 4 == 0 && w.files[f].flags & 0x100000 == 0 && !w.disks.all[d].prompt && w.nodes.get(ino.to_u64()).marks & 8 == 0
     // whoever ended while it waited asks for nothing any more
     if w.disks.lands.len() > 0 { let live: Vec<u32> = []; for x in w.tasks { if x.state != 2 && x.tid != tid { live.push(x.tid) } }; w.disks.lands.retain({ x => live.contains(x.tid) }) }
+    if how & LAND_ALL != 0 { s = SQ_NONE }
     w.disks.lands.push(Land { tid, d, s, light, rc, f, ino, at: at_, over: false })
     if w.disks.landing == 0 { w.disks.lands_at = K.blk_since() }
     w.disks.landing += 1
@@ -70,6 +76,7 @@ fn lands_do(mut w: World, send: bool) needs { K, std.Unsafe } {
         let light = true
         for x in w.disks.lands { if x.over { continue }; if d == SQ_NONE { d = x.d }; if x.d == d { if !list.contains(x.s) { list.push(x.s) }; if !x.light { light = false } } }
         if d == SQ_NONE { break }
+        if list.contains(SQ_NONE) { list = [] }
         w.disks.owes = false
         w.disks.lone = if send && w.disks.all[d].k < 64 { d + 1 } else { 0 }
         let r = disk_sync_of(mut w, d, list, light)
@@ -80,7 +87,7 @@ fn lands_do(mut w: World, send: bool) needs { K, std.Unsafe } {
                 for i in 0..w.disks.lands.len() { if !w.disks.lands[i].over { if w.disks.lands[i].d == d { w.disks.lands[i].sent = true } else { w.disks.landing += 1 } } }
                 return
             }
-            if K.blk_flush(w.disks.all[d].k) != 0 { r = flush_failed(mut w, d) }
+            r = ice_through(mut w, d)
         }
         lands_over(mut w, d, r, false)
     }
@@ -96,17 +103,29 @@ fn lands_over(mut w: World, d: u64, r: i64, sent: bool) {
         for j in 0..w.tasks.len() { if w.tasks[j].tid == tid && w.tasks[j].away && w.tasks[j].away_ino == LANDS { w.tasks[j].away = false; if !w.tasks[j].paged { w.tasks[j].woken = true }; w.stir += 1 } }
     }
 }
+/// What is left of an update, with the lock in hand: for a disk that has no place for a flush of its own.
+fn ice_through(mut w: World, d: u64) -> i64 needs { K, std.Unsafe } {
+    let r: i64 = 1
+    while r == 1 { r = if K.blk_flush(w.disks.all[d].k) == 0 { ice_next(mut w, d) } else { -5 } }
+    if r < 0 { flush_failed(mut w, d) } else { 0 }
+}
 fn flush_failed(mut w: World, d: u64) -> i64 needs { K, std.Unsafe } {
+    ice_melt(mut w)
     if !w.disks.all[d].broken { say_disk("ext4: ${disk_word(w.disks.all[d].k)} takes nothing more: it is damaged or does not answer") }
     w.disks.all[d].broken = true
     -5
 }
 /// The flush that is out: when it is over, or with `stay` as soon as it is, those who wait for it hear of it.
 fn flight_ends(mut w: World, stay: bool) needs { K, std.Unsafe } {
-    if K.blk_came(if stay { 1 } else { 0 }) == 0 { return }
     let d = w.disks.flight - 1
+    let r: i64 = 1
+    while r == 1 {
+        if K.blk_came(if stay { 1 } else { 0 }) == 0 { return }
+        r = if K.blk_flush_said() == 0 { ice_next(mut w, d) } else { -5 }
+        if r == 1 && K.blk_flush_send(w.disks.all[d].k) == 0 { r = ice_through(mut w, d) }
+    }
     w.disks.flight = 0
-    let r: i64 = if K.blk_flush_said() == 0 { 0 } else { flush_failed(mut w, d) }
+    if r < 0 { r = flush_failed(mut w, d) }
     lands_over(mut w, d, r, true)
 }
 @inline fn lands_turn(mut w: World) needs { K, std.Unsafe } {
