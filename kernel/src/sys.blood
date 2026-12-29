@@ -202,6 +202,17 @@ fn wait_of(mut w: World, va: u64, mut wait: Option<u64>) -> i64 needs { K, std.U
     0
 }
 
+fn sys_sigmask(mut w: World, t: u64, how: u64, new: u64, was: u64, size: u64) -> i64 needs { K, std.Unsafe } {
+    if size != 8 { return -22 }
+    let old = w.tasks[t].mask
+    if new != 0 {
+        let .Some(m) = get64(mut w, new) else { return -14 }
+        let to = (match how { 0 => old | m, 1 => old & ~m, 2 => m, _ => { return -22 } }) & ~(bit(9) | bit(19))
+        new_mask(mut w, t, to)
+    }
+    if was != 0 && !put64(mut w, was, old) { return -14 }
+    0
+}
 /// The flags Linux knows. All others are forgotten, so that a program can find out by asking back.
 const ACT_FLAGS: u64 = 0xdc000807
 fn sys_sigaction(mut w: World, s: u64, new: u64, old: u64) -> i64 needs { K, std.Unsafe } {
@@ -578,17 +589,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         }
         133 => { let rc = lend_mask(mut w, a, b); if rc < 0 { return rc }; BLOCK }
         134 => if d != 8 { -22 } else { sys_sigaction(mut w, a, b, c) },
-        135 => {
-            if d != 8 { return -22 }
-            let old = w.tasks[t].mask
-            if b != 0 {
-                let .Some(m) = get64(mut w, b) else { return -14 }
-                let to = (match a { 0 => old | m, 1 => old & ~m, 2 => m, _ => { return -22 } }) & ~(bit(9) | bit(19))
-                new_mask(mut w, t, to)
-            }
-            if c != 0 && !put64(mut w, c, old) { return -14 }
-            0
-        }
+        135 => sys_sigmask(mut w, t, a, b, c, d),
         136 => { let x = (w.tasks[t].pending | w.procs[p].pending) & w.tasks[t].mask; if put64(mut w, a, x) { 0 } else { -14 } }
         137 => sys_sigtimedwait(mut w, a, b, c),
         139 => sys_sigreturn(mut w),

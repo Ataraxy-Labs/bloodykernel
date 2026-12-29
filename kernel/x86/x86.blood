@@ -213,7 +213,7 @@ fn asked_nr(w: World, nr: u64) -> u64 needs { std.Unsafe } { r64(w.c.frame + X_A
 fn said_arg(w: World, i: u64) -> u64 needs { std.Unsafe } { r64(w.c.frame + X_DI + i * 8) }
 /// A shared call, with numbers of processes and users changed on the way for a program in spaces of its own.
 fn any_call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } { if w.sp.any && (w.procs[me(w)].own.pid | w.procs[me(w)].own.user) != 0 { boxed_call(mut w, nr) } else { call(mut w, nr) } }
-/// Calls of NEAR and STILL that need nothing but `call`; not fcntl, not the mask of signals, and none that often wait (those would be asked twice).
+/// Calls of NEAR and STILL that need nothing but `call`; not fcntl, and none that often wait (those would be asked twice).
 /// read, write, pread and pwrite (63, 64, 67, 68) are here as far as light_io lets them.
 /// Calls 63 to 68 only when `light_io` says so.
 const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040, 0x20000c730c0, 0x800400000]
@@ -249,8 +249,8 @@ const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040
         let x = r64(f + X_AX) & 0xffffffff
         if w.stir != w.still_stir || w.events + w.wakes != w.still_at || w.calls & 63 == 63 || w.made > w.sweep_at || net_first(w) || (if w.disks.flight != 0 { K.blk_out() == 2 } else { w.disks.landing != 0 }) { return 1 }
         if w.tasks[t].short_at != w.stir { if w.tasks[t].short_not != w.stir { rare_things(mut w, t) }; if w.tasks[t].short_at != w.stir { return 1 } }
-        // five that take no memory and leave nothing behind: a signal's rule, waking a word, the way back from a handler, a signal to oneself, giving way
-        if x == 13 || x == 202 || x == 15 || x == 62 || x == 24 {
+        // six that take no memory and leave nothing behind: a signal's rule, the mask of signals, waking a word, the way back from a handler, a signal to oneself, giving way
+        if x == 13 || x == 14 || x == 202 || x == 15 || x == 62 || x == 24 {
             let six = six_at(f + X_DI)
             let p = w.tasks[t].proc
             let on = if x == 202 { six.b & 0xffffff7f == 1 } else if x == 62 { kill_near(w, t, p, six.a, six.b & 0xffffffff) } else { true }
@@ -258,7 +258,7 @@ const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040
                 w64(f + F_DO, 0)
                 w.calls += 1
                 if x == 15 { let _ = sys_sigreturn(mut w); if w.tasks[t].pending | w.procs[p].pending != 0 { if w.split { charge(mut w) }; return 2 } } else {
-                    let rc: i64 = if x == 13 { if six.d != 8 { -22 } else { sys_sigaction(mut w, six.a & 0xffffffff, six.b, six.c) } } else if x == 202 { futex_plain(mut w, six.a, six.c, six.b & 128 != 0) } else if x == 24 { 0 } else { signal_proc(mut w, p, Info { sig: six.b.to_u32(), code: 0, pid: w.procs[p].pid, value: 0, addr: 0 }); 0 }
+                    let rc: i64 = if x == 13 { if six.d != 8 { -22 } else { sys_sigaction(mut w, six.a & 0xffffffff, six.b, six.c) } } else if x == 14 { sys_sigmask(mut w, t, six.a & 0xffffffff, six.b, six.c, six.d) } else if x == 202 { futex_plain(mut w, six.a, six.c, six.b & 128 != 0) } else if x == 24 { 0 } else { signal_proc(mut w, p, Info { sig: six.b.to_u32(), code: 0, pid: w.procs[p].pid, value: 0, addr: 0 }); 0 }
                     w64(f, rc.to_u64())
                 }
                 if w.split { charge(mut w) }
