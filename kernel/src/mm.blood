@@ -321,7 +321,7 @@ fn show_ready(mut w: World, m: u64, i: u64, page: u64, s: u64, asked: u64) needs
 /// Nobody watches, counts or limits single pages, and there is room: then pages may come before anybody asks for them.
 fn plain_pages(w: World) -> bool { w.many && !w.lean && !w.counting && !w.rec_on && !w.forked && !w.fixed && !w.sampling && w.uf_ranges.len() == 0 && w.swaps.len() == 0 && w.saves.len() == 0 && w.perfs.len() == 0 && w.asides.len() == 0 && !room_near(w) }
 /// Range `v` of a program's file is new: what is in memory of it comes into view here and now, not at the first touch, which would be a turn of its own. A program that starts touches all its parts
-/// anyway. A short part that it may write (32 KB) gets pages of its own at once: the loader writes to nearly every one. Of a very long part only the piece around `near_`.
+/// anyway. A short part that it may write (32 KB) is shown for reading, and the first write copies a page without the lock (near_page). Of a very long part only the piece around `near_`.
 fn show_early(mut w: World, m: u64, v: Range, near_: u64) needs { K, std.Unsafe } {
     if !w.early_on || v.ino == 0 || v.ino & PROC != 0 || v.flags != 0 || v.pol != 0 || v.prot & (R | X) == 0 || w.around <= 65536 || !plain_pages(w) { return }
     if v.prot & W != 0 && v.end - v.start > 8 * PG { return }
@@ -508,9 +508,8 @@ fn get_text(mut w: World, va: u64, most: u64, mut out: Vec<u8>) -> i64 needs { K
     let k = k0
     while k < stop_at {
         if k & 7 == 0 && k + 8 <= stop_at {
-            let p: std.ffi.MutPtr<[u64; 8]> = std.ffi.MutPtr.from_raw(t + k * 8)
-            let x = p.read()
-            if x[0] | x[1] | x[2] | x[3] | x[4] | x[5] | x[6] | x[7] == 0 { k += 8; continue }
+            let x = t + k * 8
+            if r64(x) | r64(x + 8) | r64(x + 16) | r64(x + 24) | r64(x + 32) | r64(x + 40) | r64(x + 48) | r64(x + 56) == 0 { k += 8; continue }
         }
         if r64(t + k * 8) != 0 { return k }
         k += 1
@@ -792,6 +791,8 @@ fn mm_fork(mut w: World, m: u64) -> u64 needs { K, std.Unsafe } {
                 k = next_used(a3, k, stop_at)
                 if k == stop_at { break }
                 if here != i3 { let f3 = frame(mut w); w64(b2 + j * 8, (RAM + f3 * PG) | E_TABLE); w.mms[n].tables.push(f3.to_u32()); b3 = at(w, f3); i3 = here }
+                k = fork_row(w, a3, b3, k, stop_at, hot != 0)
+                if k == stop_at { break }
                 let e = r64(a3 + k * 8)
                 if hot != 0 && e & 1 != 0 && !is_ro(e) && e & E_DIRTY != 0 && e & E_SHARED == 0 && own(w, frame_of(e)) && users(w, frame_of(e)) == 1 {
                     hot -= 1
@@ -815,6 +816,29 @@ fn mm_fork(mut w: World, m: u64) -> u64 needs { K, std.Unsafe } {
     for v in w.mms[m].maps.clone() { if v.flags & WIPE != 0 { zap(mut w, n, v.start, v.end) }; if v.flags & NOT_FOR_CHILDREN != 0 { zap(mut w, n, v.start, v.end); cut(mut w, n, v.start, v.end) } }
     if w.late && w.many && elsewhere(w, m) { forget_now(mut w) } // another thread may still write to what both have now, and the child may start before this turn's forgetting is over
     n
+}
+/// From place `from_` of a table on: what parent and child simply have in common from now on, nearly all of a program. Returns the first place where there is more to do: a page that was swapped out,
+/// or with `hot` one that the program has written to.
+@overflow(wrap) fn fork_row(w: World, a3: u64, b3: u64, from_: u64, to: u64, hot: bool) -> u64 needs { std.Unsafe } {
+    let owner = w.side.owner; let refs = w.side.refs; let id = w.id
+    let k = from_
+    while k < to {
+        let e = r64(a3 + k * 8)
+        if e != 0 {
+            if e & 1 == 0 { return k }
+            let shown = e
+            if e & (E_SHARED | E_WRITE) == E_WRITE {
+                if hot && e & E_DIRTY != 0 { return k }
+                shown = make_ro(e)
+                w64(a3 + k * 8, shown)
+            }
+            w64(b3 + k * 8, shown)
+            let f = frame_of(e)
+            if r32(owner + f / CHUNK * 4) & 0x7fffffff == id { w32(refs + f * 4, r32(refs + f * 4) + 1) }
+        }
+        k += 1
+    }
+    to
 }
 /// A page goes that came with its neighbour: was it ever used? What only the kernel touched, for a call, counts as not used.
 fn ahead_gone(mut w: World, e: u64) needs { std.Unsafe } { if E_USED != 0 && e & E_USED == 0 && e & E_SHARED == 0 && users(w, frame_of(e)) == 1 { w.ahead_idle += 1 } }
