@@ -1437,12 +1437,12 @@ fn file_put_out(mut w: World, s: u64, k: i32, bs: u64, buf: u64) -> bool needs {
             let word = w.disks.kept[s].dirty[i / 64]
             if word == 0 { i = (i / 64 + 1) * 64; continue }
             if word >> i % 64 & 1 == 0 || i >= n.room || pg(n, i) == 0 { i += 1; continue }
-            // how many follow, to ask for all their room at once
+            // how many follow, to ask for all their room at once. One that was cut off is still marked but not here: room for it would keep what the disk had there
             let more: u64 = 1
             let some_ = w.disks.parts.len() > 0
             let bits: u32 = if some_ { w.disks.parts.lookup(s << 32 | i) ?? 0xffffffff } else { 0xffffffff }
             if some_ { let _ = w.disks.parts.remove(s << 32 | i) }
-            while bits == 0xffffffff && i + more < pages && more < 2048 && !(some_ && w.disks.parts.contains(s << 32 | i + more)) && w.disks.kept[s].dirty[(i + more) / 64] >> (i + more) % 64 & 1 != 0 { more += 1 }
+            while bits == 0xffffffff && i + more < pages && more < 2048 && i + more < n.room && pg(n, i + more) != 0 && !(some_ && w.disks.parts.contains(s << 32 | i + more)) && w.disks.kept[s].dirty[(i + more) / 64] >> (i + more) % 64 & 1 != 0 { more += 1 }
             let f = pg(n, i).to_u64()
             for z in 0..std.num.max(PG / bs, 1) {
                 let l = i * PG / bs + z
