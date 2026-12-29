@@ -99,11 +99,19 @@ fn pool_wide(mut pool: Pool) -> u64 needs { std.Unsafe } {
 /// Small pages are wanted and nothing used is left: one of the wide pages that came back is cut up before fresh memory is touched.
 fn wide_cut(mut pool: Pool) { if pool.wide.try_pop() is .Some(x) { for i in 0..512 / CHUNK { pool.back.push((x.to_u64() / CHUNK + i).to_u32()) } } }
 /// The 512 pages from `f` on lose a user each. Those that nobody else has come back as one.
-fn wide_drop(mut w: World, f: u64) needs { std.Unsafe } {
+@overflow(wrap) fn wide_drop(mut w: World, f: u64) needs { std.Unsafe } {
     let r = w.side.refs + f * 4
     let alone = true
     for i in 0..256u64 { if r64(r + i * 8) != 0x100000001 { alone = false; break } }
-    if !alone { for i in 0..512u64 { drop_frame(mut w, f + i) }; return }
+    if !alone {
+        // after a fork nearly always: somebody else has all of them too, so two at a time are one user less
+        let quick = own(w, f) && !w.drop_late
+        for i in 0..256u64 {
+            let x = r64(r + i * 8)
+            if quick && x & 0xffffffff > 1 && x >> 32 > 1 { w64(r + i * 8, x - 0x100000001) } else { drop_frame(mut w, f + i * 2); drop_frame(mut w, f + i * 2 + 1) }
+        }
+        return
+    }
     if w.counting { for i in 0..512u64 { unpay(mut w, f + i, true) } }
     for i in 0..256u64 { w64(r + i * 8, 0) }
     w.given[w.giving] += 512
@@ -183,7 +191,7 @@ fn wide_zap(mut w: World, m: u64, va: u64, p: u64) needs { K, std.Unsafe } {
     wide_drop(mut w, f)
 }
 /// The child of a fork gets the wide entry at `p` too, at `q`, and neither of them may write there until it is asked for.
-fn wide_fork(mut w: World, n: u64, p: u64, q: u64) needs { K, std.Unsafe } {
+@overflow(wrap) fn wide_fork(mut w: World, n: u64, p: u64, q: u64) needs { K, std.Unsafe } {
     let e = r64(p)
     let t = wide_table(w, p)
     if !is_ro(e) { for i in 0..512u64 { let a = at(w, t) + i * 8; w64(a, make_ro(r64(a))) }; w64(p, make_ro(e)) }
@@ -193,7 +201,8 @@ fn wide_fork(mut w: World, n: u64, p: u64, q: u64) needs { K, std.Unsafe } {
     wide_note(mut w, n, q, new)
     w64(q, make_ro(e))
     let f = frame_of(e)
-    for i in 0..512u64 { hold(w, f + i) }
+    // the 512 of a wide page all have one owner, and their counts lie in pairs
+    if own(w, f) { let r = w.side.refs + f * 4; for i in 0..256u64 { w64(r + i * 8, r64(r + i * 8) + 0x100000001) } }
     w.wides += 1
 }
 /// New rights for all of the 2 MB at `va`, if they are a wide page and stay one.
