@@ -624,8 +624,9 @@ fn needs_alarm(w: World) -> bool needs { K } {
     for k in 0..(if few { w.near.len() } else { w.tasks.len() }) { let i = if few { w.near[k].to_u64() } else { k }; if w.tasks[i].on == 0 && !w.tasks[i].frozen && may_run(w, i, w.who) && (w.tasks[i].state == 0 || (w.tasks[i].state == 1 && stirred(w, i, 0))) && !sync_kept(w, i, now) { return true } }
     if w.poller != 0 { return false }
     if w.wants || w.ops.len() > 0 { return true }
-    for i in 0..w.tasks.len() { if w.tasks[i].state == 1 && w.tasks[i].deadline != 0 { return true } }
-    for p in w.procs { if p.state != 0 { continue }; if p.alarm != 0 { return true }; for x in p.timers { if x.at != 0 && !is_cpu(x.clock) { return true } } }
+    if few { if w.near_next != 0 { return true }; for x in w.near { let i = x.to_u64(); if w.tasks[i].state == 1 && w.tasks[i].deadline != 0 { return true } } }
+    else { for i in 0..w.tasks.len() { if w.tasks[i].state == 1 && w.tasks[i].deadline != 0 { return true } } }
+    if w.timed_on { for p in w.procs { if p.state != 0 { continue }; if p.alarm != 0 { return true }; for x in p.timers { if x.at != 0 && !is_cpu(x.clock) { return true } } } }
     false
 }
 /// In how many nanoseconds the next timer of the program that runs here goes off, 0: it has none.

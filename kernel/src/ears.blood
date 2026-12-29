@@ -151,6 +151,13 @@ fn ears_for(mut w: World, nr: u64) -> Option<u64> needs { K, std.Unsafe } {
 }
 /// Whether `alarms` would find nothing due and change nothing: nobody waits for a time but who is in `near`, and those `stirred` asks itself.
 @inline fn no_alarms(mut w: World) -> bool needs { K } { near_holds(w, 0) && w.near_next == 0 && w.held == 0 && w.holding == 0 && !w.cpu_on && !w.blocks3 && !timed(mut w) && cold_still(w) }
+/// Sleeper `i` waits for no bell, and nothing speaks for a look at it: what `stirred` finds for nearly all, in one go. False says nothing; then `stirred` is asked.
+@inline fn lies_still(w: World, i: u64, now: u64, wide: u64, wide_named: u64) -> bool {
+    let t = w.tasks[i]
+    if t.state != 1 || t.woken || t.frozen || t.trap || t.paged || t.away || (t.deadline != 0 && now >= t.deadline) { return false }
+    if !(t.narrow == 2 || t.futex_bits != 0 || (t.narrow == 1 && t.ears == 0 && t.seen_wide == (if t.named { wide_named } else { wide }))) { return false }
+    !w.signs || t.pending | w.procs[t.proc].pending == 0
+}
 fn near_look(mut w: World, now: u64) {
     // it still holds. But who fell asleep since is in it, too, and everybody who looks for work passes them: with several, it is made anew now and then
     if near_holds(w, now) { w.near_used += 1; if w.near_used < 32 || w.near.len() <= 8 || !(w.lean_wakes || w.lean_still) { return } }
@@ -159,8 +166,15 @@ fn near_look(mut w: World, now: u64) {
     w.near.clear()
     w.near_input = false
     let next: u64 = 0
+    let wide = wide_of(w, false); let wide_named = wide_of(w, true)
     for i in 0..w.tasks.len() {
         if w.tasks[i].state == 2 { continue }
+        if lies_still(w, i, now, wide, wide_named) {
+            let d = w.tasks[i].deadline
+            if d != 0 && (next == 0 || d < next) { next = d }
+            if w.tasks[i].hears { w.near_input = true }
+            continue
+        }
         if w.tasks[i].state == 1 && !w.tasks[i].frozen && !w.tasks[i].paged && (w.tasks[i].narrow == 2 || (w.tasks[i].narrow == 1 && w.tasks[i].ears == 0) || w.tasks[i].futex_bits != 0) && !stirred(w, i, now) {
             let d = w.tasks[i].deadline
             if d != 0 && (next == 0 || d < next) { next = d }
