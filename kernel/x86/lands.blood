@@ -12,6 +12,10 @@ const LANDS: u32 = 0xfffffffe
 const LAND_WAIT: u64 = 200000
 /// As `how` of put_down: not the file alone, everything that waits for its disk (fsync).
 const LAND_ALL: u64 = 1 << 32
+/// After a flush its savers mostly come back with the next write. The next update waits for them, a quarter of the time the last one took and never longer than this: or they fall into two
+/// groups for good, and each waits for the flushes of the other. When they did not come, HOLD_SHY updates go without that.
+const HOLD_MOST: u64 = 1000000
+const HOLD_SHY: u64 = 8
 /// More blocks than this are not copied: such an update is made with the lock in hand.
 const ICE_MOST: u64 = 64
 pub struct Ice { step: u32 = 0, seq: u32 = 0, first: u64 = 0, row: Vec<(u64, u64)> = [] }
@@ -60,7 +64,7 @@ fn put_down(mut w: World, f: u64, how: u64, rc: i64, at_: u64) -> i64 needs { K,
     if w.disks.landing == 0 { w.disks.lands_at = K.blk_since() }
     w.disks.landing += 1
     let odd = w.inner_call || !w.many || w.rec_on || w.fixed || w.forked || w.saves.len() > 0 || w.uf_ranges.len() > 0 || w.tf.any || w.tasks[t].tr || w.tasks[t].trap || due(w, t) != 0
-    if !odd && (w.disks.flight != 0 || w.disks.landing < 64 && K.kern_queue() > 0) { return land_lies(mut w) }
+    if !odd && (w.disks.flight != 0 || w.disks.landing < 64 && K.kern_queue() > 0 || lands_hold(w)) { return land_lies(mut w) }
     lands_do(mut w, !odd)
     let i = land_of(w, tid)
     if i == SQ_NONE { -5 } else if w.disks.lands[i].over { land_take(mut w, i) } else { land_lies(mut w) }
@@ -69,6 +73,8 @@ fn put_down(mut w: World, f: u64, how: u64, rc: i64, at_: u64) -> i64 needs { K,
 /// meanwhile waits for the next one, which then does for all of them.
 fn lands_do(mut w: World, send: bool) needs { K, std.Unsafe } {
     if w.disks.flight != 0 { if send { return }; flight_ends(mut w, true) }
+    if w.disks.landing < w.disks.hold_n { w.disks.shy = HOLD_SHY }
+    w.disks.hold_n = 0
     w.disks.landing = 0
     while true {
         let d = SQ_NONE
@@ -84,6 +90,7 @@ fn lands_do(mut w: World, send: bool) needs { K, std.Unsafe } {
         if r == 0 && w.disks.owes {
             if K.blk_flush_send(w.disks.all[d].k) != 0 {
                 w.disks.flight = d + 1
+                w.disks.sent_at = K.blk_since()
                 for i in 0..w.disks.lands.len() { if !w.disks.lands[i].over { if w.disks.lands[i].d == d { w.disks.lands[i].sent = true } else { w.disks.landing += 1 } } }
                 return
             }
@@ -126,17 +133,24 @@ fn flight_ends(mut w: World, stay: bool) needs { K, std.Unsafe } {
     }
     w.disks.flight = 0
     if r < 0 { r = flush_failed(mut w, d) }
+    let n = w.disks.landing
+    for x in w.disks.lands { if x.sent && !x.over && x.d == d { n += 1 } }
     lands_over(mut w, d, r, true)
+    if w.disks.shy > 0 { w.disks.shy -= 1 } else if n > 1 { let t = K.blk_since(); w.disks.hold_n = n; w.disks.hold_to = t + std.num.min((t - w.disks.sent_at) / 4, HOLD_MOST) }
 }
+@inline fn lands_hold(w: World) -> bool needs { K } { w.disks.landing < w.disks.hold_n && K.blk_since() < w.disks.hold_to }
 @inline fn lands_turn(mut w: World) needs { K, std.Unsafe } {
     if w.disks.flight != 0 { flight_ends(mut w, false) }
-    if w.disks.flight == 0 && w.disks.landing > 0 && (K.kern_queue() == 0 || K.blk_since() - w.disks.lands_at > LAND_WAIT) { lands_do(mut w, true) }
+    if w.disks.flight == 0 && w.disks.landing > 0 && !lands_hold(w) && (K.kern_queue() == 0 || K.blk_since() - w.disks.lands_at > LAND_WAIT) { lands_do(mut w, true) }
 }
 /// The same for a processor that found nothing to run and is about to sleep. It does not leave the work to who stands at the gate: that one may find nothing to run either, and then all of
 /// them sleep while somebody waits here. True: somebody heard how it went, and may have something to run now.
-fn lands_rest(mut w: World) -> bool needs { K, std.Unsafe } {
+fn lands_rest(mut w: World, mut next: u64) -> bool needs { K, std.Unsafe } {
     if w.disks.flight != 0 { flight_ends(mut w, false) }
-    if w.disks.flight == 0 && w.disks.landing > 0 { lands_do(mut w, true) }
+    if w.disks.flight == 0 && w.disks.landing > 0 {
+        // whoever sleeps while they are awaited gets up when the time for that is over
+        if lands_hold(w) { let to = quiet_clock(w) + less(w.disks.hold_to, K.blk_since()) + 1; if next == 0 || to < next { next = to } } else { lands_do(mut w, true) }
+    }
     // also when it was heard while this one looked for something to run: it may have been past that program already
     let more = w.disks.heard
     w.disks.heard = false

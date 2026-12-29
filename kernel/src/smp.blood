@@ -547,7 +547,7 @@ fn seat_turn(mut w: World, k: u64, back: u64, why: u64, heard: bool, c: Cpu, bel
             held_part(mut w, 7, part7)
             if got == 2 { return all_over(mut w) }
             if got == 0 {
-                if lands_rest(mut w) { continue }
+                if lands_rest(mut w, mut next) { continue }
                 wide_back(mut w)
                 let to = lie_down(mut w, next)
                 if w.stopped.len() > 0 { return all_over(mut w) }
@@ -613,7 +613,7 @@ fn seat_told(mut w: World, t: u64, k: u64) needs { K, std.Unsafe } {
     if w.tasks[t].rs_len >= 24 { let _ = put32(mut w, va + 20, k.to_u32()) }
 }
 fn needs_alarm(w: World) -> bool needs { K } {
-    if w.cpu_on || w.capped || w.sampling || w.disks.flight != 0 { return true }
+    if w.cpu_on || w.capped || w.sampling || w.disks.flight != 0 || w.disks.landing > 0 && w.disks.hold_n > 0 { return true }
     let few = near_holds(w, 0)
     let now = turn_clock(w)
     for k in 0..(if few { w.near.len() } else { w.tasks.len() }) { let i = if few { w.near[k].to_u64() } else { k }; if w.tasks[i].on == 0 && !w.tasks[i].frozen && may_run(w, i, w.who) && (w.tasks[i].state == 0 || (w.tasks[i].state == 1 && stirred(w, i, 0))) && !sync_kept(w, i, now) { return true } }
