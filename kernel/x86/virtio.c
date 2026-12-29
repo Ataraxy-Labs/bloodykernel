@@ -185,6 +185,17 @@ int blk_do(int k, int write, u at, void *p, u n) {
   while (n) { u m = n > 1 << 20 ? 1 << 20 : n; disks[k].told[write ? 2 : 0]++; disks[k].told[write ? 3 : 1] += m / 512; int r = request(k, write ? 1 : 0, at, p, m); if (r) return r; at += m; p = (b *)p + m; n -= m; } return 0; }
 int blk_flush(int k) { k = disks[k].whole; if (disks[k].nv) return nv_flush(disks[k].nv); return disks[k].d->feats >> 9 & 1 ? request(k, 4, 0, 0, 0) : 0; }
 
+// A flush that nobody waits for with the lock in hand: sent here, looked for by whoever has the lock (blk_came) and by one processor without a program (blk_out, in select).
+// One at a time. 0 when this disk can't: then blk_flush.
+static volatile int out_k = -1, out_i;
+int blk_flush_send(int k) { k = disks[k].whole; if (disks[k].nv || !(disks[k].d->feats >> 9 & 1)) return 0; U i = 1; while (i < disks[k].parts && disks[k].parts_[i].state) i++; if (i >= disks[k].parts) return 0;
+  disks[k].open++; disks[k].flying++; lay(k, i, 4, 0, 0, 0); tell(&disks[k].q); out_i = i; __atomic_store_n(&out_k, k, 5); return i; }
+// for a processor without the lock: 0 nothing is out, 1 it is on its way, 2 the disk has answered something
+int blk_out(void) { int k = __atomic_load_n(&out_k, 5); if (k < 0) return 0; struct q *q = &disks[k].q; return disks[k].parts_[out_i].state != 1 || q->u->idx != *(volatile H *)&q->seen ? 2 : 1; }
+// with the lock: whether it is over. `stay`: waits for it. blk_flush_said gives its place back: 0, or an error
+int blk_came(int stay) { if (out_k < 0) return 1; if (stay) blk_wait(out_k, out_i); else answers(out_k); return disks[out_k].parts_[out_i].state != 1; }
+int blk_flush_said(void) { int k = out_k, i = out_i, r = disks[k].parts_[i].said; __atomic_store_n(&out_k, -1, 5); disks[k].parts_[i].state = 0; disks[k].open--; return r ? -5 : 0; }
+
 // ---- partitions: a disk that begins with a table of them (GPT, or the older one) shows each as a disk of its own, after all whole ones
 static void part_add(int k, int no, u from, u len) { u all = whole_size(k); if (n_disks >= 64 || !len || from >= all || len > all - from) return; disks[n_disks].whole = k; disks[n_disks].part = no; disks[n_disks].from = from; disks[n_disks++].len = len; }
 static void parts_look(void) {

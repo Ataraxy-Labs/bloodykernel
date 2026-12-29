@@ -678,13 +678,19 @@ static u look_most = LOOK_MOST; static struct { u ns, pad[7]; } look_[MAX] __att
 static void look_first(volatile u *bell, u in, u came, u end) { u n = look_[me()->id].ns; if (!n || !look_most) return; u stop = came + n; if (stop > end) stop = end; if (in & 2) { u due = kern_ip_due(); if (due < stop) stop = due; }
   volatile U *had = in & 2 ? (volatile U *)&dev_seen : (volatile U *)&dev_sent; while (!__atomic_load_n(bell, 5) && dev_count == *had && since() < stop) { answer(); pause_(); } }
 static void look_learn(u rest) { u *n = &look_[me()->id].ns; if (rest <= *n) return; if (rest <= look_most) *n = *n ? *n * 2 > look_most ? look_most : *n * 2 : LOOK_LEAST; else *n = *n / 2 < LOOK_LEAST ? 0 : *n / 2; }
+extern int blk_out(void); static volatile U looker; // the one that looks for a flush that is out (virtio.c)
 int select(int n, b *page, u ns, u in, u t0) {
+  u out_from = 0; U me_ = me()->id + 1;
   volatile u *bell = (void *)(page + 128); u came = since(), end = ns ? came + ns : -1ul, t; int r = 0;
   if (in & 2) __atomic_store_n(&watcher, me()->id + 1, 5); look_first(bell, in, came, end); __atomic_add_fetch((u *)(page + 256), 1, 5);
   for (;;) { answer(); if (__atomic_load_n(bell, 5)) break; if ((in & 1) && heard()) { r = 1; break; } t = since(); if (t >= end) break;
     u to = end; if (in & 2) { u due = kern_ip_due(); if (dev_count != *(volatile U *)&dev_seen || t >= due) break; if (due < to) to = due; } else if (pass_on()) break;
-    u left = to == -1ul ? 0 : to - t; if ((in & 1) && (!left || left > 50000000)) left = 50000000; if (left && left < 2000) { pause_(); continue; } // the line's interrupt wakes us, this is only for a machine that has none
+    u left = to == -1ul ? 0 : to - t; if ((in & 1) && (!left || left > 50000000)) left = 50000000; if (blk_out()) { U none = 0; if (looker == me_ || __atomic_compare_exchange_n(&looker, &none, me_, 0, 5, 5)) { if (blk_out() == 2) break; if (!out_from) out_from = t; if (t - out_from < 200000) { pause_(); continue; } if (!left || left > 50000) left = 50000; }
+      else if (!left || left > 1000000) left = 1000000; } // the one that looks may be giving it up right now
+    else if (looker == me_) __atomic_store_n(&looker, 0, 5); // before a long sleep: the next flush needs somebody who is awake
+    if (left && left < 2000) { pause_(); continue; } // the line's interrupt wakes us, this is only for a machine that has none
     if (left) hv_vcpu_set_vtimer_offset(0, left); deaf_now(); if (late) leave(me()); k_sleep(); hv_vcpu_set_vtimer_offset(2, 0); }
+  if (looker == me_) __atomic_store_n(&looker, 0, 5);
   if (in & 2) __atomic_store_n(&watcher, 0, 5);
   __atomic_sub_fetch((u *)(page + 256), 1, 5); look_learn(since() - came); return r;
 }

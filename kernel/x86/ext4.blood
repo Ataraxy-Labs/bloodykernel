@@ -41,7 +41,9 @@ pub struct Disks { all: Vec<Disk>, kept: Vec<Kept>, hot: Vec<u32>, next: u64
     /// whether any disk was ever mounted with sync
     prompt: bool = false
     /// who waits for its write to be on the disk (lands.blood); how many of them nothing was done for yet, and since when
-    lands: Vec<Land> = [], landing: u64 = 0, lands_at: u64 = 0
+    lands: Vec<Land> = [], landing: u64 = 0, lands_at: u64 = 0,
+    /// the disk whose flush was sent and is not waited for (its number + 1); the one that may do so in this update, and whether it owes a flush now; whether somebody heard since a processor last went to sleep
+    flight: u64 = 0, lone: u64 = 0, owes: bool = false, heard: bool = false
     /// how many pages had been handed out when the call began, plus one, 0 outside of calls; and whether it had to end because it used up what is kept for one
     call_from: u64 = 0, call_full: bool = false
     /// changed pages of which only some blocks were written, on disks with blocks smaller than a page: which file and page, a bit for each block. The others stay holes
@@ -1746,6 +1748,8 @@ fn disk_sync(mut w: World, d: u64) -> i64 needs { K, std.Unsafe } { disk_sync_of
 /// The same for the files `only` alone, when there are any and each can go alone. `light`: their contents count, not when they were written. Then a file whose blocks and length
 /// stay as they are costs its pages and one flush, and its times wait for the next whole update.
 fn disk_sync_of(mut w: World, d: u64, only0: Vec<u64>, light: bool) -> i64 needs { K, std.Unsafe } {
+    // what the last one wrote is clean already, and yet not safe before its flush is over
+    if w.disks.flight != 0 { flight_ends(mut w, true) }
     if w.disks.all[d].busy || !w.disks.all[d].on { return 0 }
     // behind a loop device is a file, and behind that maybe a disk
     if w.disks.all[d].raw && w.disks.all[d].k >= 64 { let z = loop_of(w, w.disks.all[d].k); if z == SQ_NONE { return 0 }; let q = disk_of(w, w.disks.loops[z].ino); return if q == 0 || q - 1 == d { 0 } else { disk_sync(mut w, q - 1) } }
@@ -1834,6 +1838,7 @@ fn just_taken(e: Disk, b: u64) -> bool {
 }
 fn d_commit(mut w: World, dn: u64) -> bool needs { K, std.Unsafe } {
     if w.disks.all[dn].broken || w.disks.all[dn].late { return false }
+    if w.disks.all[dn].hot.len() == 0 && w.disks.lone == dn + 1 { w.disks.owes = true; return true }
     if w.disks.all[dn].hot.len() == 0 { return disk_flush(mut w, w.disks.all[dn].k) == 0 }
     let t = w.disks.all[dn].jsb - 8
     for g in w.disks.all[dn].groups_hot.keys() {

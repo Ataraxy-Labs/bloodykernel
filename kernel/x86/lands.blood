@@ -6,7 +6,7 @@
 /// somebody lies here, see short_one), where the work is done unless yet another one waits.
 namespace kern
 
-pub struct Land { tid: u32, d: u64, s: u64, light: bool, rc: i64, f: u64, ino: u32, at: u64, over: bool }
+pub struct Land { tid: u32, d: u64, s: u64, light: bool, rc: i64, f: u64, ino: u32, at: u64, over: bool, sent: bool = false }
 /// In place of a file, for a program that waits here (TABLES is the other one).
 const LANDS: u32 = 0xfffffffe
 const LAND_WAIT: u64 = 200000
@@ -54,13 +54,15 @@ fn put_down(mut w: World, f: u64, how: u64, rc: i64, at_: u64) -> i64 needs { K,
     if w.disks.landing == 0 { w.disks.lands_at = K.blk_since() }
     w.disks.landing += 1
     let odd = w.inner_call || !w.many || w.rec_on || w.fixed || w.forked || w.saves.len() > 0 || w.uf_ranges.len() > 0 || w.tf.any || w.tasks[t].tr || w.tasks[t].trap || due(w, t) != 0
-    if !odd && w.disks.landing < 64 && K.kern_queue() > 0 { return land_lies(mut w) }
-    lands_do(mut w)
+    if !odd && (w.disks.flight != 0 || w.disks.landing < 64 && K.kern_queue() > 0) { return land_lies(mut w) }
+    lands_do(mut w, !odd)
     let i = land_of(w, tid)
-    if i == SQ_NONE { -5 } else { land_take(mut w, i) }
+    if i == SQ_NONE { -5 } else if w.disks.lands[i].over { land_take(mut w, i) } else { land_lies(mut w) }
 }
-/// Everybody's writes go to their disks, each disk with one update.
-fn lands_do(mut w: World) needs { K, std.Unsafe } {
+/// Everybody's writes go to their disks, each disk with one update. `send`: where only contents went out, their flush is sent and nobody holds the lock while the disk works. Who comes
+/// meanwhile waits for the next one, which then does for all of them.
+fn lands_do(mut w: World, send: bool) needs { K, std.Unsafe } {
+    if w.disks.flight != 0 { if send { return }; flight_ends(mut w, true) }
     w.disks.landing = 0
     while true {
         let d = SQ_NONE
@@ -68,17 +70,59 @@ fn lands_do(mut w: World) needs { K, std.Unsafe } {
         let light = true
         for x in w.disks.lands { if x.over { continue }; if d == SQ_NONE { d = x.d }; if x.d == d { if !list.contains(x.s) { list.push(x.s) }; if !x.light { light = false } } }
         if d == SQ_NONE { break }
+        w.disks.owes = false
+        w.disks.lone = if send && w.disks.all[d].k < 64 { d + 1 } else { 0 }
         let r = disk_sync_of(mut w, d, list, light)
-        for i in 0..w.disks.lands.len() {
-            if w.disks.lands[i].over || w.disks.lands[i].d != d { continue }
-            w.disks.lands[i].over = true
-            if r < 0 { w.disks.lands[i].rc = r }
-            let tid = w.disks.lands[i].tid
-            for j in 0..w.tasks.len() { if w.tasks[j].tid == tid && w.tasks[j].away && w.tasks[j].away_ino == LANDS { w.tasks[j].away = false; if !w.tasks[j].paged { w.tasks[j].woken = true }; w.stir += 1 } }
+        w.disks.lone = 0
+        if r == 0 && w.disks.owes {
+            if K.blk_flush_send(w.disks.all[d].k) != 0 {
+                w.disks.flight = d + 1
+                for i in 0..w.disks.lands.len() { if !w.disks.lands[i].over { if w.disks.lands[i].d == d { w.disks.lands[i].sent = true } else { w.disks.landing += 1 } } }
+                return
+            }
+            if K.blk_flush(w.disks.all[d].k) != 0 { r = flush_failed(mut w, d) }
         }
+        lands_over(mut w, d, r, false)
     }
 }
-@inline fn lands_turn(mut w: World) needs { K, std.Unsafe } { if w.disks.landing > 0 && (K.kern_queue() == 0 || K.blk_since() - w.disks.lands_at > LAND_WAIT) { lands_do(mut w) } }
+/// Those of disk `d` hear how it went; `sent`: only those whose flush was sent.
+fn lands_over(mut w: World, d: u64, r: i64, sent: bool) {
+    for i in 0..w.disks.lands.len() {
+        if w.disks.lands[i].over || w.disks.lands[i].d != d || sent && !w.disks.lands[i].sent { continue }
+        w.disks.lands[i].over = true
+        w.disks.heard = true
+        if r < 0 { w.disks.lands[i].rc = r }
+        let tid = w.disks.lands[i].tid
+        for j in 0..w.tasks.len() { if w.tasks[j].tid == tid && w.tasks[j].away && w.tasks[j].away_ino == LANDS { w.tasks[j].away = false; if !w.tasks[j].paged { w.tasks[j].woken = true }; w.stir += 1 } }
+    }
+}
+fn flush_failed(mut w: World, d: u64) -> i64 needs { K, std.Unsafe } {
+    if !w.disks.all[d].broken { say_disk("ext4: ${disk_word(w.disks.all[d].k)} takes nothing more: it is damaged or does not answer") }
+    w.disks.all[d].broken = true
+    -5
+}
+/// The flush that is out: when it is over, or with `stay` as soon as it is, those who wait for it hear of it.
+fn flight_ends(mut w: World, stay: bool) needs { K, std.Unsafe } {
+    if K.blk_came(if stay { 1 } else { 0 }) == 0 { return }
+    let d = w.disks.flight - 1
+    w.disks.flight = 0
+    let r: i64 = if K.blk_flush_said() == 0 { 0 } else { flush_failed(mut w, d) }
+    lands_over(mut w, d, r, true)
+}
+@inline fn lands_turn(mut w: World) needs { K, std.Unsafe } {
+    if w.disks.flight != 0 { flight_ends(mut w, false) }
+    if w.disks.flight == 0 && w.disks.landing > 0 && (K.kern_queue() == 0 || K.blk_since() - w.disks.lands_at > LAND_WAIT) { lands_do(mut w, true) }
+}
+/// The same for a processor that found nothing to run and is about to sleep. It does not leave the work to who stands at the gate: that one may find nothing to run either, and then all of
+/// them sleep while somebody waits here. True: somebody heard how it went, and may have something to run now.
+fn lands_rest(mut w: World) -> bool needs { K, std.Unsafe } {
+    if w.disks.flight != 0 { flight_ends(mut w, false) }
+    if w.disks.flight == 0 && w.disks.landing > 0 { lands_do(mut w, true) }
+    // also when it was heard while this one looked for something to run: it may have been past that program already
+    let more = w.disks.heard
+    w.disks.heard = false
+    more
+}
 /// Whether file `s` can go to disk `d` alone: it is there already, under as many names as it has now. Everything else needs its folder too, and goes with the whole.
 fn goes_alone(mut w: World, d: u64, s: u64) -> bool needs { K, std.Unsafe } {
     if w.disks.all[d].fat != 0 || w.disks.all[d].raw || w.disks.all[d].us != 0 || w.disks.all[d].sq != 0 || w.disks.leaving != 0 || w.disks.kept[s].fs != d || w.disks.kept[s].ino == 0 { return false }

@@ -247,7 +247,7 @@ const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040
 /// round, 3 it has to wait: `step` asks it again and F_DO stays, 4 answered, and somebody else may have the turn. For one processor (`run_on`) and for several (`seat_short`).
 @inline(always) fn short_one(mut w: World, t: u64, f: u64) -> u64 needs { K, std.Unsafe } {
         let x = r64(f + X_AX) & 0xffffffff
-        if w.stir != w.still_stir || w.events + w.wakes != w.still_at || w.calls & 63 == 63 || w.made > w.sweep_at || net_first(w) || w.disks.landing != 0 { return 1 }
+        if w.stir != w.still_stir || w.events + w.wakes != w.still_at || w.calls & 63 == 63 || w.made > w.sweep_at || net_first(w) || (if w.disks.flight != 0 { K.blk_out() == 2 } else { w.disks.landing != 0 }) { return 1 }
         if w.tasks[t].short_at != w.stir { if w.tasks[t].short_not != w.stir { rare_things(mut w, t) }; if w.tasks[t].short_at != w.stir { return 1 } }
         // five that take no memory and leave nothing behind: a signal's rule, waking a word, the way back from a handler, a signal to oneself, giving way
         if x == 13 || x == 202 || x == 15 || x == 62 || x == 24 {
