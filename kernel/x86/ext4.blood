@@ -118,6 +118,7 @@ fn lumps_over(mut w: World) needs { K } {
 /// Memory is so short that a program would have to go: first the blocks that can be read again. False: that was next to nothing, or it can't be done now.
 fn blocks_drop(mut w: World) -> bool needs { K, std.Unsafe } {
     if !w.disks.blocks_go || w.disks.looks.len() > 0 { return false }
+    if w.disks.flight != 0 { flight_ends(mut w, true) } // when it fails its blocks are changed again, and have to stay
     let n: u64 = 0
     for e in 0..w.disks.all.len() { if w.disks.all[e].hot.len() == 0 { n += w.disks.all[e].cache.len() * w.disks.all[e].bs } }
     if n < 4 << 20 { return false }

@@ -69,7 +69,7 @@ fn put_down(mut w: World, f: u64, how: u64, rc: i64, at_: u64) -> i64 needs { K,
     let i = land_of(w, tid)
     if i == SQ_NONE { -5 } else if w.disks.lands[i].over { land_take(mut w, i) } else { land_lies(mut w) }
 }
-/// Everybody's writes go to their disks, each disk with one update. `send`: where only contents went out, their flush is sent and nobody holds the lock while the disk works. Who comes
+/// Everybody's writes go to their disks, each disk with one update. `send`: nobody holds the lock while the disk writes (blk_late), nor while it flushes what was written. Who comes
 /// meanwhile waits for the next one, which then does for all of them.
 fn lands_do(mut w: World, send: bool) needs { K, std.Unsafe } {
     if w.disks.flight != 0 { if send { return }; flight_ends(mut w, true) }
@@ -85,7 +85,9 @@ fn lands_do(mut w: World, send: bool) needs { K, std.Unsafe } {
         if list.contains(SQ_NONE) { list = [] }
         w.disks.owes = false
         w.disks.lone = if send && w.disks.all[d].k < 64 { d + 1 } else { 0 }
+        if w.disks.lone != 0 && some_rest(w, 1) { K.blk_late(w.disks.all[d].k, 1) }
         let r = disk_sync_of(mut w, d, list, light)
+        if w.disks.lone != 0 { K.blk_late(w.disks.all[d].k, 0) }
         w.disks.lone = 0
         if r == 0 && w.disks.owes {
             if K.blk_flush_send(w.disks.all[d].k) != 0 {
@@ -128,7 +130,7 @@ fn flight_ends(mut w: World, stay: bool) needs { K, std.Unsafe } {
     let r: i64 = 1
     while r == 1 {
         if K.blk_came(if stay { 1 } else { 0 }) == 0 { return }
-        r = if K.blk_flush_said() == 0 { ice_next(mut w, d) } else { -5 }
+        r = if K.blk_flush_said() != 0 { -5 } else if w.disks.ice.step == 0 { 0 } else { if some_rest(w, 0) { K.blk_late(w.disks.all[d].k, 1) }; let x = ice_next(mut w, d); K.blk_late(w.disks.all[d].k, 0); x }
         if r == 1 && K.blk_flush_send(w.disks.all[d].k) == 0 { r = ice_through(mut w, d) }
     }
     w.disks.flight = 0
@@ -138,6 +140,9 @@ fn flight_ends(mut w: World, stay: bool) needs { K, std.Unsafe } {
     lands_over(mut w, d, r, true)
     if w.disks.shy > 0 { w.disks.shy -= 1 } else if n > 1 { let t = K.blk_since(); w.disks.hold_n = n; w.disks.hold_to = t + std.num.min((t - w.disks.sent_at) / 4, HOLD_MOST) }
 }
+/// Whether a processor has nothing to run once `less_` programs lie down. It sees at once when the disk has answered; where all are busy that is seen a while later, and
+/// each time an update waits for one more answer it takes longer: there its writes are waited for.
+fn some_rest(w: World, less_: u64) -> bool { let n: u64 = 0; for t in w.tasks { if t.state == 0 && !t.frozen { n += 1 } }; n < w.seats.len() + less_ }
 @inline fn lands_hold(w: World) -> bool needs { K } { w.disks.landing < w.disks.hold_n && K.blk_since() < w.disks.hold_to }
 @inline fn lands_turn(mut w: World) needs { K, std.Unsafe } {
     if w.disks.flight != 0 { flight_ends(mut w, false) }

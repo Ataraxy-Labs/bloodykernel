@@ -145,11 +145,12 @@ void vsk_kick(void) { if (vtold != vtx.asked) { vtold = vtx.asked; tell(&vtx); }
 // Several requests can be under way: request 0 is the one that is waited for, the others are sent and looked after later (fetch.blood). Each has three places in the
 // list, its own head and its own answer, and one piece of memory: there are monitors that take no more. Everything here happens under the kernel's lock.
 #define PARTS 85
-struct part { struct { U kind, pad; u sector; } h; volatile b said; volatile b state; }; // state: 0 free, 1 under way, 2 answered
-static struct { struct dev *d; struct q q; u told[4]; struct nvme *nv; int whole, part; u from, len; struct part *parts_; U parts, flying, open; int armed; } disks[64]; static int n_disks = -1;
+struct part { struct { U kind, pad; u sector; } h; volatile b said; volatile b state; b late; }; // state: 0 free, 1 under way, 2 answered; late: see late_put
+static struct { struct dev *d; struct q q; u told[4]; struct nvme *nv; int whole, part; u from, len; struct part *parts_; U parts, flying, open; int armed, bad; } disks[64]; static int n_disks = -1;
 static void parts_look(void);
 extern int said_word(const char *, const char *); static int fetch_on;
-static b *way; int blk_count(const char *line, u not) { if (n_disks < 0) { way = kern_pages(65536); fetch_on = said_word(line, "fetch=on"); look(line); n_disks = 0; for (int i = 0; i < n_nvmes; i++) { disks[n_disks].whole = n_disks; disks[n_disks++].nv = nvmes[i]; } for (int i = 0; i < n_devs && n_disks < 24; i++) { struct dev *d = devs + i; if (d->kind != 2 || (d->at && d->at == not) || !wake(d, 1u << 9 | 1u << 5 | EVENTS) || !ring(&disks[n_disks].q, d, 0, 256)) continue; hush(&disks[n_disks].q); disks[n_disks].parts_ = kern_pages(4096); disks[n_disks].parts = disks[n_disks].q.n / 3 < PARTS ? disks[n_disks].q.n / 3 : PARTS; state(d, 15); disks[n_disks].whole = n_disks; disks[n_disks++].d = d; } if (n_disks && (disks[0].nv || disks[0].d->com)) parts_look(); } return n_disks; }
+#define LATE_ROOM 262144
+static b *way, *late_b; int blk_count(const char *line, u not) { if (n_disks < 0) { way = kern_pages(65536); fetch_on = said_word(line, "fetch=on"); look(line); n_disks = 0; for (int i = 0; i < n_nvmes; i++) { disks[n_disks].whole = n_disks; disks[n_disks++].nv = nvmes[i]; } for (int i = 0; i < n_devs && n_disks < 24; i++) { struct dev *d = devs + i; if (d->kind != 2 || (d->at && d->at == not) || !wake(d, 1u << 9 | 1u << 5 | EVENTS) || !ring(&disks[n_disks].q, d, 0, 256)) continue; hush(&disks[n_disks].q); disks[n_disks].parts_ = kern_pages(4096); disks[n_disks].parts = disks[n_disks].q.n / 3 < PARTS ? disks[n_disks].q.n / 3 : PARTS; state(d, 15); disks[n_disks].whole = n_disks; disks[n_disks++].d = d; } if (n_disks && (disks[0].nv || disks[0].d->com)) parts_look(); if (n_disks) late_b = kern_pages(LATE_ROOM); } return n_disks; }
 // the size is asked for each time: the monitor may give a disk another file while we run
 static u size_of(int k) { if (disks[k].nv) return disks[k].nv->size; if (disks[k].d->com) { struct dev *d = disks[k].d; b g; u n; do { g = C8(d, 21); n = (u)*(volatile U *)(d->conf + 4) << 32 | *(volatile U *)d->conf; } while (C8(d, 21) != g); return n * 512; }
   volatile U *r = disks[k].d->r; U g; u n; do { g = r[0xfc / 4]; n = ((u)r[0x104 / 4] << 32 | r[0x100 / 4]) * 512; } while (r[0xfc / 4] != g); if (!pulses(disks[k].d)) { U s = r[0x60 / 4]; if (s) r[0x64 / 4] = s; } return n; }
@@ -161,16 +162,35 @@ u blk_size(int k) { return disks[k].part ? disks[k].len : whole_size(k); }
 int blk_fixed(int k) { k = disks[k].whole; return disks[k].nv ? disks[k].nv->fixed : disks[k].d->feats >> 5 & 1; }
 static void lay(int k, U i, U kind, u at, void *p, u n) { struct q *q = &disks[k].q; struct part *t = disks[k].parts_ + i; U d = i * 3; t->h.kind = kind; t->h.sector = at / 512; t->said = 255; t->state = 1;
   q->d[d] = (struct desc){phys(&t->h), 16, 1, n ? d + 1 : d + 2}; q->d[d + 1] = (struct desc){n ? phys(p) : 0, n, kind ? 1 : 3, d + 2}; q->d[d + 2] = (struct desc){phys((void *)&t->said), 1, 2, 0}; ask(q, d); }
-static void answers(int k) { struct q *q = &disks[k].q; while (q->u->idx != q->seen) { NOW; U i = q->u->e[q->seen++ % q->n].id / 3; if (i >= PARTS || disks[k].parts_[i].state != 1) hv_stop("a disk answered what nobody asked\n"); disks[k].parts_[i].state = 2; if (i) disks[k].flying--; } if (disks[k].armed && disks[k].flying && q->ev && OURS(q) != q->seen) listen(q); }
+static int late_k = -1, late_on; static volatile U late_open;
+static void answers(int k) { struct q *q = &disks[k].q; while (q->u->idx != q->seen) { NOW; U i = q->u->e[q->seen++ % q->n].id / 3; if (i >= PARTS || disks[k].parts_[i].state != 1) hv_stop("a disk answered what nobody asked\n"); disks[k].parts_[i].state = 2; if (i) disks[k].flying--;
+  if (disks[k].parts_[i].late) { disks[k].parts_[i].late = 0; if (disks[k].parts_[i].said) disks[k].bad = 1; disks[k].parts_[i].state = 0; disks[k].open--; late_open--; } }
+  if (disks[k].armed && disks[k].flying && q->ev && OURS(q) != q->seen) listen(q); }
 void blk_wait(int k, int i) { while (disks[k].parts_[i].state == 1) { answers(k); if (disks[k].parts_[i].state == 1) { kern_answer(); __asm__ volatile("pause"); } } }
-static int request(int k, U kind, u at, void *p, u n) { lay(k, 0, kind, at, p, n); tell(&disks[k].q); blk_wait(k, 0); disks[k].parts_[0].state = 0; return disks[k].parts_[0].said ? -5 : 0; }
+// Writes that nobody waits for, between blk_late(k, 1) and blk_late(k, 0): copied, sent, and the lock is free while the disk works. What they wrote is asked for only after the next
+// flush, and that is sent when all of them are answered. Everything else that is written waits for them first, and so does whoever reads or writes the same place: a disk may
+// do them in any order. One that failed is told with the next flush. One disk at a time, not NVMe.
+static u late_at[64], late_len[64], late_used; static U late_n, late_dumb;
+static int spare_part(int k) { U i = 1; while (i < disks[k].parts && disks[k].parts_[i].state) i++; return i < disks[k].parts ? i : 0; }
+static void late_tell(void) { if (late_dumb) { late_dumb = 0; tell(&disks[late_k].q); } }
+static void late_end(void) { if (late_k < 0) return; late_tell(); while (late_open) { answers(late_k); if (late_open) { kern_answer(); __asm__ volatile("pause"); } } }
+static int late_hits(int k, u at, u n) { if (k != late_k || !late_open) return 0; for (U i = 0; i < late_n; i++) if (at < late_at[i] + late_len[i] && late_at[i] < at + n) return 1; return 0; }
+static int late_put(int k, u at, void *p, u n) {
+  if (!late_on || k != late_k || n > LATE_ROOM) return 0;
+  if (late_open && (late_used + n > LATE_ROOM || late_n == 64 || late_hits(k, at, n) || !spare_part(k))) late_end();
+  if (!late_open) late_used = late_n = 0;
+  int i = spare_part(k); if (!i) return 0;
+  memcpy(late_b + late_used, p, n); disks[k].open++; disks[k].flying++; disks[k].parts_[i].late = 1; late_open++; late_dumb = 1; lay(k, i, 1, at, late_b + late_used, n);
+  late_at[late_n] = at; late_len[late_n++] = n; late_used += (n + 511) & ~511ul; return 1; }
+void blk_late(int k, int on) { k = disks[k].whole; if (disks[k].nv || !(disks[k].d->feats >> 9 & 1)) return; if (on && k != late_k) { late_end(); late_k = k; } late_on = on; if (!on) late_tell(); }
+static int request(int k, U kind, u at, void *p, u n) { if (kind == 1 && late_put(k, at, p, n)) return 0; if (k == late_k && (kind || late_hits(k, at, n))) late_end(); if (kind == 4 && disks[k].bad) { disks[k].bad = 0; return -5; } lay(k, 0, kind, at, p, n); tell(&disks[k].q); blk_wait(k, 0); disks[k].parts_[0].state = 0; return disks[k].parts_[0].said ? -5 : 0; }
 // Those that nobody waits for: an interrupt says that they are done, on the same way as the card's. A disk whose line the first of the machine's two or more
 // interrupt chips does not have is only read the old way, and so are NVMe, partitions and what is on a PCI bus.
 // Only with the boot word fetch=on: not reliable yet with two processors.
 // Very likely the emulator's fault and not ours: in QEMU 9.0.2 cpu_clear_ignne writes the first processor's hflags2 from another thread. With that repaired 4 of 4 finished runs went
 // through; 11 were planned, and none was made on a real processor.
 int blk_room(int k) { return fetch_on && !disks[k].nv && !disks[k].part && !disks[k].d->com && disks[k].d->irq < 24 && disks[k].parts > 1 ? disks[k].parts - 1 - disks[k].open : 0; }
-int blk_send(int k, int write, u at, void *p, u n) { U i = 1; while (i < disks[k].parts && disks[k].parts_[i].state) i++; if (i >= disks[k].parts) hv_stop("more was asked of a disk than there is room for\n"); disks[k].open++; disks[k].flying++; disks[k].told[write ? 2 : 0]++; disks[k].told[write ? 3 : 1] += n / 512; lay(k, i, write ? 1 : 0, at, p, n); return i; }
+int blk_send(int k, int write, u at, void *p, u n) { if (k == late_k && (write || late_hits(k, at, n))) late_end(); U i = 1; while (i < disks[k].parts && disks[k].parts_[i].state) i++; if (i >= disks[k].parts) hv_stop("more was asked of a disk than there is room for\n"); disks[k].open++; disks[k].flying++; disks[k].told[write ? 2 : 0]++; disks[k].told[write ? 3 : 1] += n / 512; lay(k, i, write ? 1 : 0, at, p, n); return i; }
 // The line is let go of before every batch: who waited with the lock (blk_wait) took answers without a word to the device, and a line that is still up says nothing new.
 void blk_ring(int k) { struct dev *d = disks[k].d; struct q *q = &disks[k].q; if (!disks[k].armed) { volatile U *io = (volatile U *)(PHYS + 0xfec00000); if (!d->feats_line) { d->feats_line = 1; io[0] = 0x11 + d->irq * 2; io[4] = kern_first() << 24; io[0] = 0x10 + d->irq * 2; io[4] = 37; } disks[k].armed = 1; listen(q); } NOW; if (!pulses(d)) d->r[0x64 / 4] = 1; tell(q); }
 int blk_state(int k, int i) { return disks[k].parts_[i].state == 1 ? 0 : disks[k].parts_[i].said ? 2 : 1; }
@@ -187,14 +207,18 @@ int blk_flush(int k) { k = disks[k].whole; if (disks[k].nv) return nv_flush(disk
 
 // A flush that nobody waits for with the lock in hand: sent here, looked for by whoever has the lock (blk_came) and by one processor without a program (blk_out, in select).
 // One at a time. 0 when this disk can't: then blk_flush.
-static volatile int out_k = -1, out_i;
-int blk_flush_send(int k) { k = disks[k].whole; if (disks[k].nv || !(disks[k].d->feats >> 9 & 1)) return 0; U i = 1; while (i < disks[k].parts && disks[k].parts_[i].state) i++; if (i >= disks[k].parts) return 0;
-  disks[k].open++; disks[k].flying++; lay(k, i, 4, 0, 0, 0); tell(&disks[k].q); out_i = i; __atomic_store_n(&out_k, k, 5); return i; }
+static volatile int out_k = -1, out_i; // out_i 0: it is sent when the writes before it are answered (blk_late); -1: it had no place of its own, and out_said is how it went
+static int out_said;
+static void out_go(int k) { int i = spare_part(k); if (!i) { out_said = request(k, 4, 0, 0, 0); out_i = -1; return; } disks[k].open++; disks[k].flying++; lay(k, i, 4, 0, 0, 0); tell(&disks[k].q); out_i = i; }
+int blk_flush_send(int k) { k = disks[k].whole; if (disks[k].nv || !(disks[k].d->feats >> 9 & 1) || !spare_part(k) && !(k == late_k && late_open)) return 0;
+  if (k == late_k && late_open) { late_tell(); out_i = 0; } else out_go(k); __atomic_store_n(&out_k, k, 5); return 1; }
 // for a processor without the lock: 0 nothing is out, 1 it is on its way, 2 the disk has answered something
-int blk_out(void) { int k = __atomic_load_n(&out_k, 5); if (k < 0) return 0; struct q *q = &disks[k].q; return disks[k].parts_[out_i].state != 1 || q->u->idx != *(volatile H *)&q->seen ? 2 : 1; }
+int blk_out(void) { int k = __atomic_load_n(&out_k, 5), i = out_i; if (k < 0) return 0; struct q *q = &disks[k].q; return i < 0 || (i ? disks[k].parts_[i].state != 1 : !late_open) || q->u->idx != *(volatile H *)&q->seen ? 2 : 1; }
 // with the lock: whether it is over. `stay`: waits for it. blk_flush_said gives its place back: 0, or an error
-int blk_came(int stay) { if (out_k < 0) return 1; if (stay) blk_wait(out_k, out_i); else answers(out_k); return disks[out_k].parts_[out_i].state != 1; }
-int blk_flush_said(void) { int k = out_k, i = out_i, r = disks[k].parts_[i].said; __atomic_store_n(&out_k, -1, 5); disks[k].parts_[i].state = 0; disks[k].open--; return r ? -5 : 0; }
+int blk_came(int stay) { int k = out_k; if (k < 0) return 1;
+  if (!out_i) { if (stay) late_end(); else answers(k); if (late_open) return 0; if (disks[k].bad) return 1; out_go(k); }
+  if (out_i < 0) return 1; if (stay) blk_wait(k, out_i); else answers(k); return disks[k].parts_[out_i].state != 1; }
+int blk_flush_said(void) { int k = out_k, i = out_i, r = disks[k].bad; disks[k].bad = 0; __atomic_store_n(&out_k, -1, 5); if (i < 0) r |= out_said; else if (i) { r |= disks[k].parts_[i].said; disks[k].parts_[i].state = 0; disks[k].open--; } return r ? -5 : 0; }
 
 // ---- partitions: a disk that begins with a table of them (GPT, or the older one) shows each as a disk of its own, after all whole ones
 static void part_add(int k, int no, u from, u len) { u all = whole_size(k); if (n_disks >= 64 || !len || from >= all || len > all - from) return; disks[n_disks].whole = k; disks[n_disks].part = no; disks[n_disks].from = from; disks[n_disks++].len = len; }

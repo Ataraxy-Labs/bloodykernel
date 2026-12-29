@@ -14,6 +14,7 @@ shareable extern service K {
     fn blk_out() -> i32 = "blk_out";
     fn blk_came(stay: i32) -> i32 = "blk_came";
     fn blk_flush_said() -> i32 = "blk_flush_said";
+    fn blk_late(k: i32, on: i32) = "blk_late";
     fn bal_start() -> i32 = "blk_bal_start";
     fn bal_put(i: u64, at: u64, n: u64) = "blk_bal_put";
     fn bal_send(n: u64) -> i32 = "blk_bal_send";
