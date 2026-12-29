@@ -125,10 +125,25 @@ fn rouse_ranks(mut w: World) needs { K, std.Unsafe } {
         if !free { if to is .Some(k) { called = called | 1u64 << k; pull(w, k) } }
     }
 }
+/// When the next timer of program `i` goes off (setitimer, alarm, timer_settime; not those on processor time), 0: it has none.
+fn timer_of(w: World, i: u64) -> u64 {
+    let next = w.procs[i].alarm
+    for x in w.procs[i].timers { if x.used && x.at != 0 && !is_cpu(x.clock) { next = first_of(next, x.at) } }
+    next
+}
 /// When the next sleeper wants to wake up, so that this turn ends then: in ticks from now, at most `all`.
 fn until_wake(w: World, all: u64) -> u64 needs { K } {
     let next = w.near_next
     for x in w.near { let i = x.to_u64(); let d = w.tasks[i].deadline; if d != 0 && w.tasks[i].state == 1 && i != w.cur && (next == 0 || d < next) { next = d } }
+    if w.timed_on { for i in 1..w.procs.len() {
+        if w.procs[i].state != 0 { continue }
+        let d = timer_of(w, i)
+        if d == 0 || (next != 0 && d >= next) { continue }
+        // who runs has it in the alarm of its own seat (own_timer), and who waits for a processor does not come sooner for it: that would be more than its share
+        let up = false
+        for t in w.tasks { if t.proc == i && t.state == 0 { up = true; break } }
+        if !up { next = d }
+    } }
     if next == 0 { return all }
     let now = turn_clock(w)
     // a sleeper may ask for hundreds of years: only what lies within a second matters, and the sum has no room for more

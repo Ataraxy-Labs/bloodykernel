@@ -491,7 +491,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
                 for i in 0..4u64 { let .Some(x) = get64(mut w, b + i * 8) else { return -14 }; if x > 9000000000 || (i & 1 == 1 && x >= 1000000) { return -22 }; v[i] = x }
                 let first = v[2] * 1000000000 + v[3] * 1000
                 w.procs[p].alarm = if first == 0 { 0 } else { now + first }
-                w.timed_on = true
+                w.timed_on = true; alarm_anew(mut w)
                 w.procs[p].alarm_every = v[0] * 1000000000 + v[1] * 1000
             }
             0
@@ -535,7 +535,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             let now = timer_now(mut w, x)
             if nr == 110 {
                 w.procs[p].timers[a].every = every
-                w.timed_on = true
+                w.timed_on = true; alarm_anew(mut w)
                 w.procs[p].timers[a].wall = b & 1 != 0 && (x.clock == 0 || x.clock == 8 || x.clock == 11)
                 w.procs[p].timers[a].at = if first == 0 { 0 } else if b & 1 != 0 { if is_cpu(x.clock) { first } else if x.clock == 0 || x.clock == 8 || x.clock == 11 { from_wall(w, first) } else { first + boot_of(w, x.clock) } } else { now + first }
             }

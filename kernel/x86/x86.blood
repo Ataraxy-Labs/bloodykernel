@@ -125,8 +125,22 @@ fn fair_turn(mut w: World) -> u64 needs { K } {
     std.num.max(n, left)
 }
 fn ring_later(mut w: World, others: bool) needs { K } {
+    if !others { w.timer_on = false; return }
     // a turn also ends when the next sleeper is due (turns.blood), or the next sample
-    if others { let n = if w.fixed { 36000 } else { fair_turn(mut w) }; if w.sampling && !w.fixed { let s = sample_next(w); if s != 0 { n = std.num.min(n, s * 3 / 125 + 24) } }; let _ = K.timer_offset(1, n * 125 / 3); w.timer_at = (if w.tick_ != 0 { w.tick_ } else { K.ticks() }) + n; w.timer_on = true } else { w.timer_on = false }
+    let n = if w.fixed { 36000 } else { fair_turn(mut w) }
+    if w.sampling && !w.fixed { let s = sample_next(w); if s != 0 { n = std.num.min(n, s * 3 / 125 + 24) } }
+    let now = if w.tick_ != 0 { w.tick_ } else { K.ticks() }
+    if w.many {
+        let k = w.who
+        if w.seats[k].again { w.seats[k].again = false; n = std.num.min(n, std.num.max(w.seats[k].ends.saturating_sub(now), 24)) }
+        w.seats[k].ends = now + n
+    }
+    let own = own_timer(w) * 3 / 125
+    let first = own != 0 && own < n
+    if first { n = std.num.max(own, 24) }
+    let _ = K.timer_offset(if first { 3 } else { 1 }, n * 125 / 3)
+    w.timer_at = now + n
+    w.timer_on = true
 }
 fn timer_rang(mut w: World, why: u64, mut fresh_turn: bool, one: bool) -> bool needs { K, std.Unsafe } fails { Halt } {
     w64(w.c.frame + F_DO, 0)
@@ -550,7 +564,7 @@ fn front_plain(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             let old = w.procs[p].alarm
             let n = a & 0xffffffff
             w.procs[p].alarm = if n == 0 { 0 } else { now + n * 1000000000 }
-            w.timed_on = true
+            w.timed_on = true; alarm_anew(mut w)
             w.procs[p].alarm_every = 0
             if old > now { std.num.max((old - now + 500000000) / 1000000000, 1).to_i64() } else { 0 }
         }

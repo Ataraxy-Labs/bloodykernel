@@ -21,6 +21,8 @@ pub struct Chair {
     fresh: bool = false, far: bool = false, calm_ev: u64 = 0, calm_mask: u64 = 0, calm_until: u64 = 0
     /// where its round among those that ran here last begins, how many of those it took in a row, when its program began this turn, whom it ran last (plus one), and that this turn was not cut short
     own_at: u64 = 0, own_n: u64 = 0, since_: u64 = 0, last_ran: u64 = 0, spared: bool = false
+    /// when the turn of its program ends, in ticks, whatever timers that sets for itself (0: not known), and that its alarm is only set anew within the same turn
+    ends: u64 = 0, again: bool = false
     turn_at: u64 = 0
     timer_on: bool = false
     timer_at: u64 = 0
@@ -336,7 +338,7 @@ fn turn_counted(mut w: World, i: u64, here: bool) needs { K } {
     let k = w.who
     let from_ = held_from(w)
     if w.seats[k].last_ran != i + 1 { held_part(mut w, 13, from_); if !here { held_part(mut w, 12, from_) } }
-    w.seats[k].last_ran = i + 1; w.seats[k].since_ = K.ticks(); w.seats[k].spared = false
+    w.seats[k].last_ran = i + 1; w.seats[k].since_ = K.ticks(); w.seats[k].spared = false; w.seats[k].ends = 0; w.seats[k].again = false
     w.seats[k].own_at = i + 1
     if here && w.back_on && w.many && !w.ranks && w.seats[k].own_n < OWN_MOST { w.seats[k].own_n += 1; return }
     w.seats[k].own_n = 0
@@ -517,7 +519,8 @@ fn seat_turn(mut w: World, k: u64, back: u64, why: u64, heard: bool, c: Cpu, bel
         if r == 1 { let t = w.cur; if quick & 1 != 0 { let part8 = held_from(w); trapped(mut w)?; held_part(mut w, 8, part8) }; let nr = r64(f + 64); watch_news(mut w, t, nr) } // the number is only there once the call has been looked at
         else if r == 2 { w.preempted += 1; if w.tasks[w.cur].rs != 0 { rseq_break(mut w) } }
         // the timer ends a turn; a call from another processor (somebody waits, and this one had no alarm) does so only after a fair time, and else the alarm is set for the rest of it
-        if why != 0 { if why != 1 && w.loaded && w.tasks[w.cur].state == 0 && fair_left(w) > 0 { w.seats[k].spared = true; fresh_ = true } else { cut_ = true } }
+        if why == 1 && own_rang(mut w, k) { w.yielded = false } // it gets its signal and goes on
+        else if why != 0 { if why != 1 && w.loaded && w.tasks[w.cur].state == 0 && fair_left(w) > 0 { w.seats[k].spared = true; fresh_ = true } else { cut_ = true } }
         if r == 1 && w.ranks && !w.ended && w.loaded && outranked(mut w) { cut_ = true }
     } else { forgotten(mut w, false) }
     if cut_ { w.yielded = true }
@@ -579,6 +582,8 @@ fn seat_turn(mut w: World, k: u64, back: u64, why: u64, heard: bool, c: Cpu, bel
         let far = if on && !w.seats[k].spared && !pal { far_off(mut w) } else { 0 }
         w.seats[k].far = far != 0 && set_far(mut w, far)
         if !w.seats[k].far { set_alarm(mut w, on) }
+        // a seat that sleeps keeps the time as well, but its word comes two wakings later
+        if !on { let own = own_timer(w); if own != 0 && own <= FAR_MOST { let _ = set_far(mut w, own) } }
         held_part(mut w, 4, part4)
     }
     let t = w.cur
@@ -622,6 +627,25 @@ fn needs_alarm(w: World) -> bool needs { K } {
     for i in 0..w.tasks.len() { if w.tasks[i].state == 1 && w.tasks[i].deadline != 0 { return true } }
     for p in w.procs { if p.state != 0 { continue }; if p.alarm != 0 { return true }; for x in p.timers { if x.at != 0 && !is_cpu(x.clock) { return true } } }
     false
+}
+/// In how many nanoseconds the next timer of the program that runs here goes off, 0: it has none.
+fn own_timer(w: World) -> u64 needs { K } {
+    if !w.timed_on || w.fixed || !w.loaded { return 0 }
+    let next = timer_of(w, w.tasks[w.cur].proc)
+    if next == 0 { return 0 }
+    let now = turn_clock(w)
+    // a timer may be set for hundreds of years: only what lies within a second matters, and the sums have no room for more
+    if next > now { std.num.min(next - now, 1000000000) + 1000 } else { 1000 }
+}
+/// The program set a timer of its own: the alarm of its seat may be too late for that. Its turn gets no longer by it.
+fn alarm_anew(mut w: World) { if w.many && w.timer_on { w.seats[w.who].again = true; w.timer_on = false } }
+/// The alarm rang for a timer of the program itself, and its turn is not over: that timer goes off here, and nobody else gets the processor for it.
+fn own_rang(mut w: World, k: u64) -> bool needs { K, std.Unsafe } {
+    if !w.timed_on || !w.loaded || w.ranks || w.capped || w.fixed || w.tasks[w.cur].state != 0 || w.tasks[w.cur].frozen || w.seats[k].ends <= K.ticks() + 240 { return false }
+    w.tick_ = 0
+    let _ = alarms(mut w)
+    w.seats[k].again = true
+    true
 }
 /// The seat needs an alarm, but not because anybody waits for a processor: only because no seat sleeps, and somebody's time comes. How long until then, in nanoseconds; 0: the usual
 /// alarm, that ends the program's turn. Whoever becomes ready later has the alarm of the seat that woke it; when that rings and somebody still waits, `rouse` calls such a seat, too.
