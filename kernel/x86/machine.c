@@ -685,7 +685,7 @@ int select(int n, b *page, u ns, u in, u t0) {
   if (in & 2) __atomic_store_n(&watcher, me()->id + 1, 5); look_first(bell, in, came, end); __atomic_add_fetch((u *)(page + 256), 1, 5);
   for (;;) { answer(); if (__atomic_load_n(bell, 5)) break; if ((in & 1) && heard()) { r = 1; break; } t = since(); if (t >= end) break;
     u to = end; if (in & 2) { u due = kern_ip_due(); if (dev_count != *(volatile U *)&dev_seen || t >= due) break; if (due < to) to = due; } else if (pass_on()) break;
-    u left = to == -1ul ? 0 : to - t; if ((in & 1) && (!left || left > 50000000)) left = 50000000; if (blk_out()) { U none = 0; if (looker == me_ || __atomic_compare_exchange_n(&looker, &none, me_, 0, 5, 5)) { if (blk_out() == 2) break; if (!out_from) out_from = t; if (t - out_from < 200000) { pause_(); continue; } if (!left || left > 50000) left = 50000; }
+    u left = to == -1ul ? 0 : to - t; if ((in & 1) && (!left || left > 50000000)) left = 50000000; if (blk_out()) { U none = 0; if (looker == me_ || __atomic_compare_exchange_n(&looker, &none, me_, 0, 5, 5)) { if (blk_out() == 2) break; if (!out_from) out_from = t; if (t - out_from < 2000000) { pause_(); continue; } if (!left || left > 50000) left = 50000; }
       else if (!left || left > 1000000) left = 1000000; } // the one that looks may be giving it up right now
     else if (looker == me_) __atomic_store_n(&looker, 0, 5); // before a long sleep: the next flush needs somebody who is awake
     if (left && left < 2000) { pause_(); continue; } // the line's interrupt wakes us, this is only for a machine that has none
