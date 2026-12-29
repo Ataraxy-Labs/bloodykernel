@@ -299,7 +299,9 @@ fn sync_full(mut w: World) needs { K, std.Unsafe } {
 /// The program of this seat woke somebody: from here on its own time counts.
 fn sync_woke(mut w: World, now: u64) needs { std.Unsafe } { let t = w.cur; w.tasks[t].woke_at = now; sync_zero(w) }
 /// Whether task `i` waits for another seat, whose program is about to lie down.
-@inline fn sync_kept(w: World, i: u64, now: u64) -> bool { w.tasks[i].held != 0 && w.tasks[i].held_on.to_u64() != w.who && now - std.num.min(w.tasks[i].held, now) < SYNC_KEEP }
+@inline fn sync_kept(w: World, i: u64, now: u64) -> bool { w.tasks[i].held != 0 && w.tasks[i].held_on.to_u64() != w.who && now - std.num.min(w.tasks[i].held, now) < SYNC_KEEP && sync_comes(w, w.tasks[i].held_on.to_u64()) }
+/// Whether seat `k` will look for work by itself: it was called, or it runs and has an alarm. For one that sleeps nobody is kept: the last seat to lie down would leave him to it, and he would sleep for ever.
+@inline fn sync_comes(w: World, k: u64) -> bool { k < w.seats.len() && (if w.seats[k].idle { w.seats[k].woken } else { w.seats[k].timer_on }) }
 /// Task `t` leaves its processor: was it soon after it woke somebody?
 fn sync_learn(mut w: World, t: u64) needs { K, std.Unsafe } {
     let k = w.who

@@ -42,7 +42,7 @@ A small kernel for [Firecracker](https://github.com/firecracker-microvm/firecrac
 **You already use Firecracker?** Download one file and put it where your Linux kernel was. Your disk has to be ext4, and the server needs an Intel Haswell or AMD Zen processor or a newer one.
 
 ```sh
-curl -fsSLO https://github.com/Ataraxy-Labs/bloodykernel/releases/download/v0.1.0/bloodykernel
+curl -fsSLO https://github.com/Ataraxy-Labs/bloodykernel/releases/download/v0.1.1/bloodykernel
 ```
 
 ```json
@@ -56,7 +56,7 @@ mkdir bloody && cd bloody
 sudo apt-get install -y curl squashfs-tools e2fsprogs
 
 # the kernel, Firecracker, and an ordinary Ubuntu
-curl -fsSLO https://github.com/Ataraxy-Labs/bloodykernel/releases/download/v0.1.0/bloodykernel
+curl -fsSLO https://github.com/Ataraxy-Labs/bloodykernel/releases/download/v0.1.1/bloodykernel
 curl -fsSL https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz | tar xz --strip-components=1
 curl -fsSLO https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/ubuntu-24.04.squashfs
 sudo unsquashfs -q -n -d ubuntu ubuntu-24.04.squashfs
@@ -112,8 +112,7 @@ kernel/build.sh                            # makes out/bloodykernel
 
 Known faults, all being worked on:
 
-- When a machine runs almost out of memory, the kernel can stop a program that Linux would keep running.
-- In rare cases a program can hang: when every processor goes to sleep at the same moment, one that was just woken can be overlooked. We found the gap on 29 December 2026 and are testing the repair.
+- In our hardest test, one program of 14 failed once, in the very first of 36 runs. It has not come back, and we do not know the cause yet.
 - An Ubuntu with systemd starts all its services, but shows no login on the serial console.
 
 ## Take part

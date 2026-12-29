@@ -54,7 +54,9 @@ fn meminfo(mut w: World) -> str needs { K, std.Unsafe } {
     let dirty: u64 = 0
     for e in w.disks.all { dirty += e.dirties * 4 }
     let used = less(all, free + files)
-    "${mem_row("MemTotal", all)}${mem_row("MemFree", free)}${mem_row("MemAvailable", std.num.min(all, free + files + loose))}${mem_row("Buffers", 0)}${mem_row("Cached", std.num.min(files + ram_kb(w), less(all, free)))}${mem_row("SwapCached", 0)}${mem_row("Active", used)}${mem_row("Inactive", files)}${mem_row("SwapTotal", swap_kb(w))}${mem_row("SwapFree", swap_kb(w) - swap_used(w))}${mem_row("Dirty", dirty)}${more_rows(w, all, files)}"
+    // what a program can have without another one having to go: not what the kernel keeps for itself, nor the last air
+    let can = if w.air_old { free + files + loose } else { less((pages_left(w) + K.kern_spares() + K.kern_loose()) * 4 + files, (ours_least(w) + last_air(w)) * 4) }
+    "${mem_row("MemTotal", all)}${mem_row("MemFree", free)}${mem_row("MemAvailable", std.num.min(all, can))}${mem_row("Buffers", 0)}${mem_row("Cached", std.num.min(files + ram_kb(w), less(all, free)))}${mem_row("SwapCached", 0)}${mem_row("Active", used)}${mem_row("Inactive", files)}${mem_row("SwapTotal", swap_kb(w))}${mem_row("SwapFree", swap_kb(w) - swap_used(w))}${mem_row("Dirty", dirty)}${more_rows(w, all, files)}"
 }
 fn ram_kb(w: World) -> u64 { let n: u64 = 0; for x in w.sbs { n += x.used * 4 }; n }
 fn more_rows(w: World, all: u64, files: u64) -> str needs { K, std.Unsafe } {
@@ -66,7 +68,10 @@ fn more_rows(w: World, all: u64, files: u64) -> str needs { K, std.Unsafe } {
     s
 }
 /// What stays free for the call that is going on: no single one takes more than this before we look again.
-@inline fn reserve(w: World) -> u64 { std.num.min(std.num.max(w.disks.total / 32, 1024), 65536) }
+/// That is 16 MB at most. It was a 32nd of the memory: with 2 GB pages of files went when 125 MB were left, and a program at 62 MB. (air=old)
+@inline fn reserve(w: World) -> u64 { std.num.min(std.num.max(w.disks.total / 32, 1024), if w.air_old { 65536 } else { 4096 }) }
+/// Below this a program has to go, if nothing else can. A call that runs may take 512 pages before it is stopped there (call_full), a new program's tables 256.
+@inline fn last_air(w: World) -> u64 { if w.air_old { reserve(w) } else { std.num.max(reserve(w) / 2, 1024) } }
 
 /// Whether it is soon time to look for room. Up to then nobody has to ask before it takes a few pages.
 @inline fn room_near(w: World) -> bool { w.frames_made + 1024 >= w.disks.look_at }
@@ -92,7 +97,7 @@ fn room_tight(w: World) -> bool needs { std.Unsafe } { pages_left(w) < reserve(w
 /// Asked wherever a call reaches for a page of the program that isn't there yet: has it taken more than one may while little is left? The page is then out of reach, the call ends with what
 /// it has, and `front` makes room. Without this one read of 1 GB from /dev/zero took the whole machine.
 @inline fn call_full(mut w: World) -> bool needs { std.Unsafe } { if w.disks.call_from == 0 || w.frames_made < w.disks.look_at || w.frames_made < w.disks.call_from + 512 { return false }; full_now(mut w) }
-fn full_now(mut w: World) -> bool needs { std.Unsafe } { if pages_left(w) >= reserve(w) / 2 { return false }; w.disks.call_full = true; true }
+fn full_now(mut w: World) -> bool needs { std.Unsafe } { if pages_left(w) >= (if w.air_old { reserve(w) / 2 } else { last_air(w) }) { return false }; w.disks.call_full = true; true }
 /// Such a call has ended. If it had nothing to show yet, room is made, for which a program may have to go, and it is done again: what it brought in is still there.
 fn full_again(mut w: World, nr: u64, r0: i64) -> i64 needs { K, std.Unsafe } {
     let r = r0
@@ -124,25 +129,30 @@ fn look_for_room(mut w: World) -> bool needs { K, std.Unsafe } {
     if w.swap_due.len() > 0 { swap_groups(mut w) }
     let keep = reserve(w)
     let left = pages_left(w)
+    if w.short_say && left < keep * 6 { if w.lows.len() >= 24 { w.lows.drop_front(8) }; w.lows.push((K.ticks(), left)) }
     // first what the kernel itself no longer needs, then pages of files
     if left < keep * 2 { rings_back(mut w); pieces_drop(mut w) }
     if left < keep * 2 { left = squeeze(mut w, keep * 2, left < keep) }
     // when that did not bring enough, it is not asked again for every few calls
-    if left < keep || (left < keep * 2 && w.frames_made >= w.disks.tired) { reclaim(mut w, keep * 3 - left, left < keep); left = pages_left(w); w.disks.tired = if left < keep * 2 { w.frames_made + 1024 } else { 0 } }
+    let last = last_air(w)
+    if left < last || (left < keep * 2 && w.frames_made >= w.disks.tired) { reclaim(mut w, keep * 3 - left, left < keep); left = pages_left(w); w.disks.tired = if left < keep * 2 { w.frames_made + 1024 } else { 0 } }
     let gone = false
-    let short = left < keep
+    let short = left < last
+    let over_ = false
     // pages of files that went and had to be read again, over and over: the programs need more than there is, though something can always be thrown out
     let files = w.disks.queue.len() - w.disks.head
     if files > w.disks.total / 16 { w.disks.back = 0 }
-    if left < keep * 2 && w.disks.back > 2 * std.num.max(files, 1024) { w.disks.back = 0; short = true }
+    if left < keep * 2 && w.disks.back > 2 * std.num.max(files, 1024) { w.disks.back = 0; short = true; over_ = true }
     // old pages of programs, where there is somewhere to write them
-    if short || left < keep * 2 { if swap_out(mut w, keep * 3 - std.num.min(left, keep * 2), 0) > 0 { left = pages_left(w); w.disks.back = 0; short = left < keep } }
-    if short && blocks_drop(mut w) { left = squeeze(mut w, keep * 2, true); short = left < keep }
+    if short || left < keep * 2 { if swap_out(mut w, keep * 3 - std.num.min(left, keep * 2), 0) > 0 { left = pages_left(w); w.disks.back = 0; short = left < last } }
+    if short && blocks_drop(mut w) { left = squeeze(mut w, keep * 2, true); short = left < last }
     // once a program has to go, as many go as it takes for some air: ending just enough each time leaves everybody at the edge, where all that
     // happens is that pages of files go and are read again
+    if w.short_say && short && left < keep * 2 { short_says(w, left, keep, over_) }
     if short { while left < keep * 2 { if !oom(mut w) { break }; gone = true; left = squeeze(mut w, keep * 2, true) } }
     own_share(mut w)
-    w.disks.look_at = w.frames_made + std.num.max(less(left, keep) / 2, 16)
+    if !w.air_old { left = pages_left(w) } // what the kernel just took for itself is no longer there
+    w.disks.look_at = w.frames_made + std.num.max(less(left, last) / 2, 16)
     // whoever ends may take its tasks out of the list
     gone && (w.ended || w.cur >= w.tasks.len() || w.tasks[w.cur].state != 0)
 }
@@ -296,7 +306,8 @@ fn oom(mut w: World) -> bool needs { K, std.Unsafe } {
 }
 /// A long read or write of a file in parts, with a look at the memory between them. BLOCK and everything else is the caller's.
 fn in_parts(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
-    let part = reserve(w) / 4 * PG
+    let big = std.num.min(std.num.max(w.disks.total / 32, 1024), 65536)
+    let part = (if pages_left(w) > big * 2 { big } else { reserve(w) }) / 4 * PG
     let f = open_of(w, arg(w, 0))
     if f == 0 { return disk_call(mut w, nr) }
     let what = w.files[f].kind
@@ -340,3 +351,15 @@ fn in_parts(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
 fn node_look(mut w: World, ino: u32) needs { K, std.Unsafe } { if place_of(w, ino).1.ends_with("/node0/meminfo") { w.disks.node_said = meminfo(mut w) } else if place_of(w, ino).1.ends_with("/node0/vmstat") { w.disks.node_said = vmstat_text(w) } }
 fn node_said(w: World) -> str { w.disks.node_said.clone() }
 fn node_told(w: World) -> str { w.disks.node_said.clone() }
+/// Said before a program has to go: what is left and where it lies, why it is not enough, how fast it went, and who holds how much.
+fn short_says(w: World, left: u64, keep: u64, over_: bool) needs { K, std.Unsafe } {
+    let stock: u64 = 0
+    for k in 0..w.seats.len() { let a = w.seats[k].page; if a != 0 { stock += r64(a + S_WASH) + r64(a + S_WASH + 8) + r64(a + S_WASH + WASH_KIND) + r64(a + S_WASH + WASH_KIND + 8) + (if r64(a + S_WIDE) != 0 { 512 } else { 0 }) } }
+    let all: u64 = 0; let dead: u64 = 0
+    for p in 1..w.procs.len() { if w.procs[p].state != 0 { dead += 1; continue }; let m = w.procs[p].mm; let first = true; for q in 1..p { if w.procs[q].state == 0 && w.procs[q].mm == m { first = false; break } }; if first { all += weight(w, m) } }
+    let c = counted(w)
+    let s = "memory is short${if over_ { ", for files were read again and again" } else { "" }}: $left pages left of ${w.disks.total}, $keep have to be; free ${w.free.len()}, spare ${spare_pages(w)}, not yet forgotten ${w.limbo.len()} + ${w.resting.len()}, rows ${w.pool.back.len() * CHUNK} + ${w.end - w.next}, wide ${wide_left(w)}; besides: seats' stock $stock, the kernel's spares ${K.kern_spares()}, loose ${K.kern_loose()}, its own ${K.blk_used() / 4096}, files ${w.disks.queue.len() - w.disks.head}, memory files ${ram_kb(w) / 4}, programs' own ${c.anon / 4}, tables and pages of all programs $all, dead $dead; left before (us ago):"
+    let now = K.ticks()
+    for x in w.lows { s.push(" ${x.1}(${ns(now - x.0) / 1000})") }
+    say_disk(s)
+}

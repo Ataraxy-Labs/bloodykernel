@@ -11,7 +11,7 @@ import gzip, hashlib, io, os, sys, tarfile
 v, r, blood = sys.argv[1:]; name = f'bloodykernel-{v}-x86_64'
 readme = f'''Bloody Kernel {v}, for x86-64 (Intel Haswell, AMD Zen or newer). Early: do not use it as a wall between users.
 It is an ordinary kernel file for Firecracker: point kernel_image_path at `bloodykernel`.
-To try it you need /dev/kvm, Firecracker on the PATH, Python 3 and Docker:
+To try it you need /dev/kvm, Firecracker on the PATH, Python 3, and Docker for the disk (without it: sudo tools/disk.sh ...):
     tools/disk.sh tools/shell shell.ext4 && python3 tools/machine.py
 More: https://github.com/Ataraxy-Labs/bloodykernel. License: MIT (LICENSE, THIRD-PARTY.md, licenses).
 '''
