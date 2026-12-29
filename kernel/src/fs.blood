@@ -84,7 +84,7 @@ fn World.set_node(mut w: World, ino: u32, n: Node) needs { K, std.Unsafe } {
         if o.known && (o.mode != n.mode || o.uid != n.uid || o.gid != n.gid || o.nlink != n.nlink || o.size != n.size || o.mtime != n.mtime || o.atime != n.atime || o.ctime != n.ctime) { before_change(mut w, ino) }
     }
     if n.disk != 0 && ino & PROC == 0 { disk_note(mut w, ino, n) }
-    if ino & PROC == 0 { loan_look(mut w, ino, n); gen_up(w, gen_node(ino)); if w.cards != 0 { bytes_shut(w, ino) }; w.nodes.put(mut w.heap, ino.to_u64(), n) }
+    if ino & PROC == 0 { loan_look(mut w, ino, n); gen_up(w, gen_node(ino)); if w.cards != 0 { node_moves(w, ino, n) }; w.nodes.put(mut w.heap, ino.to_u64(), n) }
     if n.ov != 0 { ov_mirror(mut w, n) } }
 /// The same when nothing but `opens` is new: no answer about the file or its bytes stands on that.
 fn World.set_opens(mut w: World, ino: u32, n: Node) needs { K, std.Unsafe } { if ino & PROC != 0 || n.ov != 0 || w.rec_on || w.cards == 0 { w.set_node(ino, n) } else { if n.disk != 0 { disk_note(mut w, ino, n) }; w.nodes.put(mut w.heap, ino.to_u64(), n) } }

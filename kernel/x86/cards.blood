@@ -127,10 +127,25 @@ fn pages_shut(w: World, table: u64) needs { K, std.Unsafe } {
     let _ = K.swap32(GOING, 0, c)
 }
 /// Nobody reads through this card any more, and nobody begins to until its word is 0.
-fn pages_out(w: World, c: u64) needs { K, std.Unsafe } {
+fn pages_out(w: World, c: u64) needs { K, std.Unsafe } { readers_out(w, c); w64(c + P_KEY, 0); w64(c + P_FACTS, 0) }
+fn readers_out(w: World, c: u64) needs { K, std.Unsafe } {
     while true { let v = r32(c); if K.swap32(v, v | GOING, c) { break } }
     if w.calls_tease != 5 { let no = (c - w.cards) / CARD_BYTES + 1; for k in 0..w.seats.len() { while K.add(0, w.seats[k].page + S_READS).to_u64() == no {} } } else { w32(c, GOING) }
-    w64(c + P_KEY, 0); w64(c + P_FACTS, 0)
+}
+/// Only what a stat says of the file changes: its bytes may be read on, from the same table and as far as before.
+fn facts_off(w: World, table: u64) needs { K, std.Unsafe } {
+    gen_up(w, gen_table(table))
+    let c = card_pages(w.cards, table)
+    if r64(c + P_KEY) != table || r64(c + P_FACTS) == 0 { return }
+    // whoever copies them now is waited for: new ones are written to the same place
+    readers_out(w, c)
+    w64(c + P_FACTS, 0)
+    let _ = K.swap32(GOING, 0, c)
+}
+/// A file's node is about to become `n`. Times, rights and links are only told; all that `file_tell` looks at must be as it was for its card to stay out.
+fn node_moves(w: World, ino: u32, n: Node) needs { K, std.Unsafe } {
+    let o = w.nodes.get(ino.to_u64())
+    if o.pages != 0 && o.pages == n.pages && o.room == n.room && o.size == n.size && o.kind == n.kind && o.known == n.known && o.host == n.host && o.pipe == n.pipe && o.by == n.by { facts_off(w, o.pages) } else { bytes_shut(w, ino) }
 }
 /// The bytes of a pipe are back in World, and stay there for the rest of the turn.
 fn pipe_shut(mut w: World, p: u64) needs { K, std.Unsafe } {
@@ -194,11 +209,11 @@ fn calls_odd(w: World) -> bool {
 }
 /// Files that somebody else serves, whose room is counted in clusters, whose pages may be out on a disk, or that look different through each mount.
 @inline fn disks_odd(w: World) -> bool { w.disks.user || w.disks.served.len() > 0 || w.disks.fats.len() > 0 || w.swaps.len() > 0 || w.idmaps.len() > 0 }
-/// How much room file `s` of a disk takes is about to change, or did, and nobody sets its node for that. A stat tells it, so the card goes.
+/// How much room file `s` of a disk takes is about to change, or did, and nobody sets its node for that. A stat tells it.
 fn disk_moved(w: World, s: u64) needs { K, std.Unsafe } {
     if w.cards == 0 { return }
     let i = w.disks.kept[s].node
-    if i != 0 { gen_up(w, gen_node(i)); bytes_shut(w, i) }
+    if i != 0 { gen_up(w, gen_node(i)); let t = w.nodes.get(i.to_u64()).pages; if t != 0 { facts_off(w, t) } else { bytes_shut(w, i) } }
 }
 /// Before the program of this seat goes on after a whole turn, or in another's place: whose calls may be answered. The other seats keep theirs only if what this turn
 /// changed (`stir`) did not make them rare.
