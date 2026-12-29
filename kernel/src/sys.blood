@@ -513,7 +513,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             let i: u64 = 0
             while i < w.procs[p].timers.len() && w.procs[p].timers[i].used { i += 1 }
             let x = Clock0 { used: true, sig, value, who, clock: a }
-            if who_cpu is .Some(o) { x.owner_t = o.0; x.owner = o.1; w.cpu_on = true }
+            if who_cpu is .Some(o) { x.owner_t = o.0; x.owner = o.1; cpu_watched(mut w) }
             w.timed_on = true
             if i == w.procs[p].timers.len() { w.procs[p].timers.push(x) } else { w.procs[p].timers[i] = x }
             if put32(mut w, c, i.to_u32()) { 0 } else { -14 }
@@ -536,6 +536,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             if nr == 110 {
                 w.procs[p].timers[a].every = every
                 w.timed_on = true; alarm_anew(mut w)
+                if is_cpu(x.clock) { cpu_watched(mut w) }
                 w.procs[p].timers[a].wall = b & 1 != 0 && (x.clock == 0 || x.clock == 8 || x.clock == 11)
                 w.procs[p].timers[a].at = if first == 0 { 0 } else if b & 1 != 0 { if is_cpu(x.clock) { first } else if x.clock == 0 || x.clock == 8 || x.clock == 11 { from_wall(w, first) } else { first + boot_of(w, x.clock) } } else { now + first }
             }

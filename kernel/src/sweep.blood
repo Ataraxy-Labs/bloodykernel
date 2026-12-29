@@ -227,7 +227,7 @@ fn sys_prlimit(mut w: World, pid: u64, what: u64, new: u64, old: u64) -> i64 nee
         w.procs[p].limits = rest
         if what == 7 { w.procs[p].nofile = v }
         if what == 1 { w.procs[p].fsize = v }
-        if what == 0 && v != 0xffffffffffffffff { w.cpu_on = true }
+        if what == 0 && v != 0xffffffffffffffff { cpu_watched(mut w) }
     }
     if old != 0 && (!put64(mut w, old, had.0) || !put64(mut w, old.wrapping_add(8), had.1)) { return -14 }
     0
@@ -320,7 +320,7 @@ fn cpu_sleep(mut w: World, id: u64, absolute: bool, va: u64) -> i64 needs { K, s
     w.tasks[t].cpu_until = end
     w.stir += 1 // no deadline to go by: whoever runs brings it about
     w.tasks[t].cpu_who = o.1
-    w.cpu_on = true
+    cpu_watched(mut w)
     BLOCK
 }
 /// A process, or a thread, whose processor time others wait for is over: that time stands still from now on, whoever gets its place.
@@ -328,13 +328,21 @@ fn cpu_left(mut w: World, i: u64, thread: bool) {
     for p in 1..w.procs.len() { if w.procs[p].state == 0 { for k in 0..w.procs[p].timers.len() { let x = w.procs[p].timers[k]; if x.at != 0 && is_cpu(x.clock) && x.owner_t == thread && x.owner == i { w.procs[p].timers[k].at = 0 } } } }
     if !thread { for t in 0..w.tasks.len() { if w.tasks[t].state == 1 && w.tasks[t].cpu_until != 0 && w.tasks[t].cpu_who == i { w.tasks[t].cpu_until = 0xffffffffffffffff } } }
 }
-/// Timers, sleeps and limits that count processor time. Looked at on every turn once a program has set one.
+/// From now on processor time is watched. Whoever runs on another seat without an alarm comes out once, or its time would never be looked at.
+fn cpu_watched(mut w: World) needs { K } {
+    if w.cpu_on { return }
+    w.cpu_on = true
+    for k in 0..w.seats.len() { if k != w.who && w.seats[k].loaded && !w.seats[k].timer_on { w.seats[k].fresh = true; nudge(w, k) } }
+}
+/// Timers, sleeps and limits that count processor time. Looked at on every turn from when a program sets one until none is left.
 fn cpu_alarms(mut w: World) needs { K } {
+    let some = false
     for i in 1..w.procs.len() {
         if w.procs[i].state != 0 { continue }
         let used = w.procs[i].cpu
         for k in 0..2u64 {
             let at_ = w.procs[i].cpu_alarm[k * 2]
+            if at_ != 0 { some = true }
             if k == 0 { used = w.procs[i].cpu - w.procs[i].sys } else { used = w.procs[i].cpu }
             if at_ == 0 || used < at_ { continue }
             let every = w.procs[i].cpu_alarm[k * 2 + 1]
@@ -344,6 +352,7 @@ fn cpu_alarms(mut w: World) needs { K } {
         for k in 0..w.procs[i].timers.len() {
             let x = w.procs[i].timers[k]
             if !x.used || x.at == 0 || !is_cpu(x.clock) { continue }
+            some = true
             let v = if x.owner_t { if x.owner < w.tasks.len() { w.tasks[x.owner].cpu } else { 0 } } else { w.procs[x.owner].cpu }
             if v < x.at { continue }
             w.procs[i].timers[k].at = if x.every == 0 { 0 } else { x.at + ((v - x.at) / x.every + 1) * x.every }
@@ -351,12 +360,14 @@ fn cpu_alarms(mut w: World) needs { K } {
         }
         if w.procs[i].limits.len() > 0 {
             let l = limit_of(w, i, 0)
+            if l.0 != 0xffffffffffffffff || l.1 != 0xffffffffffffffff { some = true }
             let s = used / 1000000000
             if l.1 != 0xffffffffffffffff && s >= std.num.max(l.1, 1) { signal_proc(mut w, i, Info { sig: 9, code: 128, pid: 0, value: 0, addr: 0 }) }
             else if l.0 != 0xffffffffffffffff && s >= std.num.max(l.0, 1) && s > w.procs[i].cpu_told { w.procs[i].cpu_told = s; signal_proc(mut w, i, Info { sig: 24, code: 128, pid: 0, value: 0, addr: 0 }) }
         }
     }
-    for t in 0..w.tasks.len() { if w.tasks[t].state == 1 && w.tasks[t].cpu_until != 0 && w.procs[w.tasks[t].cpu_who].cpu >= w.tasks[t].cpu_until { w.tasks[t].woken = true; w.stir += 1 } }
+    for t in 0..w.tasks.len() { if w.tasks[t].state != 2 && w.tasks[t].cpu_until != 0 { some = true; if w.tasks[t].state == 1 && w.procs[w.tasks[t].cpu_who].cpu >= w.tasks[t].cpu_until { w.tasks[t].woken = true; w.stir += 1 } } }
+    if !some { w.cpu_on = false }
 }
 fn timer_fire(mut w: World, i: u64, k: u64, x: Clock0) {
     let note = Info { sig: x.sig, code: -2, pid: k.to_u32(), value: x.value, addr: 0 }
@@ -388,7 +399,7 @@ fn cpu_itimer(mut w: World, which: u64, new: u64, old: u64) -> i64 needs { K, st
         let first = v[2] * 1000000000 + v[3] * 1000
         w.procs[p].cpu_alarm[k] = if first == 0 { 0 } else { now + first }
         w.procs[p].cpu_alarm[k + 1] = v[0] * 1000000000 + v[1] * 1000
-        w.cpu_on = true
+        cpu_watched(mut w)
     }
     0
 }
