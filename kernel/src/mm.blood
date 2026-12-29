@@ -191,6 +191,7 @@ fn fault(mut w: World, m: u64, va: u64, access: u64) -> i64 needs { K, std.Unsaf
         let hole = hole_in(w, v.ino, index)
         if access == 1 {
             if shared {
+                if !disk_room(mut w, v.ino, index) { return BUS }
                 let f = page_to_write(mut w, v.ino, index)
                 if f == 0 { return BUS }
                 if w.saves.len() > 0 { w.shown.push((v.ino, index)) }
@@ -225,6 +226,7 @@ fn fault(mut w: World, m: u64, va: u64, access: u64) -> i64 needs { K, std.Unsaf
     if access == 1 && is_ro(e) {
         if shared {
             let index = (page - v.start + v.off) / PG
+            if !disk_room(mut w, v.ino, index) { return BUS }
             let new = page_to_write(mut w, v.ino, index)
             if new == 0 { return BUS }
             if w.saves.len() > 0 { w.shown.push((v.ino, index)) }

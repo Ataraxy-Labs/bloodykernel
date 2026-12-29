@@ -843,7 +843,7 @@ fn put_stat(mut w: World, va: u64, n: Node, id: u64, ino: u32) -> i64 needs { K,
 fn stat_words(mut w: World, s: u64, n: Node, id: u64, ino: u32) needs { K, std.Unsafe } {
     let _ = K.fill(s, 0, 144)
     w64(s, dev_number(w)); w64(s + 8, id); w64(s + 16, links_told(w, n).to_u64()); w32(s + 24, n.mode | kind_bits(n.kind)); w32(s + 28, uid_seen(w, n.uid)); w32(s + 32, gid_seen(w, n.gid))
-    w64(s + 40, n.rdev.to_u64()); w64(s + 48, if n.kind == N_BLOCK { 0 } else { n.size }); w64(s + 56, read_size(ino).to_u64()); w64(s + 64, if n.sb != 0 { blocks_of(w, n, ino) } else { blocks_told(mut w, n) + aside_count(w, ino, n) * 8 })
+    w64(s + 40, n.rdev.to_u64()); w64(s + 48, if n.kind == N_BLOCK { 0 } else { size_told(w, n) }); w64(s + 56, read_size(ino).to_u64()); w64(s + 64, if n.sb != 0 { blocks_of(w, n, ino) } else { blocks_told(mut w, n) + aside_count(w, ino, n) * 8 })
     w64(s + 72, stamp_s(n.atime)); w64(s + 80, stamp_n(n.atime))
     w64(s + 88, stamp_s(n.mtime)); w64(s + 96, stamp_n(n.mtime))
     w64(s + 104, stamp_s(n.ctime)); w64(s + 112, stamp_n(n.ctime))

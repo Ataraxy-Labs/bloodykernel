@@ -8,7 +8,7 @@ namespace kern
 /// A stretch of a file: blocks `at` to `at + n` of it lie at `to` on the disk. `raw`: they were set aside and hold nothing yet.
 @derive(Copy) pub struct Ext { at: u64, n: u64, to: u64, raw: bool }
 /// What is remembered about a file or folder that belongs to a disk.
-pub struct Kept { fs: u64, node: u32, ino: u32, hot: bool, up: u32, known: bool, exts: Vec<Ext>, tree: Vec<u64>, dirty: Vec<u64>, ndirty: u64, listed: Vec<u64>, attrs: Vec<Attr>, attrs_known: bool, attrs_hot: bool, sectors: u64 = 0, gone_: Vec<u64> = [], holes: Vec<(u64, u64)> = [], fat: Vec<u8> = [], links: u32 = 0, asked: Vec<(u64, u64)> = [] } // asked: blocks from, to of the file that are to have a place though nothing was written there (fallocate). links: what a folder of ext4 says, itself, its dot and the ".." of each folder in it; 1 is too many to count, 0 not known. holes: blocks of the disk it no longer has, given back with the next update
+pub struct Kept { fs: u64, node: u32, ino: u32, hot: bool, up: u32, known: bool, exts: Vec<Ext>, tree: Vec<u64>, dirty: Vec<u64>, ndirty: u64, listed: Vec<u64>, attrs: Vec<Attr>, attrs_known: bool, attrs_hot: bool, sectors: u64 = 0, gone_: Vec<u64> = [], holes: Vec<(u64, u64)> = [], fat: Vec<u8> = [], links: u32 = 0, asked: Vec<(u64, u64)> = [], shifted: bool = false } // asked: blocks from, to of the file that are to have a place though nothing was written there (fallocate). links: what a folder of ext4 says, itself, its dot and the ".." of each folder in it; 1 is too many to count, 0 not known. holes: blocks of the disk it no longer has, given back with the next update
 pub struct Disk {
     few: bool = false, // no more than 65000 links for a folder: this disk has no word for "too many"
     k: i32, on: bool, raw: bool, fixed: bool, bs: u64, blocks: u64, groups: u64, per: u64, iper: u64, isz: u64, first: u64, dsz: u64, sbb: u64, sbo: u64, sums: bool, gsum: bool, seed: u32
@@ -952,6 +952,49 @@ fn disk_punch(mut w: World, ino: u32, a: u64, b: u64) -> bool needs { K, std.Uns
     disk_hot(mut w, s)
     true
 }
+/// The pages of a file changed places: `c` of them went at `a`, or came in there (`up`). What the disk has of the file goes along, and so does what is known of each page.
+/// `was`: how much of the file the disk had before.
+fn disk_shift(mut w: World, ino: u32, a: u64, c: u64, up: bool, was: u64) needs { K, std.Unsafe } {
+    let n = w.nodes.get(ino.to_u64())
+    let s = n.disk.to_u64() - 1
+    let d = w.disks.kept[s].fs
+    if w.disks.all[d].raw || w.disks.all[d].sq != 0 || w.disks.all[d].us != 0 || w.disks.all[d].fat != 0 { return }
+    disk_exts(mut w, s)
+    let per = PG / w.disks.all[d].bs
+    let lo = a * per; let by = c * per
+    let old: Vec<Ext> = w.disks.kept[s].exts.clone()
+    let new: Vec<Ext> = []
+    for x in old {
+        let end = x.at + x.n
+        if x.at < lo { new.push(Ext { at: x.at, n: std.num.min(end, lo) - x.at, to: x.to, raw: x.raw }) }
+        if end <= lo { continue }
+        let p = std.num.max(x.at, lo)
+        if up { new.push(Ext { at: p + by, n: end - p, to: x.to + p - x.at, raw: x.raw }); continue }
+        let q = std.num.min(std.num.max(p, lo + by), end)
+        if q > p { w.disks.kept[s].holes.push((x.to + p - x.at, q - p)) }
+        if end > q { new.push(Ext { at: q - by, n: end - q, to: x.to + q - x.at, raw: x.raw }) }
+    }
+    w.disks.kept[s].exts = new
+    w.disks.kept[s].shifted = true
+    // pages not written yet stay so in their new places
+    let marks: Vec<u64> = []
+    std.mem.swap(mut marks, mut w.disks.kept[s].dirty)
+    w.disks.all[d].dirties = less(w.disks.all[d].dirties, w.disks.kept[s].ndirty)
+    w.disks.kept[s].ndirty = 0
+    let bits: Vec<(u64, u32)> = []
+    if w.disks.parts.len() > 0 { for k in w.disks.parts.keys() { if k >> 32 == s { bits.push((k & 0xffffffff, w.disks.parts.lookup(k) ?? 0xffffffff)) } }; for x in bits { let _ = w.disks.parts.remove(s << 32 | x.0) } }
+    for i in 0..marks.len() * 64 {
+        if marks[i / 64] >> i % 64 & 1 == 0 { continue }
+        if i < a { page_hot(mut w, s, i) } else if up { page_hot(mut w, s, i + c) } else if i >= a + c { page_hot(mut w, s, i - c) }
+    }
+    for x in bits { if x.0 < a { let _ = w.disks.parts.insert(s << 32 | x.0, x.1) } else if up { let _ = w.disks.parts.insert(s << 32 | x.0 + c, x.1) } else if x.0 >= a + c { let _ = w.disks.parts.insert(s << 32 | x.0 - c, x.1) } }
+    for i in a..std.num.min(pages_in(n.size), n.room) { if pg(n, i) != 0 { listed(mut w, s, i) } else { list_clear(mut w, s, i) } }
+    let m = w.nodes.get(ino.to_u64())
+    m.host_len = if was <= a * PG { was } else if up { was + c * PG } else if was >= (a + c) * PG { was - c * PG } else { a * PG }
+    w.set_node(ino, m)
+    disk_moved(w, s)
+    disk_hot(mut w, s)
+}
 /// fallocate: `a` to `b` of a file are to have a place on the disk. -28 when there is not enough.
 fn disk_reserve(mut w: World, ino: u32, a: u64, b: u64) -> i64 needs { K, std.Unsafe } {
     let n = w.nodes.get(ino.to_u64())
@@ -972,7 +1015,8 @@ fn disk_reserve(mut w: World, ino: u32, a: u64, b: u64) -> i64 needs { K, std.Un
     // the room is taken now, or the next one who asks would get it as well
     disk_sync(mut w, d)
 }
-/// Whether `n` bytes at `a` of a file all have their blocks already: writing over them needs no room, however full the disk is.
+/// Whether `n` bytes at `a` of a file all have their blocks already: writing over them needs no room, however full the disk is. Room that was set aside counts
+/// too, as long as the list of stretches still has a place once what was written stands apart in it. Asked right after disk_sync, so that nothing else waits.
 fn disk_placed(mut w: World, ino: u32, a: u64, n: u64) -> bool needs { K, std.Unsafe } {
     let x = w.nodes.get(ino.to_u64())
     if x.kind != N_FILE || x.disk == 0 || n == 0 || a >> 62 != 0 || n > x.size || a > x.size - n { return false }
@@ -982,11 +1026,39 @@ fn disk_placed(mut w: World, ino: u32, a: u64, n: u64) -> bool needs { K, std.Un
     disk_exts(mut w, s)
     let bs = w.disks.all[d].bs
     let lo = a / bs; let hi = (a + n + bs - 1) / bs; let need = hi - lo
-    for y in w.disks.kept[s].exts { if y.raw { continue }; let p = std.num.max(lo, y.at); let q = std.num.min(hi, y.at + y.n); if p < q { need -= q - p } }
-    need == 0
+    let more: u64 = 0
+    for y in w.disks.kept[s].exts { let p = std.num.max(lo, y.at); let q = std.num.min(hi, y.at + y.n); if p < q { need -= q - p; if y.raw { more += 2 } } }
+    need == 0 && (more == 0 || list_fits(w, s, more))
+}
+/// Whether page `i` of a file may be written to through a program's memory: there is room for it, or it has its blocks. A page that is let in without room
+/// would only be missed when it goes to the disk, and then the whole disk stops.
+fn disk_room(mut w: World, ino: u32, i: u64) -> bool needs { K, std.Unsafe } {
+    let d = disk_of(w, ino)
+    if d == 0 { return true }
+    d -= 1
+    if w.disks.all[d].raw || w.disks.all[d].sq != 0 || w.disks.all[d].us != 0 || w.disks.all[d].fat != 0 || w.disks.all[d].fixed || w.disks.all[d].busy { return true }
+    let bs = w.disks.all[d].bs
+    if (w.disks.all[d].dirties * PG + PG + 65536) / bs + 64 <= w.disks.all[d].free { return true }
+    let s = w.nodes.get(ino.to_u64()).disk.to_u64() - 1
+    if i / 64 < w.disks.kept[s].dirty.len() && w.disks.kept[s].dirty[i / 64] >> i % 64 & 1 != 0 { return true }
+    if disk_sync(mut w, d) != 0 { return false }
+    if (PG + 65536) / bs <= w.disks.all[d].free { return true }
+    let size = w.nodes.get(ino.to_u64()).size
+    i * PG < size && disk_placed(mut w, ino, i * PG, std.num.min(PG, size - i * PG))
+}
+/// Whether the list of a file's stretches can grow by `more` with the blocks it has and those that are free.
+fn list_fits(w: World, s: u64, more: u64) -> bool {
+    let d = w.disks.kept[s].fs
+    let row = w.disks.kept[s].exts.len() + more
+    let most = (w.disks.all[d].bs - 16) / 12
+    let all: u64 = 0
+    while row > 4 { row = (row + most - 1) / most; all += row }
+    all <= w.disks.kept[s].tree.len() + w.disks.all[d].free
 }
 /// Whether a write of `n` bytes goes over what the file already has. To its end is never that.
 fn disk_over(mut w: World, nr: u64, f: u64, at_: u64, n: u64) -> bool needs { K, std.Unsafe } {
+    // a hole gives room back: all it may need is a place in the list for what it cuts in two, and for the pages at its ends
+    if nr == 47 && arg(w, 1) & 0xfe == 2 { let s = w.nodes.get(w.files[f].ino.to_u64()).disk.to_u64() - 1; disk_exts(mut w, s); return list_fits(w, s, 5) }
     if nr != 64 && nr != 66 && nr != 68 && nr != 70 && nr != 287 { return false }
     if w.files[f].flags & 0x400 != 0 || nr == 287 && arg(w, 5) & 0x10 != 0 { return false }
     let along = nr == 64 || nr == 66 || nr == 287 && at_ == 0xffffffffffffffff
@@ -1170,6 +1242,14 @@ fn disk_kid(mut w: World, up: u32, ino: u32, here: bool) needs { std.Unsafe } {
     w.disks.kept[s].links = if had.to_u64() + 1 > MOST_LINKS { 1 } else { had + 1 }
 }
 /// How many links a node says it has.
+/// A folder of a disk is as long as its blocks, which grow behind the back of its node (dir_out).
+fn size_told(w: World, n: Node) -> u64 {
+    if n.kind != N_DIR || n.disk == 0 { return n.size }
+    let k = n.disk.to_u64() - 1
+    let d = w.disks.kept[k].fs
+    if w.disks.all[d].fat != 0 || w.disks.all[d].sq != 0 || w.disks.all[d].raw || w.disks.all[d].us != 0 { return n.size }
+    std.num.max(n.size, blocks_in(w.disks.kept[k].exts) * w.disks.all[d].bs)
+}
 fn links_told(w: World, n: Node) -> u32 { if n.kind == N_DIR && n.disk != 0 && n.nlink > 0 { let k = w.disks.kept[n.disk.to_u64() - 1].links; if k > 0 { return k } }; n.nlink }
 /// Whether a folder can take no further folder.
 fn dir_most(w: World, dir: u32) -> bool needs { std.Unsafe } {
@@ -1409,7 +1489,8 @@ fn file_put_out(mut w: World, s: u64, k: i32, bs: u64, buf: u64) -> bool needs {
     let ino = w.disks.kept[s].node
     let n = w.nodes.get(ino.to_u64())
     let d = w.disks.kept[s].fs
-    let changed = holes_out(mut w, s)
+    let changed = holes_out(mut w, s) || w.disks.kept[s].shifted
+    w.disks.kept[s].shifted = false
     let keep = (std.num.min(n.host_len, n.size) + bs - 1) / bs
     while w.disks.kept[s].exts.len() > 0 {
         let l = w.disks.kept[s].exts.len() - 1
@@ -1936,7 +2017,8 @@ fn disk_call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             }
             if f != 0 && swap_held(w, w.files[f].ino, false) != 0 { return -26 }
             r = front_plain(mut w, nr)
-            if nr == 47 && r == 0 && k > 0 && b & 0xfe == 0 { let i = w.files[f].ino; let end = std.num.min(c + d, w.node(i).size); return disk_reserve(mut w, i, c, end) }
+            if nr == 47 && r == 0 && k > 0 && (b & 0xfe == 0 || b & 0xfe == 0x10) { let i = w.files[f].ino; let end = std.num.min(c + d, w.node(i).size); return disk_reserve(mut w, i, c, end) }
+            if nr == 47 && r == 0 && k > 0 && (b & 0xfe == 8 || b & 0xfe == 0x20) { return disk_sync(mut w, k - 1) }
         }
         33 | 34 | 36 | 56 => {
             if nr != 56 || c & 0x40 != 0 { for e in 0..w.disks.all.len() { if w.disks.all[e].on && !w.disks.all[e].fixed && w.disks.all[e].ifree < w.disks.all[e].nhot + 16 {

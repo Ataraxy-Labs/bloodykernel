@@ -534,6 +534,7 @@ fn sys_fallocate(mut w: World, fd: u64, mode: u64, off: u64, len: u64) -> i64 ne
             x.size = n.size + len
             w.set_node(ino, x)
         }
+        if n.disk != 0 { disk_shift(mut w, ino, off / PG, len / PG, what == 0x20, n.host_len) }
         if w.saves.len() > 0 { let z = pages_in(w.node(ino).size); save_mark(mut w, ino, 0, z) }
         touch(mut w, ino)
         return 0
