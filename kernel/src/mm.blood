@@ -358,6 +358,7 @@ fn show_piece(mut w: World, v: Range, page: u64, s: u64, asked: u64, wide: u64, 
     let last = if n.pages == 0 { 0 } else { std.num.min(n.room, pages_in(n.size)) }
     let free_ = shared && v.prot & X == 0 && shares_fit(w, v, n)
     let p = from_
+    if !shared && !alone && n.room <= FLAT && w.asides.len() == 0 && w.around_tease == 0 { if show_row(w, v, s - (page - from_) / PG * 8, from_, to, n.pages, last, asked != 1 || wide <= 65536) { return } }
     while p < to {
         let q = s - (page - from_) / PG * 8 + (p - from_) / PG * 8
         if r64(q) == 0 && (p == asked || !alone) {
@@ -377,6 +378,32 @@ fn show_piece(mut w: World, v: Range, page: u64, s: u64, asked: u64, wide: u64, 
         }
         p += PG
     }
+}
+
+/// The pages from `from_` to `to` that are ours and in memory, which are nearly all of a program: every start of one comes by here with some hundred of them. False: something is left to do about
+/// the others. `holes`: a page that is not in memory is something, too.
+@overflow(wrap) fn show_row(w: World, v: Range, q0: u64, from_: u64, to: u64, list: u64, last: u64, holes: bool) -> bool needs { K, std.Unsafe } {
+    let k = (from_ - v.start + v.off) / PG
+    let all = k + (to - from_) / PG
+    let end = std.num.min(all, last)
+    let whole = end == all || !holes
+    let q = q0
+    let owner = w.side.owner; let refs = w.side.refs; let id = w.id
+    let code = v.prot & X != 0; let clean = w.side.code
+    let plain = entry(0, v.prot, false, false)
+    while k < end {
+        let f = r32(list + k * 4).to_u64()
+        if r64(q) == 0 {
+            if f == 0 { if holes { whole = false } } else if r32(owner + f / CHUNK * 4) & 0x7fffffff == id {
+                let u = refs + f * 4
+                w32(u, r32(u) + 1)
+                if code && r8(clean + f) == 0 { show_code(w, f) }
+                w64(q, plain + f * PG)
+            } else { whole = false }
+        }
+        k += 1; q += 8
+    }
+    whole
 }
 
 /// Code written through the data side has to be pushed out before the processor may run it.
@@ -812,6 +839,22 @@ fn mm_fork(mut w: World, m: u64) -> u64 needs { K, std.Unsafe } {
 }
 /// A page goes that came with its neighbour: was it ever used? What only the kernel touched, for a call, counts as not used.
 fn ahead_gone(mut w: World, e: u64) needs { std.Unsafe } { if E_USED != 0 && e & E_USED == 0 && e & E_SHARED == 0 && users(w, frame_of(e)) == 1 { w.ahead_idle += 1 } }
+/// Of the pages in a table that goes, those that somebody else has too: one user less each, and the place is empty.
+@overflow(wrap) fn drop_row(w: World, l3: u64, from_: u64, to: u64) needs { std.Unsafe } {
+    let owner = w.side.owner; let refs = w.side.refs; let id = w.id
+    let k = next_used(l3, from_, to)
+    while k < to {
+        let e = r64(l3 + k * 8)
+        let f = frame_of(e)
+        if e & 1 != 0 && r32(owner + f / CHUNK * 4) & 0x7fffffff == id {
+            let u = refs + f * 4
+            let n = r32(u)
+            if n > 1 { w32(u, n - 1); w64(l3 + k * 8, 0) }
+        }
+        k += 1
+        if k < to && r64(l3 + k * 8) == 0 { k = next_used(l3, k, to) }
+    }
+}
 fn mm_drop(mut w: World, m: u64) needs { K, std.Unsafe } {
     w.mms[m].users -= 1
     if w.mms[m].users > 0 { return }
@@ -843,6 +886,7 @@ fn mm_drop(mut w: World, m: u64) needs { K, std.Unsafe } {
             let k = va >> 12 & 511
             let stop_at = k + ((if next < end { next } else { end }) - va) / PG
             va += (stop_at - k) * PG
+            if !w.ahead_say && !w.drop_late { drop_row(w, l3, k, stop_at) }
             while true { k = next_used(l3, k, stop_at); if k == stop_at { break }; let e = r64(l3 + k * 8); if e & 1 != 0 { if w.ahead_say { ahead_gone(mut w, e) }; drop_frame(mut w, frame_of(e)) } else if is_swp(e) { swp_free(mut w, e) }; k += 1 }
         }
     }

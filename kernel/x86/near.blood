@@ -107,8 +107,8 @@ fn spaces_free(mut w: World) needs { K, std.Unsafe } {
     w.spaces.clear()
     w.space = NO_MM
 }
-/// The ranges of a space change: what its card says of them is over. Its lock is held, or nobody runs in it.
-fn near_wipe(mut w: World, m: u64) needs { K, std.Unsafe } { if !w.many || w.mms[m].card == 0 || w.near_tease == 2 { return }; if w.space != m { space_take(mut w, m) }; for i in 0..AREAS { w64(w.mms[m].card + C_RANGES + i * 24 + 8, 0) }; w64(w.mms[m].card + C_HIGH, 0) }
+/// The ranges of a space change: what its card says of them is over. Its lock is held, or nobody runs in it. Behind C_HIGH nothing was ever written since the last time.
+fn near_wipe(mut w: World, m: u64) needs { K, std.Unsafe } { if !w.many || w.mms[m].card == 0 || w.near_tease == 2 { return }; if w.space != m { space_take(mut w, m) }; let c = w.mms[m].card; for i in 0..r64(c + C_HIGH) { w64(c + C_RANGES + i * 24 + 8, 0) }; w64(c + C_HIGH, 0) }
 
 /// [a, b) of a space changes: its card forgets that and nothing else. What is left of a range has the same rights as before, so it stays true. Wiping the whole card had every range of the program
 /// go the long way once after each mmap, munmap, mprotect and brk.

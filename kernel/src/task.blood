@@ -1018,7 +1018,9 @@ fn exec(mut w: World, first: u32, path: Vec<u8>, args0: Vec<Vec<u8>>, env: Vec<V
     let handed: i64 = -1
     if give.0 != 0 { w.at_m = give.1; let f = file_new(mut w, F_REG, give.0, 0); handed = fd_new(mut w, f, false, 0); release_ino(mut w, give.0) }
     w.procs[p].acts_n += 1
-    for i in 1..65u64 { if w.procs[p].acts[i].handler != 1 { w.procs[p].acts[i] = Act {} } else { w.procs[p].acts[i] = Act { handler: 1 } } }
+    let acts: Vec<Act> = Vec.filled(w.procs[p].acts.len(), Act {})
+    for i in 0..acts.len() { if w.procs[p].acts[i].handler == 1 { acts[i].handler = 1 } }
+    w.procs[p].acts = acts
     let slash: u64 = 0
     for i in 0..name_from.len() { if name_from[i] == '/' { slash = i + 1 } }
     w.tasks[t].name = std.text.from_utf8_lossy(name_from[slash..std.num.min(name_from.len(), slash + 15)])
