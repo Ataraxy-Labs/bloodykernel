@@ -346,6 +346,58 @@ fn seat_passes(mut w: World, k: u64, t: u64, f: u64) -> bool needs { K, std.Unsa
     calls_open(mut w, k)
     true
 }
+/// A read from an empty pipe, by a program that just woke another one who waits in such a read himself: two that send each other messages. It lies down as `step` would have it
+/// lie down, the other gets its answer here, and nobody looks for who might run. 1: not touched. 2: it lies down, and the round looks for somebody. 0: the other one goes on.
+fn seat_waits(mut w: World, k: u64, t: u64, f: u64) -> u64 needs { K, std.Unsafe } {
+    if w.tasks[t].short_at != w.stir || w.stir != w.still_stir || w.events + w.wakes != w.still_at || w.calls & 63 == 63 || w.made > w.sweep_at || net_first(w) || w.disks.flight != 0 || w.disks.landing != 0 { return 1 }
+    if w.held != 0 || w.filters_on || w.fixed || w.tracing || w.keeps || w.fans.len() > 0 || w.perfs.len() > 0 || w.yielded || w.heap.wait.len() > 0 || w.frames_made >= w.disks.look_at || K.kern_short() != 0 { return 1 }
+    let p = reads_plain(w, t, r64(f + X_DI))
+    if p == ALL || r64(f + X_DX) == 0 || w.tasks[t].done != 0 || w.tasks[t].vfork || w.tasks[t].fill_to != 0 || w.tasks[t].opening != 0 { return 1 }
+    w64(f + F_DO, 0)
+    pipe_shut(mut w, p)
+    if waiting(w, p) != 0 || w.pipes[p].writers == 0 { return 1 }
+    w.calls += 1
+    let nr = asked(mut w)
+    w.tasks[t].hears = false; w.tasks[t].timed = false; w.tasks[t].away = false
+    all_rest(mut w)
+    w.tasks[t].state = 1
+    if !w.tasks[t].napping { w.tasks[t].napping = true; w.tasks[t].naps += 1; w.tasks[t].waits += 1; let q = w.tasks[t].proc; w.procs[q].had[1] += 1 }
+    w.tasks[t].seen = w.events
+    ears_open(mut w, t, nr)
+    // the one it woke, but not more often in a row than `sync_first` would
+    let x = w.seats[k].partner
+    if x == 0 || x == t + 1 || w.seats[k].favours >= 8 || w.poke || w.repoll || w.poller == k + 1 || r64(f + F_DO) & 14 != 0 || r64(w.seats[k].page + S_KEEP + K_DROPS) != 0 { return 2 }
+    let i = x - 1
+    if w.tasks[i].state != 1 || w.tasks[i].on != 0 || w.tasks[i].frozen || w.tasks[i].trap || w.tasks[i].paged || w.tasks[i].away || w.tasks[i].deadline != 0 || w.tasks[i].done != 0 || w.tasks[i].fill_to != 0 || w.tasks[i].vfork || w.tasks[i].regs.len() < 9 || w.tasks[i].regs[8] != 63 { return 2 }
+    if !just_runs(w, i) || w.tasks[i].cpus != w.tasks[t].cpus || (w.tasks[i].rs != 0 && w.tasks[i].rs_cpu != k.to_u32() + 1) { return 2 }
+    let from_ = reads_plain(w, i, w.tasks[i].regs[0])
+    if from_ == ALL || waiting(w, from_) == 0 { return 2 }
+    near_back(mut w, k)
+    charge_left(mut w)
+    sync_learn(mut w, t)
+    w.seats[k].partner = 0; w.seats[k].favours += 1
+    took_turn(mut w, i)
+    switch_to(mut w, i)
+    w.seats[k].cur = i; w.seats[k].turn_at = w.turn_at
+    let rc = read_file(mut w, open_of(w, arg(w, 0)), arg(w, 1), arg(w, 2), .None)
+    if rc == BLOCK { return 2 }
+    calm(mut w, i)
+    count_io(mut w, i, 63, rc)
+    w64(f, rc.to_u64())
+    call_done(mut w)
+    if w.poke || w.repoll || r64(f + F_DO) & 14 != 0 { return 2 }
+    rouse(mut w)
+    who_card(mut w, f, i)
+    near_open(mut w, k)
+    calls_open(mut w, k)
+    0
+}
+/// The pipe that descriptor `fd` of task `t` reads from, when that is one that waits and has no packets. ALL: anything else.
+fn reads_plain(w: World, t: u64, fd: u64) -> u64 {
+    let f = slot_of(w, w.tasks[t].proc, fd & 0xffffffff)
+    if f == 0 || w.files[f].kind != F_READ_END || w.files[f].flags & (O_NONBLOCK | O_PATH) != 0 || w.pipes[w.files[f].a].packet { return ALL }
+    w.files[f].a
+}
 /// The short way of a seat, with the lock in hand: what `seat_turn` would find unchanged is not looked at. Answers what `short_one` does, 1 also when anything asks for the
 /// whole turn. What moves `stir` or `events`, leaves pages to forget, or wants another seat's or the poller's eye goes the long way after the answer.
 fn seat_short(mut w: World, k: u64) -> u64 needs { K, std.Unsafe } {
@@ -360,9 +412,13 @@ fn seat_short(mut w: World, k: u64) -> u64 needs { K, std.Unsafe } {
     // has to do it after all, that says so once more, and finds next to nothing left
     user_done(mut w)
     let r = short_one(mut w, t, f)
+    if r == 1 && w.timer_on && r64(f + X_AX) & 0xffffffff == 0 { return seat_waits(mut w, k, t, f) }
     if r == 4 { return if seat_passes(mut w, k, t, f) { 0 } else { 2 } }
-    if r != 0 { return r }
+    // all it did was wake somebody: he is called, and this program goes on. Its alarm is set, so whoever gets no processor now has his turn when that rings
+    let told = r == 2 && w.timer_on && w.stir == w.still_stir && !w.yielded && !w.ranks && w.tasks[t].state == 0 && !w.tasks[t].frozen
+    if r != 0 && !told { return r }
     if w.poke || w.repoll || r64(f + F_DO) & 14 != 0 || w.tasks[t].pending | w.procs[w.tasks[t].proc].pending != 0 { return 2 }
+    if told { rouse(mut w) }
     if r64(f + F_CARD) != w.stir { who_card(mut w, f, t) }
     calls_tell(mut w)
     w.seats[k].turn_at = w.turn_at // a call that asks for processor time has charged for it up to now
