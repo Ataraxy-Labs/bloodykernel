@@ -421,7 +421,7 @@ pub struct World {
     /// a write over which somebody sleeps, without the lock (owe.blood), and how often; shared memory without a name filled in a row by the program itself (row_on)
     /// only said with short=say: how many pages were left at the last looks (x86/room.blood). air=old: the limits of memory as they were
     lows: Vec<(u64, u64)> = [], short_say: bool = false, air_old: bool = false
-    owe_on: bool = false, owe_n: u64 = 0, owe_late: u64 = 0, owf_on: bool = true, owf_n: u64 = 0, fstat_on: bool = true, fills_on: bool = true, fills_n: u64 = 0
+    owe_on: bool = false, owe_n: u64 = 0, owe_late: u64 = 0, owf_on: bool = false, owf_n: u64 = 0, fstat_on: bool = true, fills_on: bool = true, fills_n: u64 = 0
     /// less work in every turn, each with its switch: time=all, wakes=stir, still=few, timers=look
     lean_time: bool = true, lean_wakes: bool = true, lean_still: bool = true, lean_timers: bool = true, wakes: u64 = 0
     /// clock=each, rouse=copy: as before. `tick_`: this turn's one look at the clock (tick_take), 0: none so far
