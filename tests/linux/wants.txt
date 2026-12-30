@@ -12,3 +12,10 @@ tied to a device
  letters b'' b'' (b'lo', 'ok', b'lo\x00', 1) (b'nothere0', 'ENODEV', b'lo\x00', 1) (b'nothere0\x00', 'ENODEV', b'lo\x00', 1) (b'averylongnameofadevice', 'ENODEV', b'lo\x00', 1) (b'lo\x00rest', 'ok', b'lo\x00', 1) (b'', 'ok', b'', 0) (b'lo\x00', 'ok', b'lo\x00', 1) (b'\x00', 'ok', b'', 0)
   by number [(1, 'ok', 1, b'lo\x00', 'EINVAL', 'EINVAL'), (7777, 'ok', 7777, 'ENODEV', 'EINVAL', 'EINVAL'), (0, 'ok', 0, b'', b'', 0), (-1, 'EINVAL', 0, b'', b'', 0), (1, 'ok', 1, b'lo\x00', 'EINVAL', 'EINVAL'), (-1, 'EINVAL', 1, b'lo\x00', 'EINVAL', 'EINVAL')]
  without the right to raw packets ['ok', 'EPERM', 'EPERM', 'EPERM', 'ENODEV', 'EPERM', 'EPERM', 'EINVAL']
+only told
+ tcp words of a packet 64 ENOPROTOOPT its queue ENOPROTOOPT memory 36 7 ENOPROTOOPT limits True before [(0, 0, 0), (0, 0, 0)] a letter waits: to be read True on its way False lost 0
+ tcp6 words of a packet 64 ENOPROTOOPT its queue ENOPROTOOPT memory 36 7 ENOPROTOOPT limits True before [(0, 0, 0), (0, 0, 0)] a letter waits: to be read True on its way False lost 0
+ udp words of a packet 64 ENOPROTOOPT its queue ENOPROTOOPT memory 36 7 ENOPROTOOPT limits True before [(0, 0, 0), (0, 0, 0)] a letter waits: to be read True on its way False lost 0
+ udp6 words of a packet 64 ENOPROTOOPT its queue ENOPROTOOPT memory 36 7 ENOPROTOOPT limits True before [(0, 0, 0), (0, 0, 0)] a letter waits: to be read True on its way False lost 0
+ unix words of a packet 64 ENOPROTOOPT its queue ENOPROTOOPT memory 36 7 ENOPROTOOPT limits True before [(0, 0, 0), (0, 0, 0)] a letter waits: to be read False on its way True lost 0
+ letters words of a packet 64 ENOPROTOOPT its queue ENOPROTOOPT memory 36 7 ENOPROTOOPT limits True before [(0, 0, 0), (0, 0, 0)] a letter waits: to be read False on its way True lost 0

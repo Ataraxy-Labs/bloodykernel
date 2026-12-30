@@ -20,3 +20,11 @@ for n, k in KINDS.items():
     print('  by number', [(i, t(s.setsockopt, 1, 62, i), number(s, 62), get(), get(15), get(0)) for i in (1, 7777, 0, -1, 1, -1)])
 def twice(): s = S.socket(); return [t(s.setsockopt, 1, 62, i) for i in (1, 1, -1, 0)] + [t(s.setsockopt, 1, 25, d) for d in (b'nothere0', b'lo', b'')] + [t(S.socket().setsockopt, 1, 62, -1)]
 print(' without the right to raw packets', capless(twice), flush=True)
+print('only told')
+for n, k in KINDS.items():
+    a, b = S.socketpair(*k) if k[0] == 1 else (S.socket(*k), None); d = a
+    if b is None and k[1] == 1: l = S.socket(*k); l.bind(('', 0)); l.listen(); a.connect(l.getsockname()); b = l.accept()[0]
+    elif b is None: b = S.socket(*k); b.bind(('::1' if k[0] == 10 else '127.0.0.1', 0)); a.connect(b.getsockname())
+    f = lambda s: struct.unpack('9I', s.getsockopt(1, 55, 64)); was = f(a), f(b); a.send(b'x' * 1000); now = f(a), f(b)
+    print('', n, 'words of a packet', number(a, 48), t(a.setsockopt, 1, 48, 1), 'its queue', t(a.setsockopt, 1, 56, 1), 'memory', len(a.getsockopt(1, 55, 64)), len(a.getsockopt(1, 55, 7)), t(a.setsockopt, 1, 55, 1), 'limits', all((x[1], x[3]) == (number(s, 8), number(s, 7)) for s, x in zip((a, b), now)),
+          'before', [(x[0], x[2], x[8]) for x in was], 'a letter waits: to be read', now[1][0] >= 1000, 'on its way', now[0][2] >= 1000, 'lost', now[1][8], flush=True)
