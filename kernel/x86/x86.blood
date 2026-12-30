@@ -383,9 +383,32 @@ fn talks(w: World, t: u64, f: u64) -> bool needs { std.Unsafe } {
     let k = w.files[g].kind
     k == F_READ_END || k == F_WRITE_END || k == F_PAIR || k == F_COUNT || k == F_SO
 }
-/// Calls that make and remove names: open, rename, mkdir, rmdir, link, unlink, symlink, openat, mkdirat, unlinkat, renameat, renameat2. Mostly nobody is woken by them, so
-/// that no alarm has to be there. A name on a disk that has to be asked for takes the whole turn (`seat_odd`).
-const NAMES: [u64; 12] = [2, 82, 83, 84, 86, 87, 88, 257, 258, 263, 264, 316]
+/// Calls that make and remove names or say whose a file is: open, rename, mkdir, rmdir, creat, link, unlink, symlink, chmod, fchmod, chown, fchown, lchown, openat, mkdirat, fchownat, unlinkat, renameat,
+/// linkat, symlinkat, fchmodat, renameat2, fchmodat2. Mostly nobody is woken by them, so that no alarm has to be there. A name on a disk that has to be asked for takes the whole turn (`seat_odd`).
+const NAMES: [u64; 5] = [0x4, 0x7dfc0000, 0, 0, 0x1000000000001796]
+@inline fn names_nr(x: u64) -> bool { if x < 320 { NAMES[x / 64] >> x % 64 & 1 != 0 } else { x == 452 } }
+/// Such a call by a program about which nothing is rare: `step`, `front` and `disk_call` would look at what else a call can need, one after the other, and find that it is nothing. False: they have to.
+fn names_step(mut w: World, t: u64) -> bool needs { K, std.Unsafe } {
+    if !w.lean_still || w.group_on || w.mine_n > 0 || w.tasks[t].fill_to != 0 || w.heap.wait.len() > 0 || w.swap_due.len() > 0 || w.swaps.len() > 0 || w.disks.fats.len() > 0 || w.disks.prompt || w.disks.lands.len() > 0 { return false }
+    if w.disks.hot.len() + w.disks.open_.len() > 0 && K.blk_since() > w.disks.next { return false }
+    for e in w.disks.all { if e.on && !e.fixed && e.ifree < e.nhot + 16 { return false } }
+    w.asked_in = false; w.tasks[t].hears = false; w.tasks[t].timed = false; w.tasks[t].away = false
+    if w.mounted { w.start_m = 0; w.at_m = 0 }
+    let nr = asked(mut w)
+    disk_fits(mut w)
+    w.may_hold = may_hold(w, nr)
+    w.in_call = true
+    w.disks.call_from = w.frames_made + 1
+    let rc = call(mut w, nr)
+    w.disks.call_from = 0
+    if w.disks.call_full { rc = full_again(mut w, nr, rc) }
+    w.in_call = false; w.may_hold = false
+    if w.disk_held { w.disk_held = false; if rc < 0 { rc = BLOCK } }
+    if rc == BLOCK { all_rest(mut w) }
+    let id = w.tasks[t].tid
+    step_ends(mut w, t, id, nr, 0, rc)
+    true
+}
 /// Either kind of call where `short_one` had no answer (`r` as it said): it is asked in full, but the rest of the turn is only gone through when it changed more than who is ready.
 fn seat_steps(mut w: World, k: u64, t: u64, f: u64, r: u64) -> u64 needs { K, std.Unsafe } {
     if w.tasks[t].short_at != w.stir || w.stir != w.still_stir || w.calls & 63 == 63 || w.made > w.sweep_at || net_first(w) || w.disks.flight != 0 || w.disks.landing != 0 { return r }
@@ -394,7 +417,7 @@ fn seat_steps(mut w: World, k: u64, t: u64, f: u64, r: u64) -> u64 needs { K, st
     near_back(mut w, k)
     w.calls += 1
     w.tick_ = 0
-    step(mut w)
+    if !names_nr(r64(f + X_AX) & 0xffffffff) || !names_step(mut w, t) { step(mut w) }
     w.tick_ = 0
     if w.ended || w.stopped.len() > 0 || w.pour_ || !w.loaded || w.cur != t || w.tasks[t].state == 2 { return 2 }
     let nr = r64(f + 64)
@@ -459,7 +482,7 @@ fn seat_short(mut w: World, k: u64) -> u64 needs { K, std.Unsafe } {
     user_done(mut w)
     let r = short_one(mut w, t, f)
     if r == 1 && w.timer_on && r64(f + X_AX) & 0xffffffff == 0 { r = seat_waits(mut w, k, t, f); if r != 1 { return r } }
-    if (r == 1 || r == 3) && (w.timer_on && talks(w, t, f) || NAMES.any({ y => y == r64(f + X_AX) & 0xffffffff })) { return seat_steps(mut w, k, t, f, r) }
+    if (r == 1 || r == 3) && (w.timer_on && talks(w, t, f) || names_nr(r64(f + X_AX) & 0xffffffff)) { return seat_steps(mut w, k, t, f, r) }
     if r == 2 && w.timer_on && w.tasks[t].state == 1 { let nr = r64(f + 64); watch_news(mut w, t, nr); return seat_hands(mut w, k, t, f) }
     if r == 4 { return if seat_passes(mut w, k, t, f) { 0 } else { 2 } }
     // all it did was wake somebody: he is called, and this program goes on. Its alarm is set, so whoever gets no processor now has his turn when that rings
