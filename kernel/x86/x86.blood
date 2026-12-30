@@ -1289,7 +1289,7 @@ fn run_many(move w0: World, n: u64) -> World needs { K, std.Unsafe } fails { Hal
     x
 }
 
-const MAP_KNOWN: u64 = 0x1ff973
+const MAP_KNOWN: u64 = 0xff9f3
 const MAP_LOW: u64 = 0x40
 /// Room for a new mapping; with MAP_32BIT the first that lies between 1 and 2 GB, or where the program hoped if that is below 2 GB.
 fn low_gap(mut w: World, m: u64, hint: u64, n: u64, flags: u64) -> u64 {

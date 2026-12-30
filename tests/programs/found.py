@@ -323,3 +323,14 @@ def first_fault(): # two things are wrong: which one is told
     def user(): os.chmod('.', 0o755); os.setresgid(9, 9, 9); os.setresuid(9, 9, 9); return sc(2, b'.', 2, 0), sc(2, b'.', 0x201, 0)
     return a, b, d, child(user)
 T('the first fault', first_fault)
+
+# memory moved: what would fail changes nothing first, and lengths go round as they do on Linux
+def moved():
+    P = 4096; m = sc(9, 0, 32 * P, 3, 0x22, -1, 0); c.memset(L(m), 65, 32 * P); at = lambda k: ctypes.string_at(m + k * P, 1); sh = sc(9, 0, 4 * P, 3, 0x21, -1, 0); c.memset(L(sh), 66, P)
+    sc(10, m + 8 * P, P, 1); a = [sc(25, m, 2 * P, 2 * P, 5, m + P), sc(25, m, 2 * P, 2 * P, 5, m + 1), sc(25, m + 7 * P, 2 * P, 2 * P, 5, m + 20 * P), at(0), at(1), at(7)]
+    d = sc(25, sh, -1, 2 * P, 3, m + 24 * P) == m + 24 * P, at(24), at(26); sc(11, m + 30 * P, P)
+    return a, d, sc(25, m + 30 * P, -1, P, 0, 0), sc(25, m, -1, P, 0, 0), sc(25, m, P, -1, 1, 0), sc(9, 0, -1, 3, 0x22, -1, 0)
+T('memory moved', moved)
+def sure(): # what a mapping must know, or be refused
+    f = os.open('sync', 0x42, 0o600); os.write(f, b'x' * 4096); r, w = os.pipe(); return [sc(9, 0, 4096, 3, k, f, 0) if isinstance(sc(9, 0, 4096, 3, k, f, 0), str) else 'ok' for k in (3, 0x80003, 0x4003, 1)], sc(9, 0x20000000, 4096, 3, 0x100013, f, 0), sc(9, 0, 4096, 1, 1, w, 0), sc(9, 0, 4096, 1, 1, r, 0), sc(9, 0, 4096, 3, 1, r, 0)
+T('mappings that must be sure', sure)

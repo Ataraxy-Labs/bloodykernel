@@ -51,3 +51,5 @@ who can tell (([0, 0, 0, 0, 0, 0], [0, 8192, 8192, 0, 0, 0]), ['ENOTTY', 0, 0, '
 memory that may be locked (8388608, 8388608)
 a timer that has rung ([((0, 0), False, False), ((3600, 0), True, True)], ['0x8000', '0x18000', '0x8400'])
 the first fault (['EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EBADF', 'EINVAL'], ['ESPIPE', 'EBADF', 'EBADF', 'ESPIPE', 'EBADF', 'ESPIPE', 'EBADF'], ['EPERM', 'EINVAL', 'EPERM', 'EINVAL', 'EINVAL', 'EISDIR', 'EISDIR', ['ENOTSUP', 'EPROTONOSUPPORT', 'EINVAL', 'ESOCKTNOSUPPORT', 'ESOCKTNOSUPPORT', 'EINVAL', 'ESOCKTNOSUPPORT', 'ESOCKTNOSUPPORT', 'EINVAL', 'ENOTSUP', 'EPROTONOSUPPORT', 'EINVAL', 'ESOCKTNOSUPPORT', 'ESOCKTNOSUPPORT', 'EINVAL', 'ESOCKTNOSUPPORT', 'ESOCKTNOSUPPORT', 'EINVAL'], 'EINVAL', 'EINVAL'], ("('EISDIR', 'EISDIR')", 0))
+memory moved (['EINVAL', 'EINVAL', 'EFAULT', b'A', b'A', b'A'], (True, b'B', b'A'), 'EFAULT', 'EINVAL', 'EINVAL', 'ENOMEM')
+mappings that must be sure (['ok', 'ENOTSUP', 'ok', 'ok'], 'ENOTSUP', 'EACCES', 'ENODEV', 'EACCES')

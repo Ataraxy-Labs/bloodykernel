@@ -23,6 +23,7 @@ fn map_new(mut w: World, hint: u64, len0: u64, prot0: u64, flags: u64, fd: u64, 
     if flags & 0x20 == 0 && open_of(w, fd) == 0 { return -9 }
     if flags & 0x40000 != 0 { return -22 } // no huge pages, as in a kernel without hugetlbfs
     if len0 == 0 { return -22 }
+    if len0 > 0xfffffffffffff000 { return -12 }
     if flags & 3 == 3 && (flags & 0x20 != 0 || flags & ~known & ~0x4000000u64 != 0 || flags & 0x80000 != 0) { return if flags & 0x20 != 0 { -22 } else { -95 } }
     if no_wx(w, prot0) { return -13 }
     if no_room(w, std.num.min(len0, LIMIT), prot0 & 2 != 0 && flags & 1 == 0) { return -12 }
@@ -47,7 +48,7 @@ fn map_new(mut w: World, hint: u64, len0: u64, prot0: u64, flags: u64, fd: u64, 
         let f = open_of(w, fd)
         if f == 0 { return -9 }
         let k = w.files[f].kind
-        if k == F_SO && w.socks[w.files[f].a].fam == PACKET { ino = w.socks[w.files[f].a].pk.ino; if off != 0 || ino == 0 || len0 != w.node(ino).size { return -22 }; bits = bits | SHARED } else if k == F_PERF { if !shared || off != 0 { return -22 }; let a = w.files[f].a; let r = ring_mapped(mut w, a, len0, prot & W != 0); if r < 0 { return r }; ino = r.to_u32() } else if k == F_URING { ino = ring_map(w, w.files[f].a, off); if ino == 0 || !shared { return -22 }; if len > w.node(ino).size { return -22 }; ring_at = true } else if k == F_ZERO { if shared && w.files[f].flags & 3 == 0 { if prot & W != 0 { return -13 }; bits = bits | NO_WRITE } } else if k != F_REG || w.files[f].ino & PROC != 0 { return -19 } else {
+        if k == F_SO && w.socks[w.files[f].a].fam == PACKET { ino = w.socks[w.files[f].a].pk.ino; if off != 0 || ino == 0 || len0 != w.node(ino).size { return -22 }; bits = bits | SHARED } else if k == F_PERF { if !shared || off != 0 { return -22 }; let a = w.files[f].a; let r = ring_mapped(mut w, a, len0, prot & W != 0); if r < 0 { return r }; ino = r.to_u32() } else if k == F_URING { ino = ring_map(w, w.files[f].a, off); if ino == 0 || !shared { return -22 }; if len > w.node(ino).size { return -22 }; ring_at = true } else if k == F_ZERO { if shared && w.files[f].flags & 3 == 0 { if prot & W != 0 { return -13 }; bits = bits | NO_WRITE } } else if k != F_REG || w.files[f].ino & PROC != 0 { return no_map(w, f, shared && prot & W != 0, flags & 0x10 != 0 && hint % PG != 0) } else {
             let acc = w.files[f].flags & 3
             if acc == 1 || w.files[f].flags & O_PATH != 0 { return -13 }
             if shared && prot & W != 0 && acc != 2 { return -13 }
@@ -87,6 +88,8 @@ fn map_new(mut w: World, hint: u64, len0: u64, prot0: u64, flags: u64, fd: u64, 
     if w.perfs.len() > 0 { perf_mapped(mut w, va, va + len) }
     va.to_i64()
 }
+/// A file without memory to show: what else is wrong with the call is told first.
+fn no_map(w: World, f: u64, writes: bool, crooked: bool) -> i64 { let acc = w.files[f].flags & 3; if crooked { -22 } else if acc == 1 || writes && acc != 2 { -13 } else { -19 } }
 fn sys_munmap(mut w: World, a0: u64, len: u64) -> i64 needs { K, std.Unsafe } {
     let a = untag(a0)
     if a % PG != 0 || len == 0 || a >= LIMIT || len > LIMIT - a { return -22 }
@@ -100,14 +103,16 @@ fn sys_munmap(mut w: World, a0: u64, len: u64) -> i64 needs { K, std.Unsafe } {
 }
 fn sys_mremap(mut w: World, a0: u64, old0: u64, new0: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
     let a = untag(a0)
-    if flags & ~1u64 != 0 || old0 == 0 { return remap(mut w, a, old0, new0, flags, arg(w, 4)) }
-    if a % PG != 0 || new0 == 0 || new0 > 0xfffffffffffff000 || old0 > LIMIT || a >= LIMIT { return -22 }
-    if new0 > LIMIT { return TOO_LONG }
-    let old = (old0 + PG - 1) / PG * PG
-    let new = (new0 + PG - 1) / PG * PG
+    // rounding up may go past the end, and then it is no length at all
+    let old = old0.wrapping_add(PG - 1) / PG * PG
+    let new = new0.wrapping_add(PG - 1) / PG * PG
+    if flags & ~1u64 != 0 || old == 0 { return remap(mut w, a, old, new, flags, arg(w, 4)) }
+    if a % PG != 0 || new == 0 { return -22 }
+    if new > LIMIT { return TOO_LONG }
     let m = w.procs[me(w)].mm
     let i = range_at(w, m, a)
     if i == w.mms[m].maps.len() { return -14 }
+    if old > LIMIT - a { return if new < old { -22 } else { -14 } }
     let v = w.mms[m].maps[i]
     if v.flags & SEALED != 0 { return -1 }
     if new <= old { if new < old { if sealed(w, m, a + new, a + old) { return -1 }; pages_go(mut w, m, (old - new) / PG); unmap(mut w, m, a + new, a + old) }; return a.to_i64() } // over any number of maps

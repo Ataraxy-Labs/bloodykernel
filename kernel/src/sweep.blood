@@ -407,25 +407,29 @@ fn cpu_itimer(mut w: World, which: u64, new: u64, old: u64) -> i64 needs { K, st
 
 // ---- moving mappings
 
-fn remap(mut w: World, a: u64, old0: u64, new0: u64, flags: u64, to0: u64) -> i64 needs { K, std.Unsafe } {
-    if flags & ~7u64 != 0 || (flags & 6 != 0 && flags & 1 == 0) || a % PG != 0 || new0 == 0 { return -22 }
-    if new0 > LIMIT || a >= LIMIT || old0 > LIMIT - a { return -22 }
-    let m = w.procs[me(w)].mm
-    let old = (old0 + PG - 1) / PG * PG
-    let new = (new0 + PG - 1) / PG * PG
-    if flags & 4 != 0 && old0 != new0 { return -22 }
+fn remap(mut w: World, a: u64, old0: u64, new: u64, flags: u64, to0: u64) -> i64 needs { K, std.Unsafe } {
+    let old = old0
+    // everything is looked at before anything goes, as since Linux 6.17
+    if flags & ~7u64 != 0 || (flags & 6 != 0 && flags & 1 == 0) || a % PG != 0 || new == 0 || new > LIMIT { return -22 }
     let fixed = flags & 2 != 0
-    if fixed && (to0 % PG != 0 || to0 >= LIMIT || new > LIMIT - to0 || (to0 < a + old && a < to0 + new)) { return -22 }
-    if fixed && to0 < 0x10000 { return -1 }
+    let stays = flags & 4 != 0
+    if stays && old != new { return -22 }
+    if (fixed || stays) && (to0 % PG != 0 || to0 > LIMIT - new || (to0 < a.saturating_add(old) && a < to0 + new)) { return -22 }
+    let m = w.procs[me(w)].mm
     let i = range_at(w, m, a)
     if i == w.mms[m].maps.len() { return -14 }
+    if old > LIMIT - a { return if new < old { -22 } else { -14 } }
     if sealed(w, m, a, a + std.num.max(old, PG)) || fixed && sealed(w, m, to0, to0 + new) { return -1 }
     if old == 0 && w.mms[m].maps[i].flags & SHARED == 0 { return -22 }
+    // to a place of its own, as long as it was, may go what lies in several maps, with nothing between some
+    if !(fixed && old == new) && std.num.min(old, new) > w.mms[m].maps[i].end - a { return -14 }
+    if new > old && w.mms[m].maps[i].flags & LOCKED != 0 && !lock_fits(w, m, new - old) { return -11 }
     if new > old && no_room(w, new - old, false) { return -12 }
+    if fixed && to0 < 0x10000 { return -1 }
     if fixed { unmap(mut w, m, to0, to0 + new) }
     if old > new { unmap(mut w, m, a + new, a + old); old = new }
     // DONTUNMAP names a place it would like, as mmap does
-    let near_ = if flags & 4 != 0 && to0 % PG == 0 && to0 >= 0x10000 && to0 < MMAP_TOP && new < MMAP_TOP - to0 { let k = range_from(w, m, to0); k == w.mms[m].maps.len() || w.mms[m].maps[k].start >= to0 + new } else { false }
+    let near_ = if stays && to0 >= 0x10000 && to0 < MMAP_TOP && new < MMAP_TOP - to0 { let k = range_from(w, m, to0); k == w.mms[m].maps.len() || w.mms[m].maps[k].start >= to0 + new } else { false }
     let to = if fixed || near_ { to0 } else { gap(mut w, m, new) }
     if to == 0 { return -12 }
     i = range_at(w, m, a)
@@ -439,17 +443,17 @@ fn remap(mut w: World, a: u64, old0: u64, new0: u64, flags: u64, to0: u64) -> i6
     let parts: Vec<Range> = []
     let p = a
     while p < a + old {
-        let k = range_at(w, m, p)
-        if k == w.mms[m].maps.len() { return -14 }
+        let k = range_from(w, m, p)
+        if k == w.mms[m].maps.len() || w.mms[m].maps[k].start >= a + old { break }
         let v = w.mms[m].maps[k]
+        p = std.num.max(p, v.start)
         let end = std.num.min(v.end, a + old)
         parts.push(Range { start: p, end, off: if v.ino == 0 { 0 } else { v.off + (p - v.start) }, ..v })
         p = end
     }
-    if parts.len() > 1 && new != old { return -14 }
     move_pages(mut w, m, a, old, to)
     for v in parts { if v.ino != 0 { hold_ino(mut w, v.ino) } }
-    if flags & 4 == 0 { cut(mut w, m, a, a + old) }
+    if !stays { cut(mut w, m, a, a + old) }
     for v in parts { moved_code(mut w, m, v, v.start, to + (v.start - a)); add(mut w, m, Range { start: to + (v.start - a), end: if v.end == a + old { to + new } else { to + (v.end - a) }, ..v }) }
     to.to_i64()
 }
