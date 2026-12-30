@@ -297,6 +297,7 @@ fn net_option(w: World, h: i32, level: i32, name: i32) -> i64 needs { K, std.Uns
 }
 fn net_accept(mut w: World, f: u64, va: u64, len_at: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
     if flags & ~0x80800u64 != 0 { return -22 }
+    if fds_full(w) { return -24 }
     if w.files[f].came.len() > 0 { return inner_accept(mut w, f, va, len_at, flags) }
     if w.files[f].lis == 1 { return if w.files[f].flags & O_NONBLOCK != 0 { net_dry(mut w, f, IN); -11 } else { BLOCK } }
     addr_room(w)

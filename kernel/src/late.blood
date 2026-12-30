@@ -76,7 +76,7 @@ fn sys_clone3(mut w: World, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
     if flags & 0x100000800 == 0x100000800 { return -22 }
     if x[9] > 32 || (x[8] == 0) != (x[9] == 0) { return -22 }
     if x[5] > LIMIT || x[6] > LIMIT || x[5] + x[6] > LIMIT { return -22 }
-    if flags & 0x1000 != 0 && user(mut w, x[1], true) == 0 { return -14 }
+    if flags & 0x1000 != 0 { if user(mut w, x[1], true) == 0 { return -14 }; if fds_full(w) { return -24 } }
     if fork_first(mut w, flags) { return BLOCK }
     let p = me(w)
     let home = w.procs[p].own.group
@@ -95,6 +95,7 @@ fn clone_fd(mut w: World, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64
     if flags & 0x1000 == 0 { return sys_clone(mut w, flags, stack, ptid, tls, ctid) }
     if flags & 0x500000 != 0 { return -22 }
     let t = w.cur
+    if w.tasks[t].done == 0 && fds_full(w) { return -24 }
     let rc = sys_clone(mut w, flags & ~0x1000u64, stack, ptid, tls, ctid)
     let tid = if rc == BLOCK { w.tasks[t].done } else if rc > 0 { rc.to_u64() } else { return rc }
     let fd = pidfd_new(mut w, tid.to_u32(), 0)
@@ -251,6 +252,7 @@ fn mq_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64
         let rc = get_text(mut w, a, 256, mut s)
         if rc < 0 { return rc }
         if s.len() == 0 { return if nr == 180 { -22 } else { -2 } }
+        if nr == 180 && fds_full(w) { return -24 }
         if s.contains('/') { return -13 }
         let ipc = w.procs[p].own.ipc
         let h = q_home(mut w, ipc)

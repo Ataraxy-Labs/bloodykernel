@@ -955,6 +955,7 @@ fn so_connect(mut w: World, f: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
 fn so_unheard(mut w: World, s: u64, a: Ad, port: u32) -> i64 needs { K } { w.socks[s].err = 110; w.socks[s].fresh = true; w.socks[s].silent = quiet_clock(w) + 134000000000; w.socks[s].to = a; w.socks[s].me.port = port; -115 }
 fn so_accept(mut w: World, f: u64, va: u64, len_at: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
     if flags & ~0x80800u64 != 0 { return -22 }
+    if fds_full(w) { return -24 } // and whoever waits there goes on waiting
     let s = w.files[f].a
     if w.socks[s].typ == 2 || w.socks[s].typ == 3 { return -95 }
     if w.socks[s].st != 1 { return -22 }

@@ -72,6 +72,8 @@ fn file_new(mut w: World, kind: u8, ino: u32, flags: u32) -> u64 needs { K, std.
     w.file_low = w.files.len() - 1
     w.files.len() - 1
 }
+/// Whether the program has no descriptor left. Asked before a call makes, empties or takes something that is of no use without one.
+fn fds_full(w: World) -> bool { let p = me(w); let i = w.procs[p].fd_low; while i < w.procs[p].fds.len() && w.procs[p].fds[i].file != 0 { i += 1 }; i >= w.procs[p].nofile }
 /// Puts an open file at the lowest free descriptor from `least` up. A negative error number when there are too many.
 fn fd_new(mut w: World, file: u64, cloexec: bool, least: u64) -> i64 needs { K, std.Unsafe } {
     let p = me(w)
@@ -260,6 +262,7 @@ fn openat_go(mut w: World, dir: u64, va: u64, flags0: u32, mode: u32) -> i64 nee
     let flags = if flags0 & O_PATH != 0 { flags0 & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) } else { flags0 }
     if flags & O_CREAT != 0 && flags & O_DIRECTORY != 0 { return -22 } // since 6.4: it made a file, not a folder
     if flags & O_TMPFILE != 0 && (flags & O_DIRECTORY == 0 || flags & 3 == 0) { return -22 }
+    if fds_full(w) { let name: Vec<u8> = []; let r = get_text(mut w, va, 4096, mut name); return if r < 0 { r } else if name.len() == 0 { -2 } else { -24 } }
     let t = nowhere()
     if flags & O_TMPFILE != 0 {
         let rc = find(mut w, dir, va, true, mut t)

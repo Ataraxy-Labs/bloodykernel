@@ -105,3 +105,12 @@ def odd_time(): signal.pthread_sigmask(0, [10]); os.kill(os.getpid(), 10); m = c
 T('a time that is none', lambda: child(odd_time))
 T('utimensat', lambda: (sc(280, -100, b'f', 0, 1), sc(280, -100, b'f', 0, 0x100)))
 T('memfd', lambda: hex(sc(72, os.memfd_create('m'), 3, 0)))
+
+# without a free descriptor nothing is made, emptied or taken from a queue
+def no_more():
+    import resource, socket
+    open('t', 'w').write('abc'); u = socket.socket(socket.AF_UNIX); u.bind('door'); u.listen(4); v = socket.socket(socket.AF_UNIX); v.connect('door'); v.send(b'hi'); resource.setrlimit(7, (30, 4096)); last = [os.dup(0) for _ in range(30 - len(os.listdir('/proc/self/fd')) + 1)][-1]
+    a = [sc(2, b'new', 0x42, 0o600), os.path.exists('new'), sc(2, b't', 0x201, 0), os.path.getsize('t'), sc(2, b'', 0, 0), sc(2, 1, 0, 0), sc(240, b'q1', 0x42, 0o600, 0), sc(43, u.fileno(), 0, 0), sc(43, u.fileno(), 0, 0)]
+    p = sc(56, 0x1000 | 17, 0, st, 0, 0); os._exit(0) if p == 0 else 0; a += [p, sc(61, -1, st, 0, 0)]
+    os.close(last); a.append(sc(240, b'q1', 0, 0, 0)); n = sc(43, u.fileno(), 0, 0); return a, n == last, os.read(n, 9)
+T('no descriptor left', lambda: child(lambda: (signal.alarm(20), no_more())[1]))

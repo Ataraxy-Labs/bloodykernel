@@ -16,3 +16,4 @@ places in what has none [[0, 0, 0, 'EINVAL'], [0, 0, 0, 'EINVAL'], [0, 0, 0, 'EI
 a time that is none ("('EINVAL', 10)", 0)
 utimensat ('EINVAL', 0)
 memfd 0x8002
+no descriptor left ("(['EMFILE', False, 'EMFILE', 3, 'ENOENT', 'EFAULT', 'EMFILE', 'EMFILE', 'EMFILE', 'EMFILE', 'ECHILD', 'ENOENT'], True, b'hi')", 0)
