@@ -1038,7 +1038,10 @@ fn sys_symlink(mut w: World, target: u64, dir: u64, va: u64) -> i64 needs { K, s
 fn sys_link(mut w: World, dir: u64, va: u64, dir2: u64, va2: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
     let ino: u32 = 0
     if flags & ~0x1400u64 != 0 { return -22 }
-    if flags & 0x1000 != 0 { let f = open_of(w, dir); if f == 0 { return -9 }; w.at_m = w.files[f].m; ino = w.files[f].ino; if ino == 0 { return -2 } } else {
+    // the descriptor itself only when there is no path: AT_EMPTY_PATH allows that, it does not ask for it
+    let first: Vec<u8> = []
+    if flags & 0x1000 != 0 { let r = get_text(mut w, va, 4096, mut first); if r < 0 { return r } }
+    if flags & 0x1000 != 0 && first.len() == 0 { if dir & 0xffffffff == 0xffffff9c { return -1 }; let f = open_of(w, dir); if f == 0 { return -9 }; w.at_m = w.files[f].m; ino = w.files[f].ino; if ino == 0 { return -2 } } else {
         let rc = find_node(mut w, dir, va, flags & 0x400 != 0, mut ino)
         if rc < 0 { return rc }
     }

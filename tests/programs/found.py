@@ -59,3 +59,6 @@ def opens():
     open('f', 'w').write('abc'); a = sc(2, b'made', 0x200000 | 0x42 | 0x200, 0o600), os.path.exists('made'), sc(2, b'f', 0x200000 | 0x200, 0) > 2, os.path.getsize('f')
     os.makedirs('d', exist_ok=True); return a, sc(2, b'd', 0x10040, 0o600), sc(2, b'g', 0x10042, 0o600), os.path.exists('g'), sc(2, b'd', 0x200, 0), sc(2, b'd', 0x410000, 0o600), sc(2, b'.', 0x400002, 0o600)
 T('open', opens)
+
+def empty_path(): os.path.exists('h') and os.unlink('h'); return sc(265, -100, b'f', -100, b'h', 0x1000), os.path.exists('h'), sc(265, -100, b'', -100, b'i', 0x1000)
+T('linkat with a path', empty_path)
