@@ -404,6 +404,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             let ino: u32 = 0
             if nr == 452 && d & ~0x1100u64 != 0 { return -22 }
             let rc = named_or_fd(mut w, a, b, if nr == 452 { d } else { 0 }, mut ino)
+            if rc == -22 { let f = open_of(w, a); if nr == 452 && d & 0x1000 != 0 && f != 0 && w.files[f].ino == 0 { return odd_set(mut w, f, c.to_u32(), 0xffffffff, 0xffffffff, .None) } } // a pipe has a mode too, and no name
             if rc < 0 { return rc }
             if ino != 0 && w.node(ino).kind == N_LINK { return -95 }
             sys_chmod(mut w, ino, c.to_u32())
@@ -412,6 +413,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             let ino: u32 = 0
             if e & ~0x1100u64 != 0 { return -22 }
             let rc = named_or_fd(mut w, a, b, e, mut ino)
+            if rc == -22 { let f = open_of(w, a); if e & 0x1000 != 0 && f != 0 && w.files[f].ino == 0 { return odd_set(mut w, f, 0xffffffff, c.to_u32(), d.to_u32(), .None) } }
             if rc < 0 { return rc }
             sys_chown(mut w, ino, c.to_u32(), d.to_u32())
         }

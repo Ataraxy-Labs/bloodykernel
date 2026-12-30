@@ -276,6 +276,8 @@ fn sys_madvise(mut w: World, a0: u64, len0: u64, how: u64) -> i64 needs { K, std
 fn advise(mut w: World, m: u64, v: Range, a: u64, b: u64, how: u64) -> i64 needs { K, std.Unsafe } {
     let own_ = v.ino == 0 && v.flags & SHARED == 0
     let stays = v.flags & LOCKED != 0
+    // the page the clocks are read from is no memory of the program's
+    if v.ino != 0 && v.off != 0 && how > 3 && how != 16 && how != 19 && is_code(w, v.ino) { return -22 }
     match how {
         4 | 24 => {
             if how == 4 && stays { return -22 }

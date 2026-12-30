@@ -1567,6 +1567,7 @@ fn copy_piece(mut w: World, from_: u64, to: u64, off_in: u64, off_out: u64, most
     if w.files[a].flags & 3 == 1 { return -9 }
     if off_in != 0 && !range && no_place(w.files[a].kind) { return -29 }
     if w.files[b].flags & 3 == 0 { return -9 }
+    if !range && want == 0 && pipe_writes(w.files[b].kind) { return 0 } // whatever it is that would be read
     if !can_give(w, a) || (range && (w.files[a].kind != F_REG || w.files[b].kind != F_REG)) { return -22 }
     // writing to a file opened for appending: Linux says no, and cat then writes by itself
     if w.files[b].flags & O_APPEND != 0 { return if range { -9 } else { -22 } }

@@ -397,3 +397,11 @@ def once_shut(): # a socket that was shut before it had another end, or whose ot
         for how in (0, 1, 2): s = socket.socket(2, t); s.setblocking(False); o.append((say(lambda: s.shutdown(how)), polled(s), say(lambda: s.recv(5)), say(lambda: s.send(b'a')), say(lambda: s.sendto(b'a', ('127.0.0.1', 9)))))
     l = socket.socket(); l.bind(('127.0.0.1', 0)); l.listen(); a = socket.create_connection(l.getsockname()); b = l.accept()[0]; b.shutdown(2); time.sleep(.1); return o, say(lambda: a.send(b'q')), time.sleep(.1), say(lambda: a.send(b'q')), say(lambda: a.shutdown(2))
 T('once shut', once_shut)
+def comes_along(): # names, descriptors and words that are easy to miss
+    o = []; r = os.pipe()[0]; g = [(1, 1, struct.pack('i', r))]; m = lambda b, *a: (lambda x: (x[0], [(q[0], q[1], len(q[2])) for q in x[1]]))(b.recvmsg(*a))
+    a, b = socket.socketpair(); a.sendmsg([b'abc'], g); o.append((m(b, 0, 99), m(b, 9, 99))); a.sendmsg([b'abc'], g); o.append((m(b, 0, 99, 2), m(b, 0, 99, 2), m(b, 1, 99), m(b, 9, 99)))
+    for t in (1, 2, 5): a, b = socket.socketpair(1, t); a.send(b'q'); a.bind('\0late%d' % t); o.append(b.recvfrom(5))
+    s = socket.socket(); o.append([sc(54, s.fileno(), 0, x, st, 0) for x in (1, 2, 6, 7, 8, 10, 11, 12, 13, 15, 20)]); r, w = os.pipe(); y, z = os.pipe(); o.append((sc(40, w, y, 0, 0), sc(40, w, y, 0, 5)))
+    for f in (r, a.fileno()): o.append((sc(260, f, b'', 5, 6, 0x1000), sc(452, f, b'', 0o640, 0x1000), os.fstat(f).st_uid, oct(os.fstat(f).st_mode)))
+    clock = [int(x.split('-')[0], 16) for x in open('/proc/self/maps') if '[vvar]' in x][0]; o.append([sc(28, clock, 4096, h) for h in (4, 9, 10, 11, 16, 17, 20, 19)]); return o
+T('what comes along', comes_along)
