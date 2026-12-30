@@ -795,7 +795,7 @@ fn disk_node(mut w: World, d: u64, ino: u32, up: u32) -> u32 needs { K, std.Unsa
     let size = r32(p + 4).to_u64() | (if kind == N_FILE { r32(p + 0x6c).to_u64() << 32 } else { 0 })
     let wide = w.disks.all[d].isz > 128 && r16(p + 128) >= 16
     let n = Node { kind, loaded: kind != N_DIR, mode: m & 0xfff, uid: r16(p + 2).to_u32() | r16(p + 0x78).to_u32() << 16, gid: r16(p + 0x18).to_u32() | r16(p + 0x7a).to_u32() << 16, nlink: if kind == N_DIR { 1 } else { r16(p + 0x1a).to_u32() }, size: std.num.min(size, MOST),
-        atime: disk_time(p, 8, if wide { 0x8c } else { 0 }), ctime: disk_time(p, 12, if wide { 0x84 } else { 0 }), mtime: disk_time(p, 16, if wide { 0x88 } else { 0 }) }
+        atime: disk_time(p, 8, if wide { 0x8c } else { 0 }), ctime: disk_time(p, 12, if wide { 0x84 } else { 0 }), mtime: disk_time(p, 16, if wide { 0x88 } else { 0 }), btime: if w.disks.all[d].isz > 128 && r16(p + 128) >= 24 { disk_time(p, 0x90, 0x94) } else { 0 } }
     if kind == N_FILE { n.host_len = n.size }
     if kind == N_FILE || kind == N_DIR { n.marks = r32(p + 0x20) & 0xf8 } // chattr's words have the same places here
     if kind == N_CHAR || kind == N_BLOCK { n.rdev = r32(p + 0x28); if n.rdev == 0 { let v = r32(p + 0x2c); n.rdev = v >> 8 & 0xfff << 8 | v & 255 } }
@@ -1650,7 +1650,7 @@ fn inode_out(mut w: World, s: u64) needs { K, std.Unsafe } {
     w16(p + 2, (n.uid & 0xffff).to_u16()); w16(p + 0x78, (n.uid >> 16).to_u16()); w16(p + 0x18, (n.gid & 0xffff).to_u16()); w16(p + 0x7a, (n.gid >> 16).to_u16())
     let wide = w.disks.all[d].isz > 128 && r16(p + 128) >= 16
     time_out(p, 8, if wide { 0x8c } else { 0 }, n.atime); time_out(p, 12, if wide { 0x84 } else { 0 }, n.ctime); time_out(p, 16, if wide { 0x88 } else { 0 }, n.mtime)
-    if fresh_ && w.disks.all[d].isz > 128 && r16(p + 128) >= 24 { time_out(p, 0x90, 0x94, n.ctime) }
+    if fresh_ && w.disks.all[d].isz > 128 && r16(p + 128) >= 24 { time_out(p, 0x90, 0x94, n.btime) }
     if n.kind != N_DIR { w16(p + 0x1a, std.num.min(n.nlink, 65000).to_u16()) }
     if n.kind == N_FILE { w32(p + 4, low32(n.size)); w32(p + 0x6c, (n.size >> 32).to_u32()) }
     if fresh_ && (n.kind == N_CHAR || n.kind == N_BLOCK) { w32(p + 0x28, n.rdev) }
