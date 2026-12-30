@@ -1,0 +1,8 @@
+enough files True
+forgotten with 3 and different 0 True
+forgotten with 2 and different 0 True
+forgotten with 1 and different 0 True
+a folder half read True
+open files True True True
+where it stands True True
+three read while one forgets ['1', '0', '1', '0', '1', '0']

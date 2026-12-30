@@ -810,6 +810,7 @@ fn ino_of(w: World, ino: u32, n: Node) -> u64 needs { std.Unsafe } {
     if w.pts.len() > 0 { for x in w.pts { if ino == x.dir { return 1 }; if ino == x.mx { return 2 } } }
     if n.kind == N_CHAR && n.rdev >> 8 == 0x88 { return (n.rdev & 255).to_u64() + 3 }
     if n.same != 0 { return ino_of(w, n.same, w.nodes.get(n.same.to_u64())) }
+    if n.disk != 0 { let x = disk_no(w, ino, n); if x != 0 { return x } }
     if n.host == 0 { return if w.base_ino != 0 && ino >= w.base_ino { 100000000 + (ino - w.base_ino).to_u64() } else { (ino.to_u64() + 1000) | n.gen.to_u64() << 32 } }
     let h: u64 = 0xcbf29ce484222325
     let p = n.host

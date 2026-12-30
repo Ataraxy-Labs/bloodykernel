@@ -442,9 +442,13 @@ fn setting_of(mut w: World, ino: u32, line: str) -> i64 needs { K, std.Unsafe } 
     if name == "/proc/sys/vm/drop_caches" {
         let v = signed_of(word) ?? -1
         if v < 1 || v > 4 { return -22 }
-        reclaim(mut w, 1 << 40, true)
+        // 1: the bytes of files, 2: their names and facts, and what was read of the disk's own bookkeeping
+        if v != 2 { reclaim(mut w, 1 << 40, true) }
+        if v & 2 != 0 { names_fold(mut w) }
         for e in 0..w.disks.all.len() { if w.disks.all[e].hot.len() == 0 { d_forget(mut w, e) } }
         for q in 0..w.disks.sqs.len() { sq_forget(mut w, q); w.disks.sqs[q].ends = [] }
+        K.kern_squeeze(); w.disks.stayed = K.kern_loose()
+        let all = w.disks.total; let _ = squeeze(mut w, all, false)
         return 0
     }
     NOT_MINE

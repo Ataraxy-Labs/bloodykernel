@@ -33,6 +33,9 @@ fn sieve_made(mut w: World) needs { K, std.Unsafe } {
     // a bit in eight million, 1 MB, where there are 4 GB or more; else a quarter of that
     let bits: u64 = if w.disks.total >= 1048576 * 9 / 10 { 1 << 23 } else { 1 << 21 }
     w.sieve = K.pages(bits / 8); w.sieve_m = bits - 1
+    sieve_fill(w)
+}
+fn sieve_fill(w: World) needs { std.Unsafe } {
     let i: u64 = 1
     while i < w.dents.len { let e = w.dents.get(i); if e.parent != 0 && e.seq != GONE { sieve_in(w, e.parent, e.name, e.len.to_u64()) }; i += 1 }
 }

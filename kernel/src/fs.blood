@@ -16,6 +16,8 @@ const N_SOCK: u8 = 6
     known: bool = true
     /// the host has been asked for the names in this folder
     loaded: bool = true
+    /// somebody was given a handle of it, which has this node's number (name_to_handle_at)
+    handled: bool = false
     mode: u32 = 0
     uid: u32 = 0
     gid: u32 = 0
@@ -94,7 +96,7 @@ fn node_new(mut w: World, n: Node) -> u32 needs { K, std.Unsafe } {
     w.made += 1
     let m = n
     if m.btime == 0 { m.btime = if n.ctime != 0 { n.ctime } else { n.mtime } }
-    if w.spare_nodes.try_pop() is .Some(i) { m.gen = w.nodes.get(i.to_u64()).gen.wrapping_add(1); gen_up(w, gen_node(i)); bytes_shut(w, i); w.nodes.put(mut w.heap, i.to_u64(), m); return i }
+    if w.spare_nodes.try_pop() is .Some(i) { m.gen = std.num.max(w.nodes.get(i.to_u64()).gen, w.gen_low).wrapping_add(1); gen_up(w, gen_node(i)); bytes_shut(w, i); w.nodes.put(mut w.heap, i.to_u64(), m); return i }
     let i = std.num.max(w.nodes.len, 1)
     w.nodes.put(mut w.heap, i, m)
     i.to_u32()
@@ -675,6 +677,7 @@ fn drop_node(mut w: World, ino: u32) needs { K, std.Unsafe } {
     if w.holed.len() > 0 { w.holed.retain({ x => x != ino }) }
     if w.asides.len() > 0 { aside_gone(mut w, ino) }
     if w.lost.len() > 0 { w.lost.retain({ x => x != ino }) }
+    if n.nlink == 0 { w.dead_n += 1 }
     if n.pages != 0 { let next_ = 0; let last_ = std.num.min(pages_in(n.size), n.room); while true { let i = pg_next(n, next_, last_); if i >= last_ { break }; next_ = i + 1; let f = pg(n, i); if f != 0 { drop_frame(mut w, f.to_u64()); if n.sb != 0 { tm_less(mut w, n.sb) } } } }
     if n.sb != 0 { tm_gone(mut w, n.sb); n.sb = 0 }
     if n.pages != 0 && n.by == w.id && !w.forked { pg_free(mut w, n) }

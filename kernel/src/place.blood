@@ -1010,6 +1010,7 @@ fn mount_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> 
             }
             if !put32(mut w, d, if t.m == 0 { 20 } else { t.m + 19 }) || !put32(mut w, c, 12) { return -14 }
             if room < 12 { return -75 }
+            handle_given(mut w, t.ino)
             if !put32(mut w, c.wrapping_add(4), if t.ino & PROC != 0 { 0x81 } else { 1 }) || !put32(mut w, c.wrapping_add(8), t.ino) || !put64(mut w, c.wrapping_add(12), if t.ino & PROC != 0 { 0 } else { HANDLE ^ w.node(t.ino).gen.to_u64() << 40 }) { return -14 }
             0
         }

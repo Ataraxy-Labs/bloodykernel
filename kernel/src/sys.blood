@@ -821,7 +821,7 @@ fn step(mut w: World) needs { K, std.Unsafe } {
     w.tasks[t].timed = false
     if (nr >= 320 || STILL[nr / 64] >> nr % 64 & 1 == 0) && !(w.lean_still && still_too(nr)) && !(w.null_kill && nr == 129 && arg(w, 1) & 0xffffffff == 0) { w.stir += 1; if !w.lean_timers { w.timed_on = true } }
     if w.heap.wait.len() > 0 { w.heap.settle() }
-    if w.made > w.sweep_at { tidy_files(mut w) }
+    if w.made > w.sweep_at { tidy_files(mut w, false) }
     if w.mounted { w.start_m = 0; w.at_m = 0 } // nothing is left of a call that failed halfway
     let before = w.events
     let grouped = w.group_on
