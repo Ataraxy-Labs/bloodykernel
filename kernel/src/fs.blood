@@ -678,6 +678,7 @@ fn drop_node(mut w: World, ino: u32) needs { K, std.Unsafe } {
     if n.pages != 0 { let next_ = 0; let last_ = std.num.min(pages_in(n.size), n.room); while true { let i = pg_next(n, next_, last_); if i >= last_ { break }; next_ = i + 1; let f = pg(n, i); if f != 0 { drop_frame(mut w, f.to_u64()); if n.sb != 0 { tm_less(mut w, n.sb) } } } }
     if n.sb != 0 { tm_gone(mut w, n.sb); n.sb = 0 }
     if n.pages != 0 && n.by == w.id && !w.forked { pg_free(mut w, n) }
+    if n.kind == N_LINK && n.link != 0 { w.heap.later(n.link, n.size + 1); n.link = 0 }
     n.pages = 0; n.room = 0; n.size = 0; n.host_len = 0; n.acl = 0; n.dacl = 0
     if w.saves.len() > 0 && n.hfd >= 0 { let _ = K.close(n.hfd); n.hfd = -1; w.host_fds -= 1 }
     w.set_node(ino, n)

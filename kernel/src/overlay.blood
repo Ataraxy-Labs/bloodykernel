@@ -258,6 +258,8 @@ fn ov_copy(mut w: World, ino: u32, empty: bool) -> u32 needs { K, std.Unsafe } {
     if n.disk != 0 { c.disk = 0; c.host_len = 0 }
     c.same = if n.same != 0 { n.same } else { ino }
     if empty { c.size = 0; c.host_len = 0 }
+    // its text goes when the file does, so each of them has its own
+    if n.kind == N_LINK && n.link != 0 { c.link = w.heap.bytes(raw_bytes(n.link, n.size)) }
     let i = node_new(mut w, c)
     ov_attrs(mut w, ino, i)
     if n.kind == N_FILE && !empty && w.asides.len() > 0 { let l = w.asides.clone(); for x in l { if x.ino == ino { aside_add(mut w, i, x.a, x.b) } } }
