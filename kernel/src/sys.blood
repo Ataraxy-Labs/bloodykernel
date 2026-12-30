@@ -921,7 +921,7 @@ fn step_ends(mut w: World, t: u64, id: u32, nr: u64, was: u8, rc: i64) needs { K
     if nr >= 63 && nr <= 71 || nr >= 285 && nr <= 287 { count_io(mut w, t, nr, rc) }
     if nr != 139 && !((nr == 221 || nr == 281) && rc == 0) { w64(f, rc.to_u64()) }
     if w.tasks[t].tr { trace_done(mut w) }
-    if w.ops.len() > 0 && w.ops_seen != w.events { ops_move(mut w) }
+    if ops_call(w) { ops_move(mut w) }
 }
 fn calm(mut w: World, t: u64) {
     w.tasks[t].state = 0
@@ -1102,7 +1102,7 @@ fn somebody_ready(w: World) -> bool {
 fn set_timer(mut w: World) needs { K } {
     w.still_stir = w.stir; w.still_at = w.events + w.wakes
     near_look(mut w, 0)
-    let others = w.wants || w.cpu_on || w.capped || w.near_next != 0 || w.sampling || timed(mut w)
+    let others = w.wants || w.cpu_on || w.capped || w.near_next != 0 || w.sampling || (w.ops.len() > 0 && w.ops_soon != 0) || timed(mut w)
     if !others { for x in w.near { let i = x.to_u64(); if i != w.cur && !w.tasks[i].frozen && (w.tasks[i].state == 0 || (w.tasks[i].state == 1 && (w.tasks[i].deadline != 0 || stirred(w, i, 0)))) { others = true; break } } }
     ring_later(mut w, others)
 }
@@ -1149,6 +1149,7 @@ fn go(mut w: World) needs { K, std.Unsafe } fails { Halt } {
             w.tasks[t].restart = false
             call_again(w, t)
         }
+        if ops_call(w) { ops_move(mut w) }
         if fresh_turn || (!w.timer_on && (w.stir != w.still_stir || w.events + w.wakes != w.still_at)) { set_timer(mut w); fresh_turn = false }
         if w.timer_on && w.woke_ev != w.events + w.wakes { woken_next(mut w, t) }
         let one = w.tasks[t].tr && trace_start(mut w)

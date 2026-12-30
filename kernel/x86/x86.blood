@@ -249,8 +249,10 @@ const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040
         let why = w.c.run()?
         user_done(mut w)
         if why != 0 || w.resume || r64(f + X_CALL) == 0 { return why } // set by on_call alone
+        if ops_call(w) { return why }
         let r = short_one(mut w, t, f)
         if r == 0 { continue }
+        if r == 2 { let _ = ops_after(mut w) }
         if r == 1 { return why }
         if r == 4 {
             // the round's own answer to giving way (`go`), without the round
@@ -444,7 +446,7 @@ fn news_odd(mut w: World) -> bool needs { K, std.Unsafe } { w.seats[w.who].spare
 /// Task `t` lies down. The one it woke goes on in its place, but not more often in a row than `sync_first` would let him. 2: the round looks for somebody.
 fn seat_hands(mut w: World, k: u64, t: u64, f: u64) -> u64 needs { K, std.Unsafe } {
     let x = w.seats[k].partner
-    if x == 0 || x == t + 1 || w.seats[k].favours >= 8 || w.stir != w.still_stir || w.poke || w.repoll || w.poller == k + 1 || r64(f + F_DO) & 14 != 0 || r64(w.seats[k].page + S_KEEP + K_DROPS) != 0 { return 2 }
+    if x == 0 || x == t + 1 || w.seats[k].favours >= 8 || w.stir != w.still_stir || w.poke || w.repoll || w.poller == k + 1 || r64(f + F_DO) & 14 != 0 || r64(w.seats[k].page + S_KEEP + K_DROPS) != 0 || ops_call(w) { return 2 }
     let i = x - 1
     if w.tasks[i].state != 1 || w.tasks[i].on != 0 || w.tasks[i].trap || w.tasks[i].paged || w.tasks[i].vfork || !just_runs(w, i) || w.tasks[i].cpus != w.tasks[t].cpus || (w.tasks[i].rs != 0 && w.tasks[i].rs_cpu != k.to_u32() + 1) { return 2 }
     tick_take(mut w)
@@ -485,7 +487,7 @@ fn seat_short(mut w: World, k: u64) -> u64 needs { K, std.Unsafe } {
     let f = w.c.frame
     let t = w.cur
     // ranks and sampling stand in `rare_things`; whoever turns one on moves `stir`
-    if w.ended || w.stopped.len() > 0 || w.poke || w.repoll || !w.loaded || r64(f + X_CALL) == 0 { return 1 }
+    if w.ended || w.stopped.len() > 0 || w.poke || w.repoll || !w.loaded || r64(f + X_CALL) == 0 || ops_call(w) { return 1 }
     if w.tasks[t].state != 0 || w.tasks[t].frozen || w.tasks[t].trap || !may_run(w, t, k) || w.tasks[t].pending | w.procs[w.tasks[t].proc].pending != 0 { return 1 }
     if w.tasks[t].rs != 0 && w.tasks[t].rs_cpu != k.to_u32() + 1 { return 1 }
     w.still_stir = w.stir; w.still_at = w.events + w.wakes
@@ -493,6 +495,7 @@ fn seat_short(mut w: World, k: u64) -> u64 needs { K, std.Unsafe } {
     // has to do it after all, that says so once more, and finds next to nothing left
     user_done(mut w)
     let r = short_one(mut w, t, f)
+    if r != 1 && r != 3 && w.ops.len() > 0 && ops_after(mut w) { r = 2 }
     if r == 1 && w.timer_on && r64(f + X_AX) & 0xffffffff == 0 { r = seat_waits(mut w, k, t, f); if r != 1 { return r } }
     if (r == 1 || r == 3) && (talks(w, t, f) || names_nr(r64(f + X_AX) & 0xffffffff)) { return seat_steps(mut w, k, t, f, r) }
     if r == 2 && w.timer_on && w.tasks[t].state == 1 { let nr = r64(f + 64); watch_news(mut w, t, nr); return seat_hands(mut w, k, t, f) }
@@ -606,7 +609,7 @@ fn rare_things(mut w: World, t: u64) {
     let x = w.tasks[t]
     let odd = w.procs[p].split_up || (w.filters_on && (x.cage.len() > 0 || w.procs[p].strict)) || x.tr || x.own_files || x.own_fs || x.own_ns || x.own_calls[0] != 0 || x.has_old_mask || x.restart || x.pending | w.procs[p].pending != 0
         || w.trace || w.rec_on || w.uf_held || w.uf_ranges.len() > 0 || w.fan_asks.len() > 0 || w.fan_views.len() > 0 || w.saves.len() > 0 || w.asyncs.len() > 0
-        || w.ops.len() > 0 || w.ranks || w.sampling || w.disks.user || w.tf.any || (w.sp.any && (w.procs[p].own.pid | w.procs[p].own.user) != 0)
+        || w.ranks || w.sampling || w.disks.user || w.tf.any || (w.sp.any && (w.procs[p].own.pid | w.procs[p].own.user) != 0)
     if odd { w.tasks[t].short_not = w.stir; w.tasks[t].short_at = 0 } else { w.tasks[t].short_at = w.stir }
 }
 @inline fn boxed_front(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } { front(mut w, nr) }

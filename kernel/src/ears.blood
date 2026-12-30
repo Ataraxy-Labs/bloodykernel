@@ -73,6 +73,8 @@ fn ears_for(mut w: World, nr: u64) -> Option<u64> needs { K, std.Unsafe } {
     let a = arg(w, 0)
     if nr == 101 || nr == 115 || nr == 133 { return .Some(NO_EARS) }
     if nr == 260 || nr == 95 { return .Some(0) }
+    // whoever waits in a ring waits for its answers, and each rings the ring's bell. What makes an answer possible is looked at by whoever brings it (ops_call)
+    if nr == 426 { let f: u64 = 0; return if !w.lean_bells || !w.named_on || ring_file(w, a, arg(w, 3) & 16 != 0, mut f) < 0 { .None } else { ears_at(mut w, f, 1) } }
     if nr == 63 || nr == 65 || nr == 64 || nr == 66 || nr == 207 || nr == 212 || nr == 202 || nr == 242 {
         let f = open_of(w, a)
         return if f == 0 { .None } else { ears_at(mut w, f, if nr == 64 || nr == 66 { 4 } else { 1 }) }
@@ -130,7 +132,7 @@ fn ears_for(mut w: World, nr: u64) -> Option<u64> needs { K, std.Unsafe } {
 @inline fn near_holds(w: World, now: u64) -> bool { !w.tracing && w.near_stir == w.stir && w.near_wide == w.events - w.tight && (w.near_next == 0 || now < w.near_next) }
 /// The next program from `from_` on that only waits for a processor, plus one. 0 when anything else may have to be done first: then `choose` looks at everything, as it also does whenever the timer rings.
 @overflow(wrap) fn next_ready(w: World, from_: u64) -> u64 needs { K } {
-    if w.ranks || w.sampling || w.timed_on || w.cpu_on || w.holding > 0 || w.ops.len() > 0 || w.wgs.len() > 0 || w.capped || w.wants || w.fixed || w.ended || (!w.timer_on && !w.rang_calm) || w.stopped.len() > 0 { return 0 }
+    if w.ranks || w.sampling || w.timed_on || w.cpu_on || w.holding > 0 || ops_call(w) || w.wgs.len() > 0 || w.capped || w.wants || w.fixed || w.ended || (!w.timer_on && !w.rang_calm) || w.stopped.len() > 0 { return 0 }
     let now = turn_clock(w)
     // a machine whose first program has the console always has a desk. It is looked at by `choose_seat`: at least once a millisecond, and at once when something waits to be written there
     if w.desk != 0 && (!w.lean_desk || now >= w.desk_at + 1000000 || w.ttys[w.desk - 1].out.len() > 0) { return 0 }

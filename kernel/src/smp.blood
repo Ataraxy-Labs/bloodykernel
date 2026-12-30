@@ -212,6 +212,7 @@ fn ring(mut w: World, k: u64) needs { K, std.Unsafe } {
 /// it has no alarm, and a program that only computes would never let go.
 /// Who is nudged while already on its way in does not feel it (its program is out): `fresh` makes its next turn a whole one, with a look at the alarm.
 fn rouse(mut w: World) needs { K, std.Unsafe } {
+    if ops_call(w) { ops_move(mut w) } // who waits in a ring is only called for its answer
     if w.ranks { rouse_ranks(mut w) }
     let free: u64 = 0
     let calm: u64 = 0
@@ -333,7 +334,7 @@ fn sync_first(mut w: World, from_: u64) -> u64 {
 /// A call began to wait: whether the seat that watches the clock and the input has to know.
 fn watch_news(mut w: World, i: u64, nr: u64) needs { K, std.Unsafe } {
     if w.poller == 0 || i >= w.tasks.len() { return }
-    if nr == 103 || nr == 107 || nr == 110 || nr == 1037 || w.ops.len() > 0 { w.repoll = true; return }
+    if nr == 103 || nr == 107 || nr == 110 || nr == 1037 || (w.ops_soon != 0 && w.ops.len() > 0 && (w.poll_next == 0 || w.ops_soon < w.poll_next)) { w.repoll = true; return }
     if w.tasks[i].state != 1 { return }
     let d = w.tasks[i].deadline
     if d != 0 && (w.poll_next == 0 || d < w.poll_next) { w.repoll = true }
@@ -581,6 +582,7 @@ fn seat_turn(mut w: World, k: u64, back: u64, why: u64, heard: bool, c: Cpu, bel
         break
     }
     net_turn(mut w)
+    if ops_call(w) { ops_move(mut w) }
     if fresh_ || !w.timer_on {
         let part4 = held_from(w)
         tick_take(mut w)
@@ -632,7 +634,7 @@ fn needs_alarm(mut w: World) -> bool needs { K } {
     let few = near_holds(w, 0)
     for k in 0..(if few { w.near.len() } else { w.tasks.len() }) { let i = if few { w.near[k].to_u64() } else { k }; if w.tasks[i].on == 0 && !w.tasks[i].frozen && may_run(w, i, w.who) && (w.tasks[i].state == 0 || (w.tasks[i].state == 1 && stirred(w, i, 0))) && !sync_kept(w, i, now) { return true } }
     if w.poller != 0 { return false }
-    if w.wants || w.ops.len() > 0 { return true }
+    if w.wants || (w.ops.len() > 0 && (w.ops_soon != 0 || ops_due(w))) { return true }
     if few { if w.near_next != 0 { return true }; for x in w.near { let i = x.to_u64(); if w.tasks[i].state == 1 && w.tasks[i].deadline != 0 { return true } } }
     else { for i in 0..w.tasks.len() { if w.tasks[i].state == 1 && w.tasks[i].deadline != 0 { return true } } }
     if w.timed_on { for p in w.procs { if p.state != 0 { continue }; if p.alarm != 0 { return true }; for x in p.timers { if x.at != 0 && !is_cpu(x.clock) { return true } } } }
@@ -661,10 +663,10 @@ fn own_rang(mut w: World, k: u64) -> bool needs { K, std.Unsafe } {
 /// alarm, that ends the program's turn. Whoever becomes ready later has the alarm of the seat that woke it; when that rings and somebody still waits, `rouse` calls such a seat, too.
 const FAR_MOST: u64 = 50000000
 fn far_off(mut w: World) -> u64 needs { K } {
-    if !w.lean_alarm || w.cpu_on || w.capped || w.sampling || w.ranks || w.weighs || w.pinned || w.wants || w.fixed || w.ops.len() > 0 || w.held != 0 || w.holding > 0 || w.wgs.len() > 0 || w.blocks3 || timed(mut w) { return 0 }
+    if !w.lean_alarm || w.cpu_on || w.capped || w.sampling || w.ranks || w.weighs || w.pinned || w.wants || w.fixed || ops_call(w) || w.held != 0 || w.holding > 0 || w.wgs.len() > 0 || w.blocks3 || timed(mut w) { return 0 }
     let now = turn_clock(w)
     if !near_holds(w, now) { return 0 }
-    let next = w.near_next
+    let next = if w.ops.len() > 0 { first_of(w.near_next, w.ops_soon) } else { w.near_next }
     for x in w.near {
         let i = x.to_u64()
         if i == w.cur || w.tasks[i].on != 0 || w.tasks[i].frozen || w.tasks[i].state == 2 { continue }

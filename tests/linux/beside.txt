@@ -1,0 +1,15 @@
+nobody times 0 0
+nobody answers 0 False
+nobody seen in the ring 0 [(5, -62)]
+sums times 0 0
+sums answers 0 False
+sums seen in the ring 0 [(5, -62)]
+calls times 0 0
+calls answers 0 False
+calls seen in the ring 0 [(5, -62)]
+pids times 0 0
+pids answers 0 False
+pids seen in the ring 0 [(5, -62)]
+naps times 0 0
+naps answers 0 False
+naps seen in the ring 0 [(5, -62)]

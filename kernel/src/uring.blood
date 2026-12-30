@@ -1094,6 +1094,15 @@ fn ops_move(mut w: World) needs { K, std.Unsafe } {
     w.moving = false
 }
 fn ops_due(w: World) -> bool needs { K } { w.ops_seen != w.events || (w.ops_soon != 0 && quiet_clock(w) >= w.ops_soon) }
+/// Whether an entry that waits has to be asked before anything else goes on. As long as none has, every call may take its short way.
+@inline fn ops_call(w: World) -> bool needs { K } { w.ops.len() > 0 && ops_due(w) }
+/// A call answered on a short way left news: whoever waits in a ring for that is asked. True when that changed anything for others.
+fn ops_after(mut w: World) -> bool needs { K, std.Unsafe } {
+    if !ops_call(w) { return false }
+    let was = w.events + w.wakes; let stir = w.stir
+    ops_move(mut w)
+    w.events + w.wakes != was || w.stir != stir
+}
 /// Called when nothing else runs. Returns the next moment an entry wants to be asked.
 fn ops_turn(mut w: World, next: u64) -> u64 needs { K, std.Unsafe } {
     if ops_due(w) { ops_move(mut w) }
