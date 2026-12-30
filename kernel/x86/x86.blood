@@ -269,7 +269,7 @@ const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040
         let x = r64(f + X_AX) & 0xffffffff
         if w.stir != w.still_stir || w.events + w.wakes != w.still_at || w.calls & 63 == 63 || w.made > w.sweep_at || net_first(w) || (if w.disks.flight != 0 { K.blk_out() == 2 } else { w.disks.landing != 0 }) { return 1 }
         if w.tasks[t].short_at != w.stir { if w.tasks[t].short_not != w.stir { rare_things(mut w, t) }; if w.tasks[t].short_at != w.stir { return 1 } }
-        if w.tasks[t].lrun != 0 && lr_notes(w, x) { return 1 }
+        if (w.tasks[t].lrun != 0 && lr_notes(w, x)) || !let_through(w, t, x) { return 1 }
         // six that take no memory and leave nothing behind: a signal's rule, the mask of signals, waking a word, the way back from a handler, a signal to oneself, giving way
         if x == 13 || x == 14 || x == 202 || x == 15 || x == 62 || x == 24 {
             let six = six_at(f + X_DI)
@@ -360,7 +360,7 @@ fn seat_passes(mut w: World, k: u64, t: u64, f: u64) -> bool needs { K, std.Unsa
 /// lie down, the other gets its answer here, and nobody looks for who might run. 1: not touched. 2: it lies down, and the round looks for somebody. 0: the other one goes on.
 fn seat_waits(mut w: World, k: u64, t: u64, f: u64) -> u64 needs { K, std.Unsafe } {
     if w.tasks[t].short_at != w.stir || w.stir != w.still_stir || w.events + w.wakes != w.still_at || w.calls & 63 == 63 || w.made > w.sweep_at || net_first(w) || w.disks.flight != 0 || w.disks.landing != 0 { return 1 }
-    if w.held != 0 || w.filters_on || w.fixed || w.tracing || w.keeps || w.fans.len() > 0 || w.perfs.len() > 0 || w.yielded || w.heap.wait.len() > 0 || w.frames_made >= w.disks.look_at || K.kern_short() != 0 { return 1 }
+    if w.held != 0 || !let_through(w, t, 0) || w.fixed || w.tracing || w.keeps || w.fans.len() > 0 || w.perfs.len() > 0 || w.yielded || w.heap.wait.len() > 0 || w.frames_made >= w.disks.look_at || K.kern_short() != 0 { return 1 }
     let p = reads_plain(w, t, r64(f + X_DI))
     if p == ALL || r64(f + X_DX) == 0 || w.tasks[t].done != 0 || w.tasks[t].vfork || w.tasks[t].fill_to != 0 || w.tasks[t].opening != 0 { return 1 }
     w64(f + F_DO, 0)
@@ -416,7 +416,7 @@ fn names_step(mut w: World, t: u64) -> bool needs { K, std.Unsafe } {
 /// Either kind of call where `short_one` had no answer (`r` as it said): it is asked in full, but the rest of the turn is only gone through when it changed more than who is ready.
 fn seat_steps(mut w: World, k: u64, t: u64, f: u64, r: u64) -> u64 needs { K, std.Unsafe } {
     if w.tasks[t].short_at != w.stir || w.stir != w.still_stir || w.calls & 63 == 63 || w.made > w.sweep_at || net_first(w) || w.disks.flight != 0 || w.disks.landing != 0 { return r }
-    if w.held != 0 || w.filters_on || w.fixed || w.tracing || w.keeps || w.perfs.len() > 0 || w.yielded || w.frames_made >= w.disks.look_at || K.kern_short() != 0 || r64(w.seats[k].page + S_KEEP + K_DROPS) != 0 { return r }
+    if w.held != 0 || !let_through(w, t, r64(f + X_AX) & 0xffffffff) || w.fixed || w.tracing || w.keeps || w.perfs.len() > 0 || w.yielded || w.frames_made >= w.disks.look_at || K.kern_short() != 0 || r64(w.seats[k].page + S_KEEP + K_DROPS) != 0 { return r }
     if r == 1 { w64(f + F_DO, 0) }
     near_back(mut w, k)
     w.calls += 1
@@ -531,7 +531,7 @@ fn waits_here(mut w: World, t: u64) -> bool needs { K, std.Unsafe } {
     for i in 0..7u64 { if r64(c + 8 + i * 8) != x[i] { w64(c + 8 + i * 8, x[i]) } }
     w64(c, w.stir)
 }
-fn who_plain(mut w: World, t: u64) -> bool { if w.tasks[t].short_at != w.stir && w.tasks[t].short_not != w.stir { rare_things(mut w, t) }; w.tasks[t].short_at == w.stir }
+fn who_plain(mut w: World, t: u64) -> bool { if w.tasks[t].short_at != w.stir && w.tasks[t].short_not != w.stir { rare_things(mut w, t) }; w.tasks[t].short_at == w.stir && !judged_too(w, t) }
 /// The answers, in the order of card_of in boot.S.
 fn who_says(w: World, t: u64) -> [u64; 7] {
     let x = w.procs[w.tasks[t].proc]
@@ -602,7 +602,7 @@ fn light_rights(w: World) -> u64 needs { std.Unsafe } {
 fn rare_things(mut w: World, t: u64) {
     let p = w.tasks[t].proc
     let x = w.tasks[t]
-    let odd = w.procs[p].split_up || judged_too(w, t) || x.tr || x.own_files || x.own_fs || x.own_ns || x.own_calls[0] != 0 || x.has_old_mask || x.restart || x.pending | w.procs[p].pending != 0
+    let odd = w.procs[p].split_up || (w.filters_on && (x.cage.len() > 0 || w.procs[p].strict)) || x.tr || x.own_files || x.own_fs || x.own_ns || x.own_calls[0] != 0 || x.has_old_mask || x.restart || x.pending | w.procs[p].pending != 0
         || w.trace || w.rec_on || w.uf_held || w.uf_ranges.len() > 0 || w.fan_asks.len() > 0 || w.fan_views.len() > 0 || w.saves.len() > 0 || w.asyncs.len() > 0
         || w.ops.len() > 0 || w.ranks || w.sampling || w.disks.user || w.tf.any || (w.sp.any && (w.procs[p].own.pid | w.procs[p].own.user) != 0)
     if odd { w.tasks[t].short_not = w.stir; w.tasks[t].short_at = 0 } else { w.tasks[t].short_at = w.stir }

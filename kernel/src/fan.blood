@@ -254,7 +254,7 @@ fn sys_fan_mark(mut w: World, fd: u64, flags0: u64, mask: u64, dir: u64, path: u
     } else { w.fans[i].marks[k].mask = w.fans[i].marks[k].mask | mask }
     0
 }
-fn put_le(mut b: Vec<u8>, v: u64, n: u64) { for k in 0..n { b.push((v >> (k * 8) & 255).to_u8()) } }
+fn put_le(mut b: Vec<u8>, v: u64, n: u64) { if n == 8 { b.push_u64_le(v); return }; if n == 4 { b.push_u32_le((v & 0xffffffff).to_u32()); return }; for k in 0..n { b.push((v >> (k * 8) & 255).to_u8()) } }
 /// The number a file goes by: what name_to_handle_at gives too.
 fn handle_given(mut w: World, ino: u32) needs { K, std.Unsafe } { if ino & PROC == 0 { let n = w.nodes.get(ino.to_u64()); if n.disk != 0 && !n.handled { n.handled = true; w.nodes.put(mut w.heap, ino.to_u64(), n) } } }
 fn fan_handle(mut w: World, ino: u32, mut b: Vec<u8>) needs { K, std.Unsafe } { handle_given(mut w, ino); put_le(mut b, 12, 4); put_le(mut b, 1, 4); put_le(mut b, ino.to_u64(), 4); put_le(mut b, HANDLE ^ w.node(ino).gen.to_u64() << 40, 8) }

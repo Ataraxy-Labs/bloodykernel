@@ -31,6 +31,14 @@ fn judged(w: World, nr: u64, mut whose: u32) -> u32 needs { std.Unsafe } {
     while k > 0 { k -= 1; let r = filter_run(w, w.procs[p].filters[k], nr); if (r & 0xffff0000).to_i32() < (best & 0xffff0000).to_i32() { best = r; whose = (cage_word(w.procs[p].filters[k]) & 0xffffffff).to_u32() } }
     best
 }
+/// Which calls every filter of program `p` allows whatever they are given: found out once, when a filter comes, so that such a call need not run them. As Linux does.
+fn cage_sure(mut w: World, p: u64) needs { std.Unsafe } {
+    let sure: [u64; 8] = [ALL; 8]
+    for q in w.procs[p].filters { for nr in 0..512u64 { if sure[nr / 64] >> nr % 64 & 1 != 0 && filter_run(w, q, nr, true) != 0x7fff0000 { sure[nr / 64] = sure[nr / 64] & ~(1u64 << nr % 64) } } }
+    w.procs[p].sure = sure
+}
+/// Whether no filter of the program's own has anything against the machine's call `x`, whatever it is given.
+@inline fn lets_all(w: World, p: u64, x: u64) -> bool { w.procs[p].filters.len() == 0 || (x < 512 && w.procs[p].sure[x / 64] >> x % 64 & 1 != 0) }
 fn cage_at(w: World, id: u32) -> u64 { if id != 0 { for i in 0..w.cages.len() { if w.cages[i].id == id { return i } } }; NO_CAGE }
 /// Whether whoever asked still waits for the answer. One that was cut short by a signal, or is gone, does not.
 fn ask_lives(w: World, x: Ask) -> bool { let t = x.task.to_u64(); t < w.tasks.len() && w.tasks[t].tid == x.tid && w.tasks[t].state == 1 && w.tasks[t].asking == x.id }
@@ -223,25 +231,28 @@ fn cage_add(mut w: World, move code0: Vec<u64>, flags: u64) -> i64 needs { K, st
         if flags & 1 != 0 && w.tasks[t].no_more { w.procs[p].no_new_privs = true }
         for i in 0..w.tasks.len() { if w.tasks[i].proc == p { w.tasks[i].cage = [] } }
         w.procs[p].filters.push(move code)
+        cage_sure(mut w, p)
     } else { w.tasks[t].cage.push(move code); w.thread_rules = true }
     w.filters_on = true
     w.stir += 1
     fd
 }
 /// Task `i` was just made by `t`: a thread has what its maker had, a program of its own has it for good.
-fn apart_born(mut w: World, t: u64, i: u64) {
+fn apart_born(mut w: World, t: u64, i: u64) needs { std.Unsafe } {
     let a: Vec<Vec<u64>> = w.tasks[t].cage.clone(); let b: Vec<Wall> = w.tasks[t].walls.clone(); let c = w.tasks[t].no_more
     let p = w.tasks[i].proc
     if p == w.tasks[t].proc { w.tasks[i].cage = move a; w.tasks[i].walls = move b; w.tasks[i].no_more = c; return }
     for q in a { w.procs[p].filters.push(q.clone()) }
+    if a.len() > 0 { cage_sure(mut w, p) }
     for q in b { w.procs[p].walls.push(q.clone()) }
     if c { w.procs[p].no_new_privs = true }
 }
 /// This thread is all that is left of its program, which now becomes another one.
-fn apart_over(mut w: World, t: u64) {
+fn apart_over(mut w: World, t: u64) needs { std.Unsafe } {
     let p = w.tasks[t].proc
     let a: Vec<Vec<u64>> = w.tasks[t].cage.clone(); let b: Vec<Wall> = w.tasks[t].walls.clone()
     for q in a { w.procs[p].filters.push(q.clone()) }
+    if a.len() > 0 { cage_sure(mut w, p) }
     for q in b { w.procs[p].walls.push(q.clone()) }
     if w.tasks[t].no_more { w.procs[p].no_new_privs = true }
     w.tasks[t].cage = []; w.tasks[t].walls = []; w.tasks[t].no_more = false

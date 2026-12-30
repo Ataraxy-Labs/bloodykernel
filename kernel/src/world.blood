@@ -825,6 +825,8 @@ pub struct Proc {
     by: u32 = 0
     held: bool = false
     filters: Vec<Vec<u64>>
+    /// the calls all of them allow, a bit each, by the machine's numbers (cage_sure)
+    sure: [u64; 8] = [0; 8]
     permitted: u32 = 0xa82425fb // what a container has, and mounting
     caps: u32 = 0xa82425fb
     persona: u32 = 0

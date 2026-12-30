@@ -3,7 +3,8 @@
 namespace kern
 
 /// A program's own filter over its calls: the small language seccomp uses. Every filter is asked, and the strictest answer counts.
-fn filter_run(w: World, code: Vec<u64>, nr: u64) -> u32 needs { std.Unsafe } {
+/// `blind`: asked ahead of any call about the machine's number `nr` alone. 0, the strictest, where the filter wants to see more than that.
+fn filter_run(w: World, code: Vec<u64>, nr: u64, blind: bool = false) -> u32 needs { std.Unsafe } {
     let a: u32 = 0
     let x: u32 = 0
     let mem: Vec<u32> = Vec.filled(16, 0)
@@ -17,7 +18,7 @@ fn filter_run(w: World, code: Vec<u64>, nr: u64) -> u32 needs { std.Unsafe } {
         let y = if op & 8 != 0 { x } else { k }
         match op & 7 {
             0 | 1 => {
-                let v = match op & 0xe0 { 0 => k, 0x20 => filter_word(w, nr, k), 0x60 => mem[(k & 15).to_u64()], _ => 64 }
+                let v = match op & 0xe0 { 0 => k, 0x20 => { if blind && k >= 8 { return 0 }; if blind { ((nr | MACHINE_AUDIT << 32) >> ((k & 4) * 8).to_u64() & 0xffffffff).to_u32() } else { filter_word(w, nr, k) } }, 0x60 => mem[(k & 15).to_u64()], _ => 64 }
                 if op & 7 == 0 { a = v } else { x = v }
             }
             2 => mem[(k & 15).to_u64()] = a,
@@ -51,7 +52,7 @@ fn filtered(mut w: World, nr: u64) -> Option<i64> needs { K, std.Unsafe } {
     if w.procs[p].strict { if nr == 63 || nr == 64 || nr == 93 || nr == 139 { return .None }; exit_proc(mut w, p, 9); return .Some(0) }
     // one that was let through goes on, however often it is asked again while it waits for something else. `step` forgets that when the next call begins
     let t = w.cur
-    if w.tasks[t].let_by { return .None }
+    if w.tasks[t].let_by || (w.tasks[t].cage.len() == 0 && lets_all(w, p, asked_nr(w, nr))) { return .None }
     let whose: u32 = 0
     let best = judged(w, nr, mut whose)
     let what = best & 0xffff0000

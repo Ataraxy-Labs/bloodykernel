@@ -260,8 +260,20 @@ fn roads_tell(w: World, k: u64) needs { std.Unsafe } {
     let noted = w.tasks[w.cur].lrun != 0
     w64(page + S_ROADS, (if w.pread_on { 1 } else { 0 }) | (if w.nopipe_on { 2 } else { 0 }) | (if w.statx_on && !noted { 4 } else { 0 }) | (if w.longer_on { 8 } else { 0 }) | (if w.fstat_on && !noted { 16 } else { 0 }) | (if w.writes_on { 32 } else { 0 }) | (if noted { 0 } else { ROAD_NAMES }))
 }
-/// A filter looks at every call of this task.
-@inline fn judged_too(w: World, t: u64) -> bool { w.filters_on && (w.tasks[t].cage.len() > 0 || w.procs[w.tasks[t].proc].filters.len() > 0 || w.procs[w.tasks[t].proc].strict) }
+/// The calls that are ever answered without the lock, by near_call: 0 to 6, 8, 13, 14, 16 to 18, 21, 24, 72, 202, 217, 228, 257, 262, 269, 295, 318, 327, 332; and by card_of in boot.S:
+/// 39, 102, 104, 107, 108, 110, 186. Whoever adds one there adds it here, or a filter against it is not heard (tests/programs/filters.py).
+const ROADS: [u64; 6] = [0x800127617f, 0x594000000100, 0x400000000000000, 0x1002000400, 0x4000008000002042, 0x1080]
+/// A filter wants to see calls of this task that a road would answer.
+@inline fn judged_too(w: World, t: u64) -> bool {
+    if !w.filters_on { return false }
+    let p = w.tasks[t].proc
+    if w.tasks[t].cage.len() > 0 || w.procs[p].strict { return true }
+    if w.procs[p].filters.len() == 0 { return false }
+    for i in 0..6u64 { if ROADS[i] & ~w.procs[p].sure[i] != 0 { return true } }
+    false
+}
+/// Whether call `x` of this task may be answered without its filters being asked. One that has some of its own (a thread's cage) is rare: rare_things.
+@inline fn let_through(w: World, t: u64, x: u64) -> bool { !w.filters_on || lets_all(w, w.tasks[t].proc, x) }
 fn calls_plain(w: World, t: u64) -> bool {
     t < w.tasks.len() && !(w.tasks[t].tr || w.procs[w.tasks[t].proc].split_up || judged_too(w, t) || w.tasks[t].own_files || w.tasks[t].own_fs || w.tasks[t].own_ns || w.tasks[t].own_calls[0] != 0 || w.procs[w.tasks[t].proc].files_with != 0
         || (w.sp.any && (w.procs[w.tasks[t].proc].own.pid | w.procs[w.tasks[t].proc].own.user) != 0))

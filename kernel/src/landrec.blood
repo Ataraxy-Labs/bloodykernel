@@ -58,13 +58,13 @@ fn lr_run(w: World, run: u32) -> u64 { for i in 0..w.lr.runs.len() { if w.lr.run
 fn lr_lost(mut w: World, run: u32) { let i = lr_run(w, run); if i < w.lr.runs.len() { w.lr.runs[i].lost += 1 } }
 fn lr_head(kind: u8, nr: u64, tid: u32, tgid: u32, ret: u64, run: u32) -> Vec<u8> {
     let r: Vec<u8> = Vec.with_capacity(256)
-    put_le(mut r, 0, 4); r.push(kind); r.push(0); put_le(mut r, nr, 2); put_le(mut r, tid.to_u64(), 4); put_le(mut r, tgid.to_u64(), 4); put_le(mut r, ret, 8)
-    for _ in 0..9u64 { put_le(mut r, 0, 8) }
-    put_le(mut r, 0, 4); put_le(mut r, run.to_u64(), 4)
+    r.push_u64_le(kind.to_u64() << 32 | (nr & 0xffff) << 48); r.push_u64_le(tid.to_u64() | tgid.to_u64() << 32); r.push_u64_le(ret)
+    for _ in 0..9u64 { r.push_u64_le(0) }
+    r.push_u64_le(run.to_u64() << 32)
     r
 }
-fn lr_word(mut r: Vec<u8>, at_: u64, v: u64, n: u64) { for k in 0..n { r[at_ + k] = (v >> (k * 8) & 255).to_u8() } }
-fn lr_slot(mut r: Vec<u8>, kind: u8, arg_: u64, status: u8, b: [u8]) { r[5] = r[5] + 1; r.push(kind); r.push(arg_.to_u8()); r.push(status); r.push(0); put_le(mut r, b.len(), 4); r.push_bytes(b) }
+fn lr_word(mut r: Vec<u8>, at_: u64, v: u64, n: u64) { if n == 8 { r.put_u64_le(at_, v) } else { r.put_u32_le(at_, (v & 0xffffffff).to_u32()) } }
+fn lr_slot(mut r: Vec<u8>, kind: u8, arg_: u64, status: u8, b: [u8]) { r[5] = r[5] + 1; r.push_u64_le(kind.to_u64() | arg_ << 8 | status.to_u64() << 16 | b.len() << 32); r.push_bytes(b) }
 fn lr_emit(mut w: World, mut r: Vec<u8>, run: u32) {
     let n = r.len()
     lr_word(mut r, 0, n, 4)
