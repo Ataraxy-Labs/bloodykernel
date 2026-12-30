@@ -839,6 +839,7 @@ static void others_start(u rsdp, const char *line) {
   k_cpuid(0x80000001, c4); has_aux = c4[3] >> 27 & 1; if (has_aux && k_wrmsr(0xc0000103, 0)) has_aux = 0; pcid_start(line); looks = said_us(line, "looks=", looks); deaf = said_us(line, "deaf=", 0) / 1000; tells_look(line); if (tells) kern_said("pvflush: the host forgets for paused processors\n"); tells_start(me());
   struct cpu *c = CPU(0); mine = c->lapic = x2apic ? ar(0x20) : ar(0x20) >> 24; from_acpi(rsdp); if (!n_ids) from_mp();
   if (n_ids < 2 || most < 2) return;
+  extern void io_row(void); io_row(); // with its tree in memory nobody has looked at the PCI bus yet, and the tables below are copies
   if (!steady) { kern_said("the host's clock is not the same on every processor: only one is used\n"); return; }
   __asm__ volatile("mov %%cr4, %0" : "=r"(cr4_)); for (U i = 0; i < 4; i++) msrs[i] = k_rdmsr(same[i]); msrs[4] = k_rdmsr(0x2ff); offers(can);
   u deep = heap_size / 128 & -4096ul; if (deep > 1 << 20) deep = 1 << 20; if (deep < 1 << 18) deep = 1 << 18; // the deepest seen in the tests was 12 KB

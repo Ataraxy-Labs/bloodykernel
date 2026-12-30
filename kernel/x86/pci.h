@@ -11,9 +11,10 @@ static U conf_b(U where, U at) { return conf(where, at) >> (at & 3) * 8 & 255; }
 // second processor, whose tables copy it.
 #define IO 0xffff890000000000ul
 extern u pml4[512]; static u *io_rows; static U io_n;
+void io_row(void) { if (!io_rows) { u *top = kern_pages(8192); io_rows = top + 512; top[0] = phys(io_rows) | 3; pml4[274] = phys(top) | 3; } }
 static volatile b *io_at(u at, u len) {
   u first = at >> 21, last = (at + len - 1) >> 21;
-  if (!io_rows) { u *top = kern_pages(8192); io_rows = top + 512; top[0] = phys(io_rows) | 3; pml4[274] = phys(top) | 3; }
+  io_row();
   for (U i = 0; i + (last - first) < io_n; i++) { u k = 0; while (k <= last - first && (io_rows[i + k] >> 21 & 0x7ffffffful) == first + k) k++; if (k > last - first) return (volatile b *)(IO + ((u)i << 21) + (at & 0x1fffff)); }
   if (io_n + (last - first) >= 512) return 0; U from = io_n; for (u k = first; k <= last; k++) io_rows[io_n++] = k << 21 | 0x9b; // there, written, not cached, 2 MB
   return (volatile b *)(IO + ((u)from << 21) + (at & 0x1fffff));
