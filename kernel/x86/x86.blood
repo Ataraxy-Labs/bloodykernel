@@ -1217,6 +1217,8 @@ fn pull(w: World, k: u64) needs { K } { let _ = K.vcpus_exit(w.seats[k].page, 1)
 /// The same without waiting: it comes out and takes its turn at the lock.
 fn nudge(w: World, k: u64) needs { K } { let _ = K.vcpus_exit(w.seats[k].page, 2) }
 fn set_alarm(mut w: World, on: bool) needs { K } { ring_later(mut w, on) }
+/// The alarm that is set already comes sooner: at `at_`. (1 would leave it as it is.) Never 0 from now, also when `at_` has just gone by: that would stop the alarm.
+fn alarm_at(mut w: World, at_: u64) needs { K } { let _ = K.timer_offset(3, std.num.max(at_.saturating_sub(K.ticks()), 24) * 125 / 3); w.timer_at = at_; if w.many { w.seats[w.who].ends = at_ } }
 /// Only a sleeper's time has to be kept: rings then, in `n` nanoseconds. For everybody else this seat counts as one without an alarm.
 fn set_far(mut w: World, n: u64) -> bool needs { K } { let _ = K.timer_offset(3, n); w.timer_on = false; true }
 fn seats_here() -> u64 needs { K } { let n: u64 = 0; let _ = K.get_sys(0xfff1, 0, mut n); n }

@@ -296,9 +296,16 @@ fn sync_full(mut w: World) needs { K, std.Unsafe } {
     for x in w.near {
         let i = x.to_u64()
         if w.tasks[i].state != 1 || w.tasks[i].on != 0 || w.tasks[i].frozen || w.tasks[i].held != 0 || !may_run(w, i, k) || !stirred(w, i, now) { continue }
-        if sync_may(mut w) { sync_hold(mut w, i, now) } else { sync_woke(mut w, now) }
+        if sync_may(mut w) { sync_hold(mut w, i, now) } else { sync_woke(mut w, now); w.seats[k].partner = i + 1; turn_short(mut w) }
         return
     }
+}
+/// Somebody who slept was woken, and no processor is free for him: the program here goes on, but only for what is left of its fair turn, as when a sleeper's time comes. Once in a turn, for then the alarm
+/// is set for that already. Not for a program that lies down soon after it woke somebody: he comes then anyway, and each touch of the alarm goes out to the host.
+fn turn_short(mut w: World) needs { K } {
+    let at_ = K.ticks() + std.num.max(fair_left(w), 24)
+    if !w.fair_on || w.ranks || w.fixed || w.sampling || w.capped || w.cpu_on || w.timer_at <= at_ + 2400 { return }
+    alarm_at(mut w, at_)
 }
 /// The program of this seat woke somebody: from here on its own time counts.
 fn sync_woke(mut w: World, now: u64) needs { std.Unsafe } { let t = w.cur; w.tasks[t].woke_at = now; sync_zero(w) }
@@ -367,8 +374,7 @@ fn own_first(w: World, now: u64) -> u64 needs { K } {
 const FAIR: u64 = 24000
 /// What is left of that for the program of this seat, in ticks.
 @inline fn fair_left(w: World) -> u64 needs { K } {
-    if !w.many { return 0 } // with one processor there are no seats to look at
-    let from_ = w.seats[w.who].since_
+    let from_ = if w.many { w.seats[w.who].since_ } else { w.turn_from } // with one processor there are no seats to look at
     if !w.fair_on || w.ranks || w.fixed || w.capped || w.cpu_on || from_ == 0 { return 0 }
     FAIR - std.num.min(K.ticks().saturating_sub(from_), FAIR)
 }
@@ -542,7 +548,7 @@ fn seat_turn(mut w: World, k: u64, back: u64, why: u64, heard: bool, c: Cpu, bel
             if w.loaded {
                 charge_left(mut w)
                 sync_learn(mut w, t)
-                if w.tasks[t].state == 0 && w.poller != k + 1 { tick_take(mut w); let r = next_ready(w, if w.pinned { w.seats[k].rota } else { w.rota }); if r != 0 { took_turn(mut w, r - 1); switch_to(mut w, r - 1); continue } }
+                if w.tasks[t].state == 0 && w.poller != k + 1 && w.seats[k].partner == 0 { tick_take(mut w); let r = next_ready(w, if w.pinned { w.seats[k].rota } else { w.rota }); if r != 0 { took_turn(mut w, r - 1); switch_to(mut w, r - 1); continue } }
             }
             w.turn_at = 0
             let next: u64 = 0

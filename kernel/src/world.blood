@@ -447,6 +447,8 @@ pub struct World {
     held_by: u64 = 0
     timer_on: bool = false
     timer_at: u64 = 0
+    /// With one processor: when the turn that goes on began, when its program woke somebody, who that was and how often such a one came first in a row (`woken_next`)
+    turn_from: u64 = 0, woke_tick: u64 = 0, first: u64 = 0, firsts: u32 = 0, woke_ev: u64 = 0
     /// Moves when something may have made another program ready without `events` moving; and where both stood when `set_timer` last looked.
     stir: u64 = 1
     still_stir: u64 = 0
