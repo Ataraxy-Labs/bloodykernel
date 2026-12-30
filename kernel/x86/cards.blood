@@ -30,20 +30,20 @@ const N_ACTION: u64 = 13
 const S_DID: u64 = 600 // reads, bytes read, writes, bytes written
 /// How many of each there are; what doesn't fit goes the long way.
 const C_FILES: u64 = 8192
-const C_TABLES: u64 = 4096
+const C_TABLES: u64 = 8192
 const C_PROCS: u64 = 128
 const C_PIPES: u64 = 64
 const C_FDS: u64 = 512
 const RING: u64 = 65536
 const CARD_BYTES: u64 = 64
-/// Where they lie: files, pages, pipes, then 128 boards of 4 KB.
-const A_PAGES: u64 = 524288
-const A_PIPES: u64 = 786432
-const A_BOARDS: u64 = 790528
+/// Where they lie: files, pipes, then 128 boards of 4 KB, what opens.blood has there, and pages.
+const A_PIPES: u64 = 524288
+const A_BOARDS: u64 = 528384
+const A_PAGES: u64 = 1122304
 /// Behind them, for each card of a file's pages, the 144 bytes a stat gives.
-const A_FACTS: u64 = 1314816
+const A_FACTS: u64 = 1646592
 /// A word that never changes after the start: as few files and tables have cards as before (cards=few).
-const A_FEW: u64 = 1974264
+const A_FEW: u64 = 1122296
 /// Words of a card: its lock (of a file's pages: only the top bit, for who takes it back; who reads says so in S_READS of its seat), whether it is out.
 const C_OUT: u64 = 8
 const F_WHAT: u64 = 16 // 1 a plain file, 4 one that is only written: its place, its facts and that it is no terminal, 2 the end of a pipe that is read, 3 the one that is written
@@ -82,9 +82,12 @@ const GOING: u32 = 0x80000000
 
 @inline fn card_file(a: u64, f: u64) -> u64 { a + f * CARD_BYTES }
 @inline fn card_pages(a: u64, table: u64) -> u64 needs { std.Unsafe } { a + A_PAGES + table_no(a, table) * CARD_BYTES }
-@inline fn facts_at(a: u64, table: u64) -> u64 needs { std.Unsafe } { a + A_FACTS + table_no(a, table) * STAT_BYTES }
-/// Which card a table has. Tables of small files lie in rows, at the same distance from each other: all bits of the address have a say, or many files would share few cards.
-@overflow(wrap) @inline fn table_no(a: u64, table: u64) -> u64 needs { std.Unsafe } { if r64(a + A_FEW) != 0 { (table >> 4) % 1024 } else { (table >> 4) * 0x9e3779b97f4a7c15 >> 52 } }
+/// The facts that belong to the card of a file's pages at `q`.
+@inline fn facts_at(a: u64, q: u64) -> u64 { a + A_FACTS + (q - a - A_PAGES) / CARD_BYTES * STAT_BYTES }
+/// Which card a table has: one of two neighbours. When neither is its own yet it is the first; `bytes_tell` chooses.
+@inline fn table_no(a: u64, table: u64) -> u64 needs { std.Unsafe } { let i = table_first(a, table); if r64(a + A_PAGES + (i ^ 1) * CARD_BYTES + P_KEY) == table { i ^ 1 } else { i } }
+/// Tables of small files lie in rows, at the same distance from each other: all bits of the address have a say, or many files would share few cards.
+@overflow(wrap) @inline fn table_first(a: u64, table: u64) -> u64 needs { std.Unsafe } { if r64(a + A_FEW) != 0 { (table >> 4) % 1024 } else { (table >> 4) * 0x9e3779b97f4a7c15 >> 51 } }
 @inline fn files_most(w: World) -> u64 { if w.cards_few { 1024 } else { C_FILES } }
 /// Somebody begins to listen. What the roads have opened becomes World's, and no road opens or closes a file from here on (`opens_ready`); the other seats' next turn lets them answer the rest again.
 fn ears_begin(mut w: World) needs { K, std.Unsafe } {
@@ -243,7 +246,7 @@ fn calls_open(mut w: World, k: u64) needs { K, std.Unsafe } {
     w64(page + S_CARDS, w.cards); w64(page + S_CTEASE, w.calls_tease)
     w64(page + S_ROADS, (if w.pread_on { 1 } else { 0 }) | (if w.nopipe_on { 2 } else { 0 }) | (if w.statx_on { 4 } else { 0 }) | (if w.longer_on { 8 } else { 0 }) | (if w.fstat_on { 16 } else { 0 }) | (if w.writes_on { 32 } else { 0 }))
     w64(page + S_SIEVE, w.sieve); w64(page + S_SIEVEM, w.sieve_m)
-    w64(page + S_CALLS, w.tasks[w.cur].proc + 1); w64(page + S_NAMES, w.names); w64(page + S_NOTES, w.notes_n)
+    w64(page + S_CALLS, w.tasks[w.cur].proc + 1); w64(page + S_NAMES, w.names); w64(page + S_NOTES, w.notes_n); w64(page + S_PLATES, w.plates); w64(page + S_PLATEN, w.plates_n)
     names_open(mut w, k, false)
     calls_tell(mut w)
 }
@@ -288,6 +291,8 @@ fn calls_tell(mut w: World) needs { K, std.Unsafe } {
     if (x == N_WRITE || x == N_PWRITE) && w.files[i].kind == F_REG && r64(f).to_i64() > 0 { write_tell(mut w, i) }
     w64(board_at(w.cards, p, fd), p << 32 | i)
 }
+/// Before new facts are written to the card `c` of a file's pages: whoever still copies the old ones, which are over, is waited for.
+fn facts_free(w: World, c: u64) needs { K, std.Unsafe } { readers_out(w, c); let _ = K.swap32(GOING, 0, c) }
 /// What a stat says of an open file, until the file or its pages change.
 fn facts_tell(mut w: World, i: u64) needs { K, std.Unsafe } {
     let ino = w.files[i].ino
@@ -295,7 +300,8 @@ fn facts_tell(mut w: World, i: u64) needs { K, std.Unsafe } {
     let q = card_pages(w.cards, bytes_key(n, ino))
     if r64(q + P_FACTS) != 0 || r64(q + P_KEY) != bytes_key(n, ino) { return }
     w.at_m = if w.mounted { w.files[i].m } else { 0 }
-    stat_words(mut w, facts_at(w.cards, bytes_key(n, ino)), n, ino_of(w, ino, n), ino)
+    facts_free(w, q)
+    stat_words(mut w, facts_at(w.cards, q), n, ino_of(w, ino, n), ino)
     std.sync.fence(.Release)
     w64(q + P_FACTS, 1)
 }
@@ -315,16 +321,20 @@ fn file_tell(mut w: World, i: u64) -> bool needs { K, std.Unsafe } {
     let n = w.nodes.get(ino.to_u64())
     if !n.known || n.kind != N_FILE || n.host != 0 || n.pipe != 0 || (if n.pages == 0 { !w.empties_on } else { n.by != w.id }) { return false }
     let key = bytes_key(n, ino)
-    let q = card_pages(w.cards, key)
-    if r64(q + P_KEY) != key {
-        // another file's card may lie here: it goes
-        pages_out(w, q)
-        w64(q + P_INO, ino.to_u64()); w64(q + P_SIZE, n.size); w64(q + P_ROOM, n.room); w64(q + P_KEY, key)
-        let _ = K.swap32(GOING, 0, q)
-    }
+    // another file's card may lie here: it goes
+    if r64(card_pages(w.cards, key) + P_KEY) != key { bytes_tell(mut w, ino, n, key) }
     if r64(c + C_OUT) != 0 && r64(c + F_KEY) != key { file_shut(mut w, i) }
     if r64(c + C_OUT) == 0 { card_put(w, c, if w.files[i].flags & 3 == 1 { 4 } else { 1 }, w.files[i].pos, key, ino.to_u64()); w64(c + F_MORE, (if w.files[i].flags & 3 == 0 { 1 } else if w.files[i].flags & 0x101000 == 0 { M_WRITE } else { 0 }) | (if w.files[i].flags & O_APPEND != 0 { M_APPEND } else { 0 }) | w.files[i].m.to_u64() << 8) }
     true
+}
+/// Puts out the card of a file's pages, which has none yet: in a free place, or in that of one of two others by turns.
+fn bytes_tell(mut w: World, ino: u32, n: Node, key: u64) needs { K, std.Unsafe } {
+    let i = table_first(w.cards, key)
+    let q = w.cards + A_PAGES + i * CARD_BYTES
+    if r64(q + P_KEY) != 0 { let o = w.cards + A_PAGES + (i ^ 1) * CARD_BYTES; w.plate_odd = !w.plate_odd; if r64(o + P_KEY) == 0 || w.plate_odd { q = o } }
+    pages_out(w, q)
+    w64(q + P_INO, ino.to_u64()); w64(q + P_SIZE, n.size); w64(q + P_ROOM, n.room); w64(q + P_KEY, key)
+    let _ = K.swap32(GOING, 0, q)
 }
 fn card_put(w: World, c: u64, what: u64, pos: u64, key: u64, ino: u64) needs { K, std.Unsafe } {
     card_lock(w, c)
@@ -581,7 +591,7 @@ fn facts_near(page: u64, a: u64, b: u64, e: u64, c: u64, s: u64, va: u64) -> i64
         let key = r64(c + F_KEY)
         let q = card_pages(a, key)
         if pages_in_use(page, a, q, key, r64(c + F_INO)) {
-            if r64(q + P_FACTS) != 0 { std.sync.fence(.Acquire); if user_near(page, s, va, 0, facts_at(a, key), STAT_BYTES, true) { rc = 0 } }
+            if r64(q + P_FACTS) != 0 { std.sync.fence(.Acquire); if user_near(page, s, va, 0, facts_at(a, q), STAT_BYTES, true) { rc = 0 } }
             pages_left_be(page)
         }
     }

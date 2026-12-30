@@ -23,12 +23,12 @@
 /// Broken rules for tests: calls_tease=12 the counters are not looked at again, 13 nobody but the seat itself asks the cards.
 namespace kern
 
-/// Behind the facts of cards.blood: for each of 64 seats 8 cards of 128 bytes. The first half is as every open file's card.
-const A_PRIV: u64 = 1904640
+/// Behind the boards of cards.blood: for each of 64 seats 8 cards of 128 bytes. The first half is as every open file's card.
+const A_PRIV: u64 = 1052672
 /// And a page that all seats read and hardly anybody writes (small.blood).
-const A_SAID: u64 = 1970176
-const A_FULL: u64 = 1974272
-const PRIV_FIRST: u64 = 29760 // A_PRIV / CARD_BYTES: the number such a card has on the board
+const A_SAID: u64 = 1118208
+const A_FULL: u64 = 2826240
+const PRIV_FIRST: u64 = 16448 // A_PRIV / CARD_BYTES: the number such a card has on the board
 const PRIVS: u64 = 8
 const PRIV_SEATS: u64 = 64
 const V_FD: u64 = 64
@@ -63,13 +63,13 @@ const O_M: u64 = 16
 /// The long way for openat: does it, and remembers. The flags are ours: close-on-exec and "large file" are all that may be there beside "for reading".
 fn open_told(mut w: World, dir: u64, va: u64, flags: u32, mode: u32) -> i64 needs { K, std.Unsafe } {
     if !w.opens_on || !note_may(w) || flags & ~0xa0000u32 != 0 || w.leases.len() > 0 || walled_in(w) { return sys_openat(mut w, dir, va, flags, mode) }
-    w.noting = true; w.deps.clear(); w.noted.clear(); w.at_ino = 0; w.miss_dir = 0
+    note_new(mut w)
     let rc = sys_openat(mut w, dir, va, flags, mode)
     if w.noting {
         if rc == -2 && door_put(mut w, dir) {} else if rc < 0 { note_put(mut w, OP_OPEN, dir, rc) } else {
             let p = me(w)
             let i = slot_of(w, p, rc.to_u64())
-            if i != 0 && i < files_most(w) && w.files[i].kind == F_REG && file_tell(mut w, i) { w.at_ino = w.files[i].ino; w.at_open_m = w.files[i].m; note_put(mut w, OP_OPEN, dir, 0) }
+            if i != 0 && i < files_most(w) && w.files[i].kind == F_REG && file_tell(mut w, i) { w.at_ino = w.files[i].ino; w.at_open_m = w.files[i].m; if w.at_open_m != w.hit_m || !plate_told(mut w, dir) { note_put(mut w, OP_OPEN, dir, 0) } }
         }
     }
     w.noting = false
@@ -206,8 +206,14 @@ fn open_near(page: u64, f: u64, s: u64, x: u64) -> i64 needs { K, std.Unsafe } {
     if flags & ~0x88000u64 != 0 { return LONG }
     let was: u64 = 0
     let e = note_find(page, s, a, me_, if at_ { r64(f + X_DI) & 0xffffffff } else { NO_DIR }, if at_ { r64(f + X_SI) } else { r64(f + X_DI) }, OP_OPEN, mut was)
-    if e == 0 { return none_near(page, a, me_, if at_ { r64(f + X_DI) & 0xffffffff } else { NO_DIR }) }
-    let rc = r64(e + N_RC)
+    let q: u64 = 0
+    if e == 0 {
+        let rc = none_near(page, a, me_, if at_ { r64(f + X_DI) & 0xffffffff } else { NO_DIR })
+        if rc != 0 { return rc }
+        q = r64(page + S_FOUND)
+        if r32(q + PL_KIND) & 255 != N_FILE.to_u32() || !plate_may(page, q, 4) { return LONG }
+    }
+    let rc = if e == 0 { 0 } else { r64(e + N_RC) }
     if rc != 0 {
         std.sync.fence(.SeqCst)
         if r64(e) != was { return LONG }
@@ -228,17 +234,20 @@ fn open_near(page: u64, f: u64, s: u64, x: u64) -> i64 needs { K, std.Unsafe } {
     let no = priv_no(k, i)
     let c = card_file(g, no)
     let fd = r64(l + 8)
+    let key = if e == 0 { r64(q + PL_KEY) } else { r64(e + N_FACTS + O_KEY) }
+    let ino = if e == 0 { r32(q + PL_INO).to_u64() } else { r64(e + N_FACTS + O_INO) }
+    let m = if e == 0 { r32(q + PL_M).to_u64() } else { r64(e + N_FACTS + O_M) }
     w64(page + S_OUTS, 1)
     if crew { w64(s + C_OUTS, 1) }
     if !K.swap32(0, 1, c) { return LONG }
-    w64(c + F_WHAT, 1); w64(c + F_POS, 0); w64(c + F_KEY, r64(e + N_FACTS + O_KEY)); w64(c + F_INO, r64(e + N_FACTS + O_INO))
-    w64(c + V_FD, fd); w64(c + V_M, r64(e + N_FACTS + O_M)); w64(c + V_PROC, who - 1); w64(c + V_SERIAL, r64(page + S_SERIAL)); w64(c + V_CLO, flags & 0x80000); w64(c + F_MORE, r64(e + N_FACTS + O_M) << 8)
+    w64(c + F_WHAT, 1); w64(c + F_POS, 0); w64(c + F_KEY, key); w64(c + F_INO, ino)
+    w64(c + V_FD, fd); w64(c + V_M, m); w64(c + V_PROC, who - 1); w64(c + V_SERIAL, r64(page + S_SERIAL)); w64(c + V_CLO, flags & 0x80000); w64(c + F_MORE, m << 8)
     w64(c + C_OUT, 1)
     let b = board_at(g, who - 1, fd)
     w64(b, who - 1 << 32 | no)
     std.sync.fence(.SeqCst)
     // the card is out; only now is it certain that whoever takes the file away from here on sees it
-    let fine = r64(e) == was && r64(page + S_WHO) == me_ && r64(page + S_CALLS) == who && (r64(page + S_CTEASE) == 12 || note_good(a, e))
+    let fine = r64(page + S_WHO) == me_ && r64(page + S_CALLS) == who && (if e == 0 { r64(page + S_CTEASE) == 12 || steps_good(page, a) } else { r64(e) == was && (r64(page + S_CTEASE) == 12 || note_good(a, e)) })
     if !fine { w64(b, 0); w64(c + C_OUT, 0) }
     let _ = K.swap32(1, 0, c)
     if !fine { return LONG }

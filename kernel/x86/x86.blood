@@ -1235,7 +1235,7 @@ fn run_many(move w0: World, n: u64) -> World needs { K, std.Unsafe } fails { Hal
     w.many = true
     let mem = K.pages(16384)
     if w.many { w.lents = K.pages((LENTS + 1) * PG) }
-    if w.calls_on { w.cards = K.pages(A_FULL); if w.cards_few && w.cards != 0 { w64(w.cards + A_FEW, 1) }; if w.names_on && w.cards != 0 { w.names = names_room(mut w); sieve_made(mut w) }; clock_said(mut w); for i in 0..16u64 { futex_said(mut w, i) } }
+    if w.calls_on { w.cards = K.pages(A_FULL); if w.cards_few && w.cards != 0 { w64(w.cards + A_FEW, 1) }; if w.names_on && w.cards != 0 { w.names = names_room(mut w); plates_room(mut w); sieve_made(mut w) }; clock_said(mut w); for i in 0..16u64 { futex_said(mut w, i) } }
     let pages = K.pages(n * S_BYTES) // read without the lock, so never one of the long tables that fill as they are used
     for k in 0..n { w.seats.push(chair(pages + k * S_BYTES)); if w.held_on_ { w64(pages + k * S_BYTES + S_HELD, 1) } }
     let b = w.b

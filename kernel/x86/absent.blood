@@ -54,9 +54,14 @@ fn door_put(mut w: World, dir: u64) -> bool needs { K, std.Unsafe } {
     let i = from_
     while i < n && w.noted[i] != '/' { h = sieve_h(h, w.noted[i].to_u64()); i += 1 }
     if i == from_ || sieve_has(w.sieve, w.sieve_m, h) { return false }
+    let up = w.miss_dir
+    door_lay(mut w, from_, up)
+}
+/// The first `from_` bytes of the path lead to folder `up`, seen through mount `hit_m`.
+fn door_lay(mut w: World, from_: u64, up: u32) -> bool needs { K, std.Unsafe } {
     let e = note_lay(mut w, OP_DOOR, from_, 0)
     if e == 0 { return false }
-    w64(e + N_FACTS + O_INO, w.miss_dir.to_u64())
+    w64(e + N_FACTS + O_INO, up.to_u64()); w64(e + N_FACTS + O_M, w.hit_m.to_u64())
     note_shown(e)
     true
 }
@@ -65,7 +70,7 @@ fn statx_told(mut w: World, dir: u64, va: u64, flags: u64, out: u64) -> i64 need
     let mask = arg(w, 3) & 0xffffffff
     if !w.statx_on || !note_may(w) || mask >> 31 != 0 { return sys_stat(mut w, dir, va, flags, out, true) }
     if flags & ~0x900u64 == 0 {
-        w.noting = true; w.deps.clear(); w.noted.clear(); w.at_ino = 0; w.miss_dir = 0
+        note_new(mut w)
         let rc = sys_stat(mut w, dir, va, flags, out, true)
         if w.noting && !(rc == -2 && door_put(mut w, dir)) { note_put(mut w, STX_PATH | (flags & 0x100) << 24 | mask, dir, rc) }
         w.noting = false
@@ -90,7 +95,8 @@ fn statx_told(mut w: World, dir: u64, va: u64, flags: u64, out: u64) -> i64 need
 
 // ---- without the one lock from here on
 
-/// The path at S_PATH has no answer of its own. If it comes through a door that is known, and the next name is certainly not behind it, there is no such file.
+/// The path at S_PATH has no answer of its own. If it comes through a door that is known, and the next name is certainly not behind it, there is no such file (-2). If plates show the rest of the way
+/// (plates.blood), it ends at S_FOUND (0).
 fn none_near(page: u64, a: u64, me_: u64, dir: u64) -> i64 needs { K, std.Unsafe } {
     let sieve = r64(page + S_SIEVE)
     let n = r64(page + S_PLEN)
@@ -110,16 +116,9 @@ fn none_near(page: u64, a: u64, me_: u64, dir: u64) -> i64 needs { K, std.Unsafe
         let was: u64 = 0
         let e = note_seek(page, a, me_, OP_DOOR, r64(q + 8), from_, mut was)
         if e == 0 { continue }
-        let x = sieve_0(r64(e + N_FACTS + O_INO))
-        let i = from_
-        while i < n && r8(t + i) != '/' { x = sieve_h(x, r8(t + i).to_u64()); i += 1 }
-        if (i == from_ + 1 && r8(t + from_) == '.') || (i == from_ + 2 && r8(t + from_) == '.' && r8(t + from_ + 1) == '.') { return LONG }
-        std.sync.fence(.SeqCst)
-        if sieve_has(sieve, r64(page + S_SIEVEM), x) { return LONG }
-        std.sync.fence(.SeqCst)
-        if !note_good(a, e) || r64(e) != was { return LONG }
-        w64(page + S_NAMED, r64(page + S_NAMED) + 1)
-        return -2
+        let rc = plates_near(page, a, me_, e, was, from_, n)
+        if rc == -2 { w64(page + S_NAMED, r64(page + S_NAMED) + 1) }
+        return rc
     }
     LONG
 }
@@ -136,7 +135,7 @@ fn statx_near(page: u64, f: u64, who: u64, s: u64) -> i64 needs { K, std.Unsafe 
     let was: u64 = 0
     if flags & ~0x900u64 == 0 {
         let e = note_find(page, s, a, me_, dir, va, STX_PATH | (flags & 0x100) << 24 | mask, mut was)
-        if e == 0 { return none_near(page, a, me_, dir) }
+        if e == 0 { return if none_near(page, a, me_, dir) == -2 { -2 } else { LONG } }
         let rc = r64(e + N_RC)
         if rc == 0 && !user_near(page, s, out, 0, e + N_FACTS, STATX_BYTES, true) { return LONG }
         std.sync.fence(.SeqCst)

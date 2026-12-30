@@ -90,23 +90,28 @@ fn names_open(mut w: World, k: u64, same: bool) needs { K, std.Unsafe } {
     let i = w.tasks[w.cur].proc
     let me_ = w.procs[i].who
     if me_ == 0 || me_ >> 32 != w.who_turn { me_ = who_asks(mut w); w.procs[i].who = me_ }
+    cred_tell(w, k, me_)
     w64(q, me_)
 }
 
+/// From here on what a path goes through is written down.
+fn note_new(mut w: World) { w.noting = true; w.deps.clear(); w.noted.clear(); w.at_ino = 0; w.miss_dir = 0; w.hit_dir = 0; w.hit_m = 0 }
 /// The long way for these two calls: does them, and remembers.
 fn stat_told(mut w: World, dir: u64, va: u64, flags: u64, out: u64) -> i64 needs { K, std.Unsafe } {
     if !note_may(w) || (flags != 0 && flags != 0x100) { return sys_stat(mut w, dir, va, flags, out, false) }
-    w.noting = true; w.deps.clear(); w.noted.clear(); w.at_ino = 0; w.miss_dir = 0
+    note_new(mut w)
     let rc = sys_stat(mut w, dir, va, flags, out, false)
-    if w.noting && !(rc == -2 && door_put(mut w, dir)) { note_put(mut w, if flags == 0 { 1 } else { 2 }, dir, rc) }
+    if w.noting && !(rc == -2 && door_put(mut w, dir)) && !(rc == 0 && plate_told(mut w, dir)) { note_put(mut w, if flags == 0 { 1 } else { 2 }, dir, rc) }
     w.noting = false
     rc
 }
 fn access_told(mut w: World, dir: u64, va: u64, mode: u32) -> i64 needs { K, std.Unsafe } {
     if !note_may(w) || mode > 7 { return sys_access(mut w, dir, va, mode, 0) }
-    w.noting = true; w.deps.clear(); w.noted.clear(); w.at_ino = 0; w.miss_dir = 0
+    note_new(mut w)
     let rc = sys_access(mut w, dir, va, mode, 0)
-    if w.noting && !(rc == -2 && door_put(mut w, dir)) { note_put(mut w, 16 + mode.to_u64(), dir, rc) }
+    // a door says that this program may look for names there, and access asks for somebody else when a program acts as another user than the one who started it
+    let same = r64(w.seats[w.who].page + S_CRED) == r64(w.seats[w.who].page + S_WHO) && r64(w.seats[w.who].page + S_CRED + 16) & 4 != 0
+    if w.noting && !(rc == -2 && same && door_put(mut w, dir)) && !(rc == 0 && mode & 3 == 0 && same && plate_told(mut w, dir)) { note_put(mut w, 16 + mode.to_u64(), dir, rc) }
     w.noting = false
     rc
 }
@@ -166,7 +171,12 @@ fn note_lay(mut w: World, op: u64, n: u64, rc: i64) -> u64 needs { K, std.Unsafe
     let op = if x == N_STAT4 { 1 } else if x == N_LSTAT { 2 } else if x == N_STATAT { let g = r64(f + X_10) & 0xffffffff; if g == 0 { 1 } else if g == 0x100 { 2 } else { return LONG } } else { let m = third & 0xffffffff; if m > 7 { return LONG }; 16 + m }
     let was: u64 = 0
     let e = note_find(page, s, a, me_, dir, va, op, mut was)
-    if e == 0 { return none_near(page, a, me_, dir) }
+    if e == 0 {
+        // of access an answer about the folder is one for the program as it acts now
+        if !stats && (r64(page + S_CRED) != me_ || r64(page + S_CRED + 16) & 4 == 0) { return LONG }
+        let rc = none_near(page, a, me_, dir)
+        return if rc == 0 { plate_says(page, a, s, stats, op == 1 || op >= 16, op & 7, third) } else { rc }
+    }
     let rc = r64(e + N_RC)
     if rc == 0 && stats && !user_near(page, s, third, 0, e + N_FACTS, STAT_BYTES, true) { return LONG }
     std.sync.fence(.SeqCst)

@@ -799,12 +799,13 @@ fn walk_own(mut w: World, start: u32, move path: Vec<u8>, follow: bool, mut out:
         let ino = lookup(mut w, cur, name)
         w.hold = false
         if w.disk_held { return -11 } // nothing has happened yet: whoever asked leaves with this, and `step` makes a wait of it
+        if w.noting { w.hit_deps = w.deps.len() } // what the way to this folder stood on
         note_dep(mut w, ino)
         if ino == 0 { let bad = look_rc(mut w); if bad != 0 { return bad } }
         if w.mounted && m == 0 { m = first_mnt(w, cur); up_m = top_mnt(w) }
         if w.stopped.len() > 0 { return -5 }
         if ino == 0 {
-            if w.noting && rest.len() - (q - name.len()) <= tail { w.miss_dir = cur; w.miss_left = rest.len() - (q - name.len()) }
+            if w.noting && rest.len() - (q - name.len()) <= tail { w.miss_dir = cur; w.miss_left = rest.len() - (q - name.len()); w.hit_m = m }
             if !last { return -2 }
             out.dir = cur; out.name = name.to_vec(); out.ino = 0; out.slash = slash; out.m = 0; out.dm = m; out.pm = m; w.at_m = m
             return 0
@@ -845,6 +846,7 @@ fn walk_own(mut w: World, start: u32, move path: Vec<u8>, follow: bool, mut out:
         }
         if last {
             if slash && kind != N_DIR && !out.keep { return -20 }
+            if w.noting && rest.len() - (q - name.len()) <= tail { w.hit_dir = cur; w.hit_left = rest.len() - (q - name.len()); w.hit_ino = ino; w.hit_m = m }
             if !out.bare { out.name = name.to_vec() }
             out.dir = cur; out.ino = ino; out.slash = slash; out.link = kind == N_LINK; out.m = nm; out.dm = m; out.pm = m; w.at_m = nm
             if w.overs.len() > 0 { w.at_dent = if cur & PROC == 0 && kind != N_DIR && ino & PROC == 0 { let q = dent_of(mut w, cur, name); q } else { 0 } }

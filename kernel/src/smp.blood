@@ -50,7 +50,7 @@ const S_PIPE: u64 = 392
 const S_HEARD: u64 = 400 // when this seat last looked for input between two short naps, in ticks
 const S_POLLS: u64 = 4096
 
-const S_BYTES: u64 = 81920
+const S_BYTES: u64 = 86016
 
 @derive(Copy) enum Next { Run, Sleep { ns: u64, polls: u64 }, Over }
 

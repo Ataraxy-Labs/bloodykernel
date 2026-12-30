@@ -1,0 +1,235 @@
+/// stat, access and open for reading without the one lock, of files that nobody has asked for yet by this path, in this way, or as this user.
+///
+/// names.blood remembers an answer for one path, one question and one who asks. Whoever goes through a tree asks two or three questions about each file once, so there most answers are asked for
+/// only after others have taken their place. A plate is smaller and serves everybody: what one name in one folder is, whose, and what a stat says of it. From a door (absent.blood: this
+/// path leads to that folder, for whoever has this number) the road goes on from plate to plate and looks itself whether this program may pass and read.
+///
+/// What a plate stands on: the counters of the folder, of the file and of the table of its pages, as in names.blood, and the number that all mounts have together (the upper half of `who_asks`): nothing
+/// is mounted over the name. Nothing in it depends on who asks. A link that has to be followed, a file with an access list, a folder put together from others, `.` and `..`: all these have no plate or are left
+/// to the long way.
+/// Who may do what: the seat's page says as whom its program acts (S_CRED), together with the number that this belongs to. Only the seat's own turn writes it. It counts while S_WHO is that number,
+/// and whatever changes a program's rights takes S_WHO away first (`who_void`).
+/// Why the answer is right: the road writes down each plate it went through and looks at all their counters once more when it has the answer. They only grow, so at the moment the first of them was read
+/// all were as they had been, and that moment lies within the call. A plate is written between an odd and an even number, like an answer. For an open the look comes after the card is out (opens.blood).
+/// Who asks for names in the order in which they lie in the folder gets the next ones ahead of time: then the lock is taken once for many files.
+/// Broken rules for tests: calls_tease=18 the counters are not looked at again, 19 the page goes on saying who asked first, 20 nobody looks whether a file may be read.
+namespace kern
+
+const PLATE: u64 = 320
+/// Words of a plate. The first is its number, odd while it is written.
+const PL_DIR: u64 = 8 // the folder; behind it the file
+const PL_INO: u64 = 12
+const PL_HASH: u64 = 16
+const PL_TURN: u64 = 24 // the number of all mounts; behind it the mount the folder was seen through
+const PL_M: u64 = 28
+const PL_GDIR: u64 = 32
+const PL_GINO: u64 = 40
+const PL_TAB: u64 = 48 // which counter the table of its pages has, 0: it has none
+const PL_GTAB: u64 = 56
+const PL_KEY: u64 = 64
+const PL_UID: u64 = 72
+const PL_GID: u64 = 76
+const PL_MODE: u64 = 80
+const PL_KIND: u64 = 84 // and 256: of this folder all names are known
+const PL_LEN: u64 = 88
+const PL_NAME: u64 = 96
+const NAME_MOST: u64 = 80
+const PL_FACTS: u64 = 176
+/// So many more at once for who takes one name after the other.
+const PLATES_MORE: u64 = 16
+
+/// Words of a seat's page: where the plates are and how many; the name that comes next if somebody takes one after the other.
+const S_PLATES: u64 = 82944
+const S_PLATEN: u64 = 82952
+const S_NEXT: u64 = 82960
+/// The plate a path ended at, and all that was passed: how many, then where each is and its number. The first is the door.
+const S_FOUND: u64 = 82968
+const S_STEPN: u64 = 82976
+const S_STEPS: u64 = 82984
+const STEPS: u64 = 8
+/// As whom the program acts: the number this belongs to, user, group, what it may do (1 pass everywhere and read everything, 2 read everything and pass, 4 access asks as the same one), its groups.
+const S_CRED: u64 = 83120
+const GROUPS_MOST: u64 = 32
+/// Where what a stat says lies while it is looked at once more whether it is right.
+const S_FACTS: u64 = 83328
+
+// ---- with the one lock
+
+/// Where the two plates lie of which one may be about this name. As with the answers, a word for every 64 of them says where they are.
+@inline fn plate_at(a: u64, h: u64, n: u64) -> u64 needs { std.Unsafe } { let i = (h ^ h >> 29) % n & ~1u64; let p = r64(a + i / 64 * 8); if p == 0 { 0 } else { p + i % 64 * PLATE } }
+fn plates_room(mut w: World) needs { K } { if w.plates_on && w.names != 0 { w.plates_n = w.notes_n * 4; w.plates = K.pages((w.plates_n / 64 * 8 + PG - 1) / PG * PG) } }
+/// What this seat's program is, for the number `me_`.
+fn cred_tell(w: World, k: u64, me_: u64) needs { std.Unsafe } {
+    let c = w.seats[k].page + S_CRED
+    if r64(c) == me_ || (r64(c) != 0 && w.calls_tease == 19) { if w.calls_tease == 19 { w64(c, me_) }; return }
+    let p = w.procs[w.tasks[w.cur].proc]
+    if p.own.user != 0 || p.groups.len() > GROUPS_MOST { w64(c, 0); return }
+    let caps = if boss(p) { p.caps } else { 0 }
+    let root = is_zero(w, 0, p.uid)
+    let same = p.uid == fs_user(p) && p.uid == p.euid && p.gid == fs_group(p) && p.gid == p.egid && p.caps == (if root { p.permitted } else { 0 })
+    w32(c + 8, fs_user(p)); w32(c + 12, fs_group(p))
+    w64(c + 16, (if caps >> 1 & 1 != 0 { 1 } else { 0 }) | (if caps >> 2 & 1 != 0 { 2 } else { 0 }) | (if same { 4 } else { 0 }))
+    w64(c + 24, p.groups.len())
+    for i in 0..p.groups.len() { w32(c + 32 + i * 4, p.groups[i]) }
+    w64(c, me_)
+}
+/// Writes down what name `d` in folder `dir` is, which is seen through mount `m`. False: it is nothing a plate can tell.
+fn plate_put(mut w: World, dir: u32, d: u32, m: u32) -> bool needs { K, std.Unsafe } {
+    let e = w.dents.get(d.to_u64())
+    let len = e.len.to_u64()
+    if e.parent != dir || e.ino == 0 || e.ino & PROC != 0 || len == 0 || len > NAME_MOST { return false }
+    let n = w.nodes.get(e.ino.to_u64())
+    if !n.known || (n.kind != N_FILE && n.kind != N_DIR && n.kind != N_LINK) || n.same != 0 || n.ov != 0 || n.acl != 0 || n.pipe != 0 { return false }
+    if w.mounted { let nm = m; let i = e.ino; over(w, mut nm, mut i); if i != e.ino { return false } }
+    let h = sieve_0(dir.to_u64())
+    for i in 0..len { h = sieve_h(h, r8(e.name + i).to_u64()) }
+    let p = plate_at(w.plates, h, w.plates_n)
+    if p == 0 {
+        if room_near(w) { return false }
+        let new = K.pages_if(64 * PLATE)
+        if new == 0 { return false }
+        std.sync.fence(.SeqCst)
+        w64(w.plates + ((h ^ h >> 29) % w.plates_n & ~1u64) / 64 * 8, new)
+        p = plate_at(w.plates, h, w.plates_n)
+    }
+    // its own place, or one whose plate is over, or by turns
+    let q = p + PLATE
+    if r64(p + PL_HASH) == h && r32(p + PL_DIR) == dir { q = p } else if r64(q + PL_HASH) == h && r32(q + PL_DIR) == dir {} else if !plate_good(w.names, p) || r32(p + PL_TURN).to_u64() != w.who_turn & 0xffffffff { q = p } else if plate_good(w.names, q) && r32(q + PL_TURN).to_u64() == w.who_turn & 0xffffffff { w.plate_odd = !w.plate_odd; if w.plate_odd { q = p } }
+    let s = r64(q)
+    w64(q, s | 1)
+    std.sync.fence(.SeqCst)
+    w32(q + PL_DIR, dir); w32(q + PL_INO, e.ino); w64(q + PL_HASH, h); w32(q + PL_TURN, w.who_turn.to_u32()); w32(q + PL_M, m)
+    w64(q + PL_GDIR, r64(w.names + gen_node(dir) * 8)); w64(q + PL_GINO, r64(w.names + gen_node(e.ino) * 8))
+    let t = if n.pages != 0 { gen_table(n.pages) } else { 0 }
+    w64(q + PL_TAB, t); w64(q + PL_GTAB, if t != 0 { r64(w.names + t * 8) } else { 0 })
+    w64(q + PL_KEY, bytes_key(n, e.ino)); w32(q + PL_UID, n.uid); w32(q + PL_GID, n.gid); w32(q + PL_MODE, n.mode); w32(q + PL_KIND, n.kind.to_u32() | (if n.loaded { 256 } else { 0 })); w64(q + PL_LEN, len)
+    let _ = K.copy(q + PL_NAME, e.name, len)
+    let was = w.at_m
+    w.at_m = if w.mounted { m } else { 0 }
+    stat_words(mut w, q + PL_FACTS, n, ino_of(w, e.ino, n), e.ino)
+    w.at_m = was
+    note_shown(q)
+    // whoever asks about a file mostly opens it, asks about it again and reads it: all that without the lock, too
+    if n.kind == N_FILE && w.empties_on && (n.pages == 0 || n.by == w.id) {
+        let key = bytes_key(n, e.ino)
+        let c = card_pages(w.cards, key)
+        if r64(c + P_KEY) != key { bytes_tell(mut w, e.ino, n, key); c = card_pages(w.cards, key) }
+        if r64(c + P_FACTS) == 0 { facts_free(w, c); let _ = K.copy(facts_at(w.cards, c), q + PL_FACTS, STAT_BYTES); std.sync.fence(.Release); w64(c + P_FACTS, 1) }
+    }
+    true
+}
+/// The long way has just answered a question about the path in `noted`: from now on the door of its folder and the plate of its name do. False: they can't, and the answer is to be remembered by itself.
+fn plate_told(mut w: World, dir: u64) -> bool needs { K, std.Unsafe } {
+    let n = w.noted.len()
+    let up = w.hit_dir
+    if w.plates == 0 || up == 0 || up & PROC != 0 || w.hit_left == 0 || w.hit_left > n || n >= PATH_MOST || w.hit_deps == 0 || w.hit_deps > w.deps.len() || (w.noted[0] != '/' && dir & 0xffffffff != 0xffffff9c) || disks_odd(w) || w.nodes.get(up.to_u64()).ov != 0 || r64(w.seats[w.who].page + S_CRED) != r64(w.seats[w.who].page + S_WHO) { return false }
+    let from_ = n - w.hit_left
+    let name: Vec<u8> = w.noted[from_..].to_vec()
+    if name.contains('/') { return false }
+    let d = dent_of(mut w, up, name)
+    // something is mounted there
+    if d == 0 || w.dents.get(d.to_u64()).ino != w.hit_ino { return false }
+    let m = w.hit_m
+    if !plate_put(mut w, up, d, m) { return false }
+    let q = w.seats[w.who].page + S_NEXT
+    let x = w.dents.get(d.to_u64()).sib
+    if r64(q) == d.to_u64() { for _ in 0..PLATES_MORE { if x == 0 { break }; let _ = plate_put(mut w, up, x, m); x = w.dents.get(x.to_u64()).sib } }
+    w64(q, x.to_u64())
+    while w.deps.len() > w.hit_deps { let _ = w.deps.try_pop() }
+    door_lay(mut w, from_, up)
+}
+
+// ---- without the one lock from here on
+
+/// Whether nothing a plate stands on has changed.
+@inline fn plate_good(a: u64, q: u64) -> bool needs { std.Unsafe } { let t = r64(q + PL_TAB) % N_GENS; r64(a + gen_node(r32(q + PL_DIR)) * 8) == r64(q + PL_GDIR) && r64(a + gen_node(r32(q + PL_INO)) * 8) == r64(q + PL_GINO) && (t == 0 || r64(a + t * 8) == r64(q + PL_GTAB)) }
+/// The plate for the `n` bytes at `t` in folder `dir`, seen through mount `m`; 0: there is none. Whether it is still right is looked at in the end, by `steps_good`.
+fn plate_find(page: u64, dir: u32, m: u32, h: u64, t: u64, n: u64, mut was: u64) -> u64 needs { std.Unsafe } {
+    if r64(page + S_PLATES) == 0 || n > NAME_MOST { return 0 }
+    let p = plate_at(r64(page + S_PLATES), h, r64(page + S_PLATEN))
+    if p == 0 { return 0 }
+    for k in 0..2u64 {
+        let q = p + k * PLATE
+        was = r64(q)
+        std.sync.fence(.Acquire)
+        if was & 1 != 0 || was == 0 || r64(q + PL_HASH) != h || r32(q + PL_DIR) != dir || r32(q + PL_TURN).to_u64() != r64(page + S_WHO) >> 32 || r32(q + PL_M) != m || r64(q + PL_LEN) != n { continue }
+        let i: u64 = 0
+        while i < n && r8(q + PL_NAME + i) == r8(t + i) { i += 1 }
+        if i == n { return q }
+    }
+    0
+}
+/// Whether the seat's program may do `want` (4 read, 1 pass) with the file or folder of plate `q`, as `may` has it. False also when only the long way knows.
+fn plate_may(page: u64, q: u64, want: u32) -> bool needs { std.Unsafe } {
+    let c = page + S_CRED
+    let can = r64(c + 16)
+    let uid = r32(q + PL_UID); let gid = r32(q + PL_GID)
+    if r64(page + S_CTEASE) == 20 { return true }
+    if can & 3 != 0 && uid != 0xffffffff && gid != 0xffffffff { return true }
+    let mode = r32(q + PL_MODE)
+    let bits = if r32(c + 8) == uid { mode >> 6 } else {
+        let in_ = r32(c + 12) == gid
+        for i in 0..std.num.min(r64(c + 24), GROUPS_MOST) { if r32(c + 32 + i * 4) == gid { in_ = true } }
+        if in_ { mode >> 3 } else { mode }
+    }
+    bits & want == want
+}
+fn step_down(page: u64, e: u64, was: u64) -> bool needs { std.Unsafe } {
+    let n = r64(page + S_STEPN)
+    if n >= STEPS { return false }
+    w64(page + S_STEPS + n * 16, e); w64(page + S_STEPS + n * 16 + 8, was); w64(page + S_STEPN, n + 1)
+    true
+}
+/// Whether all that was passed is still what it was. What was read there counts only if this says yes afterwards.
+fn steps_good(page: u64, a: u64) -> bool needs { std.Unsafe } {
+    if r64(page + S_CTEASE) == 18 { return true }
+    std.sync.fence(.Acquire)
+    for i in 0..r64(page + S_STEPN) {
+        let e = r64(page + S_STEPS + i * 16)
+        if r64(e) != r64(page + S_STEPS + i * 16 + 8) || !(if i == 0 { note_good(a, e) } else { plate_good(a, e) }) { return false }
+    }
+    true
+}
+/// From the door `e` on, for the path at S_PATH whose `n` bytes go on at `from_`. 0: it leads to the plate at S_FOUND; -2: there is no such file.
+fn plates_near(page: u64, a: u64, me_: u64, e: u64, was: u64, from_: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    let t = page + S_PATH
+    let dir = r64(e + N_FACTS + O_INO).to_u32()
+    let m = r64(e + N_FACTS + O_M).to_u32()
+    let whole = true // who laid the door had read the folder
+    let i = from_
+    w64(page + S_STEPN, 0)
+    let _ = step_down(page, e, was)
+    while true {
+        let at_ = i
+        let x = sieve_0(dir.to_u64())
+        while i < n && r8(t + i) != '/' { x = sieve_h(x, r8(t + i).to_u64()); i += 1 }
+        if i == at_ || (r8(t + at_) == '.' && (i == at_ + 1 || (i == at_ + 2 && r8(t + at_ + 1) == '.'))) { return LONG }
+        let seen: u64 = 0
+        let q = plate_find(page, dir, m, x, t + at_, i - at_, mut seen)
+        if q == 0 {
+            std.sync.fence(.SeqCst)
+            if !whole || sieve_has(r64(page + S_SIEVE), r64(page + S_SIEVEM), x) { return LONG }
+            std.sync.fence(.SeqCst)
+            return if steps_good(page, a) { -2 } else { LONG }
+        }
+        if r64(page + S_CRED) != me_ || !step_down(page, q, seen) { return LONG }
+        if i == n { w64(page + S_FOUND, q); return 0 }
+        let kind = r32(q + PL_KIND)
+        if kind & 255 != N_DIR.to_u32() || !plate_may(page, q, 1) { return LONG }
+        while i < n && r8(t + i) == '/' { i += 1 }
+        if i == n { return LONG }
+        dir = r32(q + PL_INO); whole = kind & 256 != 0
+    }
+    LONG
+}
+/// Answers stat (`follow` or not) into `out`, or access with `mode`, from the plate that was found.
+fn plate_says(page: u64, a: u64, s: u64, stats: bool, follow: bool, mode: u64, out: u64) -> i64 needs { K, std.Unsafe } {
+    let q = r64(page + S_FOUND)
+    if follow && r32(q + PL_KIND) & 255 == N_LINK.to_u32() { return LONG }
+    if stats { let _ = K.copy(page + S_FACTS, q + PL_FACTS, STAT_BYTES) }
+    // access asks for who started the program. Writing and running depend on the mount too
+    else if mode & 3 != 0 || r64(page + S_CRED + 16) & 4 == 0 || (mode != 0 && !plate_may(page, q, 4)) { return LONG }
+    if !steps_good(page, a) || (stats && !user_near(page, s, out, 0, page + S_FACTS, STAT_BYTES, true)) { return LONG }
+    w64(page + S_NAMED, r64(page + S_NAMED) + 1)
+    0
+}
