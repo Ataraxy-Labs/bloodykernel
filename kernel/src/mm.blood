@@ -947,6 +947,18 @@ fn mm_freeze(w: World, m: u64) needs { std.Unsafe } {
         }
     }
 }
+/// A file's pages from `from_` on are no longer its: a map of one's own loses them, too, even those that were written there and are nobody else's.
+fn own_cut(mut w: World, ino: u32, from_: u64) needs { K, std.Unsafe } {
+    for m in 0..w.mms.len() {
+        if w.mms[m].users == 0 { continue }
+        for i in 0..w.mms[m].maps.len() {
+            if w.mms[m].maps[i].ino != ino || w.mms[m].maps[i].flags & SHARED != 0 { continue }
+            let v = w.mms[m].maps[i]
+            let skip = less(from_ * PG, v.off)
+            if skip < v.end - v.start { zap(mut w, m, v.start + skip, v.end) }
+        }
+    }
+}
 /// A file's page got a new frame: every place that shows the old one must fault again.
 fn unshow(mut w: World, ino: u32, index: u64, f: u64) needs { K, std.Unsafe } {
     // every place that shows a page counts as a user of it, and one more is the file: nobody but the file has it, so there is nothing to look for

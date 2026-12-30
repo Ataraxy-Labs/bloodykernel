@@ -412,3 +412,11 @@ def said_right(): # how much waits, a second view of shared pages, and who gets 
         signal.signal(signal.SIGPIPE, signal.SIG_DFL); u = socket.socket(2, 2); sc(48, u.fileno(), 1); return sc(44, u.fileno(), st, 1, 0, struct.pack('!BBH4s8x', 2, 0, 9, socket.inet_aton('127.0.0.1')), 16)
     v = socket.socket(); sc(48, v.fileno(), 0); v.listen(); return n, r, child(quiet), sc(45, v.fileno(), st, 9, 0x40, 0, 0)
 T('said right', said_right)
+def cut_away(): # a file that gets shorter takes its pages from maps of one's own, too, but a hole does not
+    def look(a): p = os.fork(); p or os._exit(ctypes.c_ubyte.from_address(a).value); s = os.waitpid(p, 0)[1]; return s >> 8 if s & 127 == 0 else -(s & 127)
+    o = []
+    for flags, how in ((2, 1), (2, 0), (0x2002, 0), (0x8002, 0), (1, 1)):
+        f = os.open('cut', 0x242, 0o600); os.write(f, b'\7' * 12288); m = sc(9, 0, 16384, 3, flags, f, 0); how and ctypes.memset(m + 4096, 9, 8192)
+        h = sc(285, f, 3, 0, 4096); x = [look(m + i * 4096) for i in range(4)]; os.ftruncate(f, 4097); y = [look(m + i * 4096) for i in range(4)]; os.ftruncate(f, 12288); o.append((h, x, y, [look(m + i * 4096) for i in range(4)], ctypes.string_at(m + 4096, 2))); os.close(f); sc(11, m, 16384)
+    return o
+T('cut away', cut_away)

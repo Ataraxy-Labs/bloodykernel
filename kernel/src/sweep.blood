@@ -533,6 +533,7 @@ fn sys_fallocate(mut w: World, fd: u64, mode: u64, off: u64, len: u64) -> i64 ne
         // pages past the end of the table were never there
         let had = std.num.min(pages_in(n.size), std.num.max(std.num.min(n.room, FAR), pages_in(n.host_len)))
         let a = off / PG; let c = len / PG
+        own_cut(mut w, ino, a)
         holes_away(mut w, ino, a, 1 << 51)
         aside_move(mut w, ino, a, c, what == 0x20)
         if a >= had { let x = w.node(ino); x.size = if what == 8 { n.size - len } else { n.size + len }; w.set_node(ino, x) } else if what == 8 {

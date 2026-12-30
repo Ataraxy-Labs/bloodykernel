@@ -526,6 +526,7 @@ fn set_size(mut w: World, ino: u32, size: u64) -> bool needs { K, std.Unsafe } {
             if f == 0 { return false }
             let _ = K.fill(at(w, f) + size % PG, 0, PG - size % PG)
         }
+        if n.opens != 0 { own_cut(mut w, ino, pages_in(size)) }
         if w.holed.len() > 0 { holes_away(mut w, ino, pages_in(size), 1 << 51) }
         if w.asides.len() > 0 { aside_cut(mut w, ino, pages_in(size), 1 << 51) }
         n = w.node(ino) // the page above may have come in just now, with neighbours that lie behind the new end
