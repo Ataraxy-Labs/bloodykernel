@@ -649,6 +649,7 @@ fn futex_find(mut w: World, va: u64, most: u64, bits: u32) -> i64 needs { K, std
 fn sys_futex(mut w: World, va: u64, op: u64, val: u32, time: u64, va2: u64, val3: u32) -> i64 needs { K, std.Unsafe } {
     let what = op & 127
     let t = w.cur
+    if op & 256 != 0 && what != 9 && what != 11 && what != 13 { return -38 } // only these can be told which clock: a plain wait with it is refused, not begun
     if va & 3 != 0 { return -22 }
     if what == 0 || what == 9 {
         if w.tasks[t].woken { w.tasks[t].woken = false; w.tasks[t].futex_bits = 0; return 0 }
@@ -676,7 +677,7 @@ fn sys_futex(mut w: World, va: u64, op: u64, val: u32, time: u64, va2: u64, val3
         return hold_on(mut w, wait, 0)
     }
     if what == 1 { return futex_plain(mut w, va, std.num.max(val, 0).to_u64(), op & 128 != 0) }
-    if what == 10 { if get32(mut w, va).is_none() { return -14 }; return futex_wake(mut w, va, std.num.max(val, 0).to_u64(), if what == 10 { val3 } else { 0xffffffff }) }
+    if what == 10 { if val3 == 0 { return -22 }; if get32(mut w, va).is_none() { return -14 }; return futex_wake(mut w, va, std.num.max(val, 0).to_u64(), if what == 10 { val3 } else { 0xffffffff }) }
     if what == 3 || what == 4 {
         if val >> 31 != 0 || time.to_u32() >> 31 != 0 || va2 & 3 != 0 { return -22 }
         let .Some(v) = get32(mut w, va) else { return -14 }

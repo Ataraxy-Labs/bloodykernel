@@ -68,3 +68,8 @@ def gap():
     P = 4096; a = sc(9, 0, 4 * P, 3, 0x22, -1, 0); sc(11, a + 2 * P, P); r = sc(10, a, 4 * P, 1), sc(10, a + 2 * P, P, 1)
     return r, [l.split()[1] for l in open('/proc/self/maps') if a <= int(l.split('-')[0], 16) < a + 4 * P]
 T('mprotect over a gap', gap)
+
+# futexes and an eventfd
+def futexes():
+    f = ctypes.c_uint32(1); q = A(f); return sc(202, q, 256, 1, 0, 0, 0), sc(202, q, 256 | 1, 1, 0, 0, 0), sc(202, q, 10, 1, 0, 0, 0), sc(202, q, 10, 1, 0, 0, 1)
+T('futex', lambda: (signal.alarm(20), futexes(), signal.alarm(0))[1])
