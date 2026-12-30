@@ -1,4 +1,4 @@
-# files that stand for disks: /dev/loop-control, /dev/loopN and what /sys/block says of them
+# files that stand for disks: /dev/loop-control, /dev/loopN, their partitions and what /sys/block says of them
 import os, errno, struct, fcntl, time
 def e(f, *a):
     try: return f(*a)
@@ -34,3 +34,17 @@ print('swap', e(fcntl.ioctl, d, 0x4c06, os.open('b', os.O_RDONLY)), e(fcntl.ioct
 def conf(fd, bs, off, lim, fl): c = bytearray(304); struct.pack_into('<II', c, 0, fd, bs); struct.pack_into('<QQ', c, 32, off, lim); struct.pack_into('<I', c, 60, fl); r = e(fcntl.ioctl, d, 0x4c0a, bytes(c)); return r if isinstance(r, str) else 'ok'
 x = e(fcntl.ioctl, d, 0x4c01); print('clear', x, free()); print('configure', conf(a, 511, 0, 0, 0), conf(a, 0, 0, 0, 1 << 20), conf(a, 0, 1024, 512, 4), st64(d), os.pread(d, 9, 0), say(n, 'size'))
 print('end', free(), say(n, 'loop/dio'))
+# a file cut into partitions: losetup -P, partx and what is left when the disk goes while one of them is open
+import zlib
+def table(*q): return b'\0' * 446 + b''.join(struct.pack('<B3xB3xII', 0, 0x83, a, k) for a, k in q).ljust(64, b'\0') + b'\x55\xaa'
+def off(): x = e(fcntl.ioctl, d, 0x4c01); return x, free()
+def cuts(): return sorted(x[len(f'loop{n}'):] for x in os.listdir('/dev') if x.startswith(f'loop{n}p')), [(say(n, f'loop{n}p{i}/start'), say(n, f'loop{n}p{i}/size')) for i in (1, 2)], f'loop{n}p1' in open('/proc/partitions').read()
+o = os.open('o', os.O_CREAT | os.O_RDWR); os.pwrite(o, table((8, 100), (108, 1000)), 0); os.truncate(o, 1108 * 512 + 100)
+print('not looked at', conf(o, 0, 0, 0, 0), cuts(), e(fcntl.ioctl, d, 0x125f)); print('looked at', off(), conf(o, 0, 0, 0, 8), cuts(), say(n, 'loop/partscan'))
+q = [os.open(f'/dev/loop{n}p{i}', os.O_RDWR) for i in (1, 2)]
+for i, f in enumerate(q): os.pwrite(f, b'%d' % (i + 1) * 5000, 0); print(' ', os.fstat(f).st_rdev != os.fstat(d).st_rdev, os.lseek(f, 0, 2), e(os.pwrite, f, b'x', os.lseek(f, 0, 2)))
+os.pwrite(q[0], b'end', 100 * 512 - 3); os.sync(); f = os.pread(o, 1 << 20, 0); print('in the file', f[4095:4098], f[108 * 512 - 4:108 * 512 + 2], f.count(b'1'), f.count(b'2'), zlib.crc32(f))
+print('in use', e(fcntl.ioctl, d, 0x125f), e(fcntl.ioctl, d, 0x4c01), st64(d)[1]); os.close(d); os.close(q[0]); print('still there', os.pread(q[1], 3, 0)); os.close(q[1]); time.sleep(.2); d = os.open(p, os.O_RDWR); print('and gone', free(), cuts())
+# sectors of 4096, and a file that grew
+def ask(c): b = bytearray(8); r = e(fcntl.ioctl, d, c, b); return r if isinstance(r, str) else struct.unpack('<Q', b)[0]
+os.truncate(o, 1 << 20); print('big sectors', conf(o, 4096, 0, 0, 0), ask(0x1268), say(n, 'queue/logical_block_size'), ask(0x80081272)); os.truncate(o, 3 << 20); print('grown', ask(0x80081272), e(fcntl.ioctl, d, 0x4c07), ask(0x80081272), say(n, 'size')); print('smaller sectors', e(fcntl.ioctl, d, 0x4c09, 512), ask(0x1268), off())

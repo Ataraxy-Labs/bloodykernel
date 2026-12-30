@@ -83,7 +83,7 @@ fn trip_start(mut w: World, node: u32, p: u64, most: u64) -> bool needs { K, std
     // nothing but a hole: the disk has no part in it, and so nobody would ever hear that it is done
     if hole { trip_land(mut w, w.disks.trips.len() - 1); return true }
     K.blk_ring(k)
-    if !w.disks.unpaid { pay_disk(mut w, 254 << 8 | k.to_u32() * 16, 0, w.disks.trips[w.disks.trips.len() - 1].frames.len() * PG) }
+    if !w.disks.unpaid { pay_disk(mut w, paid_as(w, k), 0, w.disks.trips[w.disks.trips.len() - 1].frames.len() * PG) }
     w.host_reads += 1
     true
 }
@@ -243,7 +243,7 @@ fn looks_ask(mut w: World, d: u64, move need: Vec<u64>) -> bool needs { K, std.U
         sent += n * bs
         i = j
     }
-    if sent > 0 { K.blk_ring(k); w.host_reads += 1; if !w.disks.unpaid { pay_disk(mut w, 254 << 8 | k.to_u32() * 16, 0, sent) } }
+    if sent > 0 { K.blk_ring(k); w.host_reads += 1; if !w.disks.unpaid { pay_disk(mut w, paid_as(w, k), 0, sent) } }
     any
 }
 fn look_land(mut w: World, j: u64) needs { K, std.Unsafe } {

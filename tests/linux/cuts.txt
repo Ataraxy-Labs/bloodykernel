@@ -1,0 +1,35 @@
+empty 0 []
+read 0
+older nodes True
+   1 1 0o6 ['1', '2048', '20480', '0'] 1 True ['DEVTYPE=partition', 'PARTN=1'] 20480
+   2 2 0o6 ['2', '22528', '30000', '0'] 2 True ['DEVTYPE=partition', 'PARTN=2'] 30000
+   3 3 0o6 ['3', '60000', '2', '0'] 3 True ['DEVTYPE=partition', 'PARTN=3'] 2
+   5 5 0o6 ['5', '60063', '9999', '0'] 5 True ['DEVTYPE=partition', 'PARTN=5'] 9999
+   6 6 0o6 ['6', '82048', '27952', '0'] 6 True ['DEVTYPE=partition', 'PARTN=6'] 27952
+made 0 0
+in use EBUSY EBUSY EBUSY EBUSY 0
+later 0 0 True 0
+written [0, 0, 0, 0]
+the whole disk has it too True
+read 0
+GPT nodes True
+   1 1 0o6 ['1', '40', '1000', '0'] 1 True ['DEVTYPE=partition', 'PARTN=1', 'PARTNAME=first'] 1000
+   2 2 0o6 ['2', '1040', '2', '0'] 2 True ['DEVTYPE=partition', 'PARTN=2'] 2
+   3 3 0o6 ['3', '1043', '48959', '0'] 3 True ['DEVTYPE=partition', 'PARTN=3', 'PARTNAME=a b'] 48959
+   17 259 0o6 ['17', '50002', '81037', '0'] 17 True ['DEVTYPE=partition', 'PARTN=17', 'PARTNAME=far'] 81037
+written [0, 0, 0, 0]
+the whole disk has it too True
+first head 0 []
+second head 0 ['1', '2', '3', '17']
+an entry 0 []
+kind of the older table 0 ['1']
+whole again 0 ['1', '2', '3', '17']
+one goes 0 ENXIO EBUSY EBUSY 0 0 EINVAL EINVAL EINVAL
+now nodes True
+   1 1 0o6 ['1', '40', '1000', '0'] 1 True ['DEVTYPE=partition', 'PARTN=1', 'PARTNAME=first'] 1000
+   3 3 0o6 ['3', '1043', '40000', '0'] 3 True ['DEVTYPE=partition', 'PARTN=3', 'PARTNAME=a b'] 40000
+   9 9 0o6 ['9', '1040', '2', '0'] 9 True ['DEVTYPE=partition', 'PARTN=9'] 2
+   17 259 0o6 ['17', '50002', '81037', '0'] 17 True ['DEVTYPE=partition', 'PARTN=17', 'PARTNAME=far'] 81037
+by its number True True True EBUSY EBUSY
+closed 0 ['1', '2', '3', '17']
+the disk c614bdfe8931b55afcd702c19951fadc

@@ -70,8 +70,8 @@ fn pipe_lend(mut w: World, q: u64, ino_: u32, pos_: u64, n: u64) needs { K, std.
     let ino = ino_; let pos = pos_
     if ino & PROC == 0 && w.nodes.get(ino.to_u64()).kind == N_BLOCK {
         // a loop device's bytes are those of the file behind it
-        let l = loop_of(w, disk_number(w.nodes.get(ino.to_u64())))
-        if l != SQ_NONE { ino = w.disks.loops[l].ino; pos = w.disks.loops[l].off + pos_ }
+        let l = loop_of(w, disk_number(w, w.nodes.get(ino.to_u64())))
+        if l != SQ_NONE { pos = w.disks.loops[l].off + part_from(w, disk_number(w, w.nodes.get(ino.to_u64()))) + pos_; ino = w.disks.loops[l].ino }
     }
     if n == 0 || ino & PROC != 0 || w.rec_on { return }
     let from_ = w.pipes[q].total - n

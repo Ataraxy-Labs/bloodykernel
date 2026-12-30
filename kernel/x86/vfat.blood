@@ -84,7 +84,7 @@ fn vf_open(mut w: World, k: i32, fixed: bool, size: u64, b: u64, mut x: Vfat) ->
     let s = x.shape
     if (s.at + s.copies * s.len) * 512 > size || s.data * 512 >= size { return bad_fat("the disk is smaller than its table of clusters") }
     x.unclean = first[if s.bits == 32 { 65u64 } else { 37 }] & 1 != 0
-    if x.unclean { say_disk("vfat: ${disk_word(k)} was not put away properly, a check may be due") }
+    if x.unclean { say_disk("vfat: ${disk_word(w, k)} was not put away properly, a check may be due") }
     // the table, as far as there are clusters for it
     let count = s.clusters + 2
     if !roomy(count * 24) { return -12 }

@@ -1,0 +1,24 @@
+empty 6 True ENXIO b'' ENOENT ENXIO ENXIO
+bad EBADF EINVAL EEXIST EINVAL EINVAL
+given 0 EBUSY ((0, 0), 0, b'') 20 True a 0 True EBUSY
+size (10240,) 10240 ENOSPC b'\x13\x13\x13\x13' b'\x07\x07\x07'
+through 5 None b'hello\x02'
+part 1 ((512, 1024), 4, b'name') 2 512 1024 1 b'hello' b'\x02' 1024
+swap EINVAL
+gone by itself ENXIO
+read only 0 1 EPERM 1
+swap 0 EINVAL b'BBB' b
+clear 0 ENXIO
+configure EINVAL EINVAL ok ((1024, 512), 4, b'') b'hello\x02\x02\x02\x02' 1
+end ENXIO ENOENT
+not looked at ok ([], [('ENOENT', 'ENOENT'), ('ENOENT', 'ENOENT')], False) EINVAL
+looked at (0, 'ENXIO') ok (['p1', 'p2'], [('8', '100'), ('108', '1000')], True) 1
+  True 51200 ENOSPC
+  True 512000 ENOSPC
+in the file b'\x0011' b'\x00end22' 5000 5000 3128248742
+in use EBUSY 0 12
+still there b'222'
+and gone ENXIO ([], [('ENOENT', 'ENOENT'), ('ENOENT', 'ENOENT')], False)
+big sectors ok 4096 4096 1048576
+grown 1048576 0 3145728 6144
+smaller sectors 0 512 (0, 'ENXIO')

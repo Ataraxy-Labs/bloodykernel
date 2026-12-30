@@ -10,12 +10,13 @@ fn loops_start(mut w: World, dev: u32) {}
 fn loop_open(mut w: World, ino: u32, n: Node, flags: u32, keep: u32) -> i64 needs { K, std.Unsafe } {
     if n.kind != N_BLOCK { let f = file_new(mut w, F_NULL, ino, keep); return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0) }
     let acc = flags & 3
-    let r = block_open(mut w, n, acc.to_u64())
+    let r = block_open(mut w, ino, n, acc.to_u64(), flags & 0x80 != 0)
     if r < 0 { return r }
     let f = file_new(mut w, F_REG, r.to_u32(), keep)
     fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
 }
-fn loop_place(w: World, p: Vec<str>) -> (u8, str) { (block_kind(w, p), "") }
+/// Whether a node is a disk that is a file, or a partition of one.
+@inline fn loop_disk(w: World, ino: u32) -> bool needs { std.Unsafe } { let n = w.nodes.get(ino.to_u64()); n.kind == N_BLOCK && disk_number(w, n) >= 64 }
 // no file has one of the two kinds above
 fn loop_size(w: World, k: u64) -> u64 { 0 }
 fn loop_closed(mut w: World, k: u64) {}

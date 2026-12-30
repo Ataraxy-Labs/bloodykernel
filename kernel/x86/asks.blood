@@ -5,18 +5,23 @@ namespace kern
 // ---- disks by number: below 64 they are the machine's, from 64 on files that were made into one
 
 /// /dev/loopN: which file, from where in it, how much of it (0: all), the name it was given, its flags (4: gone with its last user).
-pub struct Loop { ino: u32, off: u64, limit: u64, name: Vec<u8>, flags: u32, path: str = "" } // flags: 1 only to read, 4 goes when nobody has it open
+pub struct Loop { ino: u32, off: u64, limit: u64, name: Vec<u8>, flags: u32, path: str = "", bs: u32 = 512, size: u64 = 0, told: [u64; 4] = [0; 4], seq: u64 = 0, dev: u64 = 0 } // flags: 1 only to read, 4 goes when nobody has it open, 8 it is looked at for partitions, 16 told that its file goes around the memory. size: as it was when somebody last asked for it to be looked at. told: what went over it. dev: the number of the disk its file is on
 
-fn loop_of(w: World, k: i32) -> u64 { if k < 64 { return SQ_NONE }; let i = (k - 64).to_u64(); if i < w.disks.loops.len() && w.disks.loops[i].ino != 0 { i } else { SQ_NONE } }
+/// Which file with a disk in it, for that disk and its partitions; SQ_NONE when there is none.
+fn loop_of(w: World, k0: i32) -> u64 { if k0 < 64 { return SQ_NONE }; let k = whole_of(w, k0); let i = (k - 64).to_u64(); if i < w.disks.loops.len() && w.disks.loops[i].ino != 0 { i } else { SQ_NONE } }
 fn disk_size(w: World, k: i32) -> u64 needs { K, std.Unsafe } {
     if k < 64 { return if k < 0 || k >= K.blk_count(K.blk_line(), 0) { 0 } else { K.blk_size(k) } }
+    if k >= 256 { return part_len(w, k) }
     let i = loop_of(w, k)
-    if i == SQ_NONE { return 0 }
-    let l = w.disks.loops[i]
-    let n = less(w.nodes.get(l.ino.to_u64()).size, l.off)
-    (if l.limit != 0 { std.num.min(n, l.limit) } else { n }) / 512 * 512
+    if i == SQ_NONE { 0 } else { w.disks.loops[i].size }
 }
-fn disk_here(w: World, k: i32) -> bool needs { K } { if k >= 64 { (k - 64).to_u64() < w.disks.loops.len() } else { k >= 0 && k < K.blk_count(K.blk_line(), 0) } }
+/// How large the disk in a file is. It is looked at when the disk is made and when somebody asks for it: a file that grows meanwhile changes nothing, as on Linux.
+fn loop_look(mut w: World, i: u64) needs { std.Unsafe } {
+    let l = w.disks.loops[i]
+    let n = if l.ino == 0 { 0 } else { less(w.nodes.get(l.ino.to_u64()).size, l.off) }
+    w.disks.loops[i].size = (if l.limit != 0 { std.num.min(n, l.limit) } else { n }) / 512 * 512
+}
+fn disk_here(w: World, k: i32) -> bool { drive_at(w, k).is_some() }
 fn disk_fixed(k: i32) -> bool needs { K } { k >= 64 || K.blk_fixed(k) != 0 }
 /// Whether a file system on this disk can only be read: the disk says so, or what is below the file that stands for it.
 fn disk_ro(w: World, k: i32) -> bool needs { K, std.Unsafe } {
@@ -118,10 +123,21 @@ fn disk_told(mut w: World, k: i32, at_: u64, n: u64) needs { K, std.Unsafe } {
 /// Reads or writes whole sectors.
 fn disk_go(mut w: World, k: i32, write: i32, at_: u64, mem: u64, n: u64) -> i32 needs { K, std.Unsafe } {
     if write == 0 && w.disks.pieces.len() > 0 && k < 64 && piece_read(mut w, k, at_, n, mem) { return 0 } // it was paid for when it was asked for
-    if !w.disks.unpaid { pay_disk(mut w, if k < 64 { 254 << 8 | k.to_u32() * 16 } else { 7 << 8 | (k - 64).to_u32() }, if write != 0 { 1 } else { 0 }, n) }
+    if k >= 256 {
+        // a partition of a disk in a file
+        let z = whole_of(w, k); let from_ = part_from(w, k); let len = part_len(w, k)
+        if at_ > len || n > len - at_ { return -5 }
+        let r = disk_go(mut w, z, write, from_ + at_, mem, n)
+        let d = raw_row(w, k)
+        if write != 0 && d < w.disks.all.len() { let ino = w.disks.all[d].root; raw_forget(mut w, ino, at_ / PG, (at_ + n + PG - 1) / PG) }
+        return r
+    }
+    if !w.disks.unpaid { pay_disk(mut w, paid_as(w, k), if write != 0 { 1 } else { 0 }, n) }
     if k < 64 { if write != 0 && w.disks.trips.len() + w.disks.looks.len() + w.disks.pieces.len() > 0 { trips_hit(mut w, k, at_, n) }; return K.blk_go(k, write, at_, mem, n) }
     let i = loop_of(w, k)
     if i == SQ_NONE { return -5 }
+    let t = if write != 0 { 2u64 } else { 0u64 }
+    w.disks.loops[i].told[t] += 1; w.disks.loops[i].told[t + 1] += n / 512
     if write != 0 { return loop_go(mut w, i, at_, mem, n) }
     let ino = w.disks.loops[i].ino
     let from_ = w.disks.loops[i].off + at_
@@ -141,23 +157,37 @@ fn disk_go(mut w: World, k: i32, write: i32, at_: u64, mem: u64, n: u64) -> i32 
     }
     0
 }
-fn disk_word(k: i32) -> str needs { K, std.Unsafe } { if k >= 64 { "loop${k - 64}" } else { c_text(K.blk_name(k)) } }
+fn disk_word(w: World, k: i32) -> str { if drive_at(w, k) is .Some(d) { d.name } else { "" } }
+/// The number a disk's traffic is counted under for a group: that of the whole disk.
+fn paid_as(w: World, k: i32) -> u32 { if k >= 64 { 7 << 8 | (k - 64).to_u32() } else { w.disks.called[w.disks.called[k.to_u64()].whole.to_u64()].dev } }
 /// Files that are disks and have nobody any more, when they were made to go then.
 fn loops_tidy(mut w: World) needs { K, std.Unsafe } {
     for i in 0..w.disks.loops.len() {
         if w.disks.loops[i].ino == 0 || w.disks.loops[i].flags & 4 == 0 { continue }
         let k = i.to_i32() + 64
-        let used = false
-        for e in w.disks.all { if e.k == k && e.on { if !e.raw || w.nodes.get(e.root.to_u64()).opens != 0 { used = true } } }
-        if !used { loop_clear(mut w, i) }
+        if !disk_used(w, k) && !parts_of_disk(w, k).any({ x => disk_used(w, x) }) { loop_clear(mut w, i) }
     }
 }
 fn loop_clear(mut w: World, i: u64) needs { K, std.Unsafe } {
     let ino = w.disks.loops[i].ino
-    raw_close(mut w, i.to_i32() + 64)
-    w.disks.loops[i] = Loop { ino: 0, off: 0, limit: 0, name: [], flags: 0 }
-    raw_sized(mut w, i.to_i32() + 64)
+    let k = i.to_i32() + 64
+    disk_changed(mut w, k, "")
+    for x in parts_of_disk(w, k) { part_drop(mut w, x) }
+    raw_close(mut w, k)
+    w.disks.loops[i] = Loop { ino: 0, off: 0, limit: 0, name: [], flags: 0, seq: w.disks.loops[i].seq }
+    raw_sized(mut w, k)
     if ino != 0 { release_ino(mut w, ino) }
+}
+fn disk_changed(mut w: World, k: i32, more: str) needs { K, std.Unsafe } { if drive_at(w, k) is .Some(d) { dev_told(mut w, "change", "/devices/${d.at}", more) } }
+/// It is another size now, or begins elsewhere. `scan`: whoever wants its partitions looked at gets them anew.
+fn loop_fresh(mut w: World, i: u64, scan: bool) needs { K, std.Unsafe } {
+    let k = i.to_i32() + 64
+    raw_close(mut w, k)
+    let was = w.disks.loops[i].size
+    loop_look(mut w, i)
+    raw_sized(mut w, k)
+    if was != 0 && w.disks.loops[i].size != was { disk_changed(mut w, k, "RESIZE=1") }
+    if scan && w.disks.loops[i].flags & 8 != 0 { let _ = parts_again(mut w, k) }
 }
 /// The row of an open disk takes the size the disk has now.
 fn raw_sized(mut w: World, k: i32) needs { K, std.Unsafe } {
@@ -175,15 +205,14 @@ fn raw_sized(mut w: World, k: i32) needs { K, std.Unsafe } {
 }
 fn loops_furnish(mut w: World) needs { K, std.Unsafe } {
     let dev = made_dev(mut w)
-    for (name, what) in [("loop-control", 0xaedu32), ("fuse", 0xae5u32), ("kmsg", 0x10bu32)] { if lookup(mut w, dev, std.bytes.of_str(name)) != 0 { continue }; let i = make_node(mut w, dev, std.bytes.of_str(name), N_CHAR, if what == 0xae5 { 0x180 } else if what == 0x10b { 0x1a4 } else { 0x1b0 }); let m = w.node(i); m.rdev = what; w.set_node(i, m) }
+    for (name, what) in [("loop-control", 0xaedu32), ("fuse", 0xae5u32), ("kmsg", 0x10bu32)] { if lookup(mut w, dev, std.bytes.of_str(name)) != 0 { continue }; let i = make_node(mut w, dev, std.bytes.of_str(name), N_CHAR, if what == 0x10b { 0x1a4 } else { 0x180 }); let m = w.node(i); m.rdev = what; w.set_node(i, m) }
     for _ in 0..8u64 { let _ = loop_more(mut w) }
 }
 fn loop_more(mut w: World) -> u64 needs { K, std.Unsafe } {
     let i = w.disks.loops.len()
     w.disks.loops.push(Loop { ino: 0, off: 0, limit: 0, name: [], flags: 0 })
-    let dev = made_dev(mut w)
-    let name = std.bytes.of_str("loop$i")
-    if lookup(mut w, dev, name) == 0 { let x = make_node(mut w, dev, name, N_BLOCK, 0x1b0); let m = w.node(x); m.rdev = 7 << 8 | i.to_u32(); w.set_node(x, m) }
+    disk_node_new(mut w, "loop$i", 7 << 8 | i.to_u32())
+    dev_told(mut w, "add", "/devices/virtual/block/loop$i", "")
     i
 }
 /// What is asked of /dev/loop-control.
@@ -209,18 +238,18 @@ fn loop_ring(w: World, k: i32, ino0: u32) -> bool needs { std.Unsafe } {
     true
 }
 /// What is asked of one of them. The file is told from outside with a descriptor.
-fn loop_ask(mut w: World, i: u64, c: u64, v: u64) -> i64 needs { K, std.Unsafe } {
+fn loop_ask(mut w: World, i: u64, c: u64, v: u64, writes: bool) -> i64 needs { K, std.Unsafe } {
     let k = i.to_i32() + 64
     let had = w.disks.loops[i].ino != 0
     match c {
         0x4c00 | 0x4c0a => {
             if had { return -16 }
-            let fd = v; let off: u64 = 0; let limit: u64 = 0; let flags: u32 = 0; let name: Vec<u8> = []
+            let fd = v; let off: u64 = 0; let limit: u64 = 0; let flags: u32 = 0; let name: Vec<u8> = []; let bs: u32 = 0
             if c == 0x4c0a {
                 if !from_user(mut w, w.small + 1024, v, 304) { return -14 }
                 let p = w.small + 1024
                 fd = r32(p).to_u64()
-                let bs = r32(p + 4)
+                bs = r32(p + 4)
                 if bs != 0 && (bs < 512 || bs > 4096 || bs & (bs - 1) != 0) { return -22 }
                 off = r64(p + 8 + 24); limit = r64(p + 8 + 32); flags = r32(p + 8 + 52)
                 if flags & ~29u32 != 0 { return -22 }
@@ -235,32 +264,34 @@ fn loop_ask(mut w: World, i: u64, c: u64, v: u64) -> i64 needs { K, std.Unsafe }
             if loop_ring(w, k, ino) { return -9 }
             let path = std.text.from_utf8_lossy(path_m(w, w.files[f].m, ino))
             hold_ino(mut w, ino)
-            // it can be written when its file was opened to write
-            w.disks.loops[i] = Loop { ino, off, limit, name, flags: flags & 13 | (if w.files[f].flags & 3 == 0 { 1 } else { 0 }), path }
-            raw_close(mut w, k)
-            raw_sized(mut w, k)
+            // it can be written when its file was opened to write, and so was the device it is given to
+            w.disks.told_n += 1
+            w.disks.loops[i] = Loop { ino, off, limit, name, flags: flags & 29 | (if w.files[f].flags & 3 == 0 || !writes { 1 } else { 0 }), path, bs: if bs == 0 { 512 } else { bs }, seq: w.disks.told_n, dev: dev_below(mut w, f), size: 0 }
+            disk_changed(mut w, k, "")
+            loop_fresh(mut w, i, true)
             0
         }
-        0x4c01 => { if !had { return -6 }; for e in w.disks.all { if e.k == k && e.on && !e.raw { w.disks.loops[i].flags = w.disks.loops[i].flags | 4; return 0 } }; loop_clear(mut w, i); 0 }
+        // while somebody else has it, it goes when the last one lets go
+        0x4c01 => { if !had { return -6 }; w.disks.loops[i].flags = w.disks.loops[i].flags | 4; if !disk_shared(w, k) { loop_clear(mut w, i) }; 0 }
         0x4c04 | 0x4c02 => {
             if !had { return -6 }
             if c == 0x4c02 { return 0 }
             if !from_user(mut w, w.small + 1024, v, 232) { return -14 }
             let p = w.small + 1024
             if r64(p + 24) >> 63 != 0 { return -75 }
-            w.disks.loops[i].off = r64(p + 24); w.disks.loops[i].limit = r64(p + 32); w.disks.loops[i].flags = w.disks.loops[i].flags & ~4u32 | r32(p + 52) & 12
+            let was = w.disks.loops[i].flags
+            w.disks.loops[i].off = r64(p + 24); w.disks.loops[i].limit = r64(p + 32); w.disks.loops[i].flags = was & ~4u32 | r32(p + 52) & 12
             w.disks.loops[i].name = loop_name(p + 56)
-            raw_close(mut w, k)
-            raw_sized(mut w, k)
+            loop_fresh(mut w, i, was & 8 == 0)
             0
         }
         0x4c05 => {
             if !had { return -6 }
+            let no = node_no(mut w, w.disks.loops[i].ino)
             let l = w.disks.loops[i]
-            let no = node_no(mut w, l.ino)
             let p = w.small + 1024
             let _ = K.fill(p, 0, 232)
-            w64(p, dev_number(w)); w64(p + 8, no); w64(p + 24, l.off); w64(p + 32, l.limit); w32(p + 40, i.to_u32()); w32(p + 52, l.flags)
+            w64(p, l.dev); w64(p + 8, no); w64(p + 24, l.off); w64(p + 32, l.limit); w32(p + 40, i.to_u32()); w32(p + 52, l.flags)
             if l.name.len() > 0 { let _ = K.copy_in(p + 56, l.name, l.name.len()) }
             if to_user(mut w, v, p, 232) { 0 } else { -14 }
         }
@@ -278,74 +309,19 @@ fn loop_ask(mut w: World, i: u64, c: u64, v: u64) -> i64 needs { K, std.Unsafe }
             hold_ino(mut w, to)
             let old = w.disks.loops[i].ino
             raw_close(mut w, k)
-            w.disks.loops[i].ino = to; w.disks.loops[i].path = path
+            w.disks.loops[i].ino = to; w.disks.loops[i].path = path; w.disks.loops[i].dev = dev_below(mut w, f)
             release_ino(mut w, old)
             0
         }
-        0x4c07 => { if !had { return -6 }; raw_close(mut w, k); raw_sized(mut w, k); 0 }
-        0x4c08 | 0x4c09 => if had { 0 } else { -6 },
+        0x4c07 => { if !had { return -6 }; loop_fresh(mut w, i, false); 0 }
+        0x4c08 => { if !had { return -6 }; w.disks.loops[i].flags = w.disks.loops[i].flags & ~16u32 | (if v != 0 { 16 } else { 0 }); 0 }
+        // how large its sectors are
+        0x4c09 => { if !had { return -6 }; if v < 512 || v > 4096 || v & (v - 1) != 0 { return -22 }; raw_close(mut w, k); w.disks.loops[i].bs = v.to_u32(); 0 }
         _ => NOT_MINE
     }
 }
+fn dev_below(mut w: World, f: u64) -> u64 { let was = w.at_m; w.at_m = w.files[f].m; let d = dev_number(w); w.at_m = was; d }
 fn loop_name(p: u64) -> Vec<u8> needs { K, std.Unsafe } { let n: u64 = 0; while n < 63 && r8(p + n) != 0 { n += 1 }; raw_bytes(p, n) }
-
-// ---- /sys/block: the names, and of each its size in sectors, what went over it, and the file behind a loop device
-
-const BLOCK_FILES: str = "alignment_offset capability dev diskseq ext_range hidden inflight range removable ro size stat uevent"
-const QUEUE_FILES: str = "discard_granularity discard_max_bytes hw_sector_size logical_block_size max_sectors_kb minimum_io_size nr_requests optimal_io_size physical_block_size read_ahead_kb rotational scheduler write_cache"
-fn disk_called(w: World, name: str) -> i32 {
-    let b = std.bytes.of_str(name)
-    for k in 0..w.disks.called.len() { if w.disks.called[k] == name { return k.to_i32() } }
-    if b.len() < 5 || b.len() > 7 || !begins(b, b"loop") { return -1 }
-    let v: i32 = 0
-    for c in b[4..] { if c < '0' || c > '9' { return -1 }; v = v * 10 + (c - '0').to_i32() }
-    if v.to_u64() < w.disks.loops.len() { v + 64 } else { -1 }
-}
-/// `p` is a path below /sys/block, split: ["", "sys", "block", name, file...]. Whether it is a folder (d), a file (f) or nothing (0).
-fn block_kind(w: World, p: Vec<str>) -> u8 {
-    if p.len() == 3 { return 'd' }
-    let k = disk_called(w, p[3])
-    if k < 0 { return 0 }
-    if p.len() == 4 { return 'd' }
-    if p[4] == "loop" { return if loop_of(w, k) == SQ_NONE || p.len() > 6 { 0 } else if p.len() == 5 { 'd' } else if one_of(p[5], "autoclear backing_file dio offset partscan sizelimit") { 'f' } else { 0 } }
-    if p[4] == "queue" { return if p.len() == 5 { 'd' } else if p.len() == 6 && one_of(p[5], QUEUE_FILES) { 'f' } else { 0 } }
-    if p.len() == 5 && one_of(p[4], BLOCK_FILES) { 'f' } else { 0 }
-}
-fn block_text(w: World, path: str) -> str needs { K, std.Unsafe } {
-    let p = path.split("/")
-    if block_kind(w, p) != 'f' { return "" }
-    let k = disk_called(w, p[3])
-    let f = p[4].clone()
-    if f == "loop" {
-        let l = w.disks.loops[loop_of(w, k)]
-        return match p[5] { "backing_file" => "${l.path}\n", "autoclear" => if l.flags & 4 != 0 { "1\n" } else { "0\n" }, "offset" => "${l.off}\n", "sizelimit" => "${l.limit}\n", _ => "0\n" }
-    }
-    if f == "queue" { return match p[5] { "logical_block_size" | "hw_sector_size" | "physical_block_size" | "minimum_io_size" => "512\n", "max_sectors_kb" => "1024\n", "nr_requests" => "256\n", "read_ahead_kb" => "128\n", "scheduler" => "[none] mq-deadline\n", "write_cache" => "write back\n", "rotational" => "1\n", _ => "0\n" } }
-    let major: u32 = if k >= 64 { 7 } else { K.blk_dev(k) >> 8 }
-    let minor = if k >= 64 { k - 64 } else { (K.blk_dev(k) & 255).to_i32() }
-    match f {
-        "size" => "${disk_size(w, k) / 512}\n",
-        "ro" => if (k < 64 && disk_fixed(k)) || loop_of(w, k) != SQ_NONE && w.disks.loops[loop_of(w, k)].flags & 1 != 0 { "1\n" } else { "0\n" },
-        "dev" => "$major:$minor\n",
-        "stat" => {
-            let v: [u64; 4] = [0; 4]
-            if k < 64 { for i in 0..4u64 { v[i] = K.blk_told(k, i.to_i32()) } }
-            let s = ""
-            for x in [v[0], 0, v[1], 0, v[2], 0, v[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] { let n = "$x"; if s != "" { s.push(" ") }; for _ in n.len..std.num.max(n.len, 8) { s.push(" ") }; s.push(n) }
-            "$s\n"
-        }
-        "range" => if k >= 64 { "1\n" } else { "16\n" }, "ext_range" => "256\n", "inflight" => "       0        0\n", "uevent" => "MAJOR=$major\nMINOR=$minor\nDEVNAME=${p[3]}\nDEVTYPE=disk\n",
-        _ => "0\n"
-    }
-}
-fn block_names(w: World, p: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = []
-    if p.len() == 3 { for i in 0..w.disks.loops.len() { out.push("loop$i") }; for x in w.disks.called { out.push(x.clone()) }; return out }
-    if p.len() == 4 { for x in BLOCK_FILES.split(" ") { out.push(x.clone()) }; out.push("queue"); out.push("loop") }
-    else if p.len() == 5 && p[4] == "queue" { for x in QUEUE_FILES.split(" ") { out.push(x.clone()) } }
-    else if p.len() == 5 { for x in ["autoclear", "backing_file", "dio", "offset", "partscan", "sizelimit"] { out.push(x.clone()) } }
-    out
-}
 
 // ---- calls
 
@@ -372,7 +348,7 @@ fn asks(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         if (cmd == 0x890b || cmd == 0x890c) && (kind == F_NET || kind == F_SO) && !six_sock(w, f) { return route_ask(mut w, cmd, c) }
         if kind == F_RANDOM { return if cmd & 0xff00 == 0x5200 { random_ask(mut w, cmd, c) } else { NOT_MINE } }
         if kind == F_NULL && w.files[f].ino != 0 && w.files[f].ino & PROC == 0 && w.nodes.get(w.files[f].ino.to_u64()).rdev == 0xaed { return loops_ask(mut w, cmd, c) }
-        if block_file(w, f) && cmd >> 8 == 0x4c { let k = disk_number(w.nodes.get(w.files[f].ino.to_u64())); return if k < 64 { -25 } else { loop_ask(mut w, (k - 64).to_u64(), cmd, c) } }
+        if block_file(w, f) && cmd >> 8 == 0x4c { let k = disk_number(w, w.nodes.get(w.files[f].ino.to_u64())); return if k < 64 { -25 } else { loop_ask(mut w, (whole_of(w, k) - 64).to_u64(), cmd, c, w.files[f].flags & 3 != 0) } }
     }
     NOT_MINE
 }
@@ -603,9 +579,9 @@ const HAS_CONFIG: bool = true
 fn config_size(w: World) -> u64 { w.disks.conf }
 
 // ---- swapon (src/swap.blood)
-fn swap_disk_size(w: World, n: Node) -> u64 needs { K, std.Unsafe } { let k = disk_number(n); if k < 0 { 0 } else { disk_size(w, k) } }
+fn swap_disk_size(w: World, n: Node) -> u64 needs { K, std.Unsafe } { let k = disk_number(w, n); if k < 0 { 0 } else { disk_size(w, k) } }
 fn swap_disk_head(mut w: World, n: Node) -> Vec<u8> needs { K, std.Unsafe } {
-    let k = disk_number(n)
+    let k = disk_number(w, n)
     if k < 0 || !disk_here(w, k) { return [] }
     raw_close(mut w, k)
     let b = K.blk_get(PG)
@@ -619,13 +595,13 @@ fn swap_solid(mut w: World, ino: u32, size: u64) -> bool needs { K, std.Unsafe }
     if k == 0 || w.disks.all[k - 1].sq != 0 || w.disks.all[k - 1].us != 0 || w.disks.all[k - 1].fixed { return false }
     disk_sync(mut w, k - 1) == 0 && loop_has(mut w, ino, 0, size)
 }
-fn swap_discard(mut w: World, n: Node, a: u64, b: u64) needs { K, std.Unsafe } { let k = disk_number(n); if k >= 64 { let _ = loop_cut(mut w, k, a, b) } }
+fn swap_discard(mut w: World, n: Node, a: u64, b: u64) needs { K, std.Unsafe } { let k = disk_number(w, n); if k >= 64 { let _ = loop_cut(mut w, k, a, b) } }
 /// Bytes `a` to `b` of a loop device are not needed any more: a hole in its file.
 fn loop_cut(mut w: World, k: i32, a: u64, b: u64) -> i64 needs { K, std.Unsafe } {
     let i = loop_of(w, k)
     if i == SQ_NONE || b > disk_size(w, k) || a > b { return -22 }
     if w.disks.loops[i].flags & 1 != 0 { return -1 }
-    let l = w.disks.loops[i].ino; let off = w.disks.loops[i].off
+    let l = w.disks.loops[i].ino; let off = w.disks.loops[i].off + part_from(w, k)
     if !zero_range(mut w, l, off + a, std.num.min(off + b, w.node(l).size)) { return -5 }
     let r = raw_row(w, k)
     if r < w.disks.all.len() { let ino = w.disks.all[r].root; raw_forget(mut w, ino, a / PG, (b + PG - 1) / PG) }
@@ -636,7 +612,7 @@ fn loop_cut(mut w: World, k: i32, a: u64, b: u64) -> i64 needs { K, std.Unsafe }
 /// Where the pages of an area lie on a real disk: first page, how many, from which byte. None behind a loop device: writing there takes memory itself.
 fn swap_runs(mut w: World, n: Node, ino: u32, last: u64) -> (i32, Vec<(u64, u64, u64)>) needs { K, std.Unsafe } {
     let out: Vec<(u64, u64, u64)> = []
-    if n.kind == N_BLOCK { let k = disk_number(n); if k >= 0 && k < 64 { out.push((1, last, PG)) }; return (k, out) }
+    if n.kind == N_BLOCK { let k = disk_number(w, n); if k >= 0 && k < 64 { out.push((1, last, PG)) }; return (k, out) }
     let s = n.disk.to_u64() - 1
     let d = w.disks.kept[s].fs
     let k = w.disks.all[d].k
@@ -657,8 +633,8 @@ fn swap_runs(mut w: World, n: Node, ino: u32, last: u64) -> (i32, Vec<(u64, u64,
     (k, out)
 }
 /// Whether a file system on this disk is in use.
-fn swap_mounted(w: World, n: Node) -> bool needs { K } { let k = disk_number(n); w.disks.all.any({ x => x.k == k && x.on && !x.raw }) }
+fn swap_mounted(w: World, n: Node) -> bool needs { K } { let k = disk_number(w, n); w.disks.all.any({ x => x.k == k && x.on && !x.raw }) }
 /// Whether a disk is swapped to.
 fn swap_disk(w: World, k: i32) -> bool { w.swaps.any({ x => x.disk && x.k == k }) }
 /// Nobody swaps to it any more: what memory has of the disk is old.
-fn swap_left(mut w: World, ino: u32) needs { K, std.Unsafe } { let k = disk_number(w.nodes.get(ino.to_u64())); if k >= 0 { raw_close(mut w, k) } }
+fn swap_left(mut w: World, ino: u32) needs { K, std.Unsafe } { let k = disk_number(w, w.nodes.get(ino.to_u64())); if k >= 0 { raw_close(mut w, k) } }

@@ -111,7 +111,7 @@ fn proc_lookup(mut w: World, dir: u32, name: [u8]) -> u32 needs { K, std.Unsafe 
     // an empty folder, as on a Linux where nobody mounted it, but for the groups
     if k == P_SYS {
         if pr_fd(dir) > 2 { return place_find(mut w, place_of(w, dir).1, text) }
-        if pr_fd(dir) == 0 && (text == "block" || text == "bus" && w.all || text == "devices" || text == "kernel" || text == "class" && (w.all || w.nets_on)) { return place_find(mut w, "/sys", text) }
+        if pr_fd(dir) == 0 && (text == "block" || text == "bus" && w.all || text == "class" || text == "dev" || text == "devices" || text == "kernel") { return place_find(mut w, "/sys", text) }
         if pr_fd(dir) == 0 { return if text == "fs" && w.quick { pr(P_SYS, 0, 1) } else { 0 } }
         if pr_fd(dir) == 1 && text == "cgroup" { groups_shown(mut w); return pr(P_SYS, 0, 2) }
         return 0
@@ -236,6 +236,7 @@ fn proc_shut(w: World, ino: u32) -> i64 {
 }
 fn proc_link(mut w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
     let k = pr_what(ino)
+    if k == P_SYS { let q = place_of(w, ino); return std.bytes.of_str(place_what(w, q.0, q.1).1) }
     if k == P_MORE { let x = ns_jump(w, ino); return if x == 0 { [] } else { std.bytes.of_str(ns_name(x)) } }
     let pid = pid_in(w, w.sp.view, w.procs[me(w)].pid)
     if pid == 0 && (k == P_SELF || k == P_TSELF) { return [] }
@@ -369,7 +370,7 @@ fn in_range(w: World, m: u64, v: Range) -> u64 needs { K, std.Unsafe } {
 /// How many descriptors there is room for: 64, and then doubled as needed.
 fn fd_room(n: u64) -> u64 { let k: u64 = 64; while k < n { k *= 2 }; k }
 fn proc_text(mut w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
-    if pr_what(ino) == P_SYS { if knob(w, ino) is .Some(v) { return v }; let q = place_of(w, ino); if q.1.starts_with("/sys/block/") { return std.bytes.of_str(block_text(w, q.1)) }; return std.bytes.of_str(place_what(w, q.0, q.1).1) }
+    if pr_what(ino) == P_SYS { if knob(w, ino) is .Some(v) { return v }; let q = place_of(w, ino); if q.1.starts_with("/sys/devices/") { if dev_text(w, q.0.to_u64(), q.1) is .Some(s) { return std.bytes.of_str(s) } }; return std.bytes.of_str(place_what(w, q.0, q.1).1) }
     if pr_what(ino) >= P_INFO { return table_text(mut w, ino) }
     if w.knobs.len() > 0 { if knob(w, ino) is .Some(v) { return v } }
     let k = (pr_what(ino) - P_TEXT).to_u64()

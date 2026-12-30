@@ -1,21 +1,21 @@
 /// Disks as files: /dev/vda and so on. A disk that is opened gets a row of its own among the mounted ones, with one file that is all of it.
 namespace kern
 
-/// The names in /dev, and their numbers: as Linux gives them, see blk_name in virtio.c.
+/// The names in /dev, and their numbers: as Linux gives them, see parts.blood.
 fn disk_furnish(mut w: World) needs { K, std.Unsafe } {
-    let dev = made_dev(mut w)
-    let n = K.blk_count(K.blk_line(), 0)
-    w.disks.count = n
-    // whole disks come before all partitions, so a place in this list is a disk's number; /sys/block shows no partitions, as in Linux
-    for k in 0..n { let s = disk_word(k); if s.len() == (if s.starts_with("nvme") { 7 } else { 3 }) { w.disks.called.push(s) } }
-    for k in 0..n {
-        let i = make_node(mut w, dev, std.bytes.of_str(disk_word(k)), N_BLOCK, 0x1b0)
-        let m = w.node(i); m.rdev = K.blk_dev(k); w.set_node(i, m)
-    }
+    for x in w.disks.called.clone() { disk_node_new(mut w, x.name, x.dev) }
     loops_furnish(mut w)
+    w.disks.count = K.blk_count(K.blk_line(), 0)
+    w.disks.named = true
 }
 /// Which disk a node stands for, -1 for none.
-fn disk_number(n: Node) -> i32 needs { K } { if n.kind == N_BLOCK && n.rdev >> 8 == 7 { 64 + (n.rdev & 255).to_i32() } else if n.kind == N_BLOCK { for k in 0..K.blk_count(K.blk_line(), 0) { if K.blk_dev(k) == n.rdev { return k } }; -1 } else { -1 } }
+fn disk_number(w: World, n: Node) -> i32 {
+    if n.kind != N_BLOCK || n.rdev == 0 { return -1 }
+    if n.rdev >> 8 == 7 { return 64 + (n.rdev & 255).to_i32() }
+    for k in 0..w.disks.called.len() { if w.disks.called[k].dev == n.rdev && (w.disks.called[k].no == 0 || w.disks.called[k].len != 0) { return k.to_i32() } }
+    for k in 0..w.disks.slices.len() { if w.disks.slices[k].dev == n.rdev && w.disks.slices[k].len != 0 { return k.to_i32() + 256 } }
+    -1
+}
 fn raw_row(w: World, k: i32) -> u64 { for d in 0..w.disks.all.len() { if w.disks.all[d].k == k && w.disks.all[d].raw { return d } }; w.disks.all.len() }
 /// Puts what was written to the disk on it, and forgets what memory has of it: somebody else is about to look at it or change it.
 fn raw_close(mut w: World, k: i32) needs { K, std.Unsafe } {
@@ -49,17 +49,17 @@ fn raw_sync(mut w: World, d: u64) -> i64 needs { K, std.Unsafe } {
     if fine { 0 } else { w.disks.all[d].broken = true; -5 }
 }
 /// Opens a disk. The answer is the node that stands for all of it, or an error.
-fn block_open(mut w: World, n: Node, acc: u64) -> i64 needs { K, std.Unsafe } {
-    let k = disk_number(n)
+fn block_open(mut w: World, ino: u32, n: Node, acc: u64, alone: bool) -> i64 needs { K, std.Unsafe } {
+    let k = disk_number(w, n)
     if k < 0 || !disk_here(w, k) { return -6 }
     if k >= 64 { loops_tidy(mut w) } // one that was to go when nobody had it open any more is gone now
-    if acc != 0 && k < 64 && K.blk_fixed(k) != 0 { return -13 }
-    if acc != 0 && k >= 64 && loop_of(w, k) != SQ_NONE && disk_shut(w, k) { return -30 }
+    if alone && disk_claimed(w, k) { return -16 }
     // Linux lets root write under a mounted disk; that only ever destroys it, so here it is refused
     if acc != 0 && k < 64 { for e in w.disks.all { if e.k == k && e.on && !e.raw { return -16 } } }
     let d = raw_row(w, k)
     if d < w.disks.all.len() {
         if w.nodes.get(w.disks.all[d].root.to_u64()).opens == 0 { raw_close(mut w, k); raw_sized(mut w, k) }
+        disk_as(mut w, d, n.rdev, ino)
         return w.disks.all[d].root.to_i64()
     }
     let size = disk_size(w, k)
@@ -73,7 +73,20 @@ fn block_open(mut w: World, n: Node, acc: u64) -> i64 needs { K, std.Unsafe } {
     let i = node_new(mut w, m)
     w.disks.kept[at_].node = i
     w.disks.all[d].root = i
+    disk_as(mut w, d, n.rdev, ino)
     i.to_i64()
+}
+/// The open file tells the number of the file in /dev it was opened by: mkswap and mkfs look whether it is the same. And the place of a partition that is gone may be another one's now.
+/// Opened again by /proc/self/fd it comes as itself, and stays what it is.
+fn disk_as(mut w: World, d: u64, dev: u32, ino: u32) needs { K, std.Unsafe } { let i = w.disks.all[d].root; if ino == i { return }; let m = w.node(i); if m.rdev != dev || m.same != ino { m.rdev = dev; m.same = ino; w.set_node(i, m) } }
+/// A file closed that was a disk, or the disk of a file (files.blood). With the last one everything that was written goes to the disk and memory forgets it: another name of the same
+/// bytes, the whole disk or a partition, shows them then.
+fn raw_left(mut w: World, ino: u32) needs { K, std.Unsafe } {
+    let n = w.nodes.get(ino.to_u64())
+    if n.kind != N_BLOCK || n.opens != 0 || n.disk == 0 { return }
+    let k = w.disks.all[w.disks.kept[n.disk.to_u64() - 1].fs].k
+    raw_close(mut w, k)
+    if k >= 64 { loops_tidy(mut w) }
 }
 fn block_file(w: World, f: u64) -> bool needs { std.Unsafe } { f != 0 && w.files[f].kind == F_REG && w.files[f].ino & PROC == 0 && w.files[f].ino != 0 && w.nodes.get(w.files[f].ino.to_u64()).kind == N_BLOCK }
 /// Whether a disk can only be read.
@@ -81,7 +94,8 @@ fn disk_shut(w: World, k: i32) -> bool needs { K } { if k < 64 { return disk_fix
 /// What is written to a loop device goes into its file at once. Memory forgets what it had of these pages of the device.
 fn loop_put(mut w: World, nr: u64, f: u64, ino: u32, size: u64) -> i64 needs { K, std.Unsafe } {
     if w.files[f].flags & 3 == 0 { return -9 }
-    let i = loop_of(w, disk_number(w.nodes.get(ino.to_u64())))
+    let dk = disk_number(w, w.nodes.get(ino.to_u64()))
+    let i = loop_of(w, dk)
     if i != SQ_NONE && w.disks.loops[i].flags & 1 != 0 { return -1 }
     let along = nr == 64 || nr == 66 || nr == 287 && arg(w, 3) == 0xffffffffffffffff
     let pos = if along { if w.files[f].flags & 0x400 != 0 { size } else { w.pos_of(f) } } else { arg(w, 3) }
@@ -99,11 +113,12 @@ fn loop_put(mut w: World, nr: u64, f: u64, ino: u32, size: u64) -> i64 needs { K
         let n = std.num.min(x.1, size - pos - done)
         let l = w.disks.loops[i].ino
         if w.node(l).seals & 24 != 0 { r = -1; break }
-        let from_ = w.disks.loops[i].off + pos + done
+        let from_ = w.disks.loops[i].off + part_from(w, dk) + pos + done
         r = file_write(mut w, l, from_, x.0, n)
         if r <= 0 { break }
         raw_forget(mut w, ino, (pos + done) / PG, (pos + done + r.to_u64() + PG - 1) / PG)
-        disk_told(mut w, i.to_i32() + 64, pos + done, r.to_u64())
+        disk_told(mut w, dk, pos + done, r.to_u64())
+        w.disks.loops[i].told[2] += 1; w.disks.loops[i].told[3] += r.to_u64() / 512
         done += r.to_u64()
         if r.to_u64() < x.1 { break }
     }
@@ -126,16 +141,17 @@ fn raw_forget(mut w: World, ino: u32, a: u64, b: u64) needs { K, std.Unsafe } {
 }
 /// Bytes the kernel holds itself, from sendfile and splice, into a loop device: they go to the file behind it.
 fn loop_into(mut w: World, ino: u32, pos: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
-    let i = loop_of(w, disk_number(w.nodes.get(ino.to_u64())))
+    let dk = disk_number(w, w.nodes.get(ino.to_u64()))
+    let i = loop_of(w, dk)
     let size = w.nodes.get(ino.to_u64()).size
     if i == SQ_NONE || pos >= size { return -28 }
     let l = w.disks.loops[i].ino
     if w.disks.loops[i].flags & 1 != 0 || w.node(l).seals & 24 != 0 { return -1 }
-    let from_ = w.disks.loops[i].off + pos
+    let from_ = w.disks.loops[i].off + part_from(w, dk) + pos
     let r = file_put(mut w, l, from_, b[..std.num.min(b.len(), size - pos)])
     if r <= 0 { return r }
     raw_forget(mut w, ino, pos / PG, (pos + r.to_u64() + PG - 1) / PG)
-    disk_told(mut w, i.to_i32() + 64, pos, r.to_u64())
+    disk_told(mut w, dk, pos, r.to_u64())
     r
 }
 /// sendfile and splice to a disk: they end where the disk ends, it never grows.
@@ -152,6 +168,19 @@ fn disk_copy(mut w: World, nr: u64, f: u64, size: u64) -> i64 needs { K, std.Uns
     w64(w.c.frame + i * 8, n)
     r
 }
+/// Zeros on a disk of the machine, for BLKZEROOUT. What was written before goes there first, and memory forgets what it had of these bytes.
+fn disk_zeros(mut w: World, k: i32, at_: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    if disk_shut(w, k) { return -1 }
+    let d = raw_row(w, k)
+    if d < w.disks.all.len() && raw_sync(mut w, d) != 0 { return -5 }
+    let b = K.blk_get(65536)
+    let _ = K.fill(b, 0, 65536)
+    let done: u64 = 0
+    while done < n { let m = std.num.min(n - done, 65536); if disk_go(mut w, k, 1, at_ + done, b, m) != 0 { K.blk_give(b); return -5 }; done += m }
+    K.blk_give(b)
+    if d < w.disks.all.len() { let ino = w.disks.all[d].root; raw_forget(mut w, ino, at_ / PG, (at_ + n + PG - 1) / PG) }
+    if K.blk_flush(k) == 0 { 0 } else { -5 }
+}
 /// What is different for an open disk: it does not grow or shrink, and answers questions about its size. NOT_MINE for all else.
 fn block_call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
     let f = open_of(w, if nr == 76 || nr == 285 { arg(w, 2) } else { arg(w, 0) })
@@ -162,27 +191,31 @@ fn block_call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
     if nr == 29 {
         let c = arg(w, 1) & 0xffffffff
         let v = arg(w, 2)
+        let dk = disk_number(w, w.nodes.get(ino.to_u64()))
+        let asked = part_ask(mut w, dk, c, v)
+        if asked != NOT_MINE { return asked }
         return match c {
             0x1260 => if put64(mut w, v, size / 512) { 0 } else { -14 }, // BLKGETSIZE
             0x80081272 => if put64(mut w, v, size) { 0 } else { -14 }, // BLKGETSIZE64
-            0x1268 | 0x127b | 0x1278 => if put32(mut w, v, 512) { 0 } else { -14 }, // sector sizes
+            0x1268 | 0x127b | 0x1278 => if put32(mut w, v, disk_lba(w, dk).to_u32()) { 0 } else { -14 }, // sector sizes
             0x80081270 => if put32(mut w, v, 4096) { 0 } else { -14 }, // BLKBSZGET
             0x1279 | 0x127a | 0x127c => if put32(mut w, v, 0) { 0 } else { -14 },
-            0x125e => if put32(mut w, v, if disk_shut(w, disk_number(w.nodes.get(ino.to_u64()))) { 1 } else { 0 }) { 0 } else { -14 }, // BLKROGET
-            0x1261 => { if !right_in(w, 0, 21) { return -13 }; let k = disk_number(w.nodes.get(ino.to_u64())); raw_close(mut w, k); raw_sized(mut w, k); 0 } // BLKFLSBUF
+            0x125e => if put32(mut w, v, if disk_shut(w, disk_number(w, w.nodes.get(ino.to_u64()))) { 1 } else { 0 }) { 0 } else { -14 }, // BLKROGET
+            0x1261 => { if !right_in(w, 0, 21) { return -13 }; let k = disk_number(w, w.nodes.get(ino.to_u64())); raw_close(mut w, k); raw_sized(mut w, k); 0 } // BLKFLSBUF
             0x1277 | 0x127f => {
-                if disk_number(w.nodes.get(ino.to_u64())) < 64 { return -95 }
+                if c == 0x1277 && dk < 64 { return -95 }
                 // BLKDISCARD and BLKZEROOUT: from where, how much
                 if w.files[f].flags & 3 == 0 { return -9 }
                 let .Some(x) = get64(mut w, v) else { return -14 }; let .Some(y) = get64(mut w, v.wrapping_add(8)) else { return -14 }
                 if x % 512 != 0 || y % 512 != 0 || y == 0 || x.saturating_add(y) > size { return -22 }
-                loop_cut(mut w, disk_number(w.nodes.get(ino.to_u64())), x, x + y)
+                if dk < 64 { disk_zeros(mut w, dk, x, y) } else { loop_cut(mut w, dk, x, x + y) }
             }
             0x127d | 0x5331 => -95, // discard and the like
             0x541b | 0x5421 | 0x5450 | 0x5451 => NOT_MINE,
-            _ => if disk_number(w.nodes.get(ino.to_u64())) >= 64 { -22 } else { -25 },
+            _ => if disk_number(w, w.nodes.get(ino.to_u64())) >= 64 { -22 } else { -25 },
         }
     }
+    if (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 71 || nr == 76 || nr == 287) && w.files[f].flags & 3 != 0 && disk_shut(w, disk_number(w, w.nodes.get(ino.to_u64()))) { return -1 }
     if nr == 285 { return -22 } // copy_file_range is for files only
     // a disk has no end to write behind: Linux takes no notice of "append" here
     if (nr == 64 || nr == 66 || nr == 68 || nr == 70) && w.files[f].flags & 0x400 != 0 || nr == 287 && (w.files[f].flags & 0x400 != 0 || arg(w, 5) & 0x30 != 0) {
@@ -197,7 +230,7 @@ fn block_call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         return r
     }
     if nr == 71 || nr == 76 { return disk_copy(mut w, nr, f, size) }
-    if (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 287) && disk_number(w.nodes.get(ino.to_u64())) >= 64 { return loop_put(mut w, nr, f, ino, size) }
+    if (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 287) && disk_number(w, w.nodes.get(ino.to_u64())) >= 64 { return loop_put(mut w, nr, f, ino, size) }
     let along = nr == 64 || nr == 66 || nr == 287 && arg(w, 3) == 0xffffffffffffffff
     let pos = if along { w.pos_of(f) } else { arg(w, 3) }
     let n: u64 = 0

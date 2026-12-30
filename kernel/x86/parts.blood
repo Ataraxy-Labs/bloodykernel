@@ -1,0 +1,276 @@
+/// Disks cut into partitions: who they are, the tables that say so (GPT, and the older one with its chain of logical ones), and what partx, sfdisk and losetup -P ask for.
+namespace kern
+
+/// A disk of the machine, or a part of a disk, as /dev and /sys have it. `at`: its folder below /sys/devices. `whole`: the disk it belongs to, `no` its number there, 0 for a whole one. `len` 0: gone, the place is free.
+pub struct Drive { name: str, at: str, dev: u32, whole: i32, no: u32 = 0, from: u64 = 0, len: u64 = 0, label: str = "" }
+/// What a table says of one: its number, from which byte, how many, its name, and who it is (PARTUUID).
+pub struct Cut { no: u32, from: u64, len: u64, label: str = "", uuid: str = "" }
+
+// Disks by number: below 64 the machine's own with their partitions (w.disks.called), from 64 on files that were made into one, from 256 on the partitions of those (w.disks.slices).
+fn drive_at(w: World, k: i32) -> Option<Drive> {
+    if k >= 256 { let i = (k - 256).to_u64(); return if i < w.disks.slices.len() && w.disks.slices[i].len != 0 { .Some(w.disks.slices[i].clone()) } else { .None } }
+    if k >= 64 { let i = k - 64; return if i.to_u64() < w.disks.loops.len() { .Some(Drive { name: "loop$i", at: "virtual/block/loop$i", dev: 7 << 8 | i.to_u32(), whole: k }) } else { .None } }
+    if k < 0 || k.to_u64() >= w.disks.called.len() || w.disks.called[k.to_u64()].no != 0 && w.disks.called[k.to_u64()].len == 0 { .None } else { .Some(w.disks.called[k.to_u64()].clone()) }
+}
+/// Every disk there is, each followed by its partitions.
+fn drives(w: World) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for k in 0..w.disks.called.len() { if w.disks.called[k].no == 0 { out.push(k.to_i32()); for x in parts_of_disk(w, k.to_i32()) { out.push(x) } } }
+    for i in 0..w.disks.loops.len() { let k = i.to_i32() + 64; out.push(k); for x in parts_of_disk(w, k) { out.push(x) } }
+    out
+}
+fn whole_of(w: World, k: i32) -> i32 { if k >= 256 { w.disks.slices[(k - 256).to_u64()].whole } else if k >= 64 || k < 0 || k.to_u64() >= w.disks.called.len() { k } else { w.disks.called[k.to_u64()].whole } }
+/// From which byte of the whole disk.
+fn part_from(w: World, k: i32) -> u64 { if k >= 256 { w.disks.slices[(k - 256).to_u64()].from } else { 0 } }
+fn parts_of_disk(w: World, whole: i32) -> Vec<i32> {
+    let out: Vec<i32> = []
+    if whole >= 64 { for i in 0..w.disks.slices.len() { if w.disks.slices[i].whole == whole && w.disks.slices[i].len != 0 { out.push(i.to_i32() + 256) } } }
+    else { for i in 0..w.disks.called.len() { if w.disks.called[i].whole == whole && w.disks.called[i].no != 0 && w.disks.called[i].len != 0 { out.push(i.to_i32()) } } }
+    let list = out
+    let sorted: Vec<i32> = []
+    for i in in_order(list.len(), { a, b => part_no(w, list[a]) > part_no(w, list[b]) }) { sorted.push(list[i]) }
+    sorted
+}
+fn part_no(w: World, k: i32) -> u32 { if drive_at(w, k) is .Some(d) { d.no } else { 0 } }
+/// Its number in /dev, 0 for none: 254:1 is vda1, 7:0 loop0; what has no room there is counted below 259.
+fn disk_dev(w: World, k: i32) -> u32 { if drive_at(w, k) is .Some(d) { d.dev } else { 0 } }
+fn disk_lba(w: World, k: i32) -> u64 needs { K } { let z = whole_of(w, k); if z >= 64 { if loop_of(w, z) == SQ_NONE { 512 } else { w.disks.loops[(z - 64).to_u64()].bs.to_u64() } } else { K.blk_lba(z).to_u64() } }
+
+/// Where a device of the machine is, as blk_where tells it: on a PCI bus or named on the command line.
+fn bus_of(q: u32) -> str { if q >> 31 != 0 { "pci0000:00/0000:${hx((q >> 8 & 255).to_u64(), 2, false)}:${hx((q >> 3 & 31).to_u64(), 2, false)}.${q & 7}" } else { "virtio-mmio-cmdline/virtio-mmio.${q >> 16 & 255}" } }
+/// The machine's disks, once, before the first of them is mounted: the one to start from may be a partition.
+fn drives_look(mut w: World) needs { K, std.Unsafe } {
+    let n = K.blk_count(K.blk_line(), 0)
+    for k in 0..n {
+        let name = c_text(K.blk_name(k))
+        let q = K.blk_where(k)
+        w.disks.called.push(Drive { name: name.clone(), at: if q >> 30 == 3 { "${bus_of(q)}/nvme/${name[..name.len() - 2]}/$name" } else { "${bus_of(q)}/virtio${q >> 16 & 255}/block/$name" }, dev: K.blk_dev(k), whole: k })
+    }
+    for k in 0..n { for c in parts_read(mut w, k) { let _ = part_make(mut w, k, c) } }
+}
+
+// ---- the tables
+
+/// Bytes of a disk, or none when it does not have or will not read them.
+fn disk_bytes(mut w: World, k: i32, at_: u64, n: u64) -> Vec<u8> needs { K, std.Unsafe } {
+    let size = disk_size(w, k)
+    if n == 0 || at_ > size || n > size - at_ { return [] }
+    let b = K.blk_get(n)
+    let v = if disk_go(mut w, k, 0, at_, b, n) == 0 { raw_bytes(b, n) } else { [] }
+    K.blk_give(b)
+    v
+}
+fn get_le64(b: Vec<u8>, i: u64) -> u64 { nl_get(b, i).to_u64() | nl_get(b, i + 4).to_u64() << 32 }
+/// The list that a head of a GPT speaks of, when the head and the list are whole: each has a checksum. Else nothing.
+fn gpt_list(mut w: World, k: i32, at_: u64) -> Vec<u8> needs { K, std.Unsafe } {
+    let lba = disk_lba(w, k)
+    let last = disk_size(w, k) / lba - 1
+    let h = disk_bytes(mut w, k, at_.wrapping_mul(lba), lba)
+    if at_ > last || h.len() == 0 || !begins(h, b"EFI PART") { return [] }
+    let n = nl_get(h, 12).to_u64()
+    if n < 92 || n > lba { return [] }
+    let sum = nl_get(h, 16)
+    for i in 16..20u64 { h[i] = 0 }
+    if gz_sum(h[..n]) != sum || get_le64(h, 24) != at_ { return [] }
+    let first = get_le64(h, 40); let end = get_le64(h, 48); let many = nl_get(h, 80).to_u64()
+    if first > last || end > last || end < first || nl_get(h, 84) != 128 || many == 0 || many > 32768 { return [] }
+    let from_ = get_le64(h, 72)
+    if from_ > last { return [] }
+    let list = disk_bytes(mut w, k, from_ * lba, (many * 128 + lba - 1) / lba * lba)
+    if list.len() == 0 { return [] }
+    list.truncate(many * 128)
+    if gz_sum(list) == nl_get(h, 88) { list } else { [] }
+}
+/// The other one of the two heads lies at the disk's end. It is only asked with the word "gpt" on the kernel's command line, as with Linux: without it a disk whose first head is damaged has no partitions.
+fn parts_read(mut w: World, k: i32) -> Vec<Cut> needs { K, std.Unsafe } {
+    let out: Vec<Cut> = []
+    let lba = disk_lba(w, k)
+    let size = disk_size(w, k)
+    let s = disk_bytes(mut w, k, 0, lba)
+    if s.len() == 0 || s[510] != 0x55 || s[511] != 0xaa { return out }
+    let new = false; let kept = false
+    for i in 0..4u64 { if s[450 + i * 16] == 0xee { new = true; if nl_get(s, 454 + i * 16) == 1 { kept = true } } }
+    if new {
+        if !kept { return out }
+        let list = gpt_list(mut w, k, 1)
+        if list.len() == 0 && c_text(K.blk_line()).split(" ").contains("gpt") { list = gpt_list(mut w, k, size / lba - 1) }
+        for i in 0..std.num.min(list.len() / 128, 255) {
+            let e: Vec<u8> = list[i * 128..i * 128 + 128].to_vec()
+            let a = get_le64(e, 32); let b = get_le64(e, 40)
+            if get_le64(e, 0) | get_le64(e, 8) == 0 || a > size / lba - 1 || b > size / lba - 1 || b < a { continue }
+            let label = ""
+            for j in 0..36u64 { let c = e[56 + j * 2]; if c == 0 { break }; label.push(if c < 32 || c > 126 { "!" } else { std.text.from_utf8_lossy([c]) }) }
+            out.push(Cut { no: i.to_u32() + 1, from: a * lba, len: (b - a + 1) * lba, label, uuid: "${hx(nl_get(e, 16).to_u64(), 8, false)}-${hx((nl_get(e, 20) & 0xffff).to_u64(), 4, false)}-${hx((nl_get(e, 20) >> 16).to_u64(), 4, false)}-${hx_of(e[24..26])}-${hx_of(e[26..32])}" })
+        }
+        return out
+    }
+    // a file system begins like this too: a table's first bytes are 0 or 0x80, and nothing else
+    for i in 0..4u64 { if s[446 + i * 16] & 127 != 0 { return out } }
+    let disk = nl_get(s, 440)
+    for i in 0..4u64 {
+        let p = 446 + i * 16
+        let a = nl_get(s, p + 8).to_u64() * lba; let n = nl_get(s, p + 12).to_u64() * lba
+        if n == 0 { continue }
+        let far = extended(s[p + 4])
+        dos_cut(mut out, size, disk, i.to_u32() + 1, a, if far { std.num.min(n, std.num.max(lba, 1024)) } else { n })
+        if far { chain_read(mut w, k, a, n, disk, mut out) }
+    }
+    out
+}
+fn extended(kind: u8) -> bool { kind == 5 || kind == 15 || kind == 0x85 }
+fn hx_of(b: [u8]) -> str { let s = ""; for x in b { s.push(hx(x.to_u64(), 2, false)) }; s }
+/// One that begins behind the end of the disk is not there, and one that is longer than the disk ends with it.
+fn dos_cut(mut out: Vec<Cut>, size: u64, disk: u32, no: u32, a: u64, n: u64) { if a < size { out.push(Cut { no, from: a, len: std.num.min(n, size - a), uuid: "${hx(disk.to_u64(), 8, false)}-${hx(no.to_u64(), 2, false)}" }) } }
+/// The logical ones, 5 and up, lie in a big one. Each has a small table before it that names it, counted from that table, and the next table, counted from the beginning of the big one.
+fn chain_read(mut w: World, k: i32, first: u64, all: u64, disk: u32, mut out: Vec<Cut>) needs { K, std.Unsafe } {
+    let lba = disk_lba(w, k)
+    let size = disk_size(w, k)
+    let at_ = first; let room = all
+    let no: u32 = 5
+    for x in out { no = std.num.max(no, x.no + 1) }
+    let empty: u64 = 0
+    while empty < 100 && no < 256 { // a chain may lead back to where it was
+        let s = disk_bytes(mut w, k, at_, lba)
+        if s.len() == 0 || s[510] != 0x55 || s[511] != 0xaa { return }
+        empty += 1
+        let next: Option<u64> = .None
+        for i in 0..4u64 {
+            let p = 446 + i * 16
+            let a = nl_get(s, p + 8).to_u64() * lba; let n = nl_get(s, p + 12).to_u64() * lba
+            if n == 0 { continue }
+            if extended(s[p + 4]) { if next.is_none() { next = .Some(p) }; continue }
+            if i >= 2 && (a + n > room || at_ + a < first || at_ + a + n > first + all) { continue } // the last two are not used, and some programs leave there what they like
+            if no < 256 { dos_cut(mut out, size, disk, no, at_ + a, n); no += 1; empty = 0 }
+        }
+        let .Some(p) = next else { return }
+        at_ = first + nl_get(s, p + 8).to_u64() * lba
+        room = nl_get(s, p + 12).to_u64() * lba
+    }
+}
+
+// ---- partitions come and go
+
+/// The smallest number below 259 that nobody has.
+fn far_dev(w: World) -> u32 {
+    let m: u32 = 0
+    while w.disks.called.any({ d => d.dev == (259 << 8 | m) && (d.no == 0 || d.len != 0) }) || w.disks.slices.any({ d => d.dev == (259 << 8 | m) && d.len != 0 }) { m += 1 }
+    259 << 8 | m
+}
+fn part_make(mut w: World, k: i32, c: Cut) -> i64 needs { K, std.Unsafe } {
+    let .Some(up) = drive_at(w, k) else { return -6 }
+    let end = up.name.len()
+    let digit = std.bytes.of_str(up.name)[end - 1] < 58
+    let name = "${up.name}${if digit { "p" } else { "" }}${c.no}"
+    let dev = if up.dev >> 8 == 254 && c.no < 16 { up.dev + c.no } else { far_dev(w) }
+    if dev & 0xff == 0 && dev >> 8 != 259 { return -12 }
+    let d = Drive { name: name.clone(), at: "${up.at}/$name", dev, whole: k, no: c.no, from: c.from, len: c.len, label: c.label.clone() }
+    if k >= 64 {
+        let i: u64 = 0
+        while i < w.disks.slices.len() && w.disks.slices[i].len != 0 { i += 1 }
+        if i == 256 { return -12 }
+        if i == w.disks.slices.len() { w.disks.slices.push(move d) } else { w.disks.slices[i] = move d }
+    } else {
+        let j = K.blk_part(k, c.no.to_i32(), c.from, c.len, dev)
+        if j < 0 { return -12 }
+        if j.to_u64() == w.disks.called.len() { w.disks.called.push(move d) } else { w.disks.called[j.to_u64()] = move d }
+    }
+    if c.uuid != "" { w.disks.uuids.push((dev, c.uuid.clone())) }
+    if w.disks.named { disk_node_new(mut w, name, dev); dev_told(mut w, "add", "/devices/${up.at}/$name", "") }
+    0
+}
+fn part_drop(mut w: World, k: i32) needs { K, std.Unsafe } {
+    let .Some(d) = drive_at(w, k) else { return }
+    raw_close(mut w, k)
+    if w.disks.named { dev_told(mut w, "remove", "/devices/${d.at}", ""); disk_node_gone(mut w, d.name, d.dev) }
+    w.disks.uuids.retain({ x => x.0 != d.dev })
+    if k >= 256 { w.disks.slices[(k - 256).to_u64()].len = 0 } else { w.disks.called[k.to_u64()].len = 0; K.blk_part_len(k, 0) }
+}
+/// Somebody has it open or mounted, or swaps to it.
+fn disk_used(w: World, k: i32) -> bool needs { std.Unsafe } { if swap_disk(w, k) { return true }; for e in w.disks.all { if e.k == k && e.on && (!e.raw || w.nodes.get(e.root.to_u64()).opens != 0) { return true } }; false }
+/// More than the one who asks has it open.
+fn disk_shared(w: World, k: i32) -> bool needs { std.Unsafe } { let d = raw_row(w, k); d < w.disks.all.len() && w.nodes.get(w.disks.all[d].root.to_u64()).opens > 1 || disk_mounted(w, k) || parts_of_disk(w, k).any({ x => disk_used(w, x) }) }
+fn disk_mounted(w: World, k: i32) -> bool { swap_disk(w, k) || w.disks.all.any({ e => e.k == k && e.on && !e.raw }) }
+/// Whoever wants a disk alone (mkfs, sfdisk) does not get it while it, a partition of it or the whole of it is mounted or swapped to.
+fn disk_claimed(w: World, k: i32) -> bool { disk_mounted(w, k) || disk_mounted(w, whole_of(w, k)) || parts_of_disk(w, k).any({ x => disk_mounted(w, x) }) }
+/// Reads the table again. Not while one of the partitions is in use.
+fn parts_again(mut w: World, k: i32) -> i64 needs { K, std.Unsafe } {
+    let had = parts_of_disk(w, k)
+    for x in had { if disk_used(w, x) { return -16 } }
+    let d = raw_row(w, k)
+    if d < w.disks.all.len() { let _ = raw_sync(mut w, d) }
+    for x in had { part_drop(mut w, x) }
+    let list = parts_read(mut w, k)
+    if list.len() != 0 { disk_changed(mut w, k, "") }
+    for c in list { let _ = part_make(mut w, k, c) }
+    0
+}
+/// Whether a loop device is looked at for partitions by itself (losetup -P); the machine's disks always are.
+fn parts_asked(w: World, k: i32) -> bool { if k < 64 { return true }; let i = loop_of(w, k); i != SQ_NONE && w.disks.loops[i].flags & 8 != 0 }
+/// BLKRRPART and BLKPG. NOT_MINE for all else.
+fn part_ask(mut w: World, k: i32, c: u64, v: u64) -> i64 needs { K, std.Unsafe } {
+    if c != 0x125f && c != 0x1269 { return NOT_MINE }
+    if !right_in(w, 0, 21) { return -13 }
+    if c == 0x125f { return if part_no(w, k) != 0 || !parts_asked(w, k) { -22 } else { parts_again(mut w, k) } }
+    // struct blkpg_ioctl_arg: what is wanted, flags, a length, and where the rest is: first byte, how many, which
+    let .Some(what) = get32(mut w, v) else { return -14 }
+    let .Some(at_) = get64(mut w, v.wrapping_add(16)) else { return -14 }
+    let .Some(a) = get64(mut w, at_) else { return -14 }
+    let .Some(n) = get64(mut w, at_.wrapping_add(8)) else { return -14 }
+    let .Some(no) = get32(mut w, at_.wrapping_add(16)) else { return -14 }
+    if part_no(w, k) != 0 || no.to_i32() <= 0 { return -22 }
+    let had: i32 = -1
+    for x in parts_of_disk(w, k) { if part_no(w, x) == no { had = x } }
+    if what == 2 { if had < 0 { return -6 }; if disk_used(w, had) { return -16 }; part_drop(mut w, had); return 0 }
+    if what != 1 && what != 3 || a >> 63 != 0 || n >> 63 != 0 || n == 0 || a + n >> 63 != 0 { return -22 }
+    let lba = disk_lba(w, k)
+    if a % lba != 0 || n % lba != 0 || a + n > disk_size(w, k) || no > 255 { return -22 }
+    if what == 3 && had < 0 { return -6 }
+    if what == 3 && part_first(w, had) != a { return -22 }
+    if what == 1 && had >= 0 { return -16 }
+    for x in parts_of_disk(w, k) { if x != had && a < part_first(w, x) + part_len(w, x) && part_first(w, x) < a + n { return -16 } }
+    if what == 1 { return part_make(mut w, k, Cut { no, from: a, len: n }) }
+    if had >= 256 { w.disks.slices[(had - 256).to_u64()].len = n } else { w.disks.called[had.to_u64()].len = n; K.blk_part_len(had, n) }
+    raw_sized(mut w, had)
+    if drive_at(w, had) is .Some(x) { dev_told(mut w, "change", "/devices/${x.at}", "RESIZE=1") }
+    0
+}
+fn part_first(w: World, k: i32) -> u64 { if drive_at(w, k) is .Some(d) { d.from } else { 0 } }
+fn part_len(w: World, k: i32) -> u64 { if drive_at(w, k) is .Some(d) { d.len } else { 0 } }
+/// The disk that root=PARTUUID=... on the command line means, or -1.
+fn root_said(w: World) -> i32 needs { K, std.Unsafe } {
+    for o in c_text(K.blk_line()).split(" ") { if o.starts_with("root=PARTUUID=") { for x in w.disks.uuids { if x.1 == std.text.from_utf8_lossy(small_letters(std.bytes.of_str(o)[14..])) { for k in 0..w.disks.called.len() { if w.disks.called[k].dev == x.0 && w.disks.called[k].len != 0 { return k.to_i32() } } } } } }
+    -1
+}
+fn small_letters(b: [u8]) -> Vec<u8> { let v: Vec<u8> = []; for c in b { v.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }; v }
+
+// ---- their files in /dev, and the tables in /proc
+
+fn disk_node_new(mut w: World, name: str, dev: u32) needs { K, std.Unsafe } {
+    let up = made_dev(mut w)
+    if lookup(mut w, up, std.bytes.of_str(name)) != 0 { return }
+    let i = make_node(mut w, up, std.bytes.of_str(name), N_BLOCK, 0x180)
+    let m = w.node(i); m.rdev = dev; m.uid = 0; m.gid = 0; w.set_node(i, m)
+}
+fn disk_node_gone(mut w: World, name: str, dev: u32) needs { K, std.Unsafe } {
+    let up = made_dev(mut w)
+    let i = lookup(mut w, up, std.bytes.of_str(name))
+    if i == 0 || w.node(i).kind != N_BLOCK || w.node(i).rdev != dev { return }
+    leave(mut w, up, std.bytes.of_str(name)); unlink_ino(mut w, i); touch(mut w, up)
+    if w.listen { tell_in(mut w, up, std.bytes.of_str(name), 0x200, 0) }
+}
+fn partitions_text(w: World) -> str needs { K, std.Unsafe } {
+    let s = "major minor  #blocks  name\n\n"
+    for k in drives(w) { let n = disk_size(w, k); let d = disk_dev(w, k); if n != 0 { s.push("${left("${d >> 8}", 4)}  ${left("${d & 255}", 7)} ${left("${n / 1024}", 10)} ${disk_word(w, k)}\n") } }
+    s
+}
+/// How often and how many sectors were read and written. How long that took is not counted.
+fn disk_counts(w: World, k: i32) -> [u64; 4] needs { K } {
+    let v: [u64; 4] = [0; 4]
+    if k < 64 { for i in 0..4u64 { v[i] = K.blk_told(k, i.to_i32()) } } else if k < 256 { v = w.disks.loops[(k - 64).to_u64()].told }
+    v
+}
+fn diskstats_text(w: World) -> str needs { K, std.Unsafe } {
+    let s = ""
+    for k in drives(w) { let d = disk_dev(w, k); let v = disk_counts(w, k); s.push("${left("${d >> 8}", 4)} ${left("${d & 255}", 7)} ${disk_word(w, k)} ${v[0]} 0 ${v[1]} 0 ${v[2]} 0 ${v[3]} 0 0 0 0 0 0 0 0 0 0\n") }
+    s
+}

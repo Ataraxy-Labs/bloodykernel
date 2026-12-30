@@ -94,11 +94,13 @@ fn link_new(mut w: World, n: u64, name: str, kind: u8, a: Vec<(u32, Vec<u8>)>) -
     if attr_of(a, 13) is .Some(_) { x.txq = word_in(a, 13) }
     w.sp.nets[n].links.push(move x)
     w.nets_on = true
+    link_told(mut w, n, ix, "add", "")
     ix
 }
 fn link_drop(mut w: World, n: u64, ix: u32) {
     let .Some(i) = link_at(w, n, ix) else { return }
     let x = w.sp.nets[n].links[i].clone()
+    link_told(mut w, n, ix, "remove", "")
     let _ = w.sp.nets[n].links.try_remove(i)
     places_drop(mut w, n.to_u32(), x.name)
     w.sp.nets[n].ips.retain({ q => q.link != ix })
@@ -144,6 +146,7 @@ fn link_move(mut w: World, n: u64, i: u64, to: u64) -> i32 {
     if link_named(w, to, x.name).is_some() { return -17 }
     let old = x.ix
     let riders = dev_kids(w, n, old) // they keep to it where it goes
+    link_told(mut w, n, old, "remove", "")
     let _ = w.sp.nets[n].links.try_remove(i)
     places_drop(mut w, n.to_u32(), x.name)
     w.sp.nets[n].ips.retain({ q => q.link != old }); w.sp.nets[n].ways.retain({ q => q.link != old }); w.sp.nets[n].queues.retain({ q => q.link != old })
@@ -155,7 +158,9 @@ fn link_move(mut w: World, n: u64, i: u64, to: u64) -> i32 {
     if x.kind == VETH { let q = x.far.to_u64(); if link_at(w, q, x.peer) is .Some(j) { w.sp.nets[q].links[j].far = to.to_u32(); w.sp.nets[q].links[j].peer = x.ix } }
     for y in riders { let k = if y.0 == n && y.1 > i { y.1 - 1 } else { y.1 }; w.sp.nets[y.0].links[k].low = x.ix; w.sp.nets[y.0].links[k].lnet = to.to_u32() }
     if x.kind == VXLAN { vx_moved(mut w, x.peer, to, x.ix) }
+    let ix = x.ix
     w.sp.nets[to].links.push(move x)
+    link_told(mut w, to, ix, "add", "")
     0
 }
 /// RTM_NEWLINK and RTM_SETLINK for anything but the loopback.
@@ -169,6 +174,7 @@ fn link_rename(mut w: World, n: u64, i: u64, name: str) -> i32 {
     places_drop(mut w, n.to_u32(), old)
     for q in 0..w.sp.nets[n].ips.len() { if w.sp.nets[n].ips[q].link == ix && w.sp.nets[n].ips[q].label == old { w.sp.nets[n].ips[q].label = new.clone() } }
     w.sp.nets[n].links[i].name = new
+    link_told(mut w, n, ix, "move", old)
     w.events += 1
     0
 }
@@ -527,13 +533,15 @@ fn place_what(w: World, net: u32, path: str) -> (u8, str) {
         for i in 0..SETTINGS.len() { if SETTINGS[i].0 == q { return ('f', SETTINGS[i].3.clone()) } }
         return none
     }
-    if p.len() >= 3 && p[2] == "block" { return loop_place(w, p) }
+    if p.len() >= 3 && (p[2] == "devices" && !(p.len() > 3 && p[3] == "system") || p[2] == "block" || p[2] == "dev" || p[2] == "class" && p.len() < 6) {
+        // devs.blood; what lies in a network device's folder is below, by its older name
+        let q = net_older(w, n, path)
+        return if q == "" || p[p.len() - 1] == "subsystem" || p[p.len() - 1] == "device" { dev_place(w, n, p, path) } else if q.split("/").len() == 5 { ('d', "") } else { place_what(w, net, q) }
+    }
     if p.len() >= 3 && p[2] == "bus" { return if w.all { bus_place(p) } else { none } }
     if p.len() >= 3 && (p[2] == "devices" || p[2] == "kernel") { return hard_place(w, p) }
     if p.len() < 3 || p[2] != "class" { return none }
-    if p.len() == 3 { return ('d', "") }
     if p[3] != "net" { return none }
-    if p.len() == 4 { return ('d', "") }
     let lo = p[4] == "lo"
     let i: u64 = 0
     if !lo { let .Some(j) = link_named(w, n, p[4]) else { return none }; i = j }
@@ -581,11 +589,12 @@ fn place_list(mut w: World, dir: str) -> Vec<(str, u32)> {
     let net = my_net(w)
     let n = net.to_u64()
     let names: Vec<str> = []
-    let p = dir.split("/")
-    if dir == "/proc/net/xt_recent" { for x in recent_named(w, n) { names.push(x.0.clone()) } } else if p.len() > 2 && p[1] == "sys" && p[2] == "bus" { names = bus_names(p) } else if dir == "/sys" { names.push("block"); if w.all { names.push("bus") }; if w.all || w.nets_on { names.push("class") }; names.push("devices"); names.push("kernel") } else if p.len() > 2 && p[1] == "sys" && (p[2] == "devices" || p[2] == "kernel") { names = hard_names(w, p) } else if p.len() > 2 && p[2] == "block" { names = block_names(w, p) } else if dir == "/sys/class" { names.push("net") }
-    else if dir == "/sys/class/net" || (p.len() == 6 && p[1] == "proc") { if p[1] == "sys" { names.push("lo") }; for x in w.sp.nets[n].links { names.push(x.name.clone()) } }
+    let old = net_older(w, n, dir)
+    let p = (if old == "" { dir } else { old }).split("/")
+    if dir == "/proc/net/xt_recent" { for x in recent_named(w, n) { names.push(x.0.clone()) } } else if p.len() > 2 && p[1] == "sys" && p[2] == "bus" { names = bus_names(p) } else if dir == "/sys" { names.push("block"); if w.all { names.push("bus") }; names.push("class"); names.push("dev"); names.push("devices"); names.push("kernel") } else if p.len() > 2 && p[1] == "sys" && (p[2] == "devices" && p.len() > 3 && p[3] == "system" || p[2] == "kernel") { names = hard_names(w, p) } else if old == "" && p.len() > 2 && p[1] == "sys" { names = dev_names(w, n, p, dir) }
+    else if p.len() == 6 && p[1] == "proc" { for x in w.sp.nets[n].links { names.push(x.name.clone()) } }
     else if p[1] == "proc" { let q = "/proc/sys/net/${p[4]}/${p[5]}/default/"; for i in 0..SETTINGS.len() { if SETTINGS[i].0.starts_with(q) { names.push(last_part(SETTINGS[i].0)) } } }
-    else if p.len() == 5 { for x in DEV_FILES.split(" ") { names.push(x.clone()) }; for x in ["statistics", "bridge", "brif", "brport", "bonding"] { names.push(x.clone()) } }
+    else if p.len() == 5 { for x in DEV_FILES.split(" ") { names.push(x.clone()) }; for x in ["statistics", "bridge", "brif", "brport", "bonding", "device", "subsystem"] { names.push(x.clone()) } }
     else if p[5] == "statistics" { for x in DEV_COUNTS.split(" ") { names.push(x.clone()) } }
     else if p[5] == "bonding" { for x in BOND_FILES.split(" ") { names.push(x.clone()) } }
     else if p[5] == "bridge" { for x in BRIDGE_FILES.split(" ") { names.push(x.clone()) } }
@@ -595,7 +604,12 @@ fn place_list(mut w: World, dir: str) -> Vec<(str, u32)> {
     for x in names { let i = place_find(mut w, dir, x); if i != 0 { out.push((x.clone(), i)) } }
     out
 }
-fn place_node(w: World, ino: u32) -> Node { let q = place_of(w, ino); let k = place_what(w, q.0, q.1).0; let own_: (u32, u32) = if q.1.starts_with("/proc/sys/net/") { net_root(w, q.0) } else { (0, 0) }; Node { uid: own_.0, gid: own_.1, kind: if k == 'd' { N_DIR } else { N_FILE }, mode: if q.1 == "/proc/net/xt_recent" { 0x16d } else if k == 'd' { 0x1ed } else if q.1.starts_with("/sys/block") || q.1.starts_with("/sys/devices") || q.1.starts_with("/sys/kernel") { 0x124 } else { 0x1a4 }, nlink: if k == 0 { 0 } else { 1 }, mtime: w.boot, atime: w.boot, ctime: w.boot } }
+fn place_node(w: World, ino: u32) -> Node {
+    let q = place_of(w, ino); let k = place_what(w, q.0, q.1).0
+    let own_: (u32, u32) = if q.1.starts_with("/proc/sys/net/") { net_root(w, q.0) } else { (0, 0) }
+    let still = q.1.starts_with("/sys/kernel") || q.1.starts_with("/sys/devices") && !q.1.ends_with("/uevent") && net_older(w, q.0.to_u64(), q.1) == ""
+    Node { uid: own_.0, gid: own_.1, kind: if k == 'd' { N_DIR } else if k == 'l' { N_LINK } else { N_FILE }, mode: if q.1 == "/proc/net/xt_recent" { 0x16d } else if k == 'd' { 0x1ed } else if k == 'l' { 0x1ff } else if still { 0x124 } else { 0x1a4 }, nlink: if k == 0 { 0 } else { 1 }, mtime: w.boot, atime: w.boot, ctime: w.boot }
+}
 /// /proc/net/dev and /proc/net/route, when there is more than the loopback.
 fn devs_text(w: World, n: u64, first: str) -> str needs { K, std.Unsafe } { let s = first.clone(); for x in w.sp.nets[n].links { if x.kind == CARD { s.push(card_text(x.name)); continue }; s.push("${left(x.name, 6)}: ${left("0", 7)} ${left("0", 7)}    0    0    0     0          0         0 ${left("0", 8)} ${left("0", 7)}    0    0    0     0       0          0\n") }; s }
 fn hex_back(b: Vec<u8>) -> str { let v: u64 = 0; for i in 0..4u64 { if i < b.len() { v = v | b[i].to_u64() << (i * 8) } }; hx(v, 8, true) }

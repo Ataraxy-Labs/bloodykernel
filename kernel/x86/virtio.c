@@ -146,11 +146,10 @@ void vsk_kick(void) { if (vtold != vtx.asked) { vtold = vtx.asked; tell(&vtx); }
 // list, its own head and its own answer, and one piece of memory: there are monitors that take no more. Everything here happens under the kernel's lock.
 #define PARTS 85
 struct part { struct { U kind, pad; u sector; } h; volatile b said; volatile b state; b late; }; // state: 0 free, 1 under way, 2 answered; late: see late_put
-static struct { struct dev *d; struct q q; u told[4]; struct nvme *nv; int whole, part; u from, len; struct part *parts_; U parts, flying, open; int armed, bad; } disks[64]; static int n_disks = -1;
-static void parts_look(void);
+static struct { struct dev *d; struct q q; u told[4]; struct nvme *nv; int whole, part; U dev; u from, len; struct part *parts_; U parts, flying, open; int armed, bad; } disks[64]; static int n_disks = -1;
 extern int said_word(const char *, const char *); static int fetch_on;
 #define LATE_ROOM 262144
-static b *way, *late_b; int blk_count(const char *line, u not) { if (n_disks < 0) { way = kern_pages(65536); fetch_on = said_word(line, "fetch=on"); look(line); n_disks = 0; for (int i = 0; i < n_nvmes; i++) { disks[n_disks].whole = n_disks; disks[n_disks++].nv = nvmes[i]; } for (int i = 0; i < n_devs && n_disks < 24; i++) { struct dev *d = devs + i; if (d->kind != 2 || (d->at && d->at == not) || !wake(d, 1u << 9 | 1u << 5 | EVENTS) || !ring(&disks[n_disks].q, d, 0, 256)) continue; hush(&disks[n_disks].q); disks[n_disks].parts_ = kern_pages(4096); disks[n_disks].parts = disks[n_disks].q.n / 3 < PARTS ? disks[n_disks].q.n / 3 : PARTS; state(d, 15); disks[n_disks].whole = n_disks; disks[n_disks++].d = d; } if (n_disks && (disks[0].nv || disks[0].d->com)) parts_look(); if (n_disks) late_b = kern_pages(LATE_ROOM); } return n_disks; }
+static b *way, *late_b; int blk_count(const char *line, u not) { if (n_disks < 0) { way = kern_pages(65536); fetch_on = said_word(line, "fetch=on"); look(line); n_disks = 0; for (int i = 0; i < n_nvmes; i++) { disks[n_disks].whole = n_disks; disks[n_disks++].nv = nvmes[i]; } for (int i = 0; i < n_devs && n_disks < 24; i++) { struct dev *d = devs + i; if (d->kind != 2 || (d->at && d->at == not) || !wake(d, 1u << 9 | 1u << 5 | EVENTS) || !ring(&disks[n_disks].q, d, 0, 256)) continue; hush(&disks[n_disks].q); disks[n_disks].parts_ = kern_pages(4096); disks[n_disks].parts = disks[n_disks].q.n / 3 < PARTS ? disks[n_disks].q.n / 3 : PARTS; state(d, 15); disks[n_disks].whole = n_disks; disks[n_disks++].d = d; } if (n_disks) late_b = kern_pages(LATE_ROOM); } return n_disks; }
 // the size is asked for each time: the monitor may give a disk another file while we run
 static u size_of(int k) { if (disks[k].nv) return disks[k].nv->size; if (disks[k].d->com) { struct dev *d = disks[k].d; b g; u n; do { g = C8(d, 21); n = (u)*(volatile U *)(d->conf + 4) << 32 | *(volatile U *)d->conf; } while (C8(d, 21) != g); return n * 512; }
   volatile U *r = disks[k].d->r; U g; u n; do { g = r[0xfc / 4]; n = ((u)r[0x104 / 4] << 32 | r[0x100 / 4]) * 512; } while (r[0xfc / 4] != g); if (!pulses(disks[k].d)) { U s = r[0x60 / 4]; if (s) r[0x64 / 4] = s; } return n; }
@@ -220,19 +219,18 @@ int blk_came(int stay) { int k = out_k; if (k < 0) return 1;
   if (out_i < 0) return 1; if (stay) blk_wait(k, out_i); else answers(k); return disks[k].parts_[out_i].state != 1; }
 int blk_flush_said(void) { int k = out_k, i = out_i, r = disks[k].bad; disks[k].bad = 0; __atomic_store_n(&out_k, -1, 5); if (i < 0) r |= out_said; else if (i) { r |= disks[k].parts_[i].said; disks[k].parts_[i].state = 0; disks[k].open--; } return r ? -5 : 0; }
 
-// ---- partitions: a disk that begins with a table of them (GPT, or the older one) shows each as a disk of its own, after all whole ones
-static void part_add(int k, int no, u from, u len) { u all = whole_size(k); if (n_disks >= 64 || !len || from >= all || len > all - from) return; disks[n_disks].whole = k; disks[n_disks].part = no; disks[n_disks].from = from; disks[n_disks++].len = len; }
-static void parts_look(void) {
-  int whole = n_disks; b *s = kern_pages(4096);
-  for (int k = 0; k < whole; k++) { U lba = disks[k].nv ? disks[k].nv->lba : 512; if (whole_size(k) < 1 << 16 || blk_do(k, 0, 0, s, 4096) || s[510] != 0x55 || s[511] != 0xaa) continue; const b *t = s + 446;
-    if (t[4] == 0xee) { if (blk_do(k, 0, lba, s, 512) || memcmp(s, "EFI PART", 8)) continue; u at = *(u *)(s + 72) * lba; U n = *(U *)(s + 80), size = *(U *)(s + 84); if (size < 128 || size > 4096 || size & 127) continue;
-      for (U i = 0; i < n && i < 128; i++) { u e = at + (u)i * size; if (blk_do(k, 0, e & -512ul, s, 512)) break; const u *q = (const u *)(s + (e & 511)); if (q[0] | q[1]) part_add(k, i + 1, q[4] * lba, (q[5] - q[4] + 1) * lba); } }
-    else for (int i = 0; i < 4; i++) { U one[2]; memcpy(one, s + 446 + i * 16 + 8, 8); b kind = s[446 + i * 16 + 4]; if (!(s[446 + i * 16] & 127) && kind && kind != 5 && kind != 15 && kind != 0x85) part_add(k, i + 1, (u)one[0] * lba, (u)one[1] * lba); } }
-}
+// ---- partitions: each is a disk of its own, after all whole ones. Which there are says the table on the disk, and parts.blood reads it. One that is gone has no length, and its place is given to the next
+int blk_part(int k, int no, u from, u len, U dev) { int j = 0; while (j < n_disks && !(disks[j].part && !disks[j].len)) j++; if (j == 64) return -1; if (j == n_disks) n_disks++; for (int i = 0; i < 4; i++) disks[j].told[i] = 0; disks[j].whole = k; disks[j].part = no; disks[j].from = from; disks[j].dev = dev; disks[j].len = len; return j; }
+void blk_part_len(int k, u len) { if (disks[k].part) disks[k].len = len; }
+U blk_lba(int k) { k = disks[k].whole; return disks[k].nv ? disks[k].nv->lba : 512; }
+// where it is: bit 31 on a PCI bus (then bus, slot and function below), bit 30 an NVMe disk, else and in bits 16 to 23 which of the machine's devices
+static U where_is(struct dev *d) { return (U)(d - devs) << 16 | (d->com ? 1u << 31 | d->where : 0); }
+U blk_where(int k) { k = disks[k].whole; return disks[k].nv ? 3u << 30 | disks[k].nv->where : where_is(disks[k].d); }
+U nic_where(void) { return where_is(card); }
 static int of_kind(int k) { int n = 0; for (int i = 0; i < k; i++) n += !disks[i].part && !disks[i].nv == !disks[k].nv; return n; }
-// what Linux calls it, and its number: vda is 254:0 and vda1 254:1, nvme0n1 is 259:0 and what follows are counted as they were found
+// what Linux calls it, and its number: vda is 254:0 and vda1 254:1, nvme0n1 is 259:0
 const char *blk_name(int k) { static char t[24]; int n = 0, w = disks[k].whole, i = of_kind(w), p = disks[k].part; if (disks[w].nv) { memcpy(t, "nvme0n1", 7); t[4] = '0' + i; n = 7; if (p) t[n++] = 'p'; } else { t[0] = 'v'; t[1] = 'd'; t[2] = 'a' + i; n = 3; } if (p) { if (p > 99) t[n++] = '0' + p / 100; if (p > 9) t[n++] = '0' + p / 10 % 10; t[n++] = '0' + p % 10; } t[n] = 0; return t; }
-U blk_dev(int k) { int w = disks[k].whole, p = disks[k].part; if (disks[w].nv) return 259 << 8 | k; return 254 << 8 | (of_kind(w) * 16 + p); }
+U blk_dev(int k) { if (disks[k].part) return disks[k].len ? disks[k].dev : 0; return disks[k].nv ? 259 << 8 | k : 254 << 8 | of_kind(k) * 16; }
 // the disk to start from: what root= names, or else the first with a file system we know
 int blk_root(const char *line) {
   for (const char *c = line; *c; c++) if ((c == line || c[-1] == ' ') && !memcmp(c, "root=/dev/", 10)) for (int k = 0; k < n_disks; k++) { const char *n = blk_name(k); u l = 0; while (n[l]) l++; if (!memcmp(c + 10, n, l) && (!c[10 + l] || c[10 + l] == ' ')) return k; }

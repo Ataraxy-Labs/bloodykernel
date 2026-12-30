@@ -1,0 +1,27 @@
+console ['ttyS0'] 4:64 ['DEVNAME=ttyS0', 'MAJOR=4', 'MINOR=64'] tty True True
+others [('mem/null', '1:3'), ('mem/urandom', '1:9'), ('tty/tty', '5:0'), ('misc/loop-control', '10:237')] /sys/devices/virtual/net/lo
+refused 1 ESOCKTNOSUPPORT
+names 1 2 [3, 15, 16]
+asked again 3 52 4
+   add ttyS0 ACTION= DEVPATH=/devices/ ['DEVNAME=ttyS0', 'MAJOR=4', 'MINOR=64', 'SUBSYSTEM=tty', 'SYNTH_UUID=0'] (0, 1) [(0, 0, 0)]
+   change null ACTION= DEVPATH=/devices/ ['DEVMODE=0666', 'DEVNAME=null', 'MAJOR=1', 'MINOR=3', 'SUBSYSTEM=mem', 'SYNTH_ARG_A=1', 'SYNTH_ARG_B=xy', 'SYNTH_UUID=12345678-1234-1234-1234-123456789abc'] (0, 1) [(0, 0, 0)]
+   add lo ACTION= DEVPATH=/devices/ ['INTERFACE=lo', 'SUBSYSTEM=net', 'SYNTH_UUID=0'] (0, 1) [(0, 0, 0)]
+counted 3
+not that EINVAL EINVAL EINVAL 0
+told 12 b'libudev\x00news' 4 (1, 2) ECONNREFUSED
+lost 1 True
+   change ttyS0 ACTION= DEVPATH=/devices/ ['DEVNAME=ttyS0', 'MAJOR=4', 'MINOR=64', 'SUBSYSTEM=tty', 'SYNTH_UUID=0'] (0, 1) [(0, 0, 0)]
+left
+back
+   add ttyS0 ACTION= DEVPATH=/devices/ ['DEVNAME=ttyS0', 'MAJOR=4', 'MINOR=64', 'SUBSYSTEM=tty', 'SYNTH_UUID=0'] (0, 1) [(0, 0, 0)]
+odd groups ['EINVAL', None, 'EINVAL']
+a user listens EPERM EPERM EACCES
+and nobody was told EAGAIN EAGAIN
+file 0 (1000000000005, 2000000000007) path 0 (3000000000, 4000000000) EBADF
+link 0 (7000000000, 8000000000) (3000000000, 4000000000)
+node 0 (1000000000005, 2000000000007)
+pipe 0 (1000000000005, 2000000000007)
+here 0 (9000000000, 10000000000)
+with a name 0 (11000000000, 12000000000) 0 (13000000000, 14000000000)
+refused ENOENT EINVAL EINVAL EBADF ENOENT
+a user EPERM EACCES

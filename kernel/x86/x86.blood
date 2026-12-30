@@ -577,6 +577,7 @@ fn front(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
     w.disks.call_from = w.frames_made + 1
     let r = front_go(mut w, nr)
     w.disks.call_from = 0
+    if w.disks.news.len() != 0 { news_out(mut w) }
     if w.disks.call_full { full_again(mut w, nr, r) } else { r }
 }
 fn front_go(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {

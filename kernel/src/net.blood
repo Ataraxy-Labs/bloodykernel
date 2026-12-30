@@ -488,7 +488,7 @@ fn net_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u6
 fn net_call2(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64) -> i64 needs { K, std.Unsafe } {
     if nr == 198 {
         let own_ = w.procs[me(w)].own.net
-        if a == 16 && (own_ != 0 || w.all || w.nets_on || c == 4) { if c != 0 && c != 4 && c != 12 && c != 16 { return -93 }; let f = file_new(mut w, F_NLINK, 0, 2 | (b & 0x800).to_u32()); w.files[f].b = 16; w.files[f].a = c; w.files[f].by = opener_now(w); w.files[f].port = pid_seen(w, w.procs[me(w)].pid); return fd_new(mut w, f, b & 0x80000 != 0, 0) }
+        if a == 16 && c != 15 && (own_ != 0 || w.all || w.nets_on || c == 4) { if c != 0 && c != 4 && c != 12 && c != 16 { return -93 }; let f = file_new(mut w, F_NLINK, 0, 2 | (b & 0x800).to_u32()); w.files[f].b = 16; w.files[f].a = c; w.files[f].by = opener_now(w); w.files[f].port = pid_seen(w, w.procs[me(w)].pid); return fd_new(mut w, f, b & 0x80000 != 0, 0) }
         if (!w.net && own_ == 0) || (a != 2 && a != 10) { return NOT_MINE }
         if own_ != 0 && b & 15 == 2 { let f = file_new(mut w, F_NLINK, 0, 2 | (b & 0x800).to_u32()); w.files[f].b = a; w.files[f].by = opener_now(w); return fd_new(mut w, f, b & 0x80000 != 0, 0) }
         let k = b & 15

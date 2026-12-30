@@ -4,7 +4,7 @@
 Without --linux: with tests/linux, where the answers of a real Linux 6.18 (Alpine's, x86-64) are kept.
 With --linux: with that Linux, asked now in the same kind of machine. This kernel follows Linux 6.17, so an older one answers some questions differently.
 What every program printed is in out/tests. The words of a differing line say more than the count: some lines tell how that Linux was built, or are never twice the same."""
-import argparse, collections, concurrent.futures, difflib, os, subprocess, sys, tempfile
+import argparse, collections, concurrent.futures, difflib, hashlib, os, subprocess, sys, tempfile
 H = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.dirname(H) + '/tools'); import machine
 a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 a.add_argument('--qemu', action='store_true'); a.add_argument('--linux'); a.add_argument('--kernel', default=machine.HERE + '/out/bloodykernel'); a.add_argument('--disk', default=machine.HERE + '/out/tests.ext4')
@@ -17,12 +17,15 @@ os.makedirs(machine.HERE + '/out/tests', exist_ok=True)
 def ask(name, kernel, linux):
     "what the program printed in a machine with this kernel, line by line, and how it ended"
     with tempfile.TemporaryDirectory() as t:
-        c = machine.command(['/p/guest.sh', name], kernel, o.disk, linux, o.cpus, 1024, o.qemu, t)
+        second = t + '/second' if open(f'{H}/programs/{name}.py').readline().startswith('# with a second disk') else None
+        if second: open(second, 'wb').truncate(64 << 20)
+        c = machine.command(['/p/guest.sh', name], kernel, o.disk, linux, o.cpus, 1024, o.qemu, t, second=second)
         try: b = subprocess.run(c, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=o.limit).stdout
         except subprocess.TimeoutExpired as e: b = e.stdout or b''
+        outside = ['the disk ' + hashlib.md5(open(second, 'rb').read()).hexdigest()] if second else [] # where a write really went only shows from outside
     s = b.decode(errors='replace').replace('\r', ''); s = s.split('MACHINE-STARTS\n', 1)[-1]
     if 'MACHINE-ENDS' not in s: return s.split('\n'), 'did not end'
-    s, e = s.rsplit('MACHINE-ENDS', 1); return s.rstrip('\n').split('\n'), 'code ' + e.split('\n')[0].strip()
+    s, e = s.rsplit('MACHINE-ENDS', 1); return s.rstrip('\n').split('\n') + outside, 'code ' + e.split('\n')[0].strip()
 
 def one(name):
     got, end = ask(name, o.kernel, False)

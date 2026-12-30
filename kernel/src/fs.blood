@@ -454,7 +454,7 @@ fn page_of(mut w: World, ino: u32, i: u64) -> u64 needs { K, std.Unsafe } {
 /// The same, in a frame that may be written: every program that has the page mapped sees the change.
 fn page_to_write(mut w: World, ino: u32, i: u64) -> u64 needs { K, std.Unsafe } {
     // whatever does not come by loop_write (a shared map, splice) would never reach the file behind a loop device: refused, not lost
-    if w.nodes.get(ino.to_u64()).kind == N_BLOCK && w.nodes.get(ino.to_u64()).rdev >> 8 == 7 { return 0 }
+    if loop_disk(w, ino) { return 0 }
     // behind the end there is nothing to write to, and nothing may be noted either: the notes are as long as the place is far
     if i * PG >= w.nodes.get(ino.to_u64()).size { return 0 }
     if w.saves.len() > 0 { save_mark(mut w, ino, i, i + 1) }
@@ -609,7 +609,7 @@ fn file_put(mut w: World, ino: u32, pos: u64, b: [u8]) -> i64 needs { K, std.Uns
 /// The same for `len` bytes of the file `src` from `at_` on, when `src` is not 0: from page to page, with nothing in between. It has to have that many, and be another file.
 fn file_lay(mut w: World, ino: u32, pos: u64, b: [u8], len: u64, src: u32, at_: u64) -> i64 needs { K, std.Unsafe } {
     if len == 0 { return 0 }
-    if w.nodes.get(ino.to_u64()).kind == N_BLOCK && w.nodes.get(ino.to_u64()).rdev >> 8 == 7 { return loop_into(mut w, ino, pos, b) }
+    if loop_disk(w, ino) { return loop_into(mut w, ino, pos, b) }
     if pos.saturating_add(len) >> 63 != 0 { return -22 }
     if pos >= far_end(w.node(ino)) { return -27 }
     let most = std.num.min(w.procs[me(w)].fsize, far_end(w.node(ino)))

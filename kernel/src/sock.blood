@@ -50,6 +50,8 @@ pub struct Sock {
     filter: Vec<u64>, prog: u32 = 0, pk: Pack = Pack {}
     /// it asked for the connection, and the mark rules gave that
     began: bool = false, cmark: u32 = 0
+    /// netlink's family 15 (x86/devs.blood): the groups whose messages it wants, a bit each
+    groups: u32 = 0
     /// TLS on top (tls.blood): none or one
     tls: Vec<Tls>
     /// MPTCP: 1 when the other end has only TCP, 2 when both have it (generic.blood)
@@ -168,7 +170,7 @@ fn own_name(w: World, s: u64, other: bool) -> Vec<u8> {
     let f = w.socks[s].fam
     if f == UNIX { return if other { unix_bytes(w.socks[s].peer_name) } else { unix_bytes(w.socks[s].name) } }
     if f == VSOCK { return vs_bytes(if other { w.socks[s].to } else { w.socks[s].me }) }
-    if f == NETLINK { return rt_bytes(if other { 0 } else { w.socks[s].me.port }) }
+    if f == NETLINK { let o = rt_bytes(if other { w.socks[s].to.port } else { w.socks[s].me.port }); o.truncate(8); put_le(mut o, if other { w.socks[s].to.lo } else { w.socks[s].groups.to_u64() }, 4); return o }
     ad_bytes(f, if other { w.socks[s].to } else { w.socks[s].me })
 }
 /// Whether two sockets would both answer for the same address.
@@ -253,7 +255,7 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
     let fam = w.socks[s].fam
     let sum: u64 = 0
     if own is .Some(b) { sum = b.len() } else { for x in parts { sum += x.1 } }
-    if fam == NETLINK { let b = so_bytes(mut w, parts, own, 0, std.num.min(sum, 65536)); let .Some(d) = b else { return -14 }; return rt_ask(mut w, s, d) }
+    if fam == NETLINK { let b = so_bytes(mut w, parts, own, 0, std.num.min(sum, 65536)); let .Some(d) = b else { return -14 }; return if w.socks[s].proto == 15 { news_send(mut w, s, d, dest) } else { rt_ask(mut w, s, d) } }
     if fam == PACKET { return pk_send(mut w, s, parts, own, dest, sum) }
     let near_ = fam == UNIX || fam == VSOCK // both ends are ours and there is no way between them
     if fam == VSOCK {
@@ -750,7 +752,7 @@ fn auto_name(mut w: World, s: u64) {
 }
 fn so_bind(mut w: World, f: u64, s: u64, b: [u8], va: u64) -> i64 needs { K, std.Unsafe } {
     let fam = w.socks[s].fam
-    if fam == NETLINK { if b.len() < 12 { return -22 }; let p = b[4].to_u32() | b[5].to_u32() << 8 | b[6].to_u32() << 16 | b[7].to_u32() << 24; return rt_bind(mut w, s, p) }
+    if fam == NETLINK { if b.len() < 12 { return -22 }; let p = b[4].to_u32() | b[5].to_u32() << 8 | b[6].to_u32() << 16 | b[7].to_u32() << 24; let r = rt_bind(mut w, s, p); if r == 0 { w.socks[s].groups = nl_get(b.to_vec(), 8) }; return r }
     if fam == UNIX {
         if b.len() < 2 || b.len() > 110 || b[0] != 1 { return -22 }
         if b.len() == 2 { if !w.socks[s].bound { auto_name(mut w, s) }; return 0 }
@@ -846,7 +848,7 @@ fn so_connect(mut w: World, f: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
     let fam = w.socks[s].fam
     let typ = w.socks[s].typ
     if b.len() < 2 { return -22 }
-    if fam == NETLINK { return if b[0] == 16 && b.len() >= 12 { 0 } else { -22 } }
+    if fam == NETLINK { if b[0] != 16 || b.len() < 12 { return -22 }; w.socks[s].to = Ad { port: nl_get(b.to_vec(), 4), lo: nl_get(b.to_vec(), 8).to_u64() }; return 0 }
     if fam == UNIX {
         if typ == 2 {
             if b[0] == 0 && b[1] == 0 { w.socks[s].peer = 0; w.socks[s].peer_name = []; w.socks[s].st = 0; w.events += 1; return 0 }
@@ -1007,6 +1009,7 @@ fn so_set(mut w: World, s: u64, level: u64, name: u64, va: u64, n: u64) -> i64 n
             15 => { if fam == UNIX { return -95 }; w.socks[s].reuse_port = v != 0; return 0 }
             16 => { if fam != UNIX && fam != NETLINK { return -95 }; w.socks[s].pass = v != 0; return 0 }
             7 | 32 => { w.socks[s].snd = std.num.max(std.num.min(v.to_u64() & 0x7fffffff, SOCK_ROOM) * 2, 4608); return 0 }
+            33 if fam == NETLINK => { w.socks[s].rcv = std.num.min(v.to_u64() & 0x7fffffff, 1 << 27) * 2; return 0 } // udev asks for 128 MB, to lose nothing while it is busy
             8 | 33 => { w.socks[s].rcv = std.num.max(std.num.min(v.to_u64() & 0x7fffffff, SOCK_ROOM) * 2, 2304); return 0 }
             3 | 4 | 19 | 30 | 38 | 39 => return -92,
             _ => {}
@@ -1050,6 +1053,14 @@ fn so_set(mut w: World, s: u64, level: u64, name: u64, va: u64, n: u64) -> i64 n
         if w.socks[s].st != 2 { return -107 }
         if w.socks[s].v6only || !is_v4(w.socks[s].to) { return -99 }
         w.socks[s].fam = 2
+        return 0
+    }
+    if level == 270 && fam == NETLINK && (name == 1 || name == 2) {
+        // groups joined and left one at a time
+        if v == 0 || v > 32 { return -22 }
+        if !w.socks[s].bound { let _ = rt_bind(mut w, s, 0) }
+        let g = 1u32 << (v - 1)
+        w.socks[s].groups = if name == 1 { w.socks[s].groups | g } else { w.socks[s].groups & ~g }
         return 0
     }
     let .Some(k) = opt_known(w, s, level, name) else { return -92 }
@@ -1172,7 +1183,7 @@ fn so_message(mut w: World, f: u64, m: u64, flags: u64, sending: bool) -> i64 ne
     let used: u64 = 0
     let told = g.told | (flags & 0x40000000).to_u32()
     if name != 0 {
-        let b: Vec<u8> = if fam == UNIX { if g.any && g.name.len() > 0 { unix_bytes(g.name) } else { [] } } else if fam == NETLINK { rt_bytes(0) } else if fam == PACKET { g.name.clone() } else if w.socks[s].typ != 1 && g.any && fam != VSOCK { ad_bytes(fam, g.ad) } else { [] }
+        let b: Vec<u8> = if fam == UNIX { if g.any && g.name.len() > 0 { unix_bytes(g.name) } else { [] } } else if fam == NETLINK { if g.name.len() != 0 { g.name.clone() } else { rt_bytes(0) } } else if fam == PACKET { g.name.clone() } else if w.socks[s].typ != 1 && g.any && fam != VSOCK { ad_bytes(fam, g.ad) } else { [] }
         let r = ad_out(mut w, b, name, m.wrapping_add(8))
         if r < 0 { return r }
     } else if !put32(mut w, m.wrapping_add(8), 0) { return -14 }
@@ -1192,7 +1203,7 @@ fn so_message(mut w: World, f: u64, m: u64, flags: u64, sending: bool) -> i64 ne
         }
     }
     if g.kind != 0 && ctl_n > 0 && !ctl_put(mut w, ctl, ctl_n, mut used, 282, 2, [g.kind]) { told = told | 8 }
-    if fam == UNIX && w.socks[s].pass { let b: Vec<u8> = []; put_le(mut b, pid_seen(w, g.who.pid).to_u64(), 4); put_le(mut b, uid_seen(w, g.who.uid).to_u64(), 4); put_le(mut b, gid_seen(w, g.who.gid).to_u64(), 4); if !ctl_put(mut w, ctl, ctl_n, mut used, 1, 2, b) { told = told | 8 } }
+    if (fam == UNIX || fam == NETLINK) && w.socks[s].pass { let b: Vec<u8> = []; put_le(mut b, pid_seen(w, g.who.pid).to_u64(), 4); put_le(mut b, uid_seen(w, g.who.uid).to_u64(), 4); put_le(mut b, gid_seen(w, g.who.gid).to_u64(), 4); if !ctl_put(mut w, ctl, ctl_n, mut used, 1, 2, b) { told = told | 8 } }
     if g.gifts.len() > 0 {
         let left = ctl_n - std.num.min(ctl_n, used)
         let most = if ctl == 0 || left < 20 { 0 } else { (left - 16) / 4 }
@@ -1279,7 +1290,7 @@ fn so_call2(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u6
         }
         if a == 16 && c == 4 { return if typ != 2 && typ != 3 { -94 } else { NOT_MINE } } // diag.blood
         if a == 16 && (c == 0 || c == 12 || c == 16) && (my_net(w) != 0 || w.all || w.nets_on) { return NOT_MINE } // a network of its own is asked about, and changed, in netlink.blood
-        if a == 16 && !w.net {
+        if a == 16 && (!w.net || c == 15) {
             if typ != 2 && typ != 3 { return -94 }
             if c != 0 && c != 15 { return -93 }
             let s = so_new(mut w, NETLINK, typ.to_u32(), c.to_u32())
@@ -1345,7 +1356,7 @@ fn so_call2(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u6
             let k = so_take(mut w, f, [(b, std.num.min(c, 0x7ffff000))], 0, mut none, d, mut got)
             for x in got.gifts { file_drop(mut w, x.to_u64()) }
             if k >= 0 && e != 0 {
-                let x: Vec<u8> = if fam == UNIX { if got.any && got.name.len() > 0 { unix_bytes(got.name) } else { [] } } else if fam == NETLINK { rt_bytes(0) } else if fam == PACKET { got.name.clone() } else if w.socks[s].typ != 1 && got.any && fam != VSOCK { ad_bytes(fam, got.ad) } else { [] }
+                let x: Vec<u8> = if fam == UNIX { if got.any && got.name.len() > 0 { unix_bytes(got.name) } else { [] } } else if fam == NETLINK { if got.name.len() != 0 { got.name.clone() } else { rt_bytes(0) } } else if fam == PACKET { got.name.clone() } else if w.socks[s].typ != 1 && got.any && fam != VSOCK { ad_bytes(fam, got.ad) } else { [] }
                 let r = ad_out(mut w, x, e, g)
                 if r < 0 { return r }
             }

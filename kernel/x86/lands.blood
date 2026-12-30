@@ -120,7 +120,7 @@ fn ice_through(mut w: World, d: u64) -> i64 needs { K, std.Unsafe } {
 }
 fn flush_failed(mut w: World, d: u64) -> i64 needs { K, std.Unsafe } {
     ice_melt(mut w)
-    if !w.disks.all[d].broken { say_disk("ext4: ${disk_word(w.disks.all[d].k)} takes nothing more: it is damaged or does not answer") }
+    if !w.disks.all[d].broken { say_disk("ext4: ${disk_word(w, w.disks.all[d].k)} takes nothing more: it is damaged or does not answer") }
     w.disks.all[d].broken = true
     -5
 }

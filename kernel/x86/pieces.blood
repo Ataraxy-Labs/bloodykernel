@@ -117,7 +117,7 @@ fn piece_want(mut w: World, k: i32, x: u64, n: u64, ahead: u64) -> u32 needs { K
         wait = true
         y += m
     }
-    if sent > 0 { K.blk_ring(k); w.host_reads += 1; if !w.disks.unpaid { pay_disk(mut w, 254 << 8 | k.to_u32() * 16, 0, sent) } }
+    if sent > 0 { K.blk_ring(k); w.host_reads += 1; if !w.disks.unpaid { pay_disk(mut w, paid_as(w, k), 0, sent) } }
     if wait { 1 } else if fine { 0 } else { 2 }
 }
 /// What has come of the pieces; called by disk_turn.

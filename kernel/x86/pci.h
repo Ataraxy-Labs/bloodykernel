@@ -1,4 +1,4 @@
-// What a cloud machine has that Firecracker's has not: devices on a PCI bus, disks that speak NVMe, disks cut into partitions, and a console without a serial chip.
+// What a cloud machine has that Firecracker's has not: devices on a PCI bus, disks that speak NVMe, and a console without a serial chip.
 // Written from the PCI 3.0, virtio 1.2 and NVMe 1.4 standards. A machine whose command line names its devices is never asked for any of this.
 extern void *memset(void *, int, u);
 static inline void out32(U p, U v) { __asm__ volatile("outl %0, %w1" :: "a"(v), "d"(p)); }
@@ -57,7 +57,7 @@ static void pci_ring(struct dev *d, struct q *q, U no, U n, u p[3]) { // chosen 
 static int pci_loud(struct dev *d, U no) { if (!d->table) return 0; message(d->table, 0); C16(d, 22) = no; C16(d, 26) = 0; return C16(d, 26) == 0; }
 
 // ---- NVMe: a pair of rings for its keeper and one for the work. Asked and waited for, like the other disks.
-struct nvme { volatile b *r; U step, lba, most, nsid; int fixed, cached; struct pairs { volatile U *sq; volatile U *cq; U n, tail, head, phase, no; } adm, io; u *list; b *one; u size; };
+struct nvme { volatile b *r; U step, lba, most, nsid, where; int fixed, cached; struct pairs { volatile U *sq; volatile U *cq; U n, tail, head, phase, no; } adm, io; u *list; b *one; u size; };
 static int nv_go(struct nvme *v, struct pairs *q, U op, U nsid, u p1, u p2, U w10, U w11, U w12, U w13) {
   volatile U *e = q->sq + q->tail * 16; static U id; for (int i = 0; i < 16; i++) e[i] = 0; id = (id + 1) & 0x7fff; e[0] = op | id << 16; e[1] = nsid; e[6] = p1; e[7] = p1 >> 32; e[8] = p2; e[9] = p2 >> 32; e[10] = w10; e[11] = w11; e[12] = w12; e[13] = w13;
   q->tail = (q->tail + 1) % q->n; NOW; EXIT("bell"); *(volatile U *)(v->r + 0x1000 + 2 * q->no * v->step) = q->tail;
@@ -67,7 +67,7 @@ static int nv_ready(struct nvme *v, U want) { U to = (*(volatile u *)v->r >> 24 
 static void nv_pairs(struct pairs *q, U no) { b *m = kern_pages(8192); *q = (struct pairs){(void *)m, (void *)(m + 4096), 32, 0, 0, 1, no}; }
 static struct nvme *nvmes[8]; static int n_nvmes;
 static void pci_nvme(U where) {
-  u at = bar(where, 0); if (!at || n_nvmes == 8) return; volatile b *r = io_at(at, 0x2000); if (!r) return; struct nvme base = {0}; struct nvme *v = &base; v->r = r; u cap = *(volatile u *)r;
+  u at = bar(where, 0); if (!at || n_nvmes == 8) return; volatile b *r = io_at(at, 0x2000); if (!r) return; struct nvme base = {0}; struct nvme *v = &base; v->r = r; v->where = where; u cap = *(volatile u *)r;
   v->step = 4u << (cap >> 32 & 15); if (cap >> 48 & 15) return; // it cannot do pages of 4 KB
   *(volatile U *)(r + 0x14) = 0; if (!nv_ready(v, 0)) return;
   *(volatile U *)(r + 0xc) = -1u; nv_pairs(&v->adm, 0); *(volatile U *)(r + 0x24) = 31 << 16 | 31; u a = phys((void *)v->adm.sq), c = phys((void *)v->adm.cq);

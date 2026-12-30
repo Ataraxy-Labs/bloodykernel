@@ -22,8 +22,8 @@ def words(program, linux, more=''):
     if any(c.isspace() for x in program for c in x): sys.exit('machine.py: a word of the program contains a space')
     return ' '.join(w)
 
-def command(program, kernel, disk, linux=False, cpus=2, mem=1024, qemu=False, folder='.', more=''):
-    "the command that starts such a machine; `folder` gets its description"
+def command(program, kernel, disk, linux=False, cpus=2, mem=1024, qemu=False, folder='.', more='', second=None):
+    "the command that starts such a machine; `folder` gets its description. `second`: a disk that is written to"
     if qemu and linux: sys.exit('machine.py: --linux works with Firecracker only') # QEMU writes where its devices are behind the --, where Linux does not look
     kernel, disk = os.path.abspath(kernel), os.path.abspath(disk)
     for f in (kernel, disk):
@@ -31,13 +31,13 @@ def command(program, kernel, disk, linux=False, cpus=2, mem=1024, qemu=False, fo
     if qemu:
         return ['qemu-system-x86_64', '-M', 'microvm,rtc=on,isa-serial=on,acpi=off', *(['-accel', 'kvm', '-cpu', 'host'] if os.access('/dev/kvm', os.W_OK) else ['-accel', 'tcg', '-cpu', 'max']),
                 '-smp', str(cpus), '-m', str(mem), '-nographic', '-nodefaults', '-no-user-config', '-no-reboot', '-serial', 'stdio', '-global', 'virtio-mmio.force-legacy=false',
-                '-drive', f'id=r,file={disk},format=raw,if=none,readonly=on', '-device', 'virtio-blk-device,drive=r', '-kernel', kernel, '-append', words(program, linux, more)]
+                '-drive', f'id=r,file={disk},format=raw,if=none,readonly=on', '-device', 'virtio-blk-device,drive=r', *(['-drive', f'id=s,file={second},format=raw,if=none', '-device', 'virtio-blk-device,drive=s'] if second else []), '-kernel', kernel, '-append', words(program, linux, more)]
     fc = os.environ.get('FIRECRACKER') or shutil.which('firecracker') or sys.exit('machine.py: firecracker is not on the PATH: https://github.com/firecracker-microvm/firecracker/releases')
     if not os.access('/dev/kvm', os.R_OK | os.W_OK): sys.exit('machine.py: /dev/kvm is missing, or this user may not use it')
     f = os.path.join(folder, 'machine.json')
     with open(f, 'w') as o:
         json.dump({'boot-source': {'kernel_image_path': kernel, 'boot_args': words(program, linux, more)}, 'machine-config': {'vcpu_count': cpus, 'mem_size_mib': mem},
-                   'drives': [{'drive_id': 'root', 'path_on_host': disk, 'is_root_device': True, 'is_read_only': True}]}, o)
+                   'drives': [{'drive_id': 'root', 'path_on_host': disk, 'is_root_device': True, 'is_read_only': True}] + ([{'drive_id': 'second', 'path_on_host': second, 'is_root_device': False, 'is_read_only': False}] if second else [])}, o)
     return [fc, '--no-api', '--config-file', f]
 
 def main():

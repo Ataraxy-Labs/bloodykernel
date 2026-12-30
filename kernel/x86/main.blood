@@ -41,10 +41,11 @@ fn finish(code: i32) needs { K } { K.exit(code) }
         for o in c_text(Nic.line()).split(" ") { if o == "signs=off" { w.signs_on = false }; if o == "netwalk=on" { w.net_walk = true }; if o == "ears=all" { w.ears_fall = false }; if o == "shares=stay" { w.shares_fall = false }; if o == "cards=few" { w.cards_few = true }; if o == "pread=off" { w.pread_on = false }; if o == "nopipe=off" { w.nopipe_on = false }; if o == "writes=off" { w.writes_on = false } }
         w.root = if disk_tree() { node_new(mut w, Node { kind: N_DIR, known: false, loaded: false, host: w.heap.bytes([]) }) } else { node_new(mut w, Node { kind: N_DIR, mode: 0x1ed, size: 4096 }) }
         furnish(mut w)
+        drives_look(mut w)
         if !disk_tree() && !disk_root(mut w) { say("the disk is not ext4. Bloody Kernel needs an ext4 disk as its root"); finish(96) }
         if ip_start(Nic.line()) { ip_furnish(mut w); card_add(mut w) }
         disk_furnish(mut w)
-        for k in 0..std.num.max(K.blk_count(K.blk_line(), 0), 0) { w.drives.push(254 << 8 | k.to_u32() * 16) }
+        for x in w.disks.called { if x.no == 0 { w.drives.push(x.dev) } }
         vs_start(mut w, Nic.line())
         for x in [("console", 0x501u32), ("ttyS0", 0x440u32)] { let dev = made_dev(mut w); let i = make_node(mut w, dev, std.bytes.of_str(x.0), N_CHAR, 0x180); let m = w.node(i); m.rdev = x.1; w.set_node(i, m) }
         // a Linux built with NUMA; "numa=off" on the command line: as one without

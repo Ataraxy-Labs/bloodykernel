@@ -1,0 +1,208 @@
+/// Devices as /sys shows them: each has one folder below /sys/devices, and /sys/class, /sys/block and /sys/dev lead there with links. And the messages that say when one comes, goes or changes
+/// (netlink family 15), from which udev learns of it: without them systemd waits in vain for the serial console and for disks.
+namespace kern
+
+/// `at`: its folder below /sys/devices. k: which disk, -1 for none. link: a network device, whose files links.blood knows.
+struct Home { at: str, class: str, name: str, dev: u32 = 0, k: i32 = -1, link: bool = false }
+/// class, name, number, folder, rights that udev is told of
+const PLAIN_DEVS: [(str, str, u32, str, str); 12] = [("tty", "tty", 0x500, "virtual/tty/tty", "0666"), ("tty", "console", 0x501, "virtual/tty/console", ""), ("tty", "ptmx", 0x502, "virtual/tty/ptmx", "0666"), ("tty", "ttyS0", 0x440, "platform/serial8250/tty/ttyS0", ""),
+    ("mem", "null", 0x103, "virtual/mem/null", "0666"), ("mem", "zero", 0x105, "virtual/mem/zero", "0666"), ("mem", "full", 0x107, "virtual/mem/full", "0666"), ("mem", "random", 0x108, "virtual/mem/random", "0666"), ("mem", "urandom", 0x109, "virtual/mem/urandom", "0666"), ("mem", "kmsg", 0x10b, "virtual/mem/kmsg", "0644"),
+    ("misc", "loop-control", 0xaed, "virtual/misc/loop-control", ""), ("misc", "fuse", 0xae5, "virtual/misc/fuse", "0666")]
+const CLASSES: str = "block mem misc net tty"
+const DISK_FILES: str = "alignment_offset capability dev discard_alignment diskseq ext_range hidden inflight range removable ro size stat uevent"
+const PART_FILES: str = "alignment_offset dev discard_alignment inflight partition ro size start stat uevent"
+const QUEUE_FILES: str = "discard_granularity discard_max_bytes hw_sector_size logical_block_size max_sectors_kb minimum_io_size nr_requests optimal_io_size physical_block_size read_ahead_kb rotational scheduler write_cache"
+const LOOP_FILES: str = "autoclear backing_file dio offset partscan sizelimit"
+
+fn link_home(w: World, n: u64, name: str, kind: u8) -> str { if kind == CARD && n == 0 && w.disks.card_at != "" { "${w.disks.card_at}/net/$name" } else { "virtual/net/$name" } }
+fn link_homes(w: World, n: u64) -> Vec<Home> {
+    let out: Vec<Home> = [Home { at: "virtual/net/lo", class: "net", name: "lo", link: true }]
+    for x in w.sp.nets[n].links { out.push(Home { at: link_home(w, n, x.name, x.kind), class: "net", name: x.name.clone(), link: true }) }
+    out
+}
+fn homes(w: World, n: u64) -> Vec<Home> {
+    let out = link_homes(w, n)
+    for x in PLAIN_DEVS { out.push(Home { at: x.3.clone(), class: x.0.clone(), name: x.1.clone(), dev: x.2 }) }
+    for k in drives(w) { if drive_at(w, k) is .Some(d) { out.push(Home { at: d.at.clone(), class: "block", name: d.name.clone(), dev: d.dev, k }) } }
+    out
+}
+fn after(s: str, n: u64) -> str { std.text.from_utf8_lossy(std.bytes.of_str(s)[n..]) }
+/// The device whose folder this is or lies in; a partition's lies in that of its disk.
+fn home_of(w: World, n: u64, path: str) -> Option<Home> {
+    if !path.starts_with("/sys/devices/") { return .None }
+    let rest = after(path, 13)
+    let best: Option<Home> = .None
+    let most: u64 = 0
+    for h in homes(w, n) { if (rest == h.at || rest.starts_with("${h.at}/")) && h.at.len() > most { most = h.at.len(); best = .Some(h.clone()) } }
+    best
+}
+/// A place of a network device by its older name, /sys/class/net/NAME/..., which links.blood goes by. "" for all others.
+fn net_older(w: World, n: u64, path: str) -> str {
+    if !path.starts_with("/sys/devices/") || !path.contains("/net/") { return "" }
+    let rest = after(path, 13)
+    for h in link_homes(w, n) { if rest == h.at || rest.starts_with("${h.at}/") { return "/sys/class/net/${h.name}${after(rest, h.at.len())}" } }
+    ""
+}
+/// Whether a path is a folder (d), a file (f), a link (l, with where it leads) or nothing.
+fn dev_place(w: World, n: u64, p: [str], path: str) -> (u8, str) {
+    let none: (u8, str) = (0, "")
+    let many = p.len()
+    if many == 3 { return ('d', "") }
+    if p[2] == "class" && many == 4 { return if one_of(p[3], CLASSES) { ('d', "") } else { none } }
+    if p[2] == "dev" && many == 4 { return if p[3] == "block" || p[3] == "char" { ('d', "") } else { none } }
+    if p[2] != "devices" {
+        for h in homes(w, n) {
+            if p[2] == "block" && many == 4 && h.k >= 0 && h.name == p[3] && part_no(w, h.k) == 0 { return ('l', "../devices/${h.at}") }
+            if p[2] == "class" && many == 5 && h.class == p[3] && h.name == p[4] { return ('l', "../../devices/${h.at}") }
+            if p[2] == "dev" && many == 5 && h.dev != 0 && (h.k >= 0) == (p[3] == "block") && p[4] == "${h.dev >> 8}:${h.dev & 255}" { return ('l', "../../devices/${h.at}") }
+        }
+        return none
+    }
+    let rest = after(path, 13)
+    let .Some(h) = home_of(w, n, path) else {
+        for h in homes(w, n) { if h.at.starts_with("$rest/") { return ('d', "") } }
+        return none
+    }
+    if rest == h.at { return ('d', "") }
+    let q = after(rest, h.at.len() + 1).split("/")
+    let up = ""
+    for _ in 0..h.at.split("/").len() + 1 { up.push("../") }
+    if q.len() == 1 && q[0] == "subsystem" { return ('l', "${up}class/${h.class}") }
+    if q.len() == 1 && q[0] == "device" { let x = h.at.split("/"); return if x[0] == "virtual" || part_no(w, h.k) != 0 { none } else { ('l', "../../../${x[x.len() - 3]}") } }
+    if h.link { return none }
+    if h.k < 0 { return if q.len() == 1 && (q[0] == "uevent" || q[0] == "dev" || q[0] == "active" && h.name == "console") { ('f', "") } else { none } }
+    if q.len() == 1 && one_of(q[0], if part_no(w, h.k) != 0 { PART_FILES } else { DISK_FILES }) { return ('f', "") }
+    if q[0] == "holders" && q.len() == 1 { return ('d', "") }
+    if part_no(w, h.k) != 0 { return none }
+    if q[0] == "slaves" && q.len() == 1 { return ('d', "") }
+    if q[0] == "queue" { return if q.len() == 1 { ('d', "") } else if q.len() == 2 && one_of(q[1], QUEUE_FILES) { ('f', "") } else { none } }
+    if q[0] == "loop" && loop_of(w, h.k) != SQ_NONE { return if q.len() == 1 { ('d', "") } else if q.len() == 2 && one_of(q[1], LOOP_FILES) { ('f', "") } else { none } }
+    none
+}
+/// The names in such a folder.
+fn dev_names(w: World, n: u64, p: [str], path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let many = p.len()
+    if p[2] == "class" && many == 3 { return CLASSES.split(" ") }
+    if p[2] == "dev" && many == 3 { return ["block", "char"] }
+    if p[2] != "devices" {
+        for h in homes(w, n) {
+            if p[2] == "block" { if h.k >= 0 && part_no(w, h.k) == 0 { out.push(h.name.clone()) } }
+            else if p[2] == "class" { if h.class == p[3] { out.push(h.name.clone()) } }
+            else if h.dev != 0 && (h.k >= 0) == (p[3] == "block") { out.push("${h.dev >> 8}:${h.dev & 255}") }
+        }
+        return out
+    }
+    let rest = if many == 3 { "" } else { "${after(path, 13)}/" }
+    if many == 3 { out.push("system") }
+    for h in homes(w, n) { if h.at.starts_with(rest) { let x = after(h.at, rest.len()).split("/")[0].clone(); if !out.contains(x) { out.push(x) } } }
+    let .Some(h) = home_of(w, n, path) else { return out }
+    let q = after(rest, h.at.len()).split("/")
+    if q.len() == 3 { return (if q[1] == "queue" { QUEUE_FILES } else if q[1] == "loop" { LOOP_FILES } else { return [] }).split(" ") }
+    for x in (if h.k < 0 { "uevent dev active device" } else if part_no(w, h.k) != 0 { "$PART_FILES holders" } else { "$DISK_FILES holders slaves queue loop device" }).split(" ") { out.push(x.clone()) }
+    out.push("subsystem")
+    out
+}
+/// What such a file says; nothing for what links.blood and the others tell.
+fn dev_text(w: World, n: u64, path: str) -> Option<str> needs { K, std.Unsafe } {
+    let .Some(h) = home_of(w, n, path) else { return .None }
+    if h.link { return .None }
+    let q = after(path, 14 + h.at.len()).split("/")
+    let f = q[0].clone()
+    if f == "uevent" { return .Some(dev_said(w, h)) }
+    if f == "dev" { return .Some("${h.dev >> 8}:${h.dev & 255}\n") }
+    if f == "active" { return .Some("ttyS0\n") }
+    if h.k < 0 { return .None }
+    let k = h.k
+    let own_ = loop_of(w, k)
+    if f == "loop" && own_ != SQ_NONE {
+        let l = w.disks.loops[own_]
+        return .Some(match q[1] { "backing_file" => "${l.path}\n", "autoclear" => bit_said(l.flags, 4), "partscan" => bit_said(l.flags, 8), "dio" => bit_said(l.flags, 16), "offset" => "${l.off}\n", "sizelimit" => "${l.limit}\n", _ => "0\n" })
+    }
+    if f == "queue" { return .Some(match q[1] { "logical_block_size" | "hw_sector_size" | "physical_block_size" | "minimum_io_size" => "${disk_lba(w, k)}\n", "max_sectors_kb" => "1024\n", "nr_requests" => "256\n", "read_ahead_kb" => "128\n", "scheduler" => "[none] mq-deadline\n", "write_cache" => "write back\n", "rotational" => "1\n", _ => "0\n" }) }
+    .Some(match f {
+        "size" => "${disk_size(w, k) / 512}\n", "start" => "${part_first(w, k) / 512}\n", "partition" => "${part_no(w, k)}\n",
+        "ro" => if disk_shut(w, k) { "1\n" } else { "0\n" },
+        "stat" => { let v = disk_counts(w, k); let s = ""; for x in [v[0], 0, v[1], 0, v[2], 0, v[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] { if s != "" { s.push(" ") }; s.push(left("$x", 8)) }; "$s\n" }
+        "range" => if k >= 64 { "1\n" } else { "16\n" }, "ext_range" => "256\n", "inflight" => "       0        0\n", "diskseq" => "${disk_seq(w, k)}\n",
+        _ => "0\n"
+    })
+}
+fn bit_said(flags: u32, b: u32) -> str { if flags & b != 0 { "1\n" } else { "0\n" } }
+/// Counts up whenever a disk is another one than before, though it has the same name.
+fn disk_seq(w: World, k: i32) -> u64 { let z = whole_of(w, k); if z >= 64 { w.disks.loops[(z - 64).to_u64()].seq } else { z.to_u64() + 1 } }
+fn dev_said(w: World, h: Home) -> str {
+    let s = "MAJOR=${h.dev >> 8}\nMINOR=${h.dev & 255}\nDEVNAME=${h.name}\n"
+    if h.k < 0 { for x in PLAIN_DEVS { if x.2 == h.dev && x.4 != "" { s.push("DEVMODE=${x.4}\n") } }; return s }
+    let no = part_no(w, h.k)
+    s.push("DEVTYPE=${if no != 0 { "partition" } else { "disk" }}\nDISKSEQ=${disk_seq(w, h.k)}\n")
+    if no != 0 { s.push("PARTN=$no\n"); if drive_at(w, h.k) is .Some(d) { if d.label != "" { s.push("PARTNAME=${d.label}\n") } } }
+    s
+}
+
+// ---- the messages
+
+/// Tells everybody who listens. `path` is the folder below /sys, `more` lines of its own.
+fn dev_told(mut w: World, what: str, path: str, more: str) needs { K, std.Unsafe } { if w.disks.named { let _ = dev_tell(mut w, 0, what, path, more) } }
+fn dev_tell(mut w: World, n: u64, what: str, path: str, more: str) -> i64 needs { K, std.Unsafe } {
+    let .Some(h) = home_of(w, n, "/sys$path") else { return -19 }
+    let d = dev_message(mut w, n, h, what, path, more)
+    dev_send(mut w, n, h.link, d)
+    0
+}
+fn dev_message(mut w: World, n: u64, h: Home, what: str, path: str, more: str) -> Vec<u8> {
+    w.disks.told_n += 1
+    let d = std.bytes.of_str("$what@$path"); d.push(0)
+    let s = "ACTION=$what\nDEVPATH=$path\nSUBSYSTEM=${h.class}\n${if more == "" { "" } else { "$more\n" }}${if h.link { place_what(w, n.to_u32(), "/sys/class/net/${h.name}/uevent").1 } else { dev_said(w, h) }}SEQNUM=${w.disks.told_n}\n"
+    for c in std.bytes.of_str(s) { d.push(if c == '\n' { 0 } else { c }) }
+    d
+}
+/// A network device is spoken of in its own network, all else in those of the first user space.
+fn dev_send(mut w: World, n: u64, link: bool, d: Vec<u8>) needs { K, std.Unsafe } {
+    for q in 0..w.socks.len() { if w.socks[q].live && w.socks[q].fam == NETLINK && w.socks[q].proto == 15 && w.socks[q].groups & 1 != 0 && (if link { w.socks[q].ns.to_u64() == n } else { w.sp.nets[w.socks[q].ns.to_u64()].owner == 0 }) { let _ = news_push(mut w, q, move d.clone(), 0, 1, Cred { pid: 0, uid: 0, gid: 0 }) } }
+}
+/// A network device comes, goes or has another name. That happens in the middle of other work: the message waits until the call is over (news_out).
+fn link_told(mut w: World, n: u64, ix: u32, what: str, old: str) {
+    if !w.socks.any({ x => x.live && x.fam == NETLINK && x.proto == 15 && x.groups & 1 != 0 }) { return }
+    let .Some(i) = link_at(w, n, ix) else { return }
+    let name = w.sp.nets[n].links[i].name.clone()
+    let kind = w.sp.nets[n].links[i].kind
+    let at_ = link_home(w, n, name, kind)
+    let d = dev_message(mut w, n, Home { at: at_.clone(), class: "net", name, link: true }, what, "/devices/$at_", if old == "" { "" } else { "DEVPATH_OLD=/devices/${link_home(w, n, old, kind)}" })
+    w.disks.news.push((n, d))
+}
+fn news_out(mut w: World) needs { K, std.Unsafe } { let list = w.disks.news.clone(); w.disks.news = []; for x in list { dev_send(mut w, x.0, true, x.1.clone()) } }
+/// One message for one socket: from which port it comes, for which group. A reader that has fallen behind loses it and is told so.
+fn news_push(mut w: World, q: u64, move d0: Vec<u8>, port: u32, group: u32, who: Cred) -> bool needs { K, std.Unsafe } {
+    let d = d0
+    let none: Vec<u8> = []
+    // as on Linux a message costs more than its bytes, so many small ones do not take the memory either
+    if w.socks[q].have + d.len() + (w.socks[q].list.len() + 1) * 768 > (if w.socks[q].rcv != 0 { w.socks[q].rcv } else { 212992 }) { w.socks[q].err = 105; so_stir(mut w, q); return false }
+    if !sift(mut w, q, none, none, mut d, (0, 0, 0, 0), 0) { return true }
+    let name = rt_bytes(port); name.truncate(8); put_le(mut name, group.to_u64(), 4)
+    so_push(mut w, q, Msg { data: move d, name, gifts: [], who })
+    true
+}
+/// What a program sends on such a socket: to a group (udev tells everybody what it found out), or to the one with a port (udev gives work to its helpers).
+fn news_send(mut w: World, s: u64, d: Vec<u8>, dest: [u8]) -> i64 needs { K, std.Unsafe } {
+    if !w.socks[s].bound { let _ = rt_bind(mut w, s, 0) }
+    let port = if dest.len() >= 12 { nl_get(dest.to_vec(), 4) } else { w.socks[s].to.port }
+    let group = if dest.len() >= 12 { nl_get(dest.to_vec(), 8) } else { w.socks[s].to.lo.to_u32() }
+    if (group != 0 || port != 0) && !right_in(w, w.sp.nets[w.socks[s].ns.to_u64()].owner, 12) { return -1 }
+    let from_ = w.socks[s].me.port
+    let who = my_who(w)
+    let n = d.len().to_i64()
+    if group != 0 { let g = group & group.wrapping_neg(); for q in 0..w.socks.len() { if q != s && w.socks[q].live && w.socks[q].fam == NETLINK && w.socks[q].proto == 15 && w.socks[q].ns == w.socks[s].ns && w.socks[q].groups & g != 0 { news_push(mut w, q, move d.clone(), from_, g, who) } } }
+    if port == 0 { return n } // the kernel itself: it takes nothing here
+    for q in 0..w.socks.len() { if w.socks[q].live && w.socks[q].fam == NETLINK && w.socks[q].proto == 15 && w.socks[q].ns == w.socks[s].ns && w.socks[q].bound && w.socks[q].me.port == port { return if news_push(mut w, q, move d.clone(), from_, 0, who) { n } else { -11 } } }
+    -111
+}
+/// Somebody wrote to a file "uevent": the message is sent once more, as udevadm trigger wants. After the word may come a number of the writer's own and words that go along.
+fn dev_ask(mut w: World, n: u64, path: str, line: str) -> i64 needs { K, std.Unsafe } {
+    let x = line.trim().split(" ")
+    if !one_of(x[0], "add remove change move online offline bind unbind") { return -22 }
+    let more = "SYNTH_UUID=${if x.len() > 1 { x[1] } else { "0" }}"
+    if x.len() > 1 { let u = std.bytes.of_str(x[1]); if u.len() != 36 { return -22 }; for i in 0..36u64 { let c = u[i]; if (i == 8 || i == 13 || i == 18 || i == 23) != (c == '-') || c != '-' && !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') { return -22 } } }
+    for i in 2..x.len() { if x[i].split("=").len() != 2 { return -22 }; for c in std.bytes.of_str(x[i]) { if c != '=' && !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') { return -22 } }; more.push("\nSYNTH_ARG_${x[i]}") }
+    dev_tell(mut w, n, x[0], after(path, 4), more)
+}

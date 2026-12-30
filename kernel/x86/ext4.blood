@@ -63,7 +63,9 @@ pub struct Disks { all: Vec<Disk>, kept: Vec<Kept>, hot: Vec<u32>, next: u64
     /// what the disk does now is nobody's: written because it was time to
     unpaid: bool = false
     /// images of squashfs, and files that stand for disks
-    sqs: Vec<Squash>, loops: Vec<Loop>, count: i32, called: Vec<str>
+    sqs: Vec<Squash>, loops: Vec<Loop>, count: i32
+    /// parts.blood: the machine's disks and their partitions, those of files that stand for disks, who a partition is (its number, its PARTUUID); devs.blood: the folder of the network card, and how many messages were sent
+    called: Vec<Drive>, slices: Vec<Drive> = [], uuids: Vec<(u32, str)> = [], card_at: str = "", told_n: u64 = 0, named: bool = false, news: Vec<(u64, Vec<u8>)> = []
     /// what programs serve (users.blood), whether /dev/fuse was ever opened, and why a name could not be looked up
     served: Vec<Served>, walks: Vec<Went>, abrupt: bool, user: bool, look_bad: i64
     /// vxlan.blood: tunnels by their number, and who has which row of over.blood: network, tunnel, address
@@ -918,7 +920,7 @@ fn disk_straight(mut w: World, n: Node, s: u64, k: i32, bs: u64, from_: u64, las
         if !straight { for q in j..e { let _ = K.copy(at(w, got[q]), to + (q - j) * PG, PG) } }
         j = e
     }
-    if !fine { say_disk("${disk_word(k)} would not be read"); for g in got { drop_frame(mut w, g) }; return 2 }
+    if !fine { say_disk("${disk_word(w, k)} would not be read"); for g in got { drop_frame(mut w, g) }; return 2 }
     for q in 0..many {
         let p = from_ + q
         // behind the end of the file the disk may have anything
@@ -956,7 +958,7 @@ fn disk_page_in(mut w: World, ino: u32, i: u64) -> u64 needs { K, std.Unsafe } {
         if y.at >= end { break }
         let lo = std.num.max(a, y.at)
         let hi = std.num.min(end, y.at + y.n)
-        if !y.raw && lo < hi && disk_go(mut w, k, 0, (y.to + lo - y.at) * bs, buf + (lo * bs - from_ * PG), (hi - lo) * bs) != 0 { say_disk("${disk_word(k)} would not be read"); fine = false; break }
+        if !y.raw && lo < hi && disk_go(mut w, k, 0, (y.to + lo - y.at) * bs, buf + (lo * bs - from_ * PG), (hi - lo) * bs) != 0 { say_disk("${disk_word(w, k)} would not be read"); fine = false; break }
         x += 1
     }
     if !fine { if k >= 64 { K.blk_give(buf) }; return 0 }
@@ -1821,7 +1823,7 @@ fn disk_sync_of(mut w: World, d: u64, only0: Vec<u64>, light: bool) -> i64 needs
     if !fine {
         // the disk stays as the last finished update left it
         let why = if w.disks.all[d].late { "it is full" } else { "it is damaged or does not answer" }
-        say_disk("ext4: ${disk_word(w.disks.all[d].k)} takes nothing more: $why")
+        say_disk("ext4: ${disk_word(w, w.disks.all[d].k)} takes nothing more: $why")
         w.disks.all[d].broken = true
         return if w.disks.all[d].late { -28 } else { -5 }
     }
@@ -2147,7 +2149,8 @@ fn all_rest(mut w: World) needs { K, std.Unsafe } {
 /// The first disk as the top of the tree. The folders that are laid over it have to be there.
 fn disk_root(mut w: World) -> bool needs { K, std.Unsafe } {
     let made = w.root
-    let r = disk_mount(mut w, K.blk_root(K.blk_line()), false)
+    let said = root_said(w)
+    let r = disk_mount(mut w, if said >= 0 { said } else { K.blk_root(K.blk_line()) }, false)
     if r < 0 { return false }
     w.root = r.to_u32()
     w.disks.made = made
@@ -2158,7 +2161,7 @@ fn disk_tree() -> bool needs { K } { K.blk_tree() != 0 }
 /// Where the machine ends. After sysrq's b, o and c the disks get nothing more, as with Linux: what was not synced is lost.
 fn disk_stop(mut w: World) needs { K, std.Unsafe } { if w.disks.abrupt { return }; let _ = disk_all(mut w, true) }
 /// What a mounted disk is called in the table of file systems: 254 and its number, the first above bit 20.
-fn disk_minor(k: i32) -> u32 needs { K } { if k >= 64 { 7 << 20 | (k - 64).to_u32() } else { let d = K.blk_dev(k); d >> 8 << 20 | d & 255 } }
+fn disk_minor(w: World, k: i32) -> u32 { let d = disk_dev(w, k); d >> 8 << 20 | d & 255 }
 /// Makes the file system of a disk, or finds it: there is only one of it, however often it is mounted.
 fn disk_sb(mut w: World, kind: str, src: str, opts: str) -> i64 needs { K, std.Unsafe } {
     if kind == "fuse" || kind.starts_with("fuse.") { return us_mount(mut w, kind, src, opts) }
@@ -2172,23 +2175,23 @@ fn disk_sb(mut w: World, kind: str, src: str, opts: str) -> i64 needs { K, std.U
     if rc < 0 { return rc }
     if t.ino == 0 { return -2 }
     if t.ino & PROC != 0 || w.node(t.ino).kind != N_BLOCK { return -15 }
-    let k = disk_number(w.node(t.ino))
+    let k = disk_number(w, w.node(t.ino))
     if k >= 0 && swap_disk(w, k) { return -16 }
-    for i in 1..w.sbs.len() { if w.sbs[i].kind != "" && k >= 0 && w.sbs[i].minor == disk_minor(k) { return if calm != w.sbs[i].ro { -16 } else { i.to_i64() } } }
+    for i in 1..w.sbs.len() { if w.sbs[i].kind != "" && k >= 0 && w.sbs[i].minor == disk_minor(w, k) { return if calm != w.sbs[i].ro { -16 } else { i.to_i64() } } }
     if k < 0 || !disk_here(w, k) { return -6 }
     let flat = kind == "vfat"
     let shown = ""
     let r = if packed { sq_mount(mut w, k) } else if flat && (calm || !disk_ro(w, k)) { vf_mount(mut w, k, calm, opts, mut shown) } else if !calm && k >= 64 && disk_ro(w, k) { -13 } else if flat { -13 } else { disk_mount(mut w, k, calm) }
     if r < 0 { return r }
     let id = sb_new(mut w, if packed { "squashfs" } else if flat { "vfat" } else { "ext4" }, src, if packed { "errors=continue" } else if flat { std.text.from_utf8_lossy(std.bytes.of_str(shown)[1..]) } else { "" }, r.to_u32())
-    w.sbs[id.to_u64()].minor = disk_minor(k)
+    w.sbs[id.to_u64()].minor = disk_minor(w, k)
     w.sbs[id.to_u64()].ro = w.disks.all[disk_of(w, r.to_u32()) - 1].fixed
     id.to_i64()
 }
-fn sb_disk(mut w: World, id: u32) needs { K, std.Unsafe } { let k = disk_of(w, w.root); if k > 0 { w.sbs[id.to_u64()].minor = disk_minor(w.disks.all[k - 1].k); w.sbs[id.to_u64()].ro = w.disks.all[k - 1].fixed } }
+fn sb_disk(mut w: World, id: u32) needs { K, std.Unsafe } { let k = disk_of(w, w.root); if k > 0 { w.sbs[id.to_u64()].minor = disk_minor(w, w.disks.all[k - 1].k); w.sbs[id.to_u64()].ro = w.disks.all[k - 1].fixed } }
 /// Nothing shows this disk any more.
 fn disk_left(mut w: World, root: u32) needs { K, std.Unsafe } { let k = disk_of(w, root); if k > 0 && root != w.root && w.disks.all[k - 1].root == root { if w.disks.all[k - 1].us != 0 { us_off(mut w, k - 1) } else if w.disks.all[k - 1].sq != 0 { sq_off(mut w, k - 1) } else { let _ = disk_off(mut w, k - 1); d_forget(mut w, k - 1) }; w.disks.all[k - 1].nodes = std.Map.new<u64, u32>(); if w.disks.loops.len() > 0 { loops_tidy(mut w) } } }
-fn root_disk(w: World) -> str needs { K, std.Unsafe } { let k = disk_of(w, w.root); if k == 0 { "" } else { "/dev/${disk_word(w.disks.all[k - 1].k)}" } }
+fn root_disk(w: World) -> str needs { K, std.Unsafe } { let k = disk_of(w, w.root); if k == 0 { "" } else { "/dev/${disk_word(w, w.disks.all[k - 1].k)}" } }
 fn letter(k: i32) -> str { std.text.from_utf8_lossy([(97 + k).to_u8()]) }
 /// The folder of devices made at the start, wherever it is mounted.
-fn made_dev(mut w: World) -> u32 needs { K, std.Unsafe } { lookup(mut w, if w.disks.made != 0 { w.disks.made } else { w.root }, b"dev") }
+fn made_dev(mut w: World) -> u32 needs { K, std.Unsafe } { if w.dev != 0 { return w.dev }; lookup(mut w, if w.disks.made != 0 { w.disks.made } else { w.root }, b"dev") }

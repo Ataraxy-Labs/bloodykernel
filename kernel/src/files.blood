@@ -191,7 +191,7 @@ fn file_gone(mut w: World, f: u64) needs { K, std.Unsafe } {
     w.files[f].text = []
     w.files[f].list = []
     if w.locks.len() > 0 { let n = w.locks.len(); w.locks.retain({ l => l.owner != 0x8000000000000000 + f }); if w.locks.len() != n { w.events += 1 } } // whoever waits for the lock has to hear of it
-    if ino != 0 { release_ino(mut w, ino) }
+    if ino != 0 { release_ino(mut w, ino); if kind == F_REG && w.disks.named && ino & PROC == 0 && w.nodes.get(ino.to_u64()).kind == N_BLOCK { raw_left(mut w, ino) } }
     place_back(mut w, f)
 }
 fn fd_close(mut w: World, p: u64, i: u64) -> i64 needs { K, std.Unsafe } {
@@ -2245,7 +2245,7 @@ fn sys_ioctl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsa
     if k == F_CAGE { return cage_ioctl(mut w, f, c, v) }
     if k == F_PERF { return perf_ioctl(mut w, f, c, v) }
     if k == F_PIDFD && c & 0xc000ffff == 0xc000ff0b { return pidfd_info(mut w, f, v, c >> 16 & 0x3fff) }
-    if k == F_LOOP && c != 0x5421 && c != 0x5450 && c != 0x5451 && c != 0x5452 { return loop_ask(mut w, f, c, v) }
+    if k == F_LOOP && c != 0x5421 && c != 0x5450 && c != 0x5451 && c != 0x5452 { return loop_ask(mut w, f, c, v, true) }
     if k == F_LOOPS { return loops_ask(mut w, c, v) }
     if c >> 8 == 0x54 || c & 0xff00 == 0x5400 { return -25 } // terminals: nothing here is one
     if c == 0x40049409 || c == 0x4020940d { return -95 }

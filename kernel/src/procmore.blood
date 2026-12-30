@@ -13,9 +13,9 @@ const TABLE: [(str, u8, u32, str); 57] = [
     ("/proc/#/net/tcp", 'c', 292, ""), ("/proc/#/net/tcp6", 'c', 292, ""), ("/proc/#/net/udp", 'c', 292, ""), ("/proc/#/net/udp6", 'c', 292, ""), ("/proc/#/net/unix", 'c', 292, ""), ("/proc/#/net/packet", 'c', 292, ""), ("/proc/#/net/nf_conntrack", 'c', 288, ""), ("/proc/#/net/sockstat", 'c', 292, ""),
     ("/proc/#/net/protocols", 'f', 292, "protocol  size sockets  memory press maxhdr  slab module     cl co di ac io in de sh ss gs se re bi br ha uh gp em\nUDPv6     1536      0       0   NI       0   yes  kernel      y  y  y  n  y  y  y  n  y  y  y  y  n  n  y  y  y  n\nTCPv6     2560      0       0   no     384   yes  kernel      y  y  y  y  y  y  y  y  y  y  y  y  n  y  y  y  y  y\nUNIX      1088      0      -1   NI       0   yes  kernel      n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n\nUDP       1344      0       0   NI       0   yes  kernel      y  y  y  n  y  y  y  n  y  y  y  y  n  n  y  y  y  n\nTCP       2432      0       0   no     384   yes  kernel      y  y  y  y  y  y  y  y  y  y  y  y  n  y  y  y  y  y\nNETLINK   1088      0      -1   NI       0   no   kernel      n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n\n"),
     ("/proc/#/net/netlink", 'f', 292, "sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n"),
-    ("/proc/swaps", 'c', 292, ""), ("/proc/vmstat", 'c', 292, ""), ("/proc/diskstats", 'f', 292, ""),
+    ("/proc/swaps", 'c', 292, ""), ("/proc/vmstat", 'c', 292, ""), ("/proc/diskstats", 'c', 292, ""),
     ("/proc/devices", 'f', 292, "Character devices:\n  1 mem\n  4 tty\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n 10 misc\n128 ptm\n136 pts\n\nBlock devices:\n"),
-    ("/proc/partitions", 'f', 292, "major minor  #blocks  name\n\n"), ("/proc/modules", 'f', 292, ""), ("/proc/cmdline", 'f', 292, "\n"),
+    ("/proc/partitions", 'c', 292, ""), ("/proc/modules", 'f', 292, ""), ("/proc/cmdline", 'c', 292, ""),
     ("/proc/cgroups", 'f', 292, "#subsys_name\thierarchy\tnum_cgroups\tenabled\ncpu\t0\t1\t1\ncpuacct\t0\t1\t1\nmemory\t0\t1\t1\ndevices\t0\t1\t1\nfreezer\t0\t1\t1\npids\t0\t1\t1\n"),
     ("/proc/interrupts", 'f', 292, "           CPU0       \n"), ("/proc/softirqs", 'f', 292, "                    CPU0       \n          HI:          0\n       TIMER:          0\n      NET_TX:          0\n      NET_RX:          0\n       BLOCK:          0\n    IRQ_POLL:          0\n     TASKLET:          0\n       SCHED:          0\n     HRTIMER:          0\n         RCU:          0\n"),
     ("/proc/locks", 'c', 292, ""), ("/proc/misc", 'f', 292, ""), ("/proc/consoles", 'f', 292, ""), ("/proc/crypto", 'f', 292, ""), ("/proc/iomem", 'f', 256, ""), ("/proc/key-users", 'f', 292, ""), ("/proc/kallsyms", 'f', 292, ""),
@@ -316,6 +316,9 @@ fn table_text(mut w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
     }
     if name == "swaps" { return std.bytes.of_str(swap_text(w)) }
     if name == "vmstat" { return std.bytes.of_str(vmstat_text(w)) }
+    if name == "cmdline" { return std.bytes.of_str("${c_text(K.blk_line())}\n") }
+    if name == "partitions" { return std.bytes.of_str(partitions_text(w)) }
+    if name == "diskstats" { return std.bytes.of_str(diskstats_text(w)) }
     if name == "locks" {
         let n: u64 = 0
         for l in w.locks.clone() {
@@ -404,6 +407,7 @@ fn table_write(mut w: World, ino: u32, move b: Vec<u8>, n: u64) -> i64 needs { K
     if did != NOT_MINE { return if did < 0 { did } else { n.to_i64() } }
     if k == P_TABLE && table_at(ino).0.starts_with("/proc/sys/kernel/") { if ipc_setting_put(mut w, last_part(table_at(ino).0), line) is .Some(r) { return if r < 0 { r } else { n.to_i64() } } }
     if k == P_SYS && place_of(w, ino).1.starts_with("/proc/net/xt_recent/") { let q = place_of(w, ino); let r = recent_write(mut w, q.0.to_u64(), last_part(q.1), line.trim()); return if r < 0 { r } else { n.to_i64() } }
+    if k == P_SYS && place_of(w, ino).1.starts_with("/sys/devices/") && place_of(w, ino).1.ends_with("/uevent") { let q = place_of(w, ino); let r = dev_ask(mut w, q.0.to_u64(), q.1.replace("/uevent", ""), line); return if r < 0 { r } else { n.to_i64() } }
     if k == P_SYS { knob_put(mut w, ino, std.bytes.of_str("${line.trim()}\n")); return n.to_i64() }
     let name = if k == P_TABLE { last_part(table_at(ino).0) } else { TEXTS[(k - P_TEXT).to_u64()].1.clone() }
     if name == "comm" {

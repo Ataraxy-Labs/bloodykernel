@@ -65,7 +65,7 @@ fn hard_place(w: World, p: [str]) -> (u8, str) {
         if some == 3 || (some == 4 && p[3] == "tracing") { return ('d', "") }
         if p[3] == "mm" { return huge_place(p) }
         if some > 4 || !one_of(p[3], SYS_KERNEL) { return none }
-        return ('f', if p[3] == "address_bits" { "64\n" } else if p[3] == "cpu_byteorder" { "little\n" } else if p[3] == "fscaps" { "1\n" } else { "0\n" })
+        return ('f', if p[3] == "address_bits" { "64\n" } else if p[3] == "cpu_byteorder" { "little\n" } else if p[3] == "fscaps" { "1\n" } else if p[3] == "uevent_seqnum" { "${w.disks.told_n}\n" } else { "0\n" })
     }
     if some == 3 { return ('d', "") }
     if p[3] != "system" { return none }
