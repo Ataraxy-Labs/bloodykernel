@@ -36,17 +36,19 @@ static void full(u); __attribute__((target("general-regs-only"))) static int sal
 // The machine's memory: its stretches, lowest first. Programs' pages are taken from the bottom of each, highest stretch first (room.blood); ours from the top, lowest first.
 struct { u n; struct { u lo, hi; } s[8]; struct { u lo, hi; } small; } mem; // `small`: a piece before 2 MB that were taken whole (huge.blood)
 static u *lazy_spare, lazy_spares; // single pages, to be had again
-__attribute__((target("general-regs-only"))) static void *try(u n, u a) { for (u i = 0; i < mem.n; i++) { if (mem.s[i].hi - mem.s[i].lo < n + a) continue; u p = (mem.s[i].hi - n) & -a; if (p < mem.s[i].lo) continue; mem.s[i].hi = p; used += n; return (void *)(0xffff888000000000ul + p); } return 0; }
+// Bytes too few for a block, between blocks and the end of their page. Written down, because a page can only be put together again when all of it is known to be free (kern_squeeze).
+struct bit { u n; struct bit *next; }; static struct bit *crumbs; __attribute__((target("general-regs-only"))) static void crumb(u a, u n) { if (n) { struct bit *x = (void *)a; x->n = n; x->next = crumbs; crumbs = x; } }
+__attribute__((target("general-regs-only"))) static void *try(u n, u a) { for (u i = 0; i < mem.n; i++) { if (mem.s[i].hi - mem.s[i].lo < n + a) continue; u p = (mem.s[i].hi - n) & -a; if (p < mem.s[i].lo) continue; crumb(0xffff888000000000ul + p + n, mem.s[i].hi - p - n); mem.s[i].hi = p; used += n; return (void *)(0xffff888000000000ul + p); } return 0; }
 __attribute__((target("general-regs-only"))) static void *page(void) { u *q = lazy_spare; if (q) { lazy_spare = (u *)*q; lazy_spares--; return q; } return try(4096, 4096); }
 __attribute__((target("general-regs-only"))) static void *take(u n, u a) { void *p = n == 4096 && a == 4096 ? page() : try(n, a); if (p) return p; if (n == 4096 && a == 4096 && salvage() && (p = page())) return p; last_words(); kern_said("the kernel's own memory is full\n"); full(n); __builtin_trap(); }
-static void *far(u);
+static void *far(u); static void scraps(u, u);
 // The machine's memory is one for programs and for us, but what is left of it may lie in single pages: small blocks are cut from one, big ones are put together by address.
 static void *cut(u r) {
   u n = row_size(r); void *p = try(n, 16); if (p) return p;
   if (n > 4096) return far(n);
   b *q = page(); if (!q) return take(n, 16);
   for (u k = 4096 / n - 1; k; k--) { u *x = (u *)(q + k * n); x[2] = (u)spare[r]; spare[r] = x; loose += n; }
-  return q;
+  scraps((u)q + 4096 / n * n, 4096 % n); return q;
 }
 // a block has 16 bytes before it: its row, and how far it was moved to lie straight
 static void *get(u n) { locked(); u r = row(n + 16); u *p = spare[r]; if (p) { spare[r] = (void *)p[2]; loose -= row_size(r); } else p = cut(r); p[0] = r; p[1] = 0; return p + 2; }
@@ -153,7 +155,6 @@ int kern_short(void) { return lazy_spares < little && lazy_spares + gap() < litt
 void kern_page_in(u p) { locked(); *(u *)p = (u)lazy_spare; lazy_spare = (u *)p; lazy_spares++; }
 u kern_page_out(void) { locked(); u *q = lazy_spare; if (!q) return 0; lazy_spare = (u *)*q; lazy_spares--; return (u)q - 0xffff888000000000ul; }
 // What was given back is put together again: whole pages of it can go to anybody, what is left at the ends of a stretch becomes smaller blocks.
-struct bit { u n; struct bit *next; };
 static struct bit *by_address(struct bit *l) {
   for (u w = 1;; w *= 2) { struct bit *p = l, *tail = 0; u merges = 0; l = 0;
     while (p) { merges++; struct bit *q = p; u a = 0, b = w; for (; a < w && q; a++) q = q->next;
@@ -161,9 +162,9 @@ static struct bit *by_address(struct bit *l) {
       p = q; }
     if (tail) tail->next = 0; if (merges <= 1) return l; }
 }
-static void scraps(u a, u n) { a = (a + 15) & -16ul; while (n >= 80) { u r = row(n); while (r && row_size(r) > n) r--; u s = row_size(r); if (s > n || r > 32) break; u *q = (u *)a; q[0] = r; q[1] = 0; q[2] = (u)spare[r]; spare[r] = q; loose += s; a += s; n -= s; } }
+static void scraps(u a, u n) { while (n >= 80) { u r = row(n); while (r && row_size(r) > n) r--; u s = row_size(r); if (s > n || r > 32) break; u *q = (u *)a; q[0] = r; q[1] = 0; q[2] = (u)spare[r]; spare[r] = q; loose += s; a += s; n -= s; } crumb(a, n); }
 void kern_squeeze(void) {
-  struct bit *l = 0; u end = 0, at = 0;
+  struct bit *l = crumbs; u end = 0, at = 0; crumbs = 0;
   for (u r = 0; r < 256; r++) for (u *p = spare[r], *next; p; p = next) { next = (u *)p[2]; if ((u)p >= LAZY && (u)p < LAZY_END) { lazy_drop((u)p, row_size(r)); far_away((u)p, row_size(r)); } else { struct bit *x = (void *)p; x->n = row_size(r); x->next = l; l = x; } }
   __builtin_memset(spare, 0, sizeof spare); loose = 0;
   for (struct run *r = runs, *next; r; r = next) { next = r->next; struct bit *x = (void *)r; u n = r->n; x->n = n; x->next = l; l = x; } runs = 0;
