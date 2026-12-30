@@ -124,3 +124,13 @@ def with_nothing():
         except OSError as e: o.append((n, errno.errorcode[e.errno]))
     return o
 T('descriptors with no bytes', with_nothing)
+
+# letters: only to one that is connected to nobody or to us; whoever lets go of the other end loses what waits, and the other hears of it
+def letters():
+    import socket; U = lambda n: (lambda s: (s.bind(n), s.setblocking(False), s)[2])(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+    def t(f, *a):
+        try: return f(*a)
+        except OSError as e: return errno.errorcode[e.errno]
+    a, b = U('la'), U('lb'); a.connect('lb'); b.connect('la'); a.send(b'one'); b.send(b'two'); o = [sc(42, a.fileno(), struct.pack('H14s', 0, b''), 16)] + [t(x.recv, 9) for x in (a, b, b)] + [t(b.send, b'x'), t(a.recv, 9), t(a.send, b'x')]
+    d, e = U('ld'), U('le'); a.connect('ld'); d.connect('la'); a.send(b'old'); p = select.poll(); p.register(a, 5); o += [t(e.connect, 'la'), t(e.sendto, b'x', 'ld'), t(d.connect, 'le'), p.poll(0)[0][1], t(d.recv, 9), t(a.send, b'x'), t(a.send, b'x'), t(a.sendto, b'x', 'ld')]; return o
+T('letters', lambda: child(letters))

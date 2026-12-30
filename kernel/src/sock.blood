@@ -324,6 +324,7 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
             o = q + 1
         } else if o == 0 { if w.socks[s].gone { w.socks[s].gone = false; w.socks[s].st = 0; sock_noted(mut w, s); return -111 }; return -107 }
         let q = o - 1
+        if w.socks[s].typ == 2 && fam == UNIX && !unix_may(w, s, q) { return -1 }
         if w.socks[s].wr { return -32 }
         if w.socks[q].rd { return -32 }
         let most: u64 = if w.socks[s].snd != 0 { w.socks[s].snd } else { SOCK_ROOM }
@@ -847,6 +848,18 @@ fn so_join(mut w: World, s: u64, l: u64) {
     so_stir(mut w, l)
     so_stir(mut w, s)
 }
+/// A socket for letters may send to one that is connected to nobody or to itself, and to no other.
+fn unix_may(w: World, s: u64, q: u64) -> bool { (w.socks[q].peer == 0 && !w.socks[q].gone) || w.socks[q].peer == s + 1 }
+/// One for letters lets go of the socket it was connected to, `was`: what still waits here is lost, and the other one hears of it when it was connected to us.
+fn unix_part(mut w: World, s: u64, was: u64) needs { K, std.Unsafe } {
+    let all: Vec<u32> = []
+    for i in 0..w.socks[s].list.len() { let l = w.socks[s].list[i].gifts.clone(); if l.len() > 0 { gifts_land(mut w, l, w.socks[s].list[i].by); for x in l { all.push(x) } } }
+    w.socks[s].list = []; w.socks[s].have = 0; sock_pays(mut w, s)
+    for i in 0..w.socks.len() { if w.socks[i].live && w.socks[i].peer == s + 1 { w.socks[i].total += 1 } } // whoever could not send to us may now
+    w.events += 1
+    if was != 0 && w.socks[was - 1].peer == s + 1 { w.socks[was - 1].err = 104; so_stir(mut w, was - 1) }
+    for x in all { file_drop(mut w, x.to_u64()) }
+}
 fn so_connect(mut w: World, f: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
     let s = w.files[f].a
     let nb = w.files[f].flags & O_NONBLOCK != 0
@@ -856,11 +869,14 @@ fn so_connect(mut w: World, f: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
     if fam == NETLINK { if b[0] != 16 || b.len() < 12 { return -22 }; w.socks[s].to = Ad { port: nl_get(b.to_vec(), 4), lo: nl_get(b.to_vec(), 8).to_u64() }; return 0 }
     if fam == UNIX {
         if typ == 2 {
-            if b[0] == 0 && b[1] == 0 { w.socks[s].peer = 0; w.socks[s].peer_name = []; w.socks[s].st = 0; w.events += 1; return 0 }
+            let was = w.socks[s].peer; let had = was != 0 || w.socks[s].gone
+            if b[0] == 0 && b[1] == 0 { w.socks[s].peer = 0; w.socks[s].peer_name = []; w.socks[s].st = 0; w.socks[s].gone = false; w.events += 1; if had { unix_part(mut w, s, was) }; return 0 }
             let q: u64 = 0
             let rc = unix_find(mut w, s, b, mut q)
             if rc < 0 { return rc }
+            if !unix_may(w, s, q) { return -1 }
             w.socks[s].peer = q + 1; w.socks[s].peer_name = w.socks[q].name.clone(); w.socks[s].st = 2; w.socks[s].gone = false
+            if had && was != q + 1 { unix_part(mut w, s, was) }
             so_stir(mut w, s)
             return 0
         }
