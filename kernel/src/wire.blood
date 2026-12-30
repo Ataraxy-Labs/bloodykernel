@@ -1,0 +1,285 @@
+/// WireGuard, the protocol by itself: the handshake, the keys that come of it, and which packets are believed. Nothing here knows of devices, sockets or clocks;
+/// the time and random bytes are handed in. After the paper (wireguard.com/papers/wireguard.pdf, sections 5 and 6) and wireguard.com/protocol.
+///
+/// The primitives are std.crypto's: X25519, ChaCha20-Poly1305 and BLAKE2s. HMAC over BLAKE2s, HKDF and HChaCha20 are made of them here, without a branch or an
+/// index that depends on a secret. Tags are compared by std.crypto, in the same time wherever they differ.
+namespace kern
+
+const WG_SEC: u64 = 1000000000
+/// Section 6.1. Keys are made anew after the first, and not used any more after the second.
+const WG_REKEY: u64 = 120 * WG_SEC
+const WG_REJECT: u64 = 180 * WG_SEC
+const WG_RETRY: u64 = 5 * WG_SEC
+const WG_QUIET: u64 = 10 * WG_SEC
+/// How often a handshake is asked for before we give up: for 90 seconds.
+const WG_TRIES: u32 = 18
+const WG_COUNT_REKEY: u64 = 1 << 60
+const WG_COUNT_MOST: u64 = 0xffffffffffffffff - (1 << 13) - 1
+/// How long a cookie holds, and the secret it is made with.
+const WG_COOKIE: u64 = 120 * WG_SEC
+/// Packets that wait for a handshake.
+const WG_WAIT: u64 = 1024
+const WG_ASK: u64 = 148
+const WG_ANSWER: u64 = 92
+const WG_COOKIE_LEN: u64 = 64
+
+/// One way in and one out. `mine` and `theirs` are the numbers it goes by, `asked` says that the handshake was ours. `count` is the number of the next packet out;
+/// `top` one more than the greatest that came, and `seen` which of the last 2048 did.
+@derive(Copy) pub struct WgKeys { live: bool = false, mine: u32 = 0, theirs: u32 = 0, asked: bool = false, born: u64 = 0, out: [u8; 32] = [0; 32], back: [u8; 32] = [0; 32], count: u64 = 0, top: u64 = 0, seen: [u64; 32] = [0; 32] }
+/// A handshake we asked for and have no answer to.
+@derive(Copy) pub struct WgHand { live: bool = false, mine: u32 = 0, eph: [u8; 32] = [0; 32], hash: [u8; 32] = [0; 32], chain: [u8; 32] = [0; 32] }
+pub struct WgPeer {
+    key: [u8; 32], shared: [u8; 32] = [0; 32], no: u32 = 0
+    /// what the two static keys make; not there when their key is one of the few that make nothing
+    both: [u8; 32] = [0; 32], both_ok: bool = false
+    /// where it is, and which of our addresses it last wrote to
+    end: Ad = Ad {}, near_: Ad = Ad {}
+    keep: u32 = 0
+    hand: WgHand = WgHand {}, cur: WgKeys = WgKeys {}, old: WgKeys = WgKeys {}, next: WgKeys = WgKeys {}
+    /// the greatest time a handshake of theirs named, and when the last came
+    stamp: [u8; 12] = [0; 12], heard: u64 = 0
+    cookie: [u8; 16] = [0; 16], cookie_at: u64 = 0, last_mac: [u8; 16] = [0; 16], mac_sent: bool = false
+    wait: Vec<Vec<u8>>
+    /// time of day of the last handshake, and bytes, for `wg show`
+    met: u64 = 0, rx: u64 = 0, tx: u64 = 0
+    /// when we asked last; how often so far; and what is due: asking again, an empty packet, a new handshake because nobody answers, the keys' end, the steady empty packet
+    asked_at: u64 = 0, tries: u32 = 0, due_ask: u64 = 0, due_quiet: u64 = 0, quiet_more: bool = false, due_dead: u64 = 0, due_wipe: u64 = 0, due_keep: u64 = 0
+    /// near the end of the keys a packet that came makes us ask, once
+    late_asked: bool = false
+}
+
+// ---- what the primitives are made into
+
+fn wg_get(b: [u8], i: u64, n: u64) -> u64 { let v: u64 = 0; for k in 0..n { v = v | b[i + k].to_u64() << k * 8 }; v }
+fn wg_put(mut o: Vec<u8>, v: u64, n: u64) { for k in 0..n { o.push((v >> k * 8 & 255).to_u8()) } }
+fn wg_32(b: [u8], i: u64) -> [u8; 32] { let o: [u8; 32] = [0; 32]; for k in 0..32u64 { o[k] = b[i + k] }; o }
+fn wg_wipe(mut k: [u8; 32]) { k.wipe_in_place() }
+fn wg_hash(a: [u8], b: [u8]) -> [u8; 32] { let h = std.crypto.Blake2s.new(); h.update(a); h.update(b); h.finish() }
+/// BLAKE2s with a key, 16 bytes of it. The lengths are ours, so it can't fail; if it ever did, nothing that is compared with it may match.
+fn wg_mac(key: [u8], d: [u8]) -> Option<[u8; 16]> { let o: [u8; 16] = [0; 16]; try { std.crypto.blake2s_keyed_into(key, d, mut o)?; .Some(o) } catch { _ => .None } }
+fn wg_same(a: [u8], b: Option<[u8; 16]>) -> bool { if b is .Some(x) { std.crypto.ct_eq(a, x) } else { false } }
+/// RFC 2104 over BLAKE2s, of `a` and `b` behind each other.
+fn wg_hmac(key: [u8; 32], a: [u8], b: [u8]) -> [u8; 32] {
+    let x: [u8; 64] = [0x36; 64]; let y: [u8; 64] = [0x5c; 64]
+    for i in 0..32u64 { x[i] = x[i] ^ key[i]; y[i] = y[i] ^ key[i] }
+    let h = std.crypto.Blake2s.new(); h.update(x); h.update(a); h.update(b)
+    let g = std.crypto.Blake2s.new(); let in_ = h.finish(); g.update(y); g.update(in_)
+    let o = g.finish()
+    x.wipe_in_place(); y.wipe_in_place(); wg_wipe(mut in_)
+    o
+}
+/// HKDF (RFC 5869) as the paper writes it: three keys from one and something new.
+fn wg_kdf(chain: [u8; 32], d: [u8], mut a: [u8; 32], mut b: [u8; 32], mut c: [u8; 32]) {
+    let t = wg_hmac(chain, d, [])
+    a = wg_hmac(t, [1], []); b = wg_hmac(t, a, [2]); c = wg_hmac(t, b, [3])
+    wg_wipe(mut t)
+}
+/// The chain goes on with something new, and a key comes out beside it.
+fn wg_mix(mut chain: [u8; 32], d: [u8]) -> [u8; 32] { let a: [u8; 32] = [0; 32]; let b: [u8; 32] = [0; 32]; let c: [u8; 32] = [0; 32]; wg_kdf(chain, d, mut a, mut b, mut c); chain = a; wg_wipe(mut a); wg_wipe(mut c); b }
+fn wg_dh(k: [u8; 32], u: [u8; 32]) -> Option<[u8; 32]> { try { .Some(std.crypto.x25519_shared(k, u)?) } catch { _ => .None } }
+/// The same with the chain: false when their key is one that makes the same secret with everybody.
+fn wg_mix_dh(mut chain: [u8; 32], k: [u8; 32], u: [u8; 32], mut out: [u8; 32]) -> bool { let .Some(s) = wg_dh(k, u) else { return false }; out = wg_mix(mut chain, s); wg_wipe(mut s); true }
+/// A private key as Curve25519 uses it.
+fn wg_clamp(mut k: [u8; 32]) { k[0] = k[0] & 248; k[31] = k[31] & 127 | 64 }
+fn wg_nonce(n: u64) -> [u8; 12] { let o: [u8; 12] = [0; 12]; for i in 0..8u64 { o[4 + i] = (n >> i * 8 & 255).to_u8() }; o }
+fn wg_seal(key: [u8; 32], nonce: [u8; 12], d: [u8], beside: [u8]) -> Option<Vec<u8>> { let o: Vec<u8> = Vec.filled(d.len() + 16, 0); try { std.crypto.chacha20_poly1305_seal_into(key, nonce, beside, d, mut o)?; .Some(move o) } catch { _ => .None } }
+fn wg_open(key: [u8; 32], nonce: [u8; 12], d: [u8], beside: [u8]) -> Option<Vec<u8>> { if d.len() < 16 { return .None }; let o: Vec<u8> = Vec.filled(d.len() - 16, 0); try { std.crypto.chacha20_poly1305_open_into(key, nonce, beside, d, mut o)?; .Some(move o) } catch { _ => .None } }
+/// HChaCha20 (draft-irtf-cfrg-xchacha, 2.2): the rounds of ChaCha20 without the addition at the end. std has only the whole block, so what was added is taken away again.
+@overflow(wrap) fn wg_hchacha(key: [u8; 32], nonce: [u8]) -> [u8; 32] {
+    let n12: [u8; 12] = [0; 12]; for i in 0..12u64 { n12[i] = nonce[4 + i] }
+    let b: [u8; 64] = [0; 64]
+    std.crypto.chacha20_block(key, wg_get(nonce, 0, 4).to_u32(), n12, mut b)
+    let first: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
+    let o: [u8; 32] = [0; 32]
+    for i in 0..4u64 {
+        let x = wg_get(b, i * 4, 4).to_u32() - first[i]; let y = wg_get(b, 48 + i * 4, 4).to_u32() - wg_get(nonce, i * 4, 4).to_u32()
+        for k in 0..4u64 { o[i * 4 + k] = (x >> (k * 8).to_u32() & 255).to_u8(); o[16 + i * 4 + k] = (y >> (k * 8).to_u32() & 255).to_u8() }
+    }
+    b.wipe_in_place()
+    o
+}
+/// XChaCha20-Poly1305, with 24 bytes of nonce.
+fn wg_xseal(key: [u8; 32], nonce: [u8], d: [u8], beside: [u8]) -> Option<Vec<u8>> { let k = wg_hchacha(key, nonce[..16]); wg_seal(k, wg_nonce(wg_get(nonce, 16, 8)), d, beside) }
+fn wg_xopen(key: [u8; 32], nonce: [u8], d: [u8], beside: [u8]) -> Option<Vec<u8>> { let k = wg_hchacha(key, nonce[..16]); wg_open(k, wg_nonce(wg_get(nonce, 16, 8)), d, beside) }
+
+// ---- the handshake: Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s, sections 5.4.2 to 5.4.5
+
+/// The hash and the chain both ends begin with, for the machine with this public key.
+fn wg_begin(to: [u8; 32], mut chain: [u8; 32]) -> [u8; 32] { chain = wg_hash(b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s", []); wg_hash(wg_hash(chain, b"WireGuard v1 zx2c4 Jason@zx2c4.com"), to) }
+/// Which key the first of the two sums at a handshake's end is made with: whoever writes to a machine must know its public key.
+fn wg_mac_key(to: [u8; 32]) -> [u8; 32] { wg_hash(b"mac1----", to) }
+fn wg_cookie_key(to: [u8; 32]) -> [u8; 32] { wg_hash(b"cookie--", to) }
+/// The first message without its two sums; `eph` is a new private key, `stamp` the time. What has to be remembered goes into p.hand.
+fn wg_ask(mut p: WgPeer, own_: [u8; 32], own_pub: [u8; 32], eph: [u8; 32], mine: u32, stamp: [u8; 12]) -> Option<Vec<u8>> {
+    if !p.both_ok { return .None }
+    let chain: [u8; 32] = [0; 32]
+    let hash = wg_begin(p.key, mut chain)
+    let e = std.crypto.x25519_public(eph)
+    let m: Vec<u8> = []; wg_put(mut m, 1, 4); wg_put(mut m, mine.to_u64(), 4); m.push_bytes(e)
+    hash = wg_hash(hash, e)
+    let k = wg_mix(mut chain, e)
+    if !wg_mix_dh(mut chain, eph, p.key, mut k) { return .None }
+    let .Some(x) = wg_seal(k, wg_nonce(0), own_pub, hash) else { return .None }
+    m.push_bytes(x); hash = wg_hash(hash, x)
+    k = wg_mix(mut chain, p.both)
+    let .Some(y) = wg_seal(k, wg_nonce(0), stamp, hash) else { return .None }
+    m.push_bytes(y); hash = wg_hash(hash, y)
+    wg_wipe(mut k)
+    p.hand = WgHand { live: true, mine, eph, hash, chain }
+    .Some(m)
+}
+/// What the first message told: who asks, with which passing key and number, and where hash and chain stand after it.
+@derive(Copy) pub struct WgHeard { key: [u8; 32] = [0; 32], eph: [u8; 32] = [0; 32], theirs: u32 = 0, hash: [u8; 32] = [0; 32], chain: [u8; 32] = [0; 32] }
+/// Reads the first message as far as the name in it. `m` has the right length and a good first sum.
+fn wg_who(own_: [u8; 32], own_pub: [u8; 32], m: [u8]) -> Option<WgHeard> {
+    let h = WgHeard { eph: wg_32(m, 8), theirs: wg_get(m, 4, 4).to_u32() }
+    h.hash = wg_hash(wg_begin(own_pub, mut h.chain), h.eph)
+    let k = wg_mix(mut h.chain, h.eph)
+    if !wg_mix_dh(mut h.chain, own_, h.eph, mut k) { return .None }
+    let .Some(x) = wg_open(k, wg_nonce(0), m[40..88], h.hash) else { return .None }
+    h.key = wg_32(x, 0); h.hash = wg_hash(h.hash, m[40..88])
+    wg_wipe(mut k)
+    .Some(h)
+}
+/// The rest of it, once we know the peer: the time, which has to be later than any it named before. Only who has the private key could have written it.
+fn wg_when(p: WgPeer, mut h: WgHeard, m: [u8]) -> Option<[u8; 12]> {
+    if !p.both_ok { return .None }
+    let k = wg_mix(mut h.chain, p.both)
+    let .Some(x) = wg_open(k, wg_nonce(0), m[88..116], h.hash) else { return .None }
+    h.hash = wg_hash(h.hash, m[88..116])
+    wg_wipe(mut k)
+    let t: [u8; 12] = [0; 12]; let later = false; let same = true
+    for i in 0..12u64 { t[i] = x[i]; if same && x[i] != p.stamp[i] { later = x[i] > p.stamp[i]; same = false } }
+    if later { .Some(t) } else { .None }
+}
+/// The second message without its sums, and the keys that follow from it.
+fn wg_answer(p: WgPeer, mut h: WgHeard, eph: [u8; 32], mine: u32, now: u64, mut keys: WgKeys) -> Option<Vec<u8>> {
+    let e = std.crypto.x25519_public(eph)
+    let m: Vec<u8> = []; wg_put(mut m, 2, 4); wg_put(mut m, mine.to_u64(), 4); wg_put(mut m, h.theirs.to_u64(), 4); m.push_bytes(e)
+    h.hash = wg_hash(h.hash, e)
+    let k = wg_mix(mut h.chain, e)
+    if !wg_mix_dh(mut h.chain, eph, h.eph, mut k) || !wg_mix_dh(mut h.chain, eph, h.key, mut k) { return .None }
+    let a: [u8; 32] = [0; 32]; let t: [u8; 32] = [0; 32]
+    wg_kdf(h.chain, p.shared, mut a, mut t, mut k)
+    h.chain = a; h.hash = wg_hash(h.hash, t)
+    let .Some(x) = wg_seal(k, wg_nonce(0), [], h.hash) else { return .None }
+    m.push_bytes(x)
+    keys = WgKeys { live: true, mine, theirs: h.theirs, asked: false, born: now }
+    wg_kdf(h.chain, [], mut keys.back, mut keys.out, mut k)
+    wg_wipe(mut a); wg_wipe(mut t); wg_wipe(mut k); wg_wipe(mut h.chain)
+    .Some(m)
+}
+/// The second message came for the handshake we asked for: the keys, when it is what it should be. Until then that handshake stays as it was.
+fn wg_answered(p: WgPeer, own_: [u8; 32], own_pub: [u8; 32], m: [u8], now: u64) -> Option<WgKeys> {
+    if !p.hand.live { return .None }
+    let e = wg_32(m, 12)
+    let chain = p.hand.chain; let hash = wg_hash(p.hand.hash, e)
+    let k = wg_mix(mut chain, e)
+    if !wg_mix_dh(mut chain, p.hand.eph, e, mut k) || !wg_mix_dh(mut chain, own_, e, mut k) { return .None }
+    let a: [u8; 32] = [0; 32]; let t: [u8; 32] = [0; 32]
+    wg_kdf(chain, p.shared, mut a, mut t, mut k)
+    chain = a; hash = wg_hash(hash, t)
+    if wg_open(k, wg_nonce(0), m[44..60], hash).is_none() { return .None }
+    let keys = WgKeys { live: true, mine: p.hand.mine, theirs: wg_get(m, 4, 4).to_u32(), asked: true, born: now }
+    wg_kdf(chain, [], mut keys.out, mut keys.back, mut k)
+    wg_wipe(mut a); wg_wipe(mut t); wg_wipe(mut k); wg_wipe(mut chain)
+    .Some(keys)
+}
+/// The two sums at the end of a handshake: the first with the receiver's public key, the second with the cookie it gave us, while that holds.
+fn wg_sums(mut p: WgPeer, mut m: Vec<u8>, now: u64) -> bool {
+    let .Some(a) = wg_mac(wg_mac_key(p.key), m) else { return false }
+    m.push_bytes(a); p.last_mac = a; p.mac_sent = true
+    if p.cookie_at != 0 && now < p.cookie_at + WG_COOKIE - 5 * WG_SEC { let .Some(b) = wg_mac(p.cookie, m) else { return false }; m.push_bytes(b) } else { let none: [u8; 16] = [0; 16]; m.push_bytes(none) }
+    true
+}
+/// A cookie came: it is ours when it was made for the last sum we sent. It is only kept, and used when we ask again (6.6).
+fn wg_cookie_came(mut p: WgPeer, m: [u8], now: u64) {
+    if !p.mac_sent { return }
+    let .Some(c) = wg_xopen(wg_cookie_key(p.key), m[8..32], m[32..64], p.last_mac) else { return }
+    for i in 0..16u64 { p.cookie[i] = c[i] }
+    p.cookie_at = now; p.mac_sent = false
+}
+/// What somebody who writes to us from `from_` (its address and port) has to know when we have too much to do.
+fn wg_cookie_for(secret: [u8; 32], from_: [u8]) -> Option<[u8; 16]> { wg_mac(secret, from_) }
+fn wg_cookie_msg(own_pub: [u8; 32], cookie: [u8; 16], nonce: [u8], m: [u8], sum_at: u64) -> Option<Vec<u8>> {
+    let o: Vec<u8> = []; wg_put(mut o, 3, 4); o.push_bytes(m[4..8]); o.push_bytes(nonce)
+    let .Some(x) = wg_xseal(wg_cookie_key(own_pub), nonce, cookie, m[sum_at..sum_at + 16]) else { return .None }
+    o.push_bytes(x)
+    .Some(o)
+}
+
+// ---- the packets
+
+/// Whether these keys may still be used, to send or to hear.
+fn wg_good(k: WgKeys, now: u64) -> bool { k.live && now < k.born + WG_REJECT && k.count < WG_COUNT_MOST }
+/// A packet of data: `d`, filled up with zeros to a multiple of 16, but not past what the device takes. The number is used up whatever becomes of it: never two packets with one.
+fn wg_pack(mut k: WgKeys, d: [u8], mtu: u64) -> Option<Vec<u8>> {
+    if k.count >= WG_COUNT_MOST { return .None }
+    let n = d.len()
+    let all = (n + 15) / 16 * 16
+    if all > mtu { all = std.num.max(n, mtu) }
+    let c = k.count
+    k.count += 1
+    let plain: Vec<u8> = Vec.with_capacity(all); plain.push_bytes(d); while plain.len() < all { plain.push(0) }
+    let o: Vec<u8> = Vec.with_capacity(all + 32); wg_put(mut o, 4, 4); wg_put(mut o, k.theirs.to_u64(), 4); wg_put(mut o, c, 8)
+    let .Some(x) = wg_seal(k.out, wg_nonce(c), plain, []) else { return .None }
+    o.push_bytes(x)
+    .Some(o)
+}
+/// Whether number `n` is new, and from now on it is not (RFC 6479). Only asked when the packet is known to be theirs.
+fn wg_fresh(mut k: WgKeys, n: u64) -> bool {
+    if n >= WG_COUNT_MOST || n + 1984 < k.top { return false }
+    if n >= k.top {
+        // the words between the old end and the new one begin empty
+        let from_ = k.top / 64; let to = n / 64
+        if k.top % 64 == 0 { k.seen[from_ % 32] = 0 }
+        for i in 1..std.num.min(to - from_, 32) + 1 { k.seen[(from_ + i) % 32] = 0 }
+        k.top = n + 1
+    }
+    let bit_ = 1u64 << n % 64
+    if k.seen[n / 64 % 32] & bit_ != 0 { return false }
+    k.seen[n / 64 % 32] = k.seen[n / 64 % 32] | bit_
+    true
+}
+/// What is in a packet of data that came for these keys; nothing when it is not theirs, too old, or was here before.
+fn wg_unpack(mut k: WgKeys, m: [u8], now: u64) -> Option<Vec<u8>> {
+    if m.len() < 32 || !k.live || now >= k.born + WG_REJECT { return .None }
+    let c = wg_get(m, 8, 8)
+    if c >= WG_COUNT_MOST { return .None }
+    let .Some(d) = wg_open(k.back, wg_nonce(c), m[16..], []) else { return .None }
+    if !wg_fresh(mut k, c) { return .None }
+    .Some(d)
+}
+fn wg_forget(mut k: WgKeys) { wg_wipe(mut k.out); wg_wipe(mut k.back); k = WgKeys {} }
+fn wg_hand_over(mut h: WgHand) { wg_wipe(mut h.eph); wg_wipe(mut h.chain); wg_wipe(mut h.hash); h = WgHand {} }
+/// New keys take their place (6.3). Ours are used at once; with theirs nothing is sent until a packet has come with them.
+fn wg_new_keys(mut p: WgPeer, k: WgKeys) {
+    if k.asked { if p.next.live { p.old = p.next; wg_forget(mut p.next) } else { p.old = p.cur }; p.cur = k } else { wg_forget(mut p.old); p.next = k }
+    p.late_asked = false
+}
+/// The first packet came with the keys that waited for it.
+fn wg_confirmed(mut p: WgPeer) { p.old = p.cur; p.cur = p.next; wg_forget(mut p.next) }
+fn wg_forget_all(mut p: WgPeer) { wg_forget(mut p.cur); wg_forget(mut p.old); wg_forget(mut p.next); wg_hand_over(mut p.hand) }
+
+// ---- whose an address is
+
+/// `len` of the bits of an address, written as IPv6 writes them; for IPv4 only among themselves (`four`).
+@derive(Copy) pub struct WgIp { hi: u64, lo: u64, len: u32, four: bool, no: u32 }
+fn wg_cut(mut hi: u64, mut lo: u64, len: u32) { let n = len.to_u64(); if n < 64 { hi = if n == 0 { 0 } else { hi >> (64 - n) << (64 - n) }; lo = 0 } else if n < 128 { lo = if n == 64 { 0 } else { lo >> (128 - n) << (128 - n) } } }
+/// The peer an address belongs to: whoever has the longest beginning of it. The list has the longest first. 0: nobody.
+fn wg_whose(ips: [WgIp], a: Ad) -> u32 {
+    let four = a.hi == 0 && a.lo >> 32 == 0xffff
+    for x in ips { if x.four == four { let hi = a.hi; let lo = a.lo; wg_cut(mut hi, mut lo, if four { x.len + 96 } else { x.len }); if hi == x.hi && lo == x.lo { return x.no } } }
+    0
+}
+/// An address becomes peer `no`'s, and stops being whosever it was.
+fn wg_ip_put(mut ips: Vec<WgIp>, a: Ad, len: u32, no: u32) {
+    let four = a.hi == 0 && a.lo >> 32 == 0xffff
+    let x = WgIp { hi: a.hi, lo: a.lo, len, four, no }
+    wg_cut(mut x.hi, mut x.lo, if four { len + 96 } else { len })
+    ips.retain({ y => !(y.hi == x.hi && y.lo == x.lo && y.len == x.len && y.four == x.four) })
+    ips.push(x)
+    let i = ips.len() - 1
+    while i > 0 && ips[i - 1].len < len { ips[i] = ips[i - 1]; i -= 1 }
+    ips[i] = x
+}
