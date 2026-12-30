@@ -183,6 +183,7 @@ fn pipe_shut(mut w: World, p: u64) needs { K, std.Unsafe } {
 }
 /// Memory is short: the rings go back. A card that is not out is read by nobody: the roads take its lock and look at C_OUT before they look where the ring lies.
 fn rings_back(mut w: World) needs { K, std.Unsafe } {
+    w.tubs = []
     if w.cards == 0 { return }
     pipes_home(mut w)
     for p in 0..C_PIPES { let c = card_pipe(w.cards, p); let m = r64(c + Q_AT); if m != 0 && r64(c + C_OUT) == 0 { card_lock(w, c); w64(c + Q_AT, 0); card_free(w, c); let _ = K.munmap(m, RING) } }

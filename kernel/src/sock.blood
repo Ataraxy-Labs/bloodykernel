@@ -232,11 +232,11 @@ fn so_room(w: World, s: u64, o: u64) -> u64 {
     most - std.num.min(most, w.socks[o].have)
 }
 fn so_push(mut w: World, o: u64, move m: Msg) {
-    let n = m.data.len()
+    let n = m.data.len() - m.at
     w.socks[o].have += n
     sock_pays(mut w, o)
     let k = w.socks[o].list.len()
-    if w.socks[o].typ == 1 && k > 0 && m.gifts.len() == 0 && w.socks[o].list[k - 1].gifts.len() == 0 && w.socks[o].list[k - 1].data.len() < 65536 {
+    if w.socks[o].typ == 1 && k > 0 && n < LONG_LEAST && m.gifts.len() == 0 && w.socks[o].list[k - 1].gifts.len() == 0 && w.socks[o].list[k - 1].data.len() < 65536 {
         let l = w.socks[o].list[k - 1].who
         if l.pid == m.who.pid && l.uid == m.who.uid && l.gid == m.who.gid { w.socks[o].list[k - 1].data.push_bytes(m.data); so_stir(mut w, o); return }
     }
@@ -314,10 +314,11 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
                 return if r == -11 && done > 0 { done.to_i64() } else { r }
             }
             if !sock_may(mut w, q, std.num.min(std.num.min(room, 65536), sum - done)) { return if done > 0 { done.to_i64() } else { -12 } }
-            let .Some(d) = so_bytes(mut w, parts, own, done, std.num.min(room, 65536)) else { return if done > 0 { done.to_i64() } else { -14 } }
-            let n = d.len()
+            let from_: u64 = 0
+            let .Some(d) = so_long(mut w, parts, own, done, std.num.min(std.num.min(room, TUB), sum - done), mut from_) else { return if done > 0 { done.to_i64() } else { -14 } }
+            let n = d.len() - from_
             if flags & 1 != 0 && done + n == sum { let last = d.try_pop(); if !opt_on(w, q, 1, 10) { w.socks[q].urgent = last } else if last is .Some(b) { d.push(b) }; let p = me(w); let _ = p }
-            so_push(mut w, q, Msg { data: move d, name: w.socks[s].name.clone(), gifts: if done == 0 { gifts.to_vec() } else { [] }, who: said_by(w, s, q, cred) }) // when it came is only ever told of datagrams
+            so_push(mut w, q, Msg { data: move d, at: from_, name: w.socks[s].name.clone(), gifts: if done == 0 { gifts.to_vec() } else { [] }, who: said_by(w, s, q, cred) }) // when it came is only ever told of datagrams
             w.tasks[t].done = done + n
         }
     }
@@ -558,6 +559,21 @@ fn udp_far(mut w: World, s: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, sum:
 fn to_here(w: World, ns: u32, mut a: Ad, mut src: Ad) -> i64 { if is_any(a) { a = Ad { port: a.port, ..near(a) } }; net_reach(w, ns, a, mut src) }
 fn near(a: Ad) -> Ad { if is_v4(a) { Ad { lo: V4 | 0x7f000001 } } else { Ad { lo: 1 } } }
 fn said_by(w: World, s: u64, q: u64, cred: Option<Cred>) -> Cred { if cred is .Some(c) { return c }; if w.socks[s].fam == UNIX && (w.socks[s].pass || w.socks[q].pass) { my_who(w) } else { Cred {} } }
+/// A long piece of a stream goes in one copy from the program to where the other one takes it: into a tub, a list of 64 KB that is used again and again, whose last bytes it becomes (`from_`: where they
+/// begin; Msg.at). A list that grows byte by byte into place was three copies.
+const TUB: u64 = 65536
+const LONG_LEAST: u64 = 32768
+const TUBS_MOST: u64 = 16
+fn tub(mut w: World) -> Vec<u8> { if w.tubs.try_pop() is .Some(v) { v } else { Vec.filled(TUB, 0) } }
+fn tub_back(mut w: World, move v: Vec<u8>) { if v.len() <= TUB && v.len() + PG > TUB && w.tubs.len() < TUBS_MOST { v.resize_u8(TUB, 0); w.tubs.push(move v) } }
+fn so_long(mut w: World, parts: [(u64, u64)], own: Option<Vec<u8>>, skip: u64, n: u64, mut from_: u64) -> Option<Vec<u8>> needs { K, std.Unsafe } {
+    if own.is_some() || n < LONG_LEAST { return so_bytes(mut w, parts, own, skip, n) }
+    let v = tub(mut w)
+    from_ = TUB - n
+    let to = bytes_at(mut v) + from_
+    if parts_move(mut w, parts, skip, n, to, false) != n.to_i64() { from_ = 0; tub_back(mut w, move v); return .None }
+    .Some(v)
+}
 fn so_bytes(mut w: World, parts: [(u64, u64)], own: Option<Vec<u8>>, skip: u64, most: u64) -> Option<Vec<u8>> needs { K, std.Unsafe } {
     if own is .Some(b) { let e = std.num.min(b.len(), skip + most); return .Some(b[skip..e].to_vec()) }
     let out: Vec<u8> = []
@@ -663,7 +679,7 @@ fn so_take(mut w: World, f: u64, parts: [(u64, u64)], most_own: u64, mut own: Ve
             let gave = gifts_out(mut w, s, i, peek, mut got)
             if peek { if a + k == w.socks[s].list[i].data.len() { i += 1 } else { return so_done(mut w) } } else {
                 w.socks[s].have -= k; sock_pays(mut w, s)
-                if a + k == w.socks[s].list[i].data.len() { let _ = w.socks[s].list.try_remove(i) } else { w.socks[s].list[i].at = a + k }
+                if a + k == w.socks[s].list[i].data.len() { if w.socks[s].list.try_remove(i) is .Some(m) { tub_back(mut w, move m.data) } } else { w.socks[s].list[i].at = a + k }
                 let o = w.socks[s].peer
                 if fam == VSOCK { vs_ate(mut w, s) }
                 if o != 0 { so_eased(mut w, o - 1) } else { w.events += 1 }
