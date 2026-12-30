@@ -34,6 +34,8 @@ differ for that reason alone (`tests/README.md`); it judges only what a call
 returns and what it writes, not timing, scheduling fairness, or the shape of
 internal data. It drives the loopback only, no real network or disk hardware. It
 finds a freeze or crash only if a short machine hits it; a leak only if it shows
-in free memory or open-file counts within a round. `pairs` needs a correct run
+in free memory or open-file counts within a round. Each processor may keep 2 MB
+ready for its next large page, which counts as used, so up to 3 MB of loss in the
+last rounds is not reported. `pairs` needs a correct run
 to finish, so it cannot judge a program that never terminates on Linux either.
 It does not prove absence of faults, only the ones a seed happens to reach.

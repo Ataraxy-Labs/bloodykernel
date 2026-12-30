@@ -168,7 +168,7 @@ def storm(areas):
         area, s = j; t, e = machine(['storm', area, s, o.rounds, o.ms], False, o.cpus); r = [tuple(map(int, m)) for m in re.findall(r'^ROUND (\d+) calls (\d+) free (-?\d+) slab (-?\d+) shmem (-?\d+) files (-?\d+)', t, re.M)]; tally[f'{area} storm calls'] += sum(q[1] for q in r); bad = trouble(t, e, f'storm-{area}-{s}'); return j, r, bad
     with concurrent.futures.ThreadPoolExecutor(max(1, min(o.at_once, 4 // o.cpus))) as x:
         for (area, s), r, bad in x.map(job, jobs):
-            lost = r[len(r) // 2 - 1][2] - r[-1][2] if len(r) > 3 else 0; print(f'storm {area} {s}: {sum(q[1] for q in r)} calls, {len(r)} rounds, free memory {" ".join(str(q[2]) for q in r)} kB, open files {" ".join(str(q[5]) for q in r)}' + (f'  LOSES {lost} kB in the second half' if lost > 2000 else '') + (f'  KEEPS {r[-1][5] - r[0][5]} FILES OPEN that nobody has' if r and r[-1][5] > r[0][5] + 4 else ''), flush=True)
+            lost = r[len(r) // 2 - 1][2] - max(q[2] for q in r[-(len(r) + 3) // 4:]) if len(r) > 3 else 0; print(f'storm {area} {s}: {sum(q[1] for q in r)} calls, {len(r)} rounds, free memory {" ".join(str(q[2]) for q in r)} kB, open files {" ".join(str(q[5]) for q in r)}' + (f'  LOSES {lost} kB in the second half' if lost > 3000 else '') + (f'  KEEPS {r[-1][5] - r[0][5]} FILES OPEN that nobody has' if r and r[-1][5] > r[0][5] + 4 else ''), flush=True)
 
 def pairs():
     jobs = [o.seed + k * o.each for k in range(o.machines)]
