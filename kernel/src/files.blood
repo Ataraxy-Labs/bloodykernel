@@ -189,7 +189,11 @@ fn new_mode(w: World, up: Node, mode: u32) -> u32 {
     if up.mode & 0x400 != 0 && m & 0x408 == 0x408 && !in_group(w, up.gid) && !power_of(w, up, 4) { m = m & ~0x400u32 }
     if up.dacl != 0 { m } else { m & ~w.procs[me(w)].umask } // a folder with a list to hand on doesn't ask the umask
 }
-fn openat_go(mut w: World, dir: u64, va: u64, flags: u32, mode: u32) -> i64 needs { K, std.Unsafe } {
+fn openat_go(mut w: World, dir: u64, va: u64, flags0: u32, mode: u32) -> i64 needs { K, std.Unsafe } {
+    // whoever only wants the place neither makes nor empties anything, whatever else they say
+    let flags = if flags0 & O_PATH != 0 { flags0 & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) } else { flags0 }
+    if flags & O_CREAT != 0 && flags & O_DIRECTORY != 0 { return -22 } // since 6.4: it made a file, not a folder
+    if flags & O_TMPFILE != 0 && (flags & O_DIRECTORY == 0 || flags & 3 == 0) { return -22 }
     let t = nowhere()
     if flags & O_TMPFILE != 0 {
         let rc = find(mut w, dir, va, true, mut t)
@@ -288,7 +292,7 @@ fn open_node(mut w: World, ino0: u32, flags: u32) -> i64 needs { K, std.Unsafe }
     if flags & 0x40000 != 0 && ino & PROC == 0 && fs_user(w.procs[me(w)]) != seen(w, w.at_m, ino, n).uid && !power_of(w, seen(w, w.at_m, ino, n), 3) { return -1 } // only its owner may read it unseen
     if walled_in(w) && !wall_ok(w, ino, w.at_m, if n.kind == N_DIR { LL_LIST } else { (if want & 4 != 0 { LL_READ } else { 0 }) | (if want & 2 != 0 { LL_WRITE } else { 0 }) | (if flags & O_TRUNC != 0 { LL_TRUNC } else { 0 }) }) { return -13 }
     if ino & PROC != 0 { let rc = proc_shut(w, ino); if rc < 0 { return rc } }
-    if n.kind == N_DIR { if acc != 0 { return -21 }; if w.listen { if w.fans.len() > 0 { let r = fan_ask(mut w, ino, 0x10000); if r != 0 { return r } }; tell(mut w, ino, 0x20) }; let f = file_new(mut w, F_DIR, ino, keep | O_DIRECTORY); if ino & PROC != 0 && pr_what(ino) == P_PID { if proc_index(w, pid_whole(w, pr_pid(ino))) is .Some(i) { w.files[f].b = w.procs[i].serial } }; return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0) }
+    if n.kind == N_DIR { if acc != 0 || flags & O_TRUNC != 0 { return -21 }; if w.listen { if w.fans.len() > 0 { let r = fan_ask(mut w, ino, 0x10000); if r != 0 { return r } }; tell(mut w, ino, 0x20) }; let f = file_new(mut w, F_DIR, ino, keep | O_DIRECTORY); if ino & PROC != 0 && pr_what(ino) == P_PID { if proc_index(w, pid_whole(w, pr_pid(ino))) is .Some(i) { w.files[f].b = w.procs[i].serial } }; return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0) }
     if n.kind == N_SOCK { return -6 }
     if (acc != 0 || flags & O_TRUNC != 0) && n.kind == N_FILE && runs(w, ino) { return -26 }
     let kind = F_REG
