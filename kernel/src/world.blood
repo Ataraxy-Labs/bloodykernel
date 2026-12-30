@@ -214,6 +214,8 @@ pub struct World {
     /// call filters that ask, how many there ever were, of filters and of questions too; and whether any thread has something of its own (cage.blood)
     cages: Vec<Cage> = [], cage_n: u32 = 0, filter_n: u32 = 0, ask_n: u64 = 0, thread_rules: bool = false
     ear_bits: Vec<u64> = []
+    /// files that somebody mapped for himself, a bit for each (own_cut)
+    own_bits: Vec<u64> = []
     /// how many threads have a `mine`; programs run by others (misc.blood)
     mine_n: u64 = 0, runs_by: Vec<Miscs> = []
     next_wall: u32 = 0

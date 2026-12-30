@@ -606,6 +606,7 @@ fn range_from(w: World, m: u64, a: u64) -> u64 {
 /// Adds a range, joined to its neighbours when they are the same thing. The caller has made room.
 fn add(mut w: World, m: u64, v: Range) needs { K, std.Unsafe } {
     near_cut(mut w, m, v.start, v.end)
+    if v.ino != 0 && v.ino & PROC == 0 && v.flags & SHARED == 0 { own_mapped(mut w, v.ino.to_u64()) }
     let i = range_from(w, m, v.start)
     let r = v
     if i > 0 {
@@ -947,8 +948,13 @@ fn mm_freeze(w: World, m: u64) needs { std.Unsafe } {
         }
     }
 }
+/// File `k` is mapped by somebody for himself. That stays written down: a number that is used again only means a look for nothing.
+fn own_mapped(mut w: World, k: u64) { while w.own_bits.len() <= k / 64 { w.own_bits.push(0) }; w.own_bits[k / 64] = w.own_bits[k / 64] | 1 << k % 64 }
 /// A file's pages from `from_` on are no longer its: a map of one's own loses them, too, even those that were written there and are nobody else's.
 fn own_cut(mut w: World, ino: u32, from_: u64) needs { K, std.Unsafe } {
+    // hardly any file that gets shorter was ever mapped so, and to look through the maps of all programs takes long where there are many
+    let k = ino.to_u64()
+    if k / 64 >= w.own_bits.len() || w.own_bits[k / 64] >> k % 64 & 1 == 0 { return }
     for m in 0..w.mms.len() {
         if w.mms[m].users == 0 { continue }
         for i in 0..w.mms[m].maps.len() {

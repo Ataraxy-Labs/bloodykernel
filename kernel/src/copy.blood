@@ -36,7 +36,7 @@ fn world_copy(p: World, mut s: Seat, id: u32, order: [u8], rec: bool) -> World n
     w.numa = p.numa; w.keeps = p.keeps
     w.file_free = p.file_free.clone(); w.fut_may = p.fut_may.clone(); w.heads_n = p.heads_n
     w.vxs = p.vxs.clone(); w.fdbs = p.fdbs.clone()
-    w.zeros = p.zeros; w.holed = p.holed.clone(); w.asides = p.asides.clone(); w.lost = p.lost.clone()
+    w.zeros = p.zeros; w.holed = p.holed.clone(); w.asides = p.asides.clone(); w.lost = p.lost.clone(); w.own_bits = p.own_bits.clone()
     if w.fixed { w.now = 1767312000000000000; w.seed = 42; w.boot_a = 0x1122334455667788; w.boot_b = 0x99aabbccddeeff00 } else { w.boot_a = random_word(mut w); w.boot_b = random_word(mut w) }
     for i in 0..p.mms.len() {
         let m = p.mms[i]
