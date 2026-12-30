@@ -335,10 +335,17 @@ fn aside_cut(mut w: World, ino: u32, a: u64, b: u64) {
     }
 }
 /// The holes among these pages, noted before they get their room.
-fn aside_find(mut w: World, ino: u32, a: u64, b: u64) -> Vec<Aside> needs { std.Unsafe } {
+fn aside_find(w: World, ino: u32, a: u64, b: u64) -> Vec<Aside> needs { std.Unsafe } {
     let l: Vec<Aside> = []
-    let i = a
-    while i < b { if !is_hole(w, ino, i) { i += 1; continue }; let c = i; while i < b && is_hole(w, ino, i) { i += 1 }; l.push(Aside { ino, a: c, b: i }) }
+    let n = w.nodes.get(ino.to_u64())
+    let i = std.num.max(a, pages_in(n.host_len))
+    let there = if n.pages == 0 { 0 } else { std.num.min(n.room, b) }
+    // from page to page that is there: a hole takes no longer for being wide
+    while i < b {
+        let k = if i >= there { b } else { let j = pg_next(n, i, there); if j < there { j } else { b } }
+        if i < k { l.push(Aside { ino, a: i, b: k }) }
+        i = k + 1
+    }
     l
 }
 @inline fn is_hole(w: World, ino: u32, i: u64) -> bool needs { std.Unsafe } { if ino & PROC != 0 { return false }; let n = w.nodes.get(ino.to_u64()); i * PG >= n.host_len && (n.pages == 0 || i >= n.room || pg(n, i) == 0) && (w.lost.len() == 0 || !w.lost.contains(ino)) }
@@ -386,14 +393,7 @@ fn holes_away(mut w: World, ino: u32, a: u64, b: u64) needs { K, std.Unsafe } {
 /// Room for pages `a` to `b` of a file on a disk: only noted, as nothing is written there.
 fn set_aside(mut w: World, ino: u32, a: u64, b: u64) needs { K, std.Unsafe } {
     aside_cut(mut w, ino, a, b)
-    let n = w.node(ino)
-    let i = std.num.max(a, pages_in(n.host_len))
-    let there = if n.pages == 0 { 0 } else { std.num.min(n.room, b) }
-    while i < b {
-        let k = if i >= there { b } else { let j = pg_next(n, i, there); if j < there { j } else { b } }
-        aside_add(mut w, ino, i, k)
-        i = k + 1
-    }
+    for x in aside_find(w, ino, a, b) { aside_add(mut w, ino, x.a, x.b) }
 }
 /// Pages from `a` on change their numbers by `c`: up, or down onto what was taken out.
 fn aside_move(mut w: World, ino: u32, a: u64, c: u64, up: bool) {
@@ -409,14 +409,14 @@ fn aside_move(mut w: World, ino: u32, a: u64, c: u64, up: bool) {
 }
 /// How many pages of a file on a disk are set aside and not written.
 fn aside_count(w: World, ino: u32, n: Node) -> u64 { if w.asides.len() == 0 || !disk_like(n) { return 0 }; let all: u64 = 0; for x in w.asides { if x.ino == ino { all += x.b - x.a } }; all }
-/// Pages `a` to `b` of a file, all of them or none.
-fn tm_take(mut w: World, ino: u32, a: u64, b: u64) -> bool needs { K, std.Unsafe } {
+/// Pages for these holes of a file, all of them or none.
+fn tm_take(mut w: World, ino: u32, holes: Vec<Aside>) -> bool needs { K, std.Unsafe } {
     let s = w.node(ino).sb.to_u64()
     let more: u64 = 0
-    for i in a..b { if is_hole(w, ino, i) { more += 1 } }
+    for x in holes { more += x.b - x.a }
     if w.sbs[s].room != 0 && w.sbs[s].used + more > w.sbs[s].room { return false }
-    if !room_for(mut w, more) { return false }
-    for i in a..b { if page_of(mut w, ino, i) == 0 { return false } }
+    if more > w.disks.total || !room_for(mut w, more) { return false } // more than there is at all: nobody has to give anything up for that
+    for x in holes { for i in x.a..x.b { if page_of(mut w, ino, i) == 0 { for y in holes { let _ = zero_range(mut w, ino, y.a * PG, y.b * PG) }; return false } } }
     true
 }
 /// Whether folder `dir` may hold one more file.

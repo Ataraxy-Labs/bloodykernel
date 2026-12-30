@@ -38,3 +38,10 @@ def folders():
     os.close(os.open('all/file', 64, 0o600)); os.close(os.open('mine/file2', 64, 0o600)); swap = lambda a, b: sc(316, -100, a, -100, b, 2); to = lambda a, b: sc(82, a, b)
     return user(lambda: [to(b'all/his', b'all/hers'), to(b'all/hers', b'mine/hers'), to(b'all/hers', b'mine/file2'), to(b'all/hers', b'mine/x'), to(b'all/own', b'mine/own'), to(b'all/file', b'mine/file'), swap(b'all/his2', b'mine/x'), swap(b'mine/x', b'all/his2'), swap(b'mine/file', b'all/his2'), swap(b'all/hers', b'all/his2'), swap(b'mine/x', b'all'), to(b'mine/y', b'all/y')]), sorted(os.listdir('all')), sorted(os.listdir('mine'))
 T('folders that move', folders)
+
+# room for more than there is: an answer at once, and nothing is kept of the attempt
+def room():
+    os.mkdir('small'); c.mount(b't', b'small', b'tmpfs', 0, b'size=1m'); h = os.open('small/f', 66); g = os.open('f', 66); os.pwrite(h, b'x', 9 * P); os.pwrite(g, b'x', 1 << 40); at = free(); t = time.time(); s = lambda f: (os.fstat(f).st_size, os.fstat(f).st_blocks)
+    r = [sc(285, h, 0, 0, 1 << 21), sc(285, h, 1, 5 * P, 1 << 50), s(h), sc(285, g, 0, 0, 1 << 40), sc(285, g, 1, P, 1 << 60), sc(285, g, 0, 1 << 40, 1 << 62), s(g), sc(285, h, 0, 0, 1 << 19), s(h), sc(285, h, 3, P, 1 << 60), s(h)]
+    q = time.time() - t < 20; os.close(h); os.close(g); sc(166, b'small', 0); os.unlink('f'); return r, q, soon(lambda: at - free() < 9)
+T('fallocate', room)

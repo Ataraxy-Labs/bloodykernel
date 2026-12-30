@@ -558,7 +558,7 @@ fn sys_fallocate(mut w: World, fd: u64, mode: u64, off: u64, len: u64) -> i64 ne
     // on a disk room is only noted
     if (what == 0 || what == 0x10) && disk_like(n) { set_aside(mut w, ino, off / PG, pages_in(off + len)) }
     // a file system in memory takes the room at once, or nothing at all
-    if what == 0 && w.node(ino).sb != 0 { let had = n.size; if off + len > had { let m = w.node(ino); m.size = off + len; w.set_node(ino, m) }; let new = aside_find(mut w, ino, off / PG, pages_in(off + len)); let full = !tm_take(mut w, ino, off / PG, pages_in(off + len)); if !full { if w.asides.len() > 0 { aside_cut(mut w, ino, off / PG, pages_in(off + len)) }; for x in new { aside_add(mut w, ino, x.a, x.b) } }; if off + len > had && (full || keep) { if full { set_size(mut w, ino, had) } else { let m = w.node(ino); m.size = had; w.set_node(ino, m) } }; if full { return -28 } }
+    if what == 0 && w.node(ino).sb != 0 { let had = n.size; if off + len > had { let m = w.node(ino); m.size = off + len; w.set_node(ino, m) }; let new = aside_find(w, ino, off / PG, pages_in(off + len)); let full = !tm_take(mut w, ino, new); if !full { if w.asides.len() > 0 { aside_cut(mut w, ino, off / PG, pages_in(off + len)) }; for x in new { aside_add(mut w, ino, x.a, x.b) } }; if off + len > had && (full || keep) { if full { set_size(mut w, ino, had) } else { let m = w.node(ino); m.size = had; w.set_node(ino, m) } }; if full { return -28 } }
     if !keep && off + len > n.size { return sys_truncate(mut w, ino, (off + len).to_i64(), false) }
     if what != 0 { touch(mut w, ino) }
     0
