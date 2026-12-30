@@ -20,7 +20,8 @@ pub struct Sock {
     st: u32 = 0
     /// the other end, plus one
     peer: u64 = 0
-    list: Vec<Msg>, have: u64 = 0, total: u64 = 0,
+    list: Vec<Msg>, have: u64 = 0, total: u64 = 0, taken: u64 = 0,
+    /// `taken`: bytes read of a stream, higher at each new use of the place
     /// when something first came since an epoll last looked, and when room was first made (World.arrived)
     stirred: u64 = 0, eased: u64 = 0,
     /// nobody answered the beginning of a connection: until then it goes on trying, and only then says so
@@ -64,7 +65,7 @@ fn got_none() -> Got { Got { name: [], gifts: [] } }
 
 fn so_new(mut w: World, fam: u32, typ: u32, proto: u32) -> u64 {
     let s = Sock { fam, typ, proto, list: [], held: [], held_to: [], name: [], peer_name: [], opts: [], came: [], outer: [], filter: [], tls: [], me: any_of(fam), uid: w.procs[me(w)].euid, gid: w.procs[me(w)].egid, ns: my_net(w), by: w.procs[me(w)].pid, home: w.procs[me(w)].own.group }
-    for i in 0..w.socks.len() { if !w.socks[i].live { let t = w.socks[i].total; w.socks[i] = move s; w.socks[i].total = t + 1; return i } }
+    for i in 0..w.socks.len() { if !w.socks[i].live { let t = w.socks[i].total; let had = w.socks[i].taken; w.socks[i] = move s; w.socks[i].total = t + 1; w.socks[i].taken = had + (1 << 32); return i } }
     w.socks.push(move s)
     w.socks.len() - 1
 }
@@ -707,7 +708,7 @@ fn so_take(mut w: World, f: u64, parts: [(u64, u64)], most_own: u64, mut own: Ve
             w.tasks[t].done = done + k
             let gave = gifts_out(mut w, s, i, peek, mut got)
             if peek { if a + k == w.socks[s].list[i].data.len() { i += 1 } else { return so_done(mut w) } } else {
-                w.socks[s].have -= k; sock_pays(mut w, s)
+                w.socks[s].have -= k; w.socks[s].taken += k; sock_pays(mut w, s)
                 if a + k == w.socks[s].list[i].data.len() { if w.socks[s].list.try_remove(i) is .Some(m) { if m.data.len() + PG > TUB { tub_back(mut w, move m.data) } } } else { w.socks[s].list[i].at = a + k }
                 let o = w.socks[s].peer
                 if fam == VSOCK { vs_ate(mut w, s) }

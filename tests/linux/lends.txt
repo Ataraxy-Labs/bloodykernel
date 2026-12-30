@@ -1,0 +1,36 @@
+tcp 1 bytes ([(1, 1, 2), (1, 0, 8)], 1)
+tcp 1000 bytes ([(1, 1000, 2), (1, 0, 8)], 1000)
+tcp 16000 bytes ([(1, 16000, 2), (1, 0, 8)], 16000)
+tcp says how ([(1, 1000, 2), (1, -2147483648, 8)], 1000)
+tcp to nobody [(1, 10, 2), (1, 0, 8)]
+tcp a lot, then read [[(1, 1048576, 2)], [], [(1, 0, 8)]]
+tcp two, then read ([(1, 524288, 2), (2, 524288, 2)], [(1, 0, 8), (2, 0, 8)])
+tcp the other end closes [[(1, 1048576, 2)], [(1, 0, 8)]]
+tcp own close [[(1, 1048576, 2)], []]
+tcp own shutdown [[(1, 1048576, 2)], []]
+tcp own close, little patience [[(1, 1048576, 2)], [(1, 0, 8)]]
+tcp says how, a lot ([(1, 1048576, 2)], 1048576, [(1, -2147483648, 8)])
+tcp which of 12 pieces of 16 KB [0, 1, 2, 3, 4, 5]
+tcp6 1 bytes ([(1, 1, 2), (1, 0, 8)], 1)
+tcp6 1000 bytes ([(1, 1000, 2), (1, 0, 8)], 1000)
+tcp6 16000 bytes ([(1, 16000, 2), (1, 0, 8)], 16000)
+tcp6 says how ([(1, 1000, 2), (1, -2147483648, 8)], 1000)
+tcp6 to nobody [(1, 10, 2), (1, 0, 8)]
+tcp6 a lot, then read [[(1, 1048576, 2)], [], [(1, 0, 8)]]
+tcp6 two, then read ([(1, 524288, 2), (2, 524288, 2)], [(1, 0, 8), (2, 0, 8)])
+tcp6 the other end closes [[(1, 1048576, 2)], [(1, 0, 8)]]
+tcp6 own close [[(1, 1048576, 2)], []]
+tcp6 own shutdown [[(1, 1048576, 2)], []]
+tcp6 own close, little patience [[(1, 1048576, 2)], [(1, 0, 8)]]
+tcp6 says how, a lot ([(1, 1048576, 2)], 1048576, [(1, -2147483648, 8)])
+tcp6 which of 12 pieces of 16 KB [0, 1, 2, 3, 4, 5]
+udp 1 bytes ([(1, 1, 2), (1, 0, 8)], 1)
+udp 1000 bytes ([(1, 1000, 2), (1, 0, 8)], 1000)
+udp 16000 bytes ([(1, 16000, 2), (1, 0, 8)], 16000)
+udp says how ([(1, 1000, 2), (1, -2147483648, 8)], 1000)
+udp to nobody [(1, 10, 2), (1, 0, 8)]
+unix 1 bytes ([(1, 'ENOTSUP', 2), (1, 0, 8)], 0)
+unix 1000 bytes ([(1, 'ENOTSUP', 2), (1, 0, 8)], 0)
+unix 16000 bytes ([(1, 'ENOTSUP', 2), (1, 0, 8)], 0)
+unix says how ([(1, 'ENOTSUP', 2), (1, -2147483648, 8)], 0)
+unix to nobody [(1, 'ENOTSUP', 2), (1, 0, 8)]

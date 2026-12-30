@@ -243,7 +243,7 @@ fn ops_task_gone(mut w: World, t: u64) needs { K, std.Unsafe } {
             if w.ops[k].dead || w.ops[k].t != t { continue }
             let c = op_code(w.ops[k].s); let f = w.ops[k].file.to_u64()
             let on_ring = f != 0 && w.files[f].kind == F_URING
-            if !on_ring && (c == 6 || c == 11) && w.ops[k].begun && w.ops[k].chain.len() == 0 { continue }
+            if !on_ring && (c == 6 || c == 11 || c == ZC_WAIT) && w.ops[k].begun && w.ops[k].chain.len() == 0 { continue }
             if !on_ring && heir != t { w.ops[k].t = heir; continue }
             let id = w.ops[k].id
             let _ = op_end(mut w, id, -125, 0, -125)
@@ -466,6 +466,7 @@ fn op_run(mut w: World, k: u64) -> i64 needs { K, std.Unsafe } {
     let table = c == 13 || c == 18 || c == 28 || c == 45
     if table && slot != 0 && !w.urings[r].has_files { return if slot == 0xffffffff { -23 } else { -6 } }
     match c {
+        ZC_WAIT => zc_wait(mut w, k),
         0 => if how & 1 != 0 { ((len ^ 0x80000000).to_i64()) - 0x80000000 } else { 0 },
         1 | 22 | 27 | 10 | 49 => {
             let multi = c == 49 || ((c == 27 || c == 10) && prio & 2 != 0)
@@ -541,9 +542,9 @@ fn op_run(mut w: World, k: u64) -> i64 needs { K, std.Unsafe } {
             -2
         }
         9 => { let rc = uring_sys(mut w, 211, OPFD, s[2], how | 0x4000, 0, 0, 0); rc }
-        48 => zc_end(mut w, r, s[4], uring_sys(mut w, 211, OPFD, s[2], how | 0x4000, 0, 0, 0)),
+        48 => { let able = zc_able(w, f); let rc = if able { uring_sys(mut w, 211, OPFD, s[2], how | 0x4000, 0, 0, 0) } else { -95 }; zc_end(mut w, rc, able) }
         26 => uring_sys(mut w, 206, OPFD, s[2], len, how | 0x4000, s[1], s[5] >> 32 & 0xffff),
-        47 => zc_end(mut w, r, s[4], uring_sys(mut w, 206, OPFD, s[2], len, how | 0x4000, s[1], s[5] >> 32 & 0xffff)),
+        47 => { let able = zc_able(w, f); let rc = if able { uring_sys(mut w, 206, OPFD, s[2], len, how | 0x4000, s[1], s[5] >> 32 & 0xffff) } else { -95 }; zc_end(mut w, rc, able) }
         11 => {
             if !w.ops[k].asked {
                 let u: u64 = 0
@@ -757,11 +758,49 @@ fn op_run(mut w: World, k: u64) -> i64 needs { K, std.Unsafe } {
     }
 }
 /// A send without copying has two answers: how much went, and that the memory is free again.
-fn zc_end(mut w: World, r: u64, data: u64, rc: i64) -> i64 needs { K, std.Unsafe } {
-    if rc == BLOCK || rc == -22 || rc == -95 { return rc }
+fn zc_end(mut w: World, rc: i64, able: bool) -> i64 {
+    if rc == BLOCK || (able && (rc == -22 || rc == -95)) { return rc }
     w.op_after = true
     w.op_flags = CQE_MORE
     rc
+}
+/// Which sockets send without a copy.
+fn zc_able(w: World, f: u64) -> bool {
+    if w.files[f].kind != F_SO { return true }
+    let a = w.files[f].a
+    w.socks[a].fam == VSOCK || (fam_ip(w.socks[a].fam) && (w.socks[a].typ == 1 || (w.socks[a].typ == 2 && w.socks[a].proto == 17)))
+}
+/// What a TCP connection takes in before the other end reads. Beyond that Linux still holds the sender's memory.
+const TAKEN_IN: u64 = 98304
+/// The second answer of a zero-copy send, for when the memory is free. We copied it, so that is told when Linux would: a hidden entry waits for the other end.
+fn zc_free(mut w: World, r: u64, t: u64, f: u64, s: Vec<u64>, res: i64) needs { K, std.Unsafe } {
+    let told: u64 = op_prio(s) & 8
+    if res > 0 && w.files[f].kind == F_SO {
+        let a = w.files[f].a; let o = w.socks[a].peer
+        let most = if o != 0 && w.socks[o - 1].rcv != 0 { w.socks[o - 1].rcv / 2 } else { TAKEN_IN }
+        if o != 0 && w.socks[a].typ == 1 && fam_ip(w.socks[a].fam) && w.socks[o - 1].have > most && w.ops.len() < 4096 { // beyond so many it is told early
+            let until: u64 = w.socks[o - 1].taken + w.socks[o - 1].have - most
+            let wait_: Vec<u64> = [ZC_WAIT, a, o - 1, until, s[4], 0, told, 0]
+            let _ = op_push(mut w, r, t, [wait_])
+            return
+        }
+    }
+    cqe(mut w, r, s[4], if told != 0 { -0x80000000 } else { 0 }, 8)
+}
+const ZC_WAIT: u64 = 200
+/// Whether it still has to wait: until enough was read, the other end is closed, or this one is and its patience (TCP_USER_TIMEOUT) is over.
+fn zc_wait(mut w: World, k: u64) -> i64 needs { K } {
+    let a = w.ops[k].s[1]; let o = w.ops[k].s[2]
+    let on = w.socks[a].peer == o + 1
+    if w.socks[o].live && w.socks[o].taken < w.ops[k].s[3] && w.socks[o].err == 0 {
+        if on || !w.socks[a].live { w.ops[k].every = (opt_get(w, a, 6, 18) ?? (0u64, 0u64)).0 & 0xffffffff }
+        if on { return BLOCK }
+        if w.ops[k].at == 0 && w.ops[k].every != 0 { w.ops[k].at = quiet_clock(w) + w.ops[k].every * 1000000 }
+        let u = w.ops[k].at
+        if u == 0 || quiet_clock(w) < u { return op_wait(mut w, k, u) }
+    }
+    w.op_flags = 8
+    if w.ops[k].s[6] != 0 { -0x80000000 } else { 0 }
 }
 fn ring_message(mut w: World, r: u64, to: u64, s: Vec<u64>) -> i64 needs { K, std.Unsafe } {
     let how = op_how(s)
@@ -793,7 +832,7 @@ fn op_cancel(mut w: World, r: u64, mine: u64, data: u64, fd: u64, how: u64, code
     let f = if how & 2 == 0 { 0 } else if how & 8 != 0 { if fd < w.urings[r].files.len() { w.urings[r].files[fd].to_u64() } else { 0 } } else { open_of(w, fd) }
     if how & 2 != 0 && f == 0 { return -9 }
     for i in 0..w.ops.len() {
-        if w.ops[i].ring != r || w.ops[i].id == mine || w.ops[i].kill != 0 { continue }
+        if w.ops[i].ring != r || w.ops[i].id == mine || w.ops[i].kill != 0 || op_code(w.ops[i].s) == ZC_WAIT { continue }
         if how & 4 == 0 {
             if how & 2 != 0 && w.ops[i].file.to_u64() != f { continue }
             if how & 32 != 0 && op_code(w.ops[i].s) != code { continue }
@@ -830,15 +869,15 @@ fn op_end(mut w: World, id: u64, res: i64, flags: u32, lt_res: i64) -> u64 needs
     w.ops[k].dead = true; w.ops[k].kill = 1; w.ops[k].ring = 0xffffffffffffffff; w.ops[k].file = 0; w.ops[k].deadline = 0; w.ops[k].has_lt = false; w.ops[k].bits = 0
     w.ops_dead += 1
     let c = op_code(o.s); let fl = op_bits(o.s); let r = o.ring
-    if o.file != 0 { file_drop(mut w, o.file.to_u64()) }
-    let short = (c == 1 || c == 2 || c == 4 || c == 5 || c == 22 || c == 23) && res >= 0 && res.to_u64() != (if c == 1 || c == 2 { w.op_sum } else { op_len(o.s) }) && fl & 32 == 0
-    let bad = res < 0 && !(c == 11 && res == -62 && op_how(o.s) & 32 != 0) || short || ((c == 26 || c == 27) && op_how(o.s) & 0x100 != 0 && res >= 0 && res.to_u64() < op_len(o.s))
     let after = w.op_after
     w.op_after = false
+    if o.file != 0 && !after { file_drop(mut w, o.file.to_u64()) }
+    let short = (c == 1 || c == 2 || c == 4 || c == 5 || c == 22 || c == 23) && res >= 0 && res.to_u64() != (if c == 1 || c == 2 { w.op_sum } else { op_len(o.s) }) && fl & 32 == 0
+    let bad = res < 0 && !(c == 11 && res == -62 && op_how(o.s) & 32 != 0) || short || ((c == 26 || c == 27) && op_how(o.s) & 0x100 != 0 && res >= 0 && res.to_u64() < op_len(o.s))
     if c == 11 && (fl & 64 == 0 || bad) { w.urings[r].fired += 1 }
     if o.has_lt && lt_res == -62 && o.lt_flags >> 32 & 64 == 0 { cqe(mut w, r, o.lt_data, if c == 50 || c == 51 || c == 53 { 1 } else { -62 }, 0) }
     if fl & 64 == 0 || bad { cqe(mut w, r, o.s[4], res, flags) }
-    if after { cqe(mut w, r, o.s[4], 0, 8) }
+    if after { zc_free(mut w, r, o.t, o.file.to_u64(), o.s, res); file_drop(mut w, o.file.to_u64()) }
     if o.has_lt && lt_res != -62 && o.lt_flags >> 32 & 64 == 0 { cqe(mut w, r, o.lt_data, lt_res, 0) }
     for x in o.tags { cqe(mut w, r, x, 0, 0) }
     if chain.len() == 0 { return 0 }
@@ -888,7 +927,7 @@ fn op_try(mut w: World, id: u64, mut next: u64) -> bool needs { K, std.Unsafe } 
     if !w.ops[k].begun {
         let drain = op_bits(w.ops[k].s) & 2 != 0
         if drain { w.urings[r].drains = true }
-        if w.urings[r].drains { for x in w.ops { if x.ring == r && x.id < id && ((drain && op_code(x.s) != 11) || (!x.begun && op_bits(x.s) & 2 != 0)) { return false } } }
+        if w.urings[r].drains { for x in w.ops { if x.ring == r && x.id < id && op_code(x.s) != ZC_WAIT && ((drain && op_code(x.s) != 11) || (!x.begun && op_bits(x.s) & 2 != 0)) { return false } } }
         w.ops[k].begun = true
         w.cur = t
         if w.ops[k].has_lt { let u: u64 = 0; let va = w.ops[k].lt; let how = w.ops[k].lt_flags; let _ = time_at(mut w, va, how, mut u); w.ops[k].lt = u }

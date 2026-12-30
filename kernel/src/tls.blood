@@ -66,7 +66,7 @@ fn tls_came(mut w: World, s: u64, n: u64, take: bool) -> Vec<u8> {
         let a = w.socks[s].list[i].at; let k = std.num.min(n - o.len(), w.socks[s].list[i].data.len() - a)
         o.push_bytes(w.socks[s].list[i].data[a..a + k])
         if !take { i += 1; continue }
-        w.socks[s].have -= k; sock_pays(mut w, s)
+        w.socks[s].have -= k; w.socks[s].taken += k; sock_pays(mut w, s)
         if a + k == w.socks[s].list[i].data.len() { let _ = w.socks[s].list.try_remove(i) } else { w.socks[s].list[i].at = a + k }
     }
     o
@@ -107,7 +107,7 @@ fn tls_open(mut w: World, s: u64) -> i64 {
         kind = o[o.len() - 1]; let _ = o.try_pop()
         if kind == 22 && o.len() > 0 && o[0] == 24 { w.socks[s].tls[0].stale = true }
     }
-    if one { w.socks[s].have -= n.to_u64(); sock_pays(mut w, s); let _ = w.socks[s].list.try_remove(0) } else { let _ = tls_came(mut w, s, n.to_u64(), true) }
+    if one { w.socks[s].have -= n.to_u64(); w.socks[s].taken += n.to_u64(); sock_pays(mut w, s); let _ = w.socks[s].list.try_remove(0) } else { let _ = tls_came(mut w, s, n.to_u64(), true) }
     tls_after(mut w.socks[s].tls[0].rx)
     w.socks[s].tls[0].open.push(Open_ { kind, data: move o })
     let p = w.socks[s].peer

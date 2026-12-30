@@ -97,7 +97,7 @@ fn haul_out(mut w: World, f: u64, parts: [(u64, u64)], done: u64) -> bool needs 
         let x = Msg { data: move tail, name: w.seats[k].haul[m - 1].name.clone(), gifts: [], who: w.seats[k].haul[m - 1].who, time: w.seats[k].haul[m - 1].time }
         front_put(mut w, s, move x)
     }
-    w.socks[s].have -= n; sock_pays(mut w, s)
+    w.socks[s].have -= n; w.socks[s].taken += n; sock_pays(mut w, s)
     let o = w.socks[s].peer
     if o != 0 { so_eased(mut w, o - 1) } else { w.events += 1 }
     haul_goes(mut w, f, n, true)
@@ -136,7 +136,7 @@ fn haul_home(mut w: World, lives: bool) -> i64 needs { K, std.Unsafe } {
             left -= n
             if n == 0 || !lives && st != 1 || w.hauls_tease == 2 { tub_back(mut w, move m.data); continue }
             m.at = m.data.len() - n
-            w.socks[s].have += n
+            w.socks[s].have += n; w.socks[s].taken -= n
             if w.hauls_tease == 3 { w.socks[s].list.push(move m) } else { front_put(mut w, s, move m) }
         }
         if left != r64(r + HL_N) - got { sock_pays(mut w, s) }
