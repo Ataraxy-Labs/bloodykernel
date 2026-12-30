@@ -451,6 +451,8 @@ fn page_of(mut w: World, ino: u32, i: u64) -> u64 needs { K, std.Unsafe } {
 fn page_to_write(mut w: World, ino: u32, i: u64) -> u64 needs { K, std.Unsafe } {
     // whatever does not come by loop_write (a shared map, splice) would never reach the file behind a loop device: refused, not lost
     if w.nodes.get(ino.to_u64()).kind == N_BLOCK && w.nodes.get(ino.to_u64()).rdev >> 8 == 7 { return 0 }
+    // behind the end there is nothing to write to, and nothing may be noted either
+    if i * PG >= w.nodes.get(ino.to_u64()).size { return 0 }
     if w.saves.len() > 0 { save_mark(mut w, ino, i, i + 1) }
     if w.swaps.len() > 0 && swap_at(w, ino) >= 0 { return 0 } // the pages of programs lie there
     let d = w.node(ino).disk

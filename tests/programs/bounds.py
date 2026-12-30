@@ -45,3 +45,21 @@ def room():
     r = [sc(285, h, 0, 0, 1 << 21), sc(285, h, 1, 5 * P, 1 << 50), s(h), sc(285, g, 0, 0, 1 << 40), sc(285, g, 1, P, 1 << 60), sc(285, g, 0, 1 << 40, 1 << 62), s(g), sc(285, h, 0, 0, 1 << 19), s(h), sc(285, h, 3, P, 1 << 60), s(h)]
     q = time.time() - t < 20; os.close(h); os.close(g); sc(166, b'small', 0); os.unlink('f'); return r, q, soon(lambda: at - free() < 9)
 T('fallocate', room)
+
+# a file system on a disk, in a file
+IM = 'c-pJD_4d|YufqW%3=d{U1m0?LeYMEDP^iW4+@fX+s~x*E^+aW_Y<wX7L&&bf;)m9*j^;9fmWtahBAp#85^lfeR)2W!&w;c2b0({>B;=^Nx|kbQxt2${SZFW0k@l`?sj$<u-23Xy>-PLDTd^<dVnkQ>>WT^H>?L3QJeF6!e5Ymo#;v#FUYO0Bv_b6E!@oP~!nOS}J?mAEJ?XgX=IbxSa3J8t^W~cj#n^w=>u=Nc<6>Z7=$WB&?f3bcN1nfCWMF7mc>Vvscz(}Yd_VUye4ViDZP`Em_iuenZ7r<qBJbH-+1~lQjs>WxE%dGP-~Sequm1;f4s>K%umb4?|JZ@#6_60I;KTM!EA_8216j`Jr3Dzs2m6wNq4QblvB|sLUoEny^wul+@K5`>=huXmQ@j68Iw)p;U27-bJ2!?0`mx_W&)>S~kGgKr<WGN=2etfRXBY*eU=+{?G~EBfBwKpj1ppbAsH6'
+def disk():
+    os.makedirs('d', exist_ok=True); open('im', 'wb').write(zlib.decompress(zlib.decompress(base64.b85decode(IM))))
+    try:
+        k = fcntl.ioctl(os.open('/dev/loop-control', 2), 0x4c82); p = '/dev/loop%d' % k
+        if not os.path.exists(p): os.mknod(p, 0o60660, os.makedev(7, k))
+        l = os.open(p, 2); fcntl.ioctl(l, 0x4c00, os.open('im', 2))
+    except OSError: p = '/dev/vda' # a Linux without loop devices
+    ctypes.set_errno(0); c.mount(p.encode(), b'd', b'ext4', 0, None); os.makedirs('d/u', exist_ok=True); os.chmod('d/u', 0o777); return ctypes.get_errno()
+T('disk', disk)
+
+# a map may reach far past the end of its file. A touch there is a bus error, and leaves nothing behind
+def past(at):
+    h = os.open('d/u/p', 66); os.ftruncate(h, 100); a = sc(9, 0, P, 3, 1, h, at); ctypes.memset(a, 1, 1)
+def beyond(): m = free(); r = [user(lambda: past(x << 30)) for x in (1, 100, 1000, *range(900, 930))]; return set(r), soon(lambda: m - free() < 9), os.stat('d/u/p').st_blocks
+T('touches past the end', beyond)

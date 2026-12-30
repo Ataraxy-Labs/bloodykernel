@@ -1,3 +1,5 @@
 mremap onto itself ('EFAULT', 0)
 folders that move ("[0, 'EACCES', 'ENOTDIR', 'EACCES', 0, 0, 'EACCES', 'EACCES', 'EACCES', 0, 'EPERM', 0]", ['hers', 'his2', 'y'], ['file', 'file2', 'own', 'x'])
 fallocate (['ENOSPC', 'ENOSPC', (36865, 8), 'ENOSPC', 'ENOSPC', 'ENOSPC', (1099511627777, 8), 0, (524288, 1024), 0, (524288, 8)], True, True)
+disk 0
+touches past the end ({7}, True, 0)
