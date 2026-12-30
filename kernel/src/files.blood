@@ -26,6 +26,8 @@ fn open_of(w: World, fd: u64) -> u64 {
     if w.keeps { for x in w.tasks[w.cur].kept { if x.0.to_u64() == i { return x.1.to_u64() } } }
     slot_of(w, p, i)
 }
+/// The same, but not one opened with O_PATH: that is only a place, good for its name and for fstat, dup and fcntl's first four.
+fn open_true(w: World, fd: u64) -> u64 { let f = open_of(w, fd); if f != 0 && w.files[f].kind == F_PATH { 0 } else { f } }
 fn slot_of(w: World, p: u64, i: u64) -> u64 { if i >= w.procs[p].fds.len() { 0 } else { w.procs[p].fds[i].file.to_u64() } }
 /// Whether task `i`, which waits, waits in a call on this descriptor.
 fn waits_at(mut w: World, i: u64, fd: u64) -> bool needs { K, std.Unsafe } {
@@ -1369,7 +1371,8 @@ fn sys_utimens(mut w: World, dir: u64, va: u64, times: u64, flags: u64) -> i64 n
 fn times_put(mut w: World, dir: u64, va: u64, given: bool, v: [u64; 4], flags: u64) -> i64 needs { K, std.Unsafe } {
     let ino: u32 = 0
     let f: u64 = 0
-    if va == 0 && dir & 0xffffffff != 0xffffff9c { if flags != 0 { return -22 }; f = open_of(w, dir); if f == 0 { return -9 }; w.at_m = w.files[f].m; ino = w.files[f].ino } else {
+    if va == 0 && dir & 0xffffffff != 0xffffff9c { if flags != 0 { return -22 }; f = open_true(w, dir); if f == 0 { return -9 }; w.at_m = w.files[f].m; ino = w.files[f].ino } else {
+        if flags & ~0x1100u64 != 0 { return -22 }
         let rc = find_node(mut w, dir, va, flags & 0x100 == 0, mut ino)
         if rc < 0 { return rc }
     }
@@ -2032,7 +2035,7 @@ fn lock_file(mut w: World, ino: u32, owner: u64, kind: u64, a: u64, b: u64, whol
     0
 }
 fn sys_fcntl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsafe } {
-    let f = open_of(w, fd)
+    let f = if cmd < 4 || cmd == 1030 { open_of(w, fd) } else { open_true(w, fd) }
     if f == 0 { return -9 }
     let p = me(w)
     let i = fd & 0xffffffff
@@ -2096,7 +2099,7 @@ fn sys_fcntl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsa
     }
 }
 fn sys_ioctl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsafe } {
-    let f = open_of(w, fd)
+    let f = open_true(w, fd)
     if f == 0 { return -9 }
     let c = cmd & 0xffffffff
     if w.files[f].barred & 2 != 0 && !asks_free(c) { return -13 }

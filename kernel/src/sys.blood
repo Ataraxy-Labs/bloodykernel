@@ -352,7 +352,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         25 => sys_fcntl(mut w, a, b, c),
         29 => sys_ioctl(mut w, a, b, c),
         32 => {
-            let f = open_of(w, a)
+            let f = open_true(w, a)
             if f == 0 { return -9 }
             let ino = lock_no(w, f)
             let k = b & 3
@@ -369,7 +369,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         43 => { let ino: u32 = 0; let rc = find_node(mut w, here, a, true, mut ino); if rc < 0 { return rc }; sys_statfs(mut w, b, ino) }
         44 => { let f = open_of(w, a); if f == 0 { return -9 }; w.at_m = w.files[f].m; let ino = w.files[f].ino; sys_statfs(mut w, b, ino) }
         45 => { let ino: u32 = 0; let rc = find_node(mut w, here, a, true, mut ino); if rc < 0 { return rc }; if w.node(ino).kind != N_DIR && (!may(w, seen(w, w.at_m, ino, w.node(ino)), 2) || (walled_in(w) && !wall_ok(w, ino, w.at_m, LL_TRUNC))) { return -13 }; resize(mut w, ino, b.to_i64(), true) }
-        46 => { let f = open_of(w, a); if f == 0 { return -9 }; w.at_m = w.files[f].m; if w.files[f].flags & 3 == 0 { return -22 }; if w.files[f].barred & 1 != 0 { return -13 }; let ino = w.files[f].ino; if w.files[f].kind != F_REG || (w.files[f].b == SECRET && w.node(ino).size != 0) { return -22 }; resize(mut w, ino, b.to_i64(), false) }
+        46 => { let f = open_true(w, a); if f == 0 { return -9 }; w.at_m = w.files[f].m; if w.files[f].flags & 3 == 0 { return -22 }; if w.files[f].barred & 1 != 0 { return -13 }; let ino = w.files[f].ino; if w.files[f].kind != F_REG || (w.files[f].b == SECRET && w.node(ino).size != 0) { return -22 }; resize(mut w, ino, b.to_i64(), false) }
         224 => sys_swapon(mut w, a, b),
         225 => sys_swapoff(mut w, a),
         47 => sys_fallocate(mut w, a, b, c, d),
@@ -388,7 +388,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             release_ino(mut w, old)
             0
         }
-        52 => { let f = open_of(w, a); if f == 0 { return -9 }; w.at_m = w.files[f].m; let ino = w.files[f].ino; if ino == 0 { return odd_set(mut w, f, b.to_u32(), 0xffffffff, 0xffffffff, .None) }; sys_chmod(mut w, ino, b.to_u32()) }
+        52 => { let f = open_true(w, a); if f == 0 { return -9 }; w.at_m = w.files[f].m; let ino = w.files[f].ino; if ino == 0 { return odd_set(mut w, f, b.to_u32(), 0xffffffff, 0xffffffff, .None) }; sys_chmod(mut w, ino, b.to_u32()) }
         53 | 452 => {
             let ino: u32 = 0
             if nr == 452 && d & ~0x1100u64 != 0 { return -22 }
@@ -404,7 +404,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             if rc < 0 { return rc }
             sys_chown(mut w, ino, c.to_u32(), d.to_u32())
         }
-        55 => { let f = open_of(w, a); if f == 0 { return -9 }; w.at_m = w.files[f].m; let ino = w.files[f].ino; if ino == 0 { return odd_set(mut w, f, 0xffffffff, b.to_u32(), c.to_u32(), .None) }; sys_chown(mut w, ino, b.to_u32(), c.to_u32()) }
+        55 => { let f = open_true(w, a); if f == 0 { return -9 }; w.at_m = w.files[f].m; let ino = w.files[f].ino; if ino == 0 { return odd_set(mut w, f, 0xffffffff, b.to_u32(), c.to_u32(), .None) }; sys_chown(mut w, ino, b.to_u32(), c.to_u32()) }
         56 => open_told(mut w, a, b, c.to_u32(), d.to_u32()),
         57 => fd_close(mut w, p, a & 0xffffffff),
         436 => {
@@ -442,7 +442,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         80 => sys_stat(mut w, a, 0, 0x1000, b, false),
         291 => statx_told(mut w, a, b, c, e),
         81 => save_sync(mut w, 0),
-        82 | 83 => { let f = open_of(w, a); if f == 0 { return -9 }; if w.files[f].kind == F_REG || w.files[f].kind == F_DIR { let i = w.files[f].ino; if i & PROC != 0 { 0 } else { save_sync(mut w, i) } } else if w.files[f].kind == F_LOOP { 0 } else { -22 } }
+        82 | 83 => { let f = open_true(w, a); if f == 0 { return -9 }; if w.files[f].kind == F_REG || w.files[f].kind == F_DIR { let i = w.files[f].ino; if i & PROC != 0 { 0 } else { save_sync(mut w, i) } } else if w.files[f].kind == F_LOOP { 0 } else { -22 } }
         85 => { if b & ~0x80800u64 != 0 || (a != 0 && a != 1 && a != 7) { return -22 }; let f = file_new(mut w, F_TIMER, 0, b.to_u32() & O_NONBLOCK | 2); w.pos_to(f, a); fd_new(mut w, f, b & 0x80000 != 0, 0) }
         86 | 87 => {
             let f = open_of(w, a)

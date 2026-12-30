@@ -44,7 +44,7 @@ fn more_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 needs
             if d & 0xfffffff8 != 0 || b >> 63 != 0 || (b.wrapping_add(c)) >> 63 != 0 || b.wrapping_add(c) < b { return -22 }
             if k == F_REG || k == F_DIR || k == F_LOOP { 0 } else { -29 }
         }
-        267 => if open_of(w, a) == 0 { -9 } else { save_sync(mut w, 0) },
+        267 => if open_true(w, a) == 0 { -9 } else { save_sync(mut w, 0) },
         161 => {
             set_name(mut w, a, b, false)
         }

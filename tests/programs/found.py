@@ -93,3 +93,8 @@ def big_packets(): # a write longer than the pipe waits for room, and still come
     while x := os.read(r, 99999): got.append(len(x))
     return got.count(4096), len(got), os.waitpid(p, 0)[1]
 T('long packets', lambda: (signal.alarm(20), big_packets(), signal.alarm(0))[1])
+
+# a descriptor that is only a place
+def place():
+    f = os.open('f', 0x200000); t = os.stat('f'); return [sc(*x) for x in ((91, f, 0o600), (93, f, 0, 0), (74, f), (75, f), (77, f, 0), (73, f, 2), (16, f, 0x541b, st), (306, f), (72, f, 4, 0), (72, f, 5, st), (280, f, 0, 0, 0))], [sc(*x) for x in ((5, f, st), (138, f, st), (72, f, 1, 0))], sc(72, f, 1030, 0) > 2, os.stat('f') == t
+T('O_PATH', place)
