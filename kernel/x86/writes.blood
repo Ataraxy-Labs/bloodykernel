@@ -262,13 +262,13 @@ fn pages_write(page: u64, table: u64, room: u64, s: u64, va: u64, n: u64, from_:
         let i = (pos + done) / PG
         let k = std.num.min(n - done, PG - (pos + done) % PG)
         let mine = if i >= new { stock_near(page) } else { 0u32 }
-        let to = host + (if i >= new { (mine & ~K_EMPTY).to_u64() } else { hot_near(page, table, room, i) }) * PG + (pos + done) % PG
+        let to = host + (if i >= new { (mine & ~K_EMPTY).to_u64() } else { (r32(row_there(table, room, i)) & ~HOT).to_u64() }) * PG + (pos + done) % PG
         if n == first { let _ = K.copy(to, from_ + done, k) } else { let _ = user_near(page, s, va, done, to, k, false) }
         if i >= new {
             // the rest of it is zeros before anybody can find it
             if mine & K_EMPTY == 0 && k < PG && r64(page + S_CTEASE) != 24 { let _ = K.fill(to + k, 0, PG - k) }
             std.sync.fence(.Release)
-            w32(row_near(table, room, i), mine | HOT)
+            w32(row_there(table, room, i), mine | HOT)
         }
         done += k
     }
@@ -291,6 +291,8 @@ fn new_near(page: u64, q: u64, table: u64, room: u64, i: u64, end: u64) -> bool 
     if room > FLAT { let y = table + i / 1024 * 8; if K.there(y) == 0 { return 0 }; let t = r64(y); if t == 0 { return 0 }; p = t + i % 1024 * 4 }
     if K.there(p) == 0 { 0 } else { p }
 }
+/// The same once row_near has found it: while a write goes on nobody takes that part away, so nothing is asked half way through.
+@overflow(wrap) @inline fn row_there(table: u64, room: u64, i: u64) -> u64 needs { std.Unsafe } { if room > FLAT { r64(table + i / 1024 * 8) + i % 1024 * 4 } else { i * 4 + table } }
 /// The frame of page `i` of a file, when it may be written; else 0.
 @overflow(wrap) @inline fn hot_near(page: u64, table: u64, room: u64, i: u64) -> u64 needs { K, std.Unsafe } {
     let p = row_near(table, room, i)

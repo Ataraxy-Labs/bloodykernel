@@ -88,7 +88,9 @@ NOSSE int lazy_page(u at, u code) {
 // Whether the page of a long table that `at` lies in has come into being. Who has not got the lock has to ask before it reads there, for it can't make one (may_lazy). What is there stays
 // as long as the table does, so a yes holds while the table is held; a no only means that nobody has put anything on that page yet.
 // 1: it may be read, 3: written too. Where so far somebody only looked lies the one empty page.
-int kern_there(u at) { if (at < LAZY || at >= LAZY_END) return 3; u *e = lazy_at(at, 0); return e ? *(volatile u *)e & 3 : 0; }
+// A page may also have gone and come back as another one (lazy_drop). This processor forgets the old one when it next takes the lock; until then the answer is no.
+static int lazy_behind(void);
+int kern_there(u at) { if (at < LAZY || at >= LAZY_END) return 3; if (lazy_behind()) return 0; u *e = lazy_at(at, 0); return e ? *(volatile u *)e & 3 : 0; }
 // A long table copied into a new one: only the pages that are there.
 static int lazy_copy(b *d, const b *s, u n) {
   if ((u)s < LAZY || (u)s >= LAZY_END || (u)d < LAZY || (u)d >= LAZY_END || ((u)s | (u)d) & 4095) return 0;
@@ -299,7 +301,8 @@ static int pass_on(void); static u news(H); static void wake(u k) { if (BROKEN =
 // that takes the lock and sees another count than last time forgets everything first. What was not there nobody remembers.
 NOSSE static void lazy_row(u row, u e) { for (U k = 0; k < MAX; k++) { u *t = (u *)CPU(k)->top; if (t) t[row] = e; } }
 NOSSE static int may_lazy(void) { return !many || me()->holds; }
-NOSSE static void lazy_changed(void) { me()->lazy = ++lazy_turn; }
+NOSSE static void lazy_changed(void) { __atomic_store_n(&lazy_turn, lazy_turn + 1, 5); me()->lazy = lazy_turn; }
+static int lazy_behind(void) { return BROKEN != 23 && me()->lazy != __atomic_load_n(&lazy_turn, 5); }
 static void locked(void) { if (many && !me()->holds) { kern_said("the kernel's memory was used without the lock\n"); __builtin_trap(); } }
 // What a processor remembers of a program may stay when another one runs, under one of 16 numbers (PCID 1 to 16; 0 is the kernel alone). Nobody is asked about
 // tables he does not have loaded. Instead everything that is forgotten counts, for its program (tlb_gen, by the program's number) or for all (tlb_all), before
