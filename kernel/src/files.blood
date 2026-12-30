@@ -1451,9 +1451,12 @@ fn sys_copy(mut w: World, from_: u64, to: u64, off_in: u64, off_out: u64, want: 
         let long = std.num.min(want, w.node(src).size.saturating_sub(pos))
         if to_ < pos.saturating_add(long) && pos < to_.saturating_add(long) { return -22 }
     }
-    let part = part_of(mut w, a, pos, n)
-    if part.len() == 0 { return if n > 0 && part_bad(w, a, pos) { -5 } else { 0 } }
     let kind = w.files[b].kind
+    // from one file to another the pages are copied as they lie, not into a row of bytes first: that took three to five times as long as Linux takes
+    let straight = kind == F_REG && w.files[a].kind == F_REG && src & PROC == 0 && w.files[b].ino & PROC == 0 && src != w.files[b].ino && w.node(src).kind == N_FILE && w.node(w.files[b].ino).kind == N_FILE && !w.rec_on
+    let part: Vec<u8> = if straight { [] } else { part_of(mut w, a, pos, n) }
+    let long = if straight { std.num.min(n, less(w.node(src).size, pos)) } else { part.len() }
+    if long == 0 { return if n > 0 && part_bad(w, a, pos) { -5 } else { 0 } }
     let k: i64 = 0
     if kind == F_REG {
         let dst = w.files[b].ino
@@ -1461,7 +1464,7 @@ fn sys_copy(mut w: World, from_: u64, to: u64, off_in: u64, off_out: u64, want: 
         if p >= far_end(w.node(dst)) { return -27 }
         if w.files[b].b == SECRET { return -22 }
         if w.listen { w.at_m = w.files[b].m }
-        k = file_put(mut w, dst, p, part)
+        k = file_lay(mut w, dst, p, part, long, if straight { src } else { 0 }, pos)
         if k < 0 { return k }
         if off_out != 0 { if !put64(mut w, off_out, p + k.to_u64()) { return -14 } } else { w.pos_to(b, p + k.to_u64()) }
     } else if kind == F_LOOP {

@@ -597,28 +597,50 @@ fn write_bytes(mut w: World, ino: u32, pos: u64, b: [u8]) needs { K, std.Unsafe 
 }
 /// Bytes we hold ourselves (from a pipe or another file) into a file for a program, with all that holds for its own write: seals, the size limit, a full file system, and the bits that
 /// let a file run as its owner. How many went in, or why none did.
-fn file_put(mut w: World, ino: u32, pos: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
-    if b.len() == 0 { return 0 }
+fn file_put(mut w: World, ino: u32, pos: u64, b: [u8]) -> i64 needs { K, std.Unsafe } { file_lay(mut w, ino, pos, b, b.len(), 0, 0) }
+/// The same for `len` bytes of the file `src` from `at_` on, when `src` is not 0: from page to page, with nothing in between. It has to have that many, and be another file.
+fn file_lay(mut w: World, ino: u32, pos: u64, b: [u8], len: u64, src: u32, at_: u64) -> i64 needs { K, std.Unsafe } {
+    if len == 0 { return 0 }
     if w.nodes.get(ino.to_u64()).kind == N_BLOCK && w.nodes.get(ino.to_u64()).rdev >> 8 == 7 { return loop_into(mut w, ino, pos, b) }
-    if pos.saturating_add(b.len()) >> 63 != 0 { return -22 }
+    if pos.saturating_add(len) >> 63 != 0 { return -22 }
     if pos >= far_end(w.node(ino)) { return -27 }
     let most = std.num.min(w.procs[me(w)].fsize, far_end(w.node(ino)))
     if pos >= most { return past_limit(mut w) }
-    let n = std.num.min(b.len(), most - pos)
+    let n = std.num.min(len, most - pos)
     if w.node(ino).seals & 24 != 0 || (w.node(ino).seals & 4 != 0 && pos + n > w.node(ino).size) { return -1 }
     let done: u64 = 0
     while done < n {
         let k = std.num.min(n - done, PG - (pos + done) % PG)
+        // where the bytes lie: found before the file grows, and nothing takes the page away before the call ends. 0 is a hole, which gets no page by being read
+        let from_: u64 = 0
+        if src != 0 {
+            let p = at_ + done
+            k = std.num.min(k, PG - p % PG)
+            if !room_on(mut w, (pos + done) / PG, done) { break }
+            let s = w.nodes.get(src.to_u64())
+            let g = if s.pages != 0 && p / PG < s.room { pg(s, p / PG).to_u64() } else { 0 }
+            if g == 0 && (s.host != 0 || w.forked || !is_hole(w, src, p / PG)) {
+                g = page_of(mut w, src, p / PG)
+                if g == 0 { if done == 0 { return -5 }; break }
+            }
+            if g != 0 { from_ = at(w, g) + p % PG }
+        }
         let before = w.node(ino).size
         if pos + done + k > before { let m = w.node(ino); m.size = pos + done + k; w.set_node(ino, m) }
         disk_part(mut w, ino, (pos + done) / PG, (pos + done) % PG, (pos + done) % PG + k)
+        // as in file_write: a page that is written whole need not be cleared first
+        let whole = from_ != 0 && w.whole_on && k == PG && w.swaps.len() == 0 && w.saves.len() == 0
+        w.whole = whole; w.whole_a = from_; w.whole_b = 0; w.whole_n = PG
         let f = page_to_write(mut w, ino, (pos + done) / PG)
+        let filled = whole && !w.whole
+        w.whole = false
         if f == 0 {
             let m = w.node(ino); m.size = before; w.set_node(ino, m)
             if done == 0 { return if m.sb == 0 { -5 } else { -28 } }
             break
         }
-        let _ = K.copy_in(at(w, f) + (pos + done) % PG, b[done..done + k], k)
+        let to = at(w, f) + (pos + done) % PG
+        if filled { } else if src == 0 { let _ = K.copy_in(to, b[done..done + k], k) } else if from_ == 0 { let _ = K.fill(to, 0, k) } else { let _ = K.copy(to, from_, k) }
         done += k
     }
     drop_ids(mut w, ino)
@@ -628,19 +650,18 @@ fn file_put(mut w: World, ino: u32, pos: u64, b: [u8]) -> i64 needs { K, std.Uns
 }
 /// Reads part of a file for ourselves.
 fn read_bytes(mut w: World, ino: u32, pos: u64, n: u64) -> Vec<u8> needs { K, std.Unsafe } {
-    let out: Vec<u8> = []
     let size = w.node(ino).size
     let end = std.num.min(size, if pos >= size || n > size - pos { size } else { pos + n })
     let p = pos
+    let out: Vec<u8> = Vec.filled(less(end, pos), 0) // all of it at once: grown page by page it was copied again and again
     let holes = w.node(ino).host == 0 && !w.rec_on && !w.forked
     while p < end {
         // a hole is only read, so nothing has to be there
-        if holes && is_hole(w, ino, p / PG) { let k = std.num.min(end - p, PG - p % PG); for _ in 0..k { out.push(0) }; p += k; continue }
+        if holes && is_hole(w, ino, p / PG) { p += std.num.min(end - p, PG - p % PG); continue }
         let f = page_of(mut w, ino, p / PG)
-        if f == 0 { return out }
+        if f == 0 { return out[..p - pos].to_vec() }
         let k = std.num.min(end - p, PG - p % PG)
-        let part = raw_bytes(at(w, f) + p % PG, k)
-        out.push_bytes(part)
+        let _ = K.copy_out(mut out[p - pos..p - pos + k], at(w, f) + p % PG, k)
         p += k
     }
     if w.rec_on { note_read(mut w, ino, pos, out.len(), n) }

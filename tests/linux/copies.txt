@@ -1,0 +1,32 @@
+/w/copies wrong pieces 0 source as it was True
+from 299999 1 300000 1
+from 300000 0 300000 0
+from 300001 0 300001 0
+holes 0 0 36869 True
+holes 0 0 36869 True
+holes 12288 0 36869 True
+holes 12295 0 36869 True
+itself EINVAL 10000 True
+grows 10000 58000 2800893546
+mapped True 33 True True
+and back b'\x01' True
+bits 0o100755 True
+limit 5000 EFBIG 10000 5000
+/var/tmp/copies wrong pieces 0 source as it was True
+from 299999 1 300000 1
+from 300000 0 300000 0
+from 300001 0 300001 0
+holes 0 0 36869 True
+holes 0 0 36869 True
+holes 12288 0 36869 True
+holes 12295 0 36869 True
+itself EINVAL 10000 True
+grows 10000 58000 2800893546
+mapped True 33 True True
+and back b'\x01' True
+bits 0o100755 True
+limit 5000 EFBIG 10000 5000
+sealed grow [5000, 'EPERM'] 9000
+sealed write ['EPERM', 'EPERM'] 9000
+sealed shrink [5000, 5000] 13000
+full ENOSPC 65536 65536 65536 True
