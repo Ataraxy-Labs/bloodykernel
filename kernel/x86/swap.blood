@@ -157,6 +157,8 @@ fn swap_others(mut w: World, m: u64, va: u64, f: u64, n: u32, any_age: bool, mut
         if p != 0 && is_wide(r64(p)) { if frame_of(r64(p)) + (va >> 12 & 511) != f { continue }; let _ = slot(mut w, k, va) }
         let q = look(w, k, va)
         if q == 0 || q == q0 { continue }
+        if r64(q) & 1 == 0 || frame_of(r64(q)) != f { continue }
+        space_take(mut w, k)
         let e = r64(q)
         if e & 1 == 0 || frame_of(e) != f { continue }
         let i = range_at(w, k, va)
@@ -170,6 +172,8 @@ fn swap_others(mut w: World, m: u64, va: u64, f: u64, n: u32, any_age: bool, mut
 /// `va` is where it stopped. False when nothing more can be written out.
 fn swap_range(mut w: World, m: u64, v: Range, mut va: u64, end: u64, g: u32, any_age: bool, want: u64, mut got: u64, mut list: Vec<Leaving>) -> bool needs { K, std.Unsafe } {
     if v.flags & (SHARED | LOCKED | LOCK_LATER | GUARDED) != 0 { va = end; return true }
+    // entries change here where they lie: not while a seat answers a fault in this space or goes through it for a fork
+    space_take(mut w, m)
     while va < end && got + list.len() < want {
         let p2 = wide_at(w, m, va)
         if p2 != 0 && is_wide(r64(p2)) {
