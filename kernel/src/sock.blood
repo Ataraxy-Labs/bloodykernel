@@ -231,15 +231,33 @@ fn so_room(w: World, s: u64, o: u64) -> u64 {
     let most: u64 = if w.socks[s].fam == UNIX { if w.socks[s].snd != 0 { w.socks[s].snd } else { SOCK_ROOM } } else if w.socks[s].snd == 0 && w.socks[o].rcv == 0 { 1048576 } else { (if w.socks[s].snd != 0 { w.socks[s].snd } else { SOCK_ROOM }) + (if w.socks[o].rcv != 0 { w.socks[o].rcv } else { SOCK_ROOM }) }
     most - std.num.min(most, w.socks[o].have)
 }
+/// Whether what `who` sends to a stream now goes behind the last piece that waits there.
+fn so_joins(w: World, o: u64, who: Cred) -> bool {
+    let k = w.socks[o].list.len()
+    if w.socks[o].typ != 1 || k == 0 || w.socks[o].list[k - 1].gifts.len() > 0 || w.socks[o].list[k - 1].data.len() >= TUB { return false }
+    let l = w.socks[o].list[k - 1].who
+    l.pid == who.pid && l.uid == who.uid && l.gid == who.gid
+}
+/// Before a piece grows: from 8 KB on it gets room for all it may become, for with each doubling everything is copied once more.
+@inline fn so_wide(mut w: World, o: u64, k: u64, n: u64) { let have_ = w.socks[o].list[k].data.len(); if have_ + n > 8192 && have_ < TUB { w.socks[o].list[k].data.reserve_u8(std.num.max(TUB - have_, n)) } }
+/// Up to a page goes straight behind the last piece. False: they need a piece of their own, or something is wrong with them, and nothing happened.
+fn so_behind(mut w: World, o: u64, parts: [(u64, u64)], skip: u64, n: u64, who: Cred) -> bool needs { K, std.Unsafe } {
+    if !so_joins(w, o, who) { return false }
+    let to = bytes_at(mut w.page)
+    if parts_move(mut w, parts, skip, n, to, false) != n.to_i64() { return false }
+    let k = w.socks[o].list.len() - 1
+    so_wide(mut w, o, k, n)
+    w.socks[o].list[k].data.push_bytes(w.page[0..n])
+    w.socks[o].have += n
+    sock_pays(mut w, o)
+    so_stir(mut w, o)
+    true
+}
 fn so_push(mut w: World, o: u64, move m: Msg) {
     let n = m.data.len() - m.at
     w.socks[o].have += n
     sock_pays(mut w, o)
-    let k = w.socks[o].list.len()
-    if w.socks[o].typ == 1 && k > 0 && n < LONG_LEAST && m.gifts.len() == 0 && w.socks[o].list[k - 1].gifts.len() == 0 && w.socks[o].list[k - 1].data.len() < 65536 {
-        let l = w.socks[o].list[k - 1].who
-        if l.pid == m.who.pid && l.uid == m.who.uid && l.gid == m.who.gid { w.socks[o].list[k - 1].data.push_bytes(m.data[m.at..]); so_stir(mut w, o); return }
-    }
+    if n < LONG_LEAST && m.gifts.len() == 0 && so_joins(w, o, m.who) { let k = w.socks[o].list.len() - 1; so_wide(mut w, o, k, n); w.socks[o].list[k].data.push_bytes(m.data[m.at..]); so_stir(mut w, o); return }
     if m.gifts.len() > 0 { m.by = w.procs[me(w)].uid; gifts_fly(mut w, m.gifts, m.by) }
     w.socks[o].list.push(move m)
     so_stir(mut w, o)
@@ -315,6 +333,7 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
             }
             if !sock_may(mut w, q, std.num.min(std.num.min(room, 65536), sum - done)) { return if done > 0 { done.to_i64() } else { -12 } }
             if sum - done >= LONG_LEAST && room >= LONG_LEAST && own.is_none() && fam != VSOCK && flags & 1 == 0 && cred.is_none() && (done > 0 || gifts.len() == 0) && haul_in(mut w, f, parts, done, std.num.min(room, sum - done)) { return BLOCK }
+            if w.socks[q].have > 0 && sum - done <= PG && sum - done <= room && own.is_none() && flags & 1 == 0 && gifts.len() == 0 { let who = said_by(w, s, q, cred); if so_behind(mut w, q, parts, done, sum - done, who) { w.tasks[t].done = sum; continue } }
             let from_: u64 = 0
             let .Some(d) = so_long(mut w, parts, own, done, std.num.min(std.num.min(room, TUB), sum - done), mut from_) else { return if done > 0 { done.to_i64() } else { -14 } }
             let n = d.len() - from_
@@ -681,7 +700,7 @@ fn so_take(mut w: World, f: u64, parts: [(u64, u64)], most_own: u64, mut own: Ve
             let gave = gifts_out(mut w, s, i, peek, mut got)
             if peek { if a + k == w.socks[s].list[i].data.len() { i += 1 } else { return so_done(mut w) } } else {
                 w.socks[s].have -= k; sock_pays(mut w, s)
-                if a + k == w.socks[s].list[i].data.len() { if w.socks[s].list.try_remove(i) is .Some(m) { tub_back(mut w, move m.data) } } else { w.socks[s].list[i].at = a + k }
+                if a + k == w.socks[s].list[i].data.len() { if w.socks[s].list.try_remove(i) is .Some(m) { if m.data.len() + PG > TUB { tub_back(mut w, move m.data) } } } else { w.socks[s].list[i].at = a + k }
                 let o = w.socks[s].peer
                 if fam == VSOCK { vs_ate(mut w, s) }
                 if o != 0 { so_eased(mut w, o - 1) } else { w.events += 1 }
