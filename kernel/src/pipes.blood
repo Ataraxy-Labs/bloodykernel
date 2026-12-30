@@ -33,9 +33,13 @@ fn text_write(mut w: World, f: u64, move b: Vec<u8>, n: u64) -> i64 needs { K, s
     let ino = w.files[f].ino
     table_write(mut w, ino, move b, n)
 }
-fn pipe_free(w: World, q: u64) -> u64 needs { std.Unsafe } { w.pipes[q].room - std.num.min(w.pipes[q].room, waiting(w, q)) }
+fn pipe_free(w: World, q: u64) -> u64 needs { std.Unsafe } { w.pipes[q].room - std.num.min(w.pipes[q].room, pipe_used(w, q)) }
+/// How much of its room is taken. A packet (pipe2 with O_DIRECT) has a page for itself, as in Linux.
+@inline fn pipe_used(w: World, q: u64) -> u64 needs { std.Unsafe } { if w.pipes[q].packet { w.pipes[q].packets.len() * PG } else { waiting(w, q) } }
+/// `n` bytes went in by one write: a packet, or several when they are more than a page.
+fn packets_in(mut w: World, q: u64, n: u64) { let left = n; while left > 0 { let k = std.num.min(left, PG); w.pipes[q].packets.push(k); left -= k } }
 /// Before something is taken out: if no page fits now, whoever wants to write is told of the change.
-@inline fn pipe_opens(mut w: World, q: u64) needs { std.Unsafe } { if w.pipes[q].room < waiting(w, q) + PG { w.pipes[q].opened += 1; pipe_eased(mut w, q) } }
+@inline fn pipe_opens(mut w: World, q: u64) needs { std.Unsafe } { if w.pipes[q].room < pipe_used(w, q) + PG { w.pipes[q].opened += 1; pipe_eased(mut w, q) } }
 /// There is room again, or nobody reads any more: when, for the order epoll tells it in.
 @inline fn pipe_eased(mut w: World, q: u64) { if w.has_epoll { w.arrived += 1; if w.pipes[q].eased <= w.looked { w.pipes[q].eased = w.arrived } } }
 /// Before bytes are put in. Only what comes first after an epoll looked gives a place in the order: who speaks twice does not lose his.
@@ -111,7 +115,7 @@ fn pipe_put(mut w: World, q: u64, part: [u8]) needs { K, std.Unsafe } {
     w.pipes[q].data.push_bytes(part)
     pipe_pays(mut w, q)
     w.pipes[q].total += part.len()
-    if w.pipes[q].packet { w.pipes[q].packets.push(part.len()) }
+    if w.pipes[q].packet { packets_in(mut w, q, part.len()) }
     noted(mut w, pipe_key(q)); aside(mut w)
 }
 fn nobody_reads(mut w: World) -> i64 needs { K, std.Unsafe } { let t = w.cur; signal_task(mut w, t, 13, 0); -32 }

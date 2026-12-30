@@ -9,3 +9,5 @@ linkat with a path (0, True, 'EPERM')
 mprotect over a gap (('ENOMEM', 'ENOMEM'), ['r--p', 'rw-p'])
 futex ('ENOSYS', 'ENOSYS', 'EINVAL', 0)
 eventfd ('EINVAL', 'EINVAL', 8, 8)
+packets [b'ab', b'cd', 4096, 904, b'0123', b'z', b'xyz', 0, 'EAGAIN', 16, [], b'1', 1, 1, b'2', '0x4801', '0x800']
+long packets (25, 25, 0)

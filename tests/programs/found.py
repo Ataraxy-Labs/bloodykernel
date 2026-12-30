@@ -1,5 +1,5 @@
 # what tests/fuzz found, cut down to the few calls that matter; each line failed before its fix
-import ctypes, errno, mmap, os, signal, struct, sys, time
+import ctypes, errno, mmap, os, select, signal, struct, sys, time
 c = ctypes.CDLL(None, use_errno=True); c.syscall.restype = ctypes.c_long; L = ctypes.c_long; ALL, CLONE = 0x40000000, 0x80000000
 def sc(n, *a):
     ctypes.set_errno(0); r = c.syscall(L(n), *[L(x) if isinstance(x, int) else x for x in a]); return r if r >= 0 else errno.errorcode[ctypes.get_errno()]
@@ -76,3 +76,20 @@ T('futex', lambda: (signal.alarm(20), futexes(), signal.alarm(0))[1])
 
 def counts(): e = sc(290, 0, 0x800); one = struct.pack('QQ', 1, 0); return sc(1, e, one, 16), sc(1, e, one, 7), sc(1, e, one, 8), sc(0, e, st, 100)
 T('eventfd', counts)
+
+# a pipe of packets: one read, one write; each has a page of the pipe for itself, and a longer write is several
+def packets():
+    r, w = os.pipe2(os.O_DIRECT | os.O_NONBLOCK); p = select.poll(); p.register(w, 4); a = []
+    for x in (b'ab', b'cd', b'e' * 5000, b'0123456789', b'z'): os.write(w, x)
+    a += [os.read(r, 9), os.read(r, 9), len(os.read(r, 9999)), len(os.read(r, 9999)), os.read(r, 4), os.read(r, 9)]; os.writev(w, [b'x', b'', b'yz']); a += [os.read(r, 9), os.write(w, b''), sc(0, r, st, 9)]
+    n = 0
+    while n < 99 and sc(1, w, b'1', 1) == 1: n += 1
+    a += [n, p.poll(0), os.read(r, 9), len(p.poll(0)), os.write(w, b'2'), [os.read(r, 9) for _ in range(16)][-1], hex(sc(72, w, 3, 0)), hex(sc(72, r, 3, 0))]; return a
+T('packets', lambda: (signal.alarm(20), packets(), signal.alarm(0))[1])
+def big_packets(): # a write longer than the pipe waits for room, and still comes page by page
+    r, w = os.pipe2(os.O_DIRECT); p = os.fork()
+    if p == 0: os.close(r); os._exit(os.write(w, bytes(range(256)) * 400) != 102400)
+    os.close(w); got = []
+    while x := os.read(r, 99999): got.append(len(x))
+    return got.count(4096), len(got), os.waitpid(p, 0)[1]
+T('long packets', lambda: (signal.alarm(20), big_packets(), signal.alarm(0))[1])
