@@ -380,3 +380,10 @@ def last_places(): # places near the last one, and files in no mount
     os.lseek(f, 17461, 0); sc(16, f, 0x541b, st); left = struct.unpack('i', st.raw[:4])[0]
     return left, sc(17, n, st, 9, L((1 << 63) - 1)), sc(18, n, st, 9, L((1 << 63) - 1)), sc(40, f, f, ctypes.byref(k), 65536), sc(326, f, 0, m, 0, 9, 0), child(user), sc(20, n, struct.pack('QQ', A(st), (1 << 63) - 1), 1)
 T('the last places', last_places)
+def more_sockets():
+    u = socket.socket(2, 2); a = sc(42, u.fileno(), struct.pack('H14x', 1), 16), u.getsockname()[1] > 0, sc(49, u.fileno(), struct.pack('H14x', 2), 16)
+    v = socket.socket(); v.setblocking(False); l = socket.socket(); l.bind(('127.0.0.1', 0)); q = l.getsockname(); b = v.connect_ex(q); time.sleep(.1); b = errno.errorcode[b], sc(50, v.fileno(), 5); l.listen()
+    x = socket.create_connection(q); y = l.accept()[0]; x.send(b'hello', 0x8001); time.sleep(.1); p = select.poll(); p.register(y, 1); d = len(p.poll(0)), y.recv(9)
+    z = socket.socket(2, 2); e = sc(48, z.fileno(), 2), sc(42, z.fileno(), socket.inet_aton('127.0.0.1') and struct.pack('!BBH4s8x', 2, 0, 9, socket.inet_aton('127.0.0.1')), 16), sc(44, z.fileno(), st, 1, 0x4000, 0, 0)
+    s, t = socket.socketpair(); s.setsockopt(1, 16, 1); s.shutdown(0); return a, b, d, e, s.recvmsg(9, 99)[:2], s.recvmsg(0, 99)[:2]
+T('more of sockets', more_sockets)
