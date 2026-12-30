@@ -471,8 +471,23 @@ fn cap_file(mut w: World, ino: u32) -> Option<(u64, u64, bool)> needs { K, std.U
 fn cap_bound(w: World, p: u64) -> u64 { w.procs[p].own.bound & (if w.procs[p].own.user != 0 || w.all { 0x1ffffffffff } else { 0xa82425fb }) }
 /// setxattr, getxattr, listxattr and removexattr, by path, by path without following a link, and by descriptor: calls 5 to 16.
 fn attr_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 needs { K, std.Unsafe } {
-    let what = (nr - 5) / 3
     let how = (nr - 5) % 3
+    attr_do(mut w, (nr - 5) / 3, if how == 2 { a } else { 0xffffff9c }, if how == 2 { 0 } else { a }, if how == 2 { 0x1000 } else if how == 1 { 0x100 } else { 0 }, b, c, d, e)
+}
+/// setxattrat, getxattrat, listxattrat and removexattrat, calls 463 to 466: a folder to begin at and flags, and value, length and flags in a struct that may grow.
+fn attr_at(mut w: World, nr: u64, dir: u64, path: u64, how: u64, d: u64, e: u64, g: u64) -> i64 needs { K, std.Unsafe } {
+    let how = how & 0xffffffff
+    if nr >= 465 { return if how & ~0x1100u64 != 0 { -22 } else if nr == 465 { attr_do(mut w, 2, dir, path, how, d, e, 0, 0) } else { attr_do(mut w, 3, dir, path, how, d, 0, 0, 0) } }
+    if g < 16 { return -22 }
+    if g > PG { return -7 }
+    if !from_user(mut w, w.bounce, e, g) { return -14 }
+    let v = r64(w.bounce); let n = r32(w.bounce + 8).to_u64(); let flags = r32(w.bounce + 12).to_u64()
+    for i in 16..g { if r8(w.bounce + i) != 0 { return -7 } } // asked for something newer
+    if how & ~0x1100u64 != 0 || nr == 464 && flags != 0 { return -22 }
+    attr_do(mut w, nr - 463, dir, path, how, d, v, n, flags)
+}
+/// `what`: 0 set, 1 get, 2 list, 3 remove. `how`: 0x100 a link itself, 0x1000 without a path the file that is open as `dir`.
+fn attr_do(mut w: World, what: u64, dir: u64, path: u64, how: u64, b: u64, c: u64, d: u64, e: u64) -> i64 needs { K, std.Unsafe } {
     let name: Vec<u8> = []
     if what == 0 && e & ~3u64 != 0 { return -22 }
     if what != 2 { let rc = get_text(mut w, b, 256, mut name); if rc == -36 { return -34 }; if rc < 0 { return rc }; if name.len() == 0 || name.len() > 255 { return -34 } }
@@ -481,8 +496,13 @@ fn attr_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i
     if what == 0 && d > 0 { if !from_user(mut w, w.bounce, c, d) { return -14 }; value = raw_bytes(w.bounce, d) }
     let ino: u32 = 0
     let m: u32 = 0
-    if how == 2 { let f = open_of(w, a); if f == 0 || w.files[f].kind == F_PATH { return -9 }; ino = w.files[f].ino; m = w.files[f].m } else { let rc = find_node(mut w, 0xffffff9c, a, how == 0, mut ino); if rc < 0 { return rc }; m = w.at_m }
+    let bare = how & 0x1000 != 0 && path == 0
+    if how & 0x1000 != 0 && path != 0 { let q: Vec<u8> = []; let rc = get_text(mut w, path, 4096, mut q); if rc < 0 { return rc }; bare = q.len() == 0 }
+    if bare && what < 2 && dir & 0xffffffff == 0xffffff9c { ino = w.procs[me(w)].cwd; m = w.procs[me(w)].own.cwd_m } // the folder it is in; Linux takes that only to set and to get
+    else if bare { let f = open_of(w, dir); if f == 0 || w.files[f].kind == F_PATH { return -9 }; ino = w.files[f].ino; m = w.files[f].m }
+    else { let rc = find_node(mut w, dir, path, how & 0x100 == 0, mut ino); if rc < 0 { return rc }; m = w.at_m }
     let change = what == 0 || what == 3
+    if ino == 0 && begins(name, b"user.") { return if change { -1 } else { -61 } } // only files and folders have a user's
     if ino == 0 || ino & PROC != 0 { return if what == 2 { 0 } else { -95 } }
     let n = seen(w, m, ino, w.node(ino))
     let mine = std.text.from_utf8_lossy(name)

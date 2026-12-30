@@ -1,0 +1,14 @@
+set 0 0 0 0 EBADF EPERM 0 0
+old eyes [('user.a', b'one'), ('user.b', b'two'), ('user.c', b'three'), ('user.d', b'')] ['trusted.z'] ['user.here']
+get (3, b'one') (3, b'two') (5, b'three') (0, b'') EBADF (2, b'zz') ENODATA (5, b'') ERANGE ENOENT
+list [b'user.a', b'user.b', b'user.c', b'user.d'] [b'user.a', b'user.b', b'user.c', b'user.d'] [b'user.a', b'user.b', b'user.c', b'user.d'] [b'trusted.z'] 28 ERANGE [] EBADF ENOENT EBADF EBADF [b'user.a', b'user.b', b'user.c', b'user.d'] EBADF
+here (1, b'h') (1, b'h') EBADF 0 EBADF EFAULT EFAULT 0 0
+only new EEXIST ENODATA 0 (5, b'again') EINVAL EEXIST
+gone 0 ENODATA 0 0 0 [b'user.d'] [] ENOENT EBADF
+shapes ['EINVAL', 'EINVAL', 'EINVAL', 0] [0, 'E2BIG', 0, 'E2BIG'] EFAULT EINVAL EINVAL EINVAL EINVAL EINVAL EFAULT
+names ERANGE EINVAL ENOTSUP ERANGE E2BIG 0 0 ERANGE ENOTSUP
+pipe EPERM ENODATA [] EPERM
+proc ENOTSUP []
+acl 0 True True
+a user EACCES EACCES EACCES [b'system.posix_acl_access', b'user.d', b'user.s'] EACCES EPERM ENODATA
+read only EROFS EROFS (1, b'v')

@@ -465,16 +465,7 @@ fn late_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u
             if put64(mut w, a, 100) && put64(mut w, a.wrapping_add(8), 110) { 2 } else { -14 }
         }
         468 | 469 => marks_call(mut w, nr, a, b, c, d, e),
-        463 | 464 | 465 | 466 => {
-            // the newer names of what files here don't have
-            let n = if nr == 463 || nr == 464 { g } else { e }
-            if nr == 465 || nr == 466 { let ino: u32 = 0; if c & ~0x1100u64 != 0 { return -22 }; let rc = find_node(mut w, a, b, c & 0x100 == 0, mut ino); return if rc < 0 { rc } else if nr == 465 { 0 } else { -61 } }
-            if n > PG { return -7 }
-            if n < 16 || c & ~0x1100u64 != 0 { return -22 }
-            let ino: u32 = 0
-            let rc = find_node(mut w, a, b, c & 0x100 == 0, mut ino)
-            if rc < 0 { rc } else if nr == 463 { -95 } else { -61 }
-        }
+        463 | 464 | 465 | 466 => attr_at(mut w, nr, a, b, c, d, e, g),
         0 | 1 | 2 | 3 | 4 | 292 => aio_call(mut w, nr, a, b, c, d, e, g),
         180 | 181 | 182 | 183 | 184 | 185 => mq_call(mut w, nr, a, b, c, d, e),
         435 => sys_clone3(mut w, a, b),
