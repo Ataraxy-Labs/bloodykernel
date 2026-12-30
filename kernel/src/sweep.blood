@@ -424,7 +424,9 @@ fn remap(mut w: World, a: u64, old0: u64, new0: u64, flags: u64, to0: u64) -> i6
     if new > old && no_room(w, new - old, false) { return -12 }
     if fixed { unmap(mut w, m, to0, to0 + new) }
     if old > new { unmap(mut w, m, a + new, a + old); old = new }
-    let to = if fixed { to0 } else { gap(mut w, m, new) }
+    // DONTUNMAP names a place it would like, as mmap does
+    let near_ = if flags & 4 != 0 && to0 % PG == 0 && to0 >= 0x10000 && to0 < MMAP_TOP && new < MMAP_TOP - to0 { let k = range_from(w, m, to0); k == w.mms[m].maps.len() || w.mms[m].maps[k].start >= to0 + new } else { false }
+    let to = if fixed || near_ { to0 } else { gap(mut w, m, new) }
     if to == 0 { return -12 }
     i = range_at(w, m, a)
     if i == w.mms[m].maps.len() { return -14 } // it was put onto itself, and what lay there has just gone

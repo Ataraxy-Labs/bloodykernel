@@ -277,6 +277,12 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
         let o = w.socks[s].peer
         if w.socks[s].wr && o != 0 && tls_tx(w, s) { w.tls_kind = 0; let n = std.num.max(sum, w.tasks[t].done); w.tasks[t].done = 0; return n.to_i64() } // Linux takes it, and it goes nowhere
         if w.socks[s].wr || (o == 0 && near_) { return if w.tasks[t].done > 0 { w.tasks[t].done.to_i64() } else { pipe_broke(mut w, flags) } }
+        // the other side shut both ways and is still there: it has no use for bytes, and breaks the connection
+        if o != 0 && !near_ && w.socks[o - 1].rd && w.socks[o - 1].wr && sum > 0 && !tls_tx(w, s) {
+            let most = if w.socks[s].snd != 0 { w.socks[s].snd } else { 1048576u64 }
+            w.socks[o - 1].err = 104; so_stir(mut w, o - 1); w.socks[s].wr = true; w.socks[s].err = 32; so_stir(mut w, s)
+            return std.num.min(sum, w.tasks[t].done + most).to_i64()
+        }
         // the first bytes after the other side closed are lost on the way, the next ones are refused
         // (as many as there is room for: a program with more to say must hear of it)
         if o == 0 { let most = if w.socks[s].snd != 0 { w.socks[s].snd } else { 1048576u64 }; w.socks[s].wr = true; w.socks[s].err = 32; so_stir(mut w, s); return (if tls_tx(w, s) { sum } else { std.num.min(sum, w.tasks[t].done + most) }).to_i64() }
@@ -322,6 +328,7 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
             let rc = unix_find(mut w, s, dest, mut q)
             if rc < 0 { return rc }
             o = q + 1
+        } else if w.socks[s].wr && (o != 0 || w.socks[s].gone) { return -32
         } else if o == 0 { if w.socks[s].gone { w.socks[s].gone = false; w.socks[s].st = 0; sock_noted(mut w, s); return -111 }; return -107 }
         let q = o - 1
         if w.socks[s].typ == 2 && fam == UNIX && !unix_may(w, s, q) { return -1 }
@@ -357,7 +364,10 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
         return if rc < 0 { rc } else { sum.to_i64() }
     }
     let to = w.socks[s].to
-    if dest.len() > 0 { let rc = ad_in(w, s, dest, mut to); if rc < 0 { return rc }; if rc == 1 { return -97 }; if to.port == 0 { return -22 } } else if w.socks[s].st != 2 { return -89 }
+    if dest.len() > 0 { let rc = ad_in(w, s, dest, mut to); if rc < 0 { return rc }; if rc == 1 { return -97 }; if to.port == 0 { return -22 } } else if w.socks[s].st != 2 {
+        if !w.socks[s].bound && !is_ping(w, s) { let n = any_of(fam); let p = any_port(mut w, s, n); w.socks[s].me = Ad { port: p, ..n }; w.socks[s].bound = true } // it has got its port by now
+        return -89
+    }
     if sum > (if is_v4(to) { 65507 } else { 65527 }) { return -90 }
     if more {
         let .Some(d) = so_bytes(mut w, parts, own, 0, sum) else { return -14 }
@@ -599,13 +609,14 @@ fn so_take(mut w: World, f: u64, parts: [(u64, u64)], most_own: u64, mut own: Ve
     let nb = w.files[f].flags & O_NONBLOCK != 0 || flags & 0x40 != 0
     let t = w.cur
     let peek = flags & 2 != 0
-    if flags & 0x2000 != 0 { return -11 }
+    if flags & 0x2000 != 0 && w.socks[s].fam != UNIX && w.socks[s].fam != NETLINK { return -11 } // those two have no list of errors, and do not look at the word
     let sum = most_own
     for x in parts { sum += x.1 }
     let fam = w.socks[s].fam
     if fam == VSOCK && w.socks[s].lost { return vs_lost(mut w) }
     if w.socks[s].typ == 1 {
         if fam == UNIX && w.socks[s].st != 2 { return -22 }
+        if fam != UNIX && flags & 1 != 0 && w.socks[s].st == 0 { return -22 } // no urgent byte
         if fam != UNIX && w.socks[s].st != 2 { if w.socks[s].err != 0 { return so_error(mut w, s) }; return -107 }
         if flags & 1 != 0 {
             if fam == UNIX || fam == VSOCK { return -95 }
@@ -660,7 +671,7 @@ fn so_take(mut w: World, f: u64, parts: [(u64, u64)], most_own: u64, mut own: Ve
     if flags & 1 != 0 && !(w.socks[s].typ == 2 && fam_ip(fam) && !is_ping(w, s)) { return -95 } // UDP passes over it
     if w.socks[s].err != 0 { return so_error(mut w, s) }
     if w.socks[s].list.len() == 0 {
-        if w.socks[s].rd { return 0 }
+        if w.socks[s].rd { return if nb && w.socks[s].typ == 2 { -11 } else { 0 } } // letters have no end: only who waits is told
         return so_wait(mut w, w.socks[s].in_time, nb)
     }
     let len = w.socks[s].list[0].data.len()
@@ -747,7 +758,7 @@ fn unix_find(mut w: World, s: u64, b: [u8], mut out: u64) -> i64 needs { K, std.
         if w.node(u.ino).kind != N_SOCK { return -111 }
         ino = u.ino
     }
-    for i in 0..w.socks.len() { if w.socks[i].live && w.socks[i].fam == UNIX && w.socks[i].bound && (if ino != 0 { w.socks[i].ino == ino } else { w.socks[i].name == name && w.socks[i].ns == w.socks[s].ns }) { if ino == 0 && walled_in(w) { if proc_index(w, w.socks[i].by) is .Some(q) { if !wall_reach(w, q, 1) { return -1 } } }; if w.socks[i].typ != w.socks[s].typ { return -91 }; out = i; return 0 } }
+    for i in 0..w.socks.len() { if w.socks[i].live && w.socks[i].fam == UNIX && w.socks[i].bound && (if ino != 0 { w.socks[i].ino == ino } else { w.socks[i].name == name && w.socks[i].ns == w.socks[s].ns && w.socks[i].typ == w.socks[s].typ }) { if ino == 0 && walled_in(w) { if proc_index(w, w.socks[i].by) is .Some(q) { if !wall_reach(w, q, 1) { return -1 } } }; if w.socks[i].typ != w.socks[s].typ { return -91 }; out = i; return 0 } }
     -111
 }
 fn auto_name(mut w: World, s: u64) {
@@ -770,7 +781,7 @@ fn so_bind(mut w: World, f: u64, s: u64, b: [u8], va: u64) -> i64 needs { K, std
         let name: Vec<u8> = b[2..].to_vec()
         if name[0] == 0 {
             if w.socks[s].bound { return -22 }
-            for i in 0..w.socks.len() { if w.socks[i].live && w.socks[i].fam == UNIX && w.socks[i].ns == w.socks[s].ns && w.socks[i].name == name { return -98 } }
+            for i in 0..w.socks.len() { if w.socks[i].live && w.socks[i].fam == UNIX && w.socks[i].ns == w.socks[s].ns && w.socks[i].typ == w.socks[s].typ && w.socks[i].name == name { return -98 } }
         } else {
             let k: u64 = 0
             while k < name.len() && name[k] != 0 { k += 1 }
@@ -800,6 +811,8 @@ fn so_bind(mut w: World, f: u64, s: u64, b: [u8], va: u64) -> i64 needs { K, std
     let a = Ad {}
     let rc = ad_in(w, s, b, mut a)
     if rc < 0 { return rc }
+    if fam == 10 && b.len() < 24 { return -22 }
+    if fam == 10 && rc == 0 && b[0] != 10 { return -97 }
     if rc == 1 { if fam == 10 || b.len() < 16 { return if b.len() < 24 { -22 } else { -97 } }; if be(b, 4, 4) != 0 { return -97 }; a = Ad { lo: V4, port: be(b, 2, 2).to_u32() } }
     if w.socks[s].typ == RAW {
         if w.socks[s].st != 0 { return -22 }
@@ -855,14 +868,15 @@ fn so_join(mut w: World, s: u64, l: u64) {
 }
 /// A socket for letters may send to one that is connected to nobody or to itself, and to no other.
 fn unix_may(w: World, s: u64, q: u64) -> bool { (w.socks[q].peer == 0 && !w.socks[q].gone) || w.socks[q].peer == s + 1 }
-/// One for letters lets go of the socket it was connected to, `was`: what still waits here is lost, and the other one hears of it when it was connected to us.
+/// One for letters lets go of the socket it was connected to, `was`: what still waits here is lost, and if that was anything the other one hears of it when it was connected to us.
 fn unix_part(mut w: World, s: u64, was: u64) needs { K, std.Unsafe } {
+    let lost = w.socks[s].list.len() > 0
     let all: Vec<u32> = []
     for i in 0..w.socks[s].list.len() { let l = w.socks[s].list[i].gifts.clone(); if l.len() > 0 { gifts_land(mut w, l, w.socks[s].list[i].by); for x in l { all.push(x) } } }
     w.socks[s].list = []; w.socks[s].have = 0; sock_pays(mut w, s)
     for i in 0..w.socks.len() { if w.socks[i].live && w.socks[i].peer == s + 1 { w.socks[i].total += 1 } } // whoever could not send to us may now
     w.events += 1
-    if was != 0 && w.socks[was - 1].peer == s + 1 { w.socks[was - 1].err = 104; so_stir(mut w, was - 1) }
+    if lost && was != 0 && w.socks[was - 1].peer == s + 1 { w.socks[was - 1].err = 104; so_stir(mut w, was - 1) }
     for x in all { file_drop(mut w, x.to_u64()) }
 }
 fn so_connect(mut w: World, f: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
@@ -898,7 +912,8 @@ fn so_connect(mut w: World, f: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
     }
     let a = Ad {}
     let rc = ad_in(w, s, b, mut a)
-    if rc < 0 { return rc }
+    // TCP looks at its own state before the address
+    if rc < 0 && !(typ == 1 && (w.socks[s].st != 0 || w.socks[s].fresh || so_silent(w, s))) { return rc }
     if typ == RAW {
         if rc == 1 { so_loose(mut w, s); return 0 }
         let src = Ad {}
@@ -970,7 +985,7 @@ fn so_connect(mut w: World, f: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
         if nb { w.socks[s].fresh = true; return -115 }
         return 0
     }
-    if nb { w.socks[s].err = 111; w.socks[s].fresh = true; so_stir(mut w, s); return -115 }
+    if nb { w.socks[s].me = from_; w.socks[s].err = 111; w.socks[s].fresh = true; so_stir(mut w, s); return -115 } // it keeps the name it asked with
     -111
 }
 /// Nobody answers: that is known now, but told only after as long as Linux tries.
@@ -1169,6 +1184,7 @@ fn so_get(mut w: World, s: u64, level: u64, name: u64, va: u64, len_at: u64) -> 
     else if level == 41 && name == 26 && fam == 10 { put_le(mut o, if w.socks[s].v6only { 1 } else { 0 }, 4) }
     else { let .Some(k) = opt_known(w, s, level, name) else { return if level_known(w, s, level) || w.socks[s].fam != 2 { -92 } else { -95 } }; put_le(mut o, if opt_get(w, s, level, name) is .Some(x) { x.0 } else { k.0 }, 4) }
     let n = std.num.min(o.len(), room.to_u64())
+    if level == 0 && fam_ip(fam) && o.len() == 4 && n > 0 && n < 4 && o[1] == 0 && o[2] == 0 && o[3] == 0 { n = 1 } // a small number for whoever has room for less than four bytes
     let part: Vec<u8> = o[..n].to_vec()
     if (n > 0 && !put_bytes(mut w, va, part)) || !len_put(mut w, len_at, n.to_u32()) { return -14 }
     0

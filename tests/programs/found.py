@@ -255,3 +255,27 @@ def full(): # how much of a long write a pipe takes
         for vec in (0, 1): r, w = os.pipe2(2048); sc(72, w, 1031, room); os.write(w, BIG[:had]); k = os.writev(w, [BIG[had:had + 7], BIG[had + 7:had + n]]) if vec else os.write(w, BIG[had:had + n]); os.close(w); o.append((k, b''.join(iter(lambda: os.read(r, 1 << 20), b'')) == BIG[:had + k]))
     return o
 T('a long write', full)
+
+# names of sockets
+def names_():
+    lo(); s = socket.socket(); s.setblocking(False); o = [s.connect_ex(('127.0.0.1', 1))]; time.sleep(.2); N = lambda: (s.getsockname()[0], s.getsockname()[1] != 0); o += [N(), s.getsockopt(1, 4), N()]
+    un = [socket.socket(1, t) for t in (1, 2, 5, 1)]
+    def E(f, *a):
+        try: f(*a); return 0
+        except OSError as e: return errno.errorcode[e.errno]
+    o += [E(u.bind, b'\0same') for u in un]; un[0].listen(); o += [E(socket.socket(1, t).connect, b'\0same') for t in (1, 2, 5)]; un[0].close(); o += [E(socket.socket(1, 1).connect, b'\0same')]
+    a, b = tcp(); v4 = struct.pack('HHI8x', 2, 0, 0); u = b'\x01\0x\0'; six = [socket.socket(10, t) for t in (1, 2)]; o += [sc(42, a.fileno(), u, 4), sc(42, socket.socket().fileno(), u, 4), [sc(49, x.fileno(), v4 + b'\0' * k, 16 + k) for x in six for k in (0, 12)]]
+    n = socket.socket(); return o, sc(45, n.fileno(), st, 1, 1, 0, 0), sc(45, n.fileno(), st, 1, 0, 0, 0)
+T('names of sockets', names_)
+def shut():
+    a, b = tcp(); b.shutdown(2); R = lambda s, *f: sc(45, s.fileno(), st, 99, 0x40, 0, 0); W = lambda s: sc(44, s.fileno(), b'abc', 3, 0x40, 0, 0); o = [R(a), W(a)]; time.sleep(.2); o += [R(b), W(a), R(a), R(b)]
+    for typ in (2, 5, 1): a, b = socket.socketpair(1, typ); a.shutdown(0); o += [R(a)]; a.shutdown(1); b.close(); o += [W(a)]
+    n = [ctypes.c_int(k) for k in (0, 1, 2, 3, 4)]; s = socket.socket(); s.setsockopt(0, 1, 8); ctypes.memset(st, 0, 9); return o, [(sc(55, s.fileno(), 0, k, st, ctypes.byref(x)), x.value, st.raw[0]) for k in (1, 2) for x in n]
+T('shut both ways', shut)
+def small_things():
+    u = socket.socket(2, 2); o = [sc(44, u.fileno(), st, 5, 0, 0, 0), u.getsockname()[0], u.getsockname()[1] != 0]; m = sc(9, 0, 0x10000, 3, 0x22, -1, 0); sc(11, m + 0x2000, 0xe000); a = [sc(25, m, 0x4000, 0x1000, 3, m + 0x8000) == m + 0x8000]; m = sc(9, 0, 0x10000, 3, 0x22, -1, 0); sc(11, m + 0x2000, 0xe000); a += [sc(25, m, 0x1000, 0x1000, 5, m + 0x9000) == m + 0x9000, sc(25, m, 0x1000, 0x1000, 5, m + 0x9000) != m + 0x9000]
+    x, y = socket.socketpair(); y.send(b'abc'); f = sc(2, b'.', 0x410002, 0o600); e = sc(290, 5, 0); p = select.poll(); p.register(e, 0x7fff); open('u', 'w').write('x' * 9000)
+    l = []
+    for back in (0, 1): i, j = socket.socketpair(1, 2); i.send(b'one'); j.send(b'two') if back else 0; l += [sc(42, i.fileno(), b'\0\0', 2), sc(45, j.fileno(), st, 9, 0x40, 0, 0), sc(45, j.fileno(), st, 9, 0x40, 0, 0)]
+    return o, a, l, sc(45, x.fileno(), st, 9, 0x2040, 0, 0), sc(45, u.fileno(), st, 9, 0x2040, 0, 0), hex(sc(72, f, 3)), hex(p.poll(0)[0][1])
+T('small things', small_things)

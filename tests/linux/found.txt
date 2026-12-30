@@ -42,3 +42,6 @@ a signal while the kernel sends [('(True, True, True)', 0), ('(True, True, True)
 into a pipe ([65536, 'EAGAIN', 61440, 'EAGAIN', 4096, 'EAGAIN', 'EAGAIN', 'EAGAIN', 'EAGAIN', 'EAGAIN', 65536, 65536, 'EAGAIN', 65436, 'EAGAIN', 160, 0], [0, 0, 'EBADF'], 'ESPIPE')
 a torn write [('EFAULT', 0), (4096, 4096), (8192, 8192), ('EFAULT', 100), (4106, 4206), ('EFAULT', 0)]
 a long write [(1, True), (1, True), (1863, True), (1863, True), (61440, True), (61440, True), (61440, True), (61440, True), (61440, True), (61440, True), (65436, True), (65436, True), (61440, True), (61440, True)]
+names of sockets ([115, ('127.0.0.1', True), 111, ('127.0.0.1', True), 0, 0, 0, 'EADDRINUSE', 0, 0, 'ECONNREFUSED', 'ECONNREFUSED', 'EISCONN', 'EBADF', ['EINVAL', 'EAFNOSUPPORT', 'EINVAL', 'EAFNOSUPPORT']], 'EINVAL', 'ENOTCONN')
+shut both ways ([0, 3, 'ECONNRESET', 'EPIPE', 0, 0, 'EAGAIN', 'EPIPE', 0, 'EPIPE', 0, 'EPIPE'], [(0, 0, 0), (0, 1, 8), (0, 1, 8), (0, 1, 8), (0, 4, 8), (0, 0, 8), (0, 1, 64), (0, 1, 64), (0, 1, 64), (0, 4, 64)])
+small things (['EDESTADDRREQ', '0.0.0.0', True], [True, True, True], [0, 3, 'EAGAIN', 0, 'ECONNRESET', 3], 3, 'EAGAIN', '0x418002', '0x5')

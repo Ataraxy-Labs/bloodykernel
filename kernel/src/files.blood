@@ -278,7 +278,7 @@ fn openat_go(mut w: World, dir: u64, va: u64, flags0: u32, mode: u32) -> i64 nee
         let acl: u32 = if from_ != 0 { acl_born(mut w, from_, mut bits) } else { 0 }
         let i = node_new(mut w, Node { kind: N_FILE, mode: bits, acl, nlink: 0, uid: fs_user(w.procs[me(w)]), gid: if w.node(t.ino).mode & 0x400 != 0 { w.node(t.ino).gid } else { fs_group(w.procs[me(w)]) }, mtime: wall_clock(w), sb: w.node(t.ino).sb })
         if w.node(i).sb != 0 { let x = w.node(i); tm_adopt(mut w, x) }
-        let f = file_new(mut w, F_REG, i, flags & 0x3 | flags & O_KEPT | 0x20000)
+        let f = file_new(mut w, F_REG, i, flags & (0x3 | O_KEPT | O_TMPFILE) | 0x20000)
         if w.mounted { w.files[f].m = t.m }
         return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
     }
