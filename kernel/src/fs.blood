@@ -776,6 +776,9 @@ fn walk_own(mut w: World, start: u32, move path: Vec<u8>, follow: bool, mut out:
     // of the path as it was given so much is left at most: what a link put in front of it is not part of it
     let tail = rest.len()
     let easy = w.tasks.len() == 0 || (w.procs[me(w)].own.user == 0 && w.procs[me(w)].euid == 0 && w.procs[me(w)].caps & 6 != 0)
+    let cut = way_cut(w, start, m, rest) // where the last name begins, when the way there may be remembered
+    let way: u64 = 0
+    if cut != 0 { way = way_place(w, rest, cut); if way_known(mut w, way, rest, cut) { cur = w.ways[way].dir; m = w.ways[way].m; p = cut; cut = 0 } }
     while true {
         note_dep(mut w, cur)
         while p < rest.len() && rest[p] == '/' { p += 1 }
@@ -794,9 +797,11 @@ fn walk_own(mut w: World, start: u32, move path: Vec<u8>, follow: bool, mut out:
         if n.kind != N_DIR { return -20 }
         if !may(w, seen(w, m, cur, n), 1) && !user_lets(w, cur) { return -13 }
         }
+        if cut != 0 { if !last { way_step(mut w, cur) } else if links == 0 && q - name.len() == cut { way_keep(mut w, way, rest, cut, cur, m) } }
         if name.len() == 1 && name[0] == '.' { if last { out.dir = cur; out.name = []; out.ino = cur; out.m = m; out.dm = m; out.pm = m; w.at_m = m; return 0 }; continue }
         if name.len() == 2 && name[0] == '.' && name[1] == '.' {
             if w.rec_on { note_path(mut w, cur) }
+            cut = 0
             if cur == up && w.rules & 8 != 0 { return -18 }
             let was = m
             if w.mounted {
