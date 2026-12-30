@@ -1,0 +1,26 @@
+   a new tree ok
+   its proc ok
+   all private ok
+   moved over the root ok
+same users
+   unshare ok
+   private ok
+   tmpfs ok
+   bind new ok
+   first pivot ok
+   ['new', 'old']
+   old one away ok
+   second pivot ok
+   the first away ok
+   ['mine']
+with users of its own
+   unshare ok
+   private ok
+   tmpfs ok
+   bind new ok
+   first pivot ok
+   ['new', 'old']
+   old one away ok
+   second pivot ok
+   the first away ok
+   ['mine']

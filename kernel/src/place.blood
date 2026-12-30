@@ -568,6 +568,8 @@ fn sys_pivot(mut w: World, new: u64, old: u64) -> i64 needs { K, std.Unsafe } {
     let rm = r.to_u64()
     let gone = w.mnts[am].at
     w.mnts[am].up = w.mnts[rm].up; w.mnts[am].at = w.mnts[rm].at
+    // what may not be taken away is the place: the new top is held there now, the old one is not
+    w.mnts[am].locked = w.mnts[rm].locked; w.mnts[rm].locked = false
     let bi = b.ino
     hold_ino(mut w, bi)
     w.mnts[rm].up = b.m; w.mnts[rm].at = bi
