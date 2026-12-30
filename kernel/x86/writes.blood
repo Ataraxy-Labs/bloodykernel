@@ -1,4 +1,4 @@
-/// write and pwrite without the one lock: over bytes a plain file has already.
+/// write and pwrite without the one lock: over bytes a plain file has already, and behind its end as long as its last page has room.
 ///
 /// Reads may go on while somebody has the one lock, because whoever changes what a card says takes it back first. For writes that would not do: all over the kernel the length and the times of a
 /// file are read, something is done, and then they are written back. So here it is one or the other: while a turn goes on nobody writes on this road, and a turn begins only when nobody does.
@@ -161,9 +161,9 @@ fn may_near(a: u64, c: u64, q: u64) -> bool needs { K, std.Unsafe } {
 }
 fn card_write(page: u64, c: u64, q: u64, s: u64, va: u64, n: u64, from_: u64, first: u64, at_: u64) -> i64 needs { K, std.Unsafe } {
     let table = r64(q + P_KEY); let size = r64(q + P_SIZE); let room = r64(q + P_ROOM)
-    let pos = if at_ == AT_PLACE { r64(c + F_POS) } else { at_ }
-    // bytes that are new at the end, places far away and limits: the long way
-    if r64(c + F_MORE) & M_APPEND != 0 || pos >= size || n > size - pos || pos + n > r64(page + S_FSIZE) || room == FAR { return LONG }
+    let pos = if r64(c + F_MORE) & M_APPEND != 0 { size } else if at_ == AT_PLACE { r64(c + F_POS) } else { at_ }
+    // it may grow, but not leave a gap. A page that is new at the end is not there yet, and so for the long way, as are limits and places far away
+    if pos > size || pos + n > std.num.min(r64(page + S_FSIZE), MOST) || room == FAR { return LONG }
     let t = day_near(page, K.ticks())
     if t == 0 { return LONG }
     let host = r64(page + S_KEEP + K_HOST)
@@ -187,6 +187,8 @@ fn card_write(page: u64, c: u64, q: u64, s: u64, va: u64, n: u64, from_: u64, fi
         if n == first { let _ = K.copy(to, from_ + done, k) } else { let _ = user_near(page, s, va, done, to, k, false) }
         done += k
     }
+    // the new length last: whoever reads up to there finds the bytes
+    if pos + n > size { std.sync.fence(.Release); w64(q + P_SIZE, pos + n) }
     if at_ == AT_PLACE { w64(c + F_POS, pos + n) }
     n.to_i64()
 }
