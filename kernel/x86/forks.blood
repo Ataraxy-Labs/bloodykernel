@@ -1,0 +1,141 @@
+/// A fork while others wait for the one lock: the pages are gone through with the lock open.
+///
+/// The turn of the call (`fork_first`) makes everything of the child's memory that is few: its areas, its tables (still unwritten), its 2 MB pages. Into each table it writes where the parent's is and which
+/// of the 512 places the child gets. Then the call waits as in pour.blood: the task lies down, but stays on this seat. The seat goes through the pages (`fork_out`), comes back for its next turn, and there
+/// the call begins anew and finds the memory made (`mm_fork` takes `w.kin`). Until then no process has that memory, so nobody can ask for a child that is only half there.
+///
+/// Whom it is for: a parent with one thread whose space nobody else uses, while nobody swaps, counts or watches pages (`plain_pages`). With nobody at the gate all is done in one turn, as before.
+///
+/// Who else may touch what is worked on:
+/// - Both spaces' locks are taken in that turn, are not given back at its end (`spaces_free`), and only `fork_out` opens them. So whoever takes a page out of either space, moves, shows or unshows one
+///   (a file that is cut, swapping, /proc/PID/mem, a debugger, madvise for others) waits in `space_take`. `fork_out` waits for nobody, so there is no circle.
+/// - Who only reads the parent's tables, or writes to a page they still allow writing to, needs no lock: an entry changes once, in one piece, from writable to not, and shows the same page before and after.
+///   Such a write comes before the fork; whoever finds the entry changed already waits for the space, and comes after it.
+/// - A table of the child hangs in its place only once it is full.
+/// - How many users a page has is changed by others at the same time: here always in one piece (K.count), and with the lock in hand too as long as anybody is out here (`w.outs`, which only
+///   whoever has the lock changes, before it opens and after it comes back).
+/// - The parent does not run, so nobody writes through what its processor still remembers. It forgets that before it goes on, as ever.
+/// - Whoever ends the parent waits until its seat is out of here, as if the program ran (S_INSIDE). The memory that was made then goes with the seat's next turn (`kin_off`).
+///
+/// forks=off: always with the lock in hand. forks=all: never, where it can be. Broken rules for tests (forks_tease=N): 1 counts are not changed in one piece here, 2 nor with the lock, 3 the spaces' locks
+/// are not kept, 4 the parent does not forget what it might write to.
+namespace kern
+
+const S_FORK: u64 = 80768
+/// Words there: 0 nothing, 1 set aside, 2 done; both spaces and their cards; the first table to fill; where counts, owners and pages lie; how many pages the child may get as its own.
+const FK_NEW: u64 = 8
+const FK_OLD: u64 = 16
+const FK_NCARD: u64 = 24
+const FK_OCARD: u64 = 32
+const FK_LIST: u64 = 40
+const FK_REFS: u64 = 48
+const FK_OWNER: u64 = 56
+const FK_ID: u64 = 64
+const FK_HOST: u64 = 72
+const FK_HOT: u64 = 80
+const FK_TEASE: u64 = 88
+/// Words of a table that waits: the next one, the parent's table, the place it will hang in, then a bit for each entry the child gets.
+const FT_FROM: u64 = 8
+const FT_AT: u64 = 16
+const FT_BITS: u64 = 24
+
+// ---- with the one lock
+/// A clone that needs memory of its own begins. True: its pages are gone through once the lock is open, and the call is asked again.
+fn fork_first(mut w: World, flags: u64) -> bool needs { K, std.Unsafe } {
+    if !w.forks_on || !w.many || flags & 0x10100 != 0 || w.kin != 0 || (w.outs == 0 && !w.forks_all && K.kern_queue() == 0) { return false }
+    let t = w.cur
+    let m = w.procs[w.tasks[t].proc].mm
+    if w.mms[m].threads || w.mms[m].users != 1 || w.tasks[t].state != 0 || w.tasks[t].tr || w.tasks[t].trap || due(w, t) != 0 || w.inner_call || w.ranks || w.trace || w.tf.any { return false }
+    if !w.kids_on || !w.trim_on || w.ahead_say || !w.late || !plain_pages(w) || (w.mms[m].tables.len() > 256 && !room_for(mut w, w.mms[m].tables.len())) { return false }
+    let r = w.seats[w.who].page + S_FORK
+    if r64(r) != 0 || r32(w.seats[w.who].page + S_POUR) != 0 { return false }
+    space_hold(mut w, m)
+    w64(r + FK_LIST, 0)
+    let n = mm_copy(mut w, m, r)
+    space_hold(mut w, n)
+    w64(r + FK_NEW, n); w64(r + FK_OLD, m); w64(r + FK_NCARD, w.mms[n].card); w64(r + FK_OCARD, w.mms[m].card)
+    w64(r + FK_REFS, w.side.refs); w64(r + FK_OWNER, w.side.owner); w64(r + FK_ID, w.id.to_u64()); w64(r + FK_HOST, w.b.host); w64(r + FK_TEASE, w.forks_tease)
+    w64(r, 1)
+    if w.forks_tease != 2 { w.outs += 1 }
+    w.pour_ = true
+    true
+}
+/// Entries `k` to `stop_at` of the parent's table at `from_` are to be in the child's at `t`.
+fn fork_note(t: u64, k: u64, stop_at: u64) needs { std.Unsafe } {
+    let i = k
+    while i < stop_at { let b = i % 64; let n = std.num.min(64 - b, stop_at - i); let q = t + FT_BITS + i / 64 * 8; w64(q, r64(q) | (~0u64 >> 64 - n) << b); i += n }
+}
+/// The seat is back, or never went: the memory it made waits in `w.kin` for its call. False: it was not out for a fork.
+fn fork_home(mut w: World) -> bool needs { K, std.Unsafe } {
+    let page = w.seats[w.who].page
+    let r = page + S_FORK
+    if r64(r) == 0 { return false }
+    if r64(r) == 1 { fork_rows(page) }
+    w64(r, 0)
+    if w.outs > 0 { w.outs -= 1 }
+    if w.loaded && w.forks_tease != 4 { forget_space(w, r64(r + FK_OLD)) }
+    w.kin = r64(r + FK_NEW) + 1
+    true
+}
+/// Memory that no child came for.
+fn kin_off(mut w: World) needs { K, std.Unsafe } { if w.kin != 0 { let n = w.kin - 1; w.kin = 0; mm_drop(mut w, n) } }
+/// Whether space `m` is kept beyond this turn.
+@inline fn fork_keeps(w: World, m: u64) -> bool needs { std.Unsafe } { let r = w.seats[w.who].page + S_FORK; r64(r) == 1 && w.forks_tease != 3 && (m == r64(r + FK_NEW) || m == r64(r + FK_OLD)) }
+
+// ---- without it
+fn fork_out(page: u64) needs { K, std.Unsafe } {
+    let r = page + S_FORK
+    w64(page + S_POUR + R_MINE, 0)
+    w64(page + S_NEAR, 1)
+    fork_rows(page)
+    w64(r, 2)
+    w64(page + S_NEAR, 0)
+    let _ = K.swap32(1, 0, r64(r + FK_NCARD))
+    let _ = K.swap32(1, 0, r64(r + FK_OCARD))
+}
+/// As mm_copy does it with the lock in hand (fork_row, and what stands behind it there for pages that were just written to). Their copies come from the seat's own stock (near.blood).
+@overflow(wrap) fn fork_rows(page: u64) needs { K, std.Unsafe } {
+    let r = page + S_FORK
+    let q = page + S_KEEP
+    let refs = r64(r + FK_REFS); let owner = r64(r + FK_OWNER); let id = r64(r + FK_ID).to_u32(); let host = r64(r + FK_HOST); let tease = r64(r + FK_TEASE)
+    let hot = r64(r + FK_HOT)
+    let t = r64(r + FK_LIST)
+    while t != 0 {
+        let next = r64(t); let from_ = r64(t + FT_FROM); let at_ = r64(t + FT_AT)
+        let bits: [u64; 8] = [0; 8]
+        for i in 0..8u64 { bits[i] = r64(t + FT_BITS + i * 8) }
+        for i in 0..8u64 {
+            let b = bits[i]
+            let x = i * 512
+            let end = x + 512
+            while x < end {
+                let e = if b & 1 != 0 { r64(from_ + x) } else { 0 }
+                b = b >> 1
+                if e & 1 == 0 { w64(t + x, 0); x += 8; continue }
+                let f = frame_of(e)
+                let ours = r32(owner + f / CHUNK * 4) & 0x7fffffff == id
+                if e & (E_SHARED | E_WRITE) == E_WRITE {
+                    let n = r64(q)
+                    if hot != 0 && e & E_DIRTY != 0 && ours && n > 0 && r32(refs + f * 4) == 1 {
+                        let new = (r32(q + K_PAGES + (n - 1) * 4) & ~K_EMPTY).to_u64()
+                        w64(q, n - 1)
+                        hot -= 1
+                        let _ = K.copy(host + new * PG, host + f * PG, PG)
+                        w64(from_ + x, e & ~E_DIRTY)
+                        w64(t + x, (e & ~E_DIRTY) - f * PG + new * PG)
+                        x += 8
+                        continue
+                    }
+                    e = make_ro(e)
+                    w64(from_ + x, e)
+                }
+                w64(t + x, e)
+                if ours { if tease == 1 { w32(refs + f * 4, r32(refs + f * 4) + 1) } else { let _ = K.count(refs + f * 4, 1) } }
+                x += 8
+            }
+        }
+        std.sync.fence(.Release)
+        w64(at_, (RAM + (t - host)) | E_TABLE)
+        t = next
+    }
+}

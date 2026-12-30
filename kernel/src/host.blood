@@ -89,6 +89,8 @@ shareable extern service K {
     fn vsk_kick() = "vsk_kick";
     fn here(q: u64, n: u64) -> u64 = "kern_here";
     fn all_more(r: u64, n: u32) = "kern_all_more";
+    fn all_count(r: u64, n: u32) = "kern_all_count";
+    fn count(at: u64, n: i32) -> u32 = "kern_count";
     fn all_less(r: u64) -> i32 = "kern_all_less";
     fn vsk_cid() -> u64 = "vsk_cid";
     fn thread(job: u64, k: u64) -> u64 = "kern_thread"; // our own, in copy.blood

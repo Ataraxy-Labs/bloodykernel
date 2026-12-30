@@ -77,6 +77,7 @@ fn sys_clone3(mut w: World, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
     if x[9] > 32 || (x[8] == 0) != (x[9] == 0) { return -22 }
     if x[5] > LIMIT || x[6] > LIMIT || x[5] + x[6] > LIMIT { return -22 }
     if flags & 0x1000 != 0 && user(mut w, x[1], true) == 0 { return -14 }
+    if fork_first(mut w, flags) { return BLOCK }
     let p = me(w)
     let home = w.procs[p].own.group
     if flags & 0x200000000 != 0 { if x[10] > 0x7fffffff { return -22 }; let f = open_of(w, x[10]); if f == 0 { return -9 }; let .Some(g) = group_at(w, w.files[f].ino) else { return -9 }; let r = group_may(mut w, home, g); if r < 0 { return r }; w.procs[p].own.group = g; w.sp.any = true }

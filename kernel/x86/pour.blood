@@ -147,13 +147,13 @@ fn pour_ask(mut w: World, h: i32, parts: [(u64, u64)], done: u64, k: u64, to: u6
 }
 fn pages_there(a: u64, n: u64) needs { K } { let p = a / PG * PG; while p < a + n { let _ = K.add(0, p); p += PG } }
 /// The seat does something else first: nothing is copied, and the call is asked again.
-fn pour_off(mut w: World) needs { K, std.Unsafe } { w.pour_ = false; let _ = K.so_poured(w.seats[w.who].page + S_POUR); w.stir += 1 }
+fn pour_off(mut w: World) needs { K, std.Unsafe } { w.pour_ = false; if fork_home(mut w) { kin_off(mut w) } else { let _ = K.so_poured(w.seats[w.who].page + S_POUR) }; w.stir += 1 }
 @inline fn pour_on(mut w: World, k: u64) needs { std.Unsafe } { w.pour_ = false; w.seats[k].pouring = true; w64(w.seats[k].page + S_POUR + R_MINE, 1) }
 /// Back from copying: the bytes count, and the call goes on where it was.
 fn poured(mut w: World) needs { K, std.Unsafe } {
     let t = w.cur
-    let got = K.so_poured(w.seats[w.who].page + S_POUR)
-    if !w.loaded || w.tasks[t].state == 2 { return }
+    let got = if fork_home(mut w) { 0 } else { K.so_poured(w.seats[w.who].page + S_POUR) }
+    if !w.loaded || w.tasks[t].state == 2 { kin_off(mut w); return }
     w.tasks[t].done += got
     w.tick_ = 0
     w.calls += 1
@@ -162,6 +162,7 @@ fn poured(mut w: World) needs { K, std.Unsafe } {
     let nr = r64(w.c.frame + 64)
     step(mut w)
     w.pour_dry = false
+    kin_off(mut w)
     watch_news(mut w, t, nr)
     if w.timer_on && K.ticks() > w.timer_at { w.yielded = true }
 }

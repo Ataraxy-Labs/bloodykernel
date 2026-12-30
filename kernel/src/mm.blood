@@ -368,14 +368,14 @@ fn show_piece(mut w: World, v: Range, page: u64, s: u64, asked: u64, wide: u64, 
     let whole = end == all || !holes
     let q = q0
     let owner = w.side.owner; let refs = w.side.refs; let id = w.id
-    let code = v.prot & X != 0; let clean = w.side.code
+    let code = v.prot & X != 0; let clean = w.side.code; let apart = w.outs != 0
     let plain = entry(0, v.prot, false, false)
     while k < end {
         let f = r32(list + k * 4).to_u64()
         if r64(q) == 0 {
             if f == 0 { if holes { whole = false } } else if r32(owner + f / CHUNK * 4) & 0x7fffffff == id {
                 let u = refs + f * 4
-                w32(u, r32(u) + 1)
+                if apart { let _ = K.count(u, 1) } else { w32(u, r32(u) + 1) }
                 if code && r8(clean + f) == 0 { show_code(w, f) }
                 w64(q, plain + f * PG)
             } else { whole = false }
@@ -731,7 +731,9 @@ fn move_pages(mut w: World, m: u64, a: u64, n: u64, to: u64) needs { K, std.Unsa
 
 /// A second address space with the same contents, as fork wants: private pages are shared until either side writes.
 const NOT_FOR_CHILDREN: u32 = 0x40000000
-fn mm_fork(mut w: World, m: u64) -> u64 needs { K, std.Unsafe } {
+fn mm_fork(mut w: World, m: u64) -> u64 needs { K, std.Unsafe } { if w.kin != 0 { let n = w.kin - 1; w.kin = 0; n } else { mm_copy(mut w, m, 0) } }
+/// `out` not 0: the pages of small tables are only written down there, for a seat that goes through them without the one lock (x86/forks.blood).
+fn mm_copy(mut w: World, m: u64, out: u64) -> u64 needs { K, std.Unsafe } {
     space_take(mut w, m)
     let n = mm_new(mut w)
     w.mms[n].maps = w.mms[m].maps.clone()
@@ -748,6 +750,7 @@ fn mm_fork(mut w: World, m: u64) -> u64 needs { K, std.Unsafe } {
     // gets its copy here, and the parent goes on writing to its own. Not with several threads: another one could write while the page is copied
     let hot: u64 = if w.hot_on && E_DIRTY != 0 && w.mms[m].forked_ && !w.mms[m].threads && w.mms[m].users == 1 && plain_pages(w) { 24 } else { 0 }
     w.mms[m].forked_ = true; w.mms[n].forked_ = true
+    if out != 0 { w64(out + FK_HOT, hot) }
     let i1: u64 = GIGS
     let b1: u64 = 0
     // only where something is mapped: the tables are nearly empty, and all of them are 512 entries long
@@ -787,6 +790,16 @@ fn mm_fork(mut w: World, m: u64) -> u64 needs { K, std.Unsafe } {
             let k = va >> 12 & 511
             let stop_at = k + ((if next < end { next } else { end }) - va) / PG
             va += (stop_at - k) * PG
+            if out != 0 {
+                if next_used(a3, k, stop_at) == stop_at { continue }
+                if here != i3 {
+                    let f3 = frame_dirty(mut w); w.mms[n].tables.push(f3.to_u32()); b3 = at(w, f3); i3 = here
+                    w64(b3, r64(out + FK_LIST)); w64(b3 + FT_FROM, a3); w64(b3 + FT_AT, b2 + j * 8); for x in 0..8u64 { w64(b3 + FT_BITS + x * 8, 0) }
+                    w64(out + FK_LIST, b3)
+                }
+                fork_note(b3, k, stop_at)
+                continue
+            }
             while k < stop_at {
                 k = next_used(a3, k, stop_at)
                 if k == stop_at { break }
@@ -811,7 +824,7 @@ fn mm_fork(mut w: World, m: u64) -> u64 needs { K, std.Unsafe } {
             }
         }
     }
-    forget_space(w, m)
+    if out == 0 { forget_space(w, m) }
     // with kids_on this only finds what came with a table that a neighbour shares
     for v in w.mms[m].maps.clone() { if v.flags & WIPE != 0 { zap(mut w, n, v.start, v.end) }; if v.flags & NOT_FOR_CHILDREN != 0 { zap(mut w, n, v.start, v.end); cut(mut w, n, v.start, v.end) } }
     if w.late && w.many && elsewhere(w, m) { forget_now(mut w) } // another thread may still write to what both have now, and the child may start before this turn's forgetting is over
@@ -819,8 +832,8 @@ fn mm_fork(mut w: World, m: u64) -> u64 needs { K, std.Unsafe } {
 }
 /// From place `from_` of a table on: what parent and child simply have in common from now on, nearly all of a program. Returns the first place where there is more to do: a page that was swapped out,
 /// or with `hot` one that the program has written to.
-@overflow(wrap) fn fork_row(w: World, a3: u64, b3: u64, from_: u64, to: u64, hot: bool) -> u64 needs { std.Unsafe } {
-    let owner = w.side.owner; let refs = w.side.refs; let id = w.id
+@overflow(wrap) fn fork_row(w: World, a3: u64, b3: u64, from_: u64, to: u64, hot: bool) -> u64 needs { K, std.Unsafe } {
+    let owner = w.side.owner; let refs = w.side.refs; let id = w.id; let apart = w.outs != 0
     let k = from_
     while k < to {
         let e = r64(a3 + k * 8)
@@ -834,7 +847,7 @@ fn mm_fork(mut w: World, m: u64) -> u64 needs { K, std.Unsafe } {
             }
             w64(b3 + k * 8, shown)
             let f = frame_of(e)
-            if r32(owner + f / CHUNK * 4) & 0x7fffffff == id { w32(refs + f * 4, r32(refs + f * 4) + 1) }
+            if r32(owner + f / CHUNK * 4) & 0x7fffffff == id { if apart { let _ = K.count(refs + f * 4, 1) } else { w32(refs + f * 4, r32(refs + f * 4) + 1) } }
         }
         k += 1
     }
@@ -843,8 +856,8 @@ fn mm_fork(mut w: World, m: u64) -> u64 needs { K, std.Unsafe } {
 /// A page goes that came with its neighbour: was it ever used? What only the kernel touched, for a call, counts as not used.
 fn ahead_gone(mut w: World, e: u64) needs { std.Unsafe } { if E_USED != 0 && e & E_USED == 0 && e & E_SHARED == 0 && users(w, frame_of(e)) == 1 { w.ahead_idle += 1 } }
 /// Of the pages in a table that goes, those that somebody else has too: one user less each, and the place is empty.
-@overflow(wrap) fn drop_row(w: World, l3: u64, from_: u64, to: u64) needs { std.Unsafe } {
-    let owner = w.side.owner; let refs = w.side.refs; let id = w.id
+@overflow(wrap) fn drop_row(w: World, l3: u64, from_: u64, to: u64) needs { K, std.Unsafe } {
+    let owner = w.side.owner; let refs = w.side.refs; let id = w.id; let apart = w.outs != 0
     let k = next_used(l3, from_, to)
     while k < to {
         let e = r64(l3 + k * 8)
@@ -852,7 +865,7 @@ fn ahead_gone(mut w: World, e: u64) needs { std.Unsafe } { if E_USED != 0 && e &
         if e & 1 != 0 && r32(owner + f / CHUNK * 4) & 0x7fffffff == id {
             let u = refs + f * 4
             let n = r32(u)
-            if n > 1 { w32(u, n - 1); w64(l3 + k * 8, 0) }
+            if n > 1 { if apart { let _ = K.count(u, -1) } else { w32(u, n - 1) }; w64(l3 + k * 8, 0) }
         }
         k += 1
         if k < to && r64(l3 + k * 8) == 0 { k = next_used(l3, k, to) }

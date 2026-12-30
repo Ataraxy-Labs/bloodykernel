@@ -34,7 +34,7 @@ fn loan(mut w: World, ino: u32) needs { K, std.Unsafe } {
     card_free(w, d)
 }
 /// What is written on the card is counted. Its lock is held.
-fn loan_in(w: World, d: u64) needs { std.Unsafe } { let n = r64(d + L_N); for i in 0..n { hold(w, r32(d + L_LIST + i * 4).to_u64()) }; if n != 0 { w64(d + L_N, 0) } }
+fn loan_in(w: World, d: u64) needs { K, std.Unsafe } { let n = r64(d + L_N); for i in 0..n { hold(w, r32(d + L_LIST + i * 4).to_u64()) }; if n != 0 { w64(d + L_N, 0) } }
 fn loan_back(w: World, d: u64) needs { K, std.Unsafe } { card_lock(w, d); w64(d + L_INO, 0); loan_in(w, d); card_free(w, d) }
 /// A space was just taken: all that was shown in it is counted.
 @inline fn loan_due(mut w: World) needs { K, std.Unsafe } { if w.lents != 0 && r64(w.lents) != 0 { loan_all(mut w) } }

@@ -49,7 +49,7 @@ fn wide_at(w: World, m: u64, va: u64) -> u64 needs { std.Unsafe } {
 
 @inline fn whole_at(w: World, f: u64) -> u64 { w.side.whole + f / 512 * 4 }
 /// From here on each of the 512 pages from `f` on counts for itself.
-fn whole_apart(w: World, f: u64) needs { K, std.Unsafe } { let q = whole_at(w, f); let n = r32(q); if n != 0 { w32(q, 0); K.all_more(w.side.refs + f * 4, n) } }
+fn whole_apart(w: World, f: u64) needs { K, std.Unsafe } { let q = whole_at(w, f); let n = r32(q); if n != 0 { w32(q, 0); if w.outs != 0 { K.all_count(w.side.refs + f * 4, n) } else { K.all_more(w.side.refs + f * 4, n) } } }
 
 /// The table takes the wide entry's place again. Returns its address.
 fn wide_split(mut w: World, p: u64, m: u64, va: u64) -> u64 needs { K, std.Unsafe } {
@@ -128,7 +128,7 @@ fn wide_drop(mut w: World, f: u64) needs { K, std.Unsafe } {
     for i in 0..256u64 { if r64(r + i * 8) != 0x100000001 { alone = false; break } }
     if !alone {
         // small pages of somebody else are among them, but none is on its last user
-        if own(w, f) && !w.drop_late && K.all_less(r) != 0 { return }
+        if own(w, f) && !w.drop_late && w.outs == 0 && K.all_less(r) != 0 { return }
         for i in 0..512u64 { drop_frame(mut w, f + i) }
         return
     }

@@ -652,6 +652,9 @@ u kern_lives(int k) { if (k == 2) return lazy_live; u all = 0; for (int r = 0; r
 u kern_here(const u *q, u n) { v16 s = {0, 0}, one = {1, 1}; u i = 0; for (; i + 2 <= n; i += 2) s += *(const v16 *)(q + i) & one; u all = s[0] + s[1]; if (i < n) all += q[i] & 1; return all; }
 // the 512 counts of a wide page, four at a time: n more each, or one less each if none of them is on its last. Whether that was done
 typedef U v4u __attribute__((vector_size(16), aligned(1), may_alias));
+// one count of a page's users, in one piece; what it is then. And all of a wide page's so
+U kern_count(U *p, int n) { return __atomic_add_fetch(p, n, 5); }
+void kern_all_count(U *r, U n) { for (int i = 0; i < 512; i++) __atomic_fetch_add(r + i, n, 5); }
 void kern_all_more(U *r, U n) { v4u more = {n, n, n, n}; for (int i = 0; i < 512; i += 4) *(v4u *)(r + i) += more; }
 int kern_all_less(U *r) { v4u one = {1, 1, 1, 1}, two = {2, 2, 2, 2}, low = {0, 0, 0, 0}; for (int i = 0; i < 512; i += 4) low |= *(v4u *)(r + i) - two; if ((low[0] | low[1] | low[2] | low[3]) >> 31) return 0; for (int i = 0; i < 512; i += 4) *(v4u *)(r + i) -= one; return 1; }
 u kern_heap(void) { return heap_size; } u kern_used(void) { return used; }

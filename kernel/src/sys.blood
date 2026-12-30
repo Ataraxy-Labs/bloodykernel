@@ -747,7 +747,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         214 => sys_brk(mut w, a),
         215 => sys_munmap(mut w, a, b),
         216 => sys_mremap(mut w, a, b, c, d),
-        220 => { if w.tasks[t].done != 0 { return if w.tasks[t].vfork { BLOCK } else { w.tasks[t].done.to_i64() } }; clone_fd(mut w, a, b, c, d, e) }
+        220 => { if w.tasks[t].done != 0 { return if w.tasks[t].vfork { BLOCK } else { w.tasks[t].done.to_i64() } }; if fork_first(mut w, a) { return BLOCK }; clone_fd(mut w, a, b, c, d, e) }
         221 => sys_exec(mut w, here, a, b, c, 0),
         281 => sys_exec(mut w, a, b, c, d, e),
         222 => sys_mmap(mut w, a, b, c, d, e, g),

@@ -62,12 +62,13 @@ fn take(mut free: Vec<u32>, mut next: u64, mut end: u64, side: Side, id: u32, mu
     f
 }
 
-@overflow(wrap) fn hold(w: World, f: u64) needs { std.Unsafe } { if own(w, f) { let p = w.side.refs + f * 4; w32(p, r32(p) + 1) } }
+/// While a seat goes through a fork's pages without the lock (`outs`, x86/forks.blood), it changes counts of users at the same time as we do: then ours change in one piece, too.
+@overflow(wrap) fn hold(w: World, f: u64) needs { K, std.Unsafe } { if own(w, f) { let p = w.side.refs + f * 4; if w.outs != 0 { let _ = K.count(p, 1) } else { w32(p, r32(p) + 1) } } }
 /// In `limbo`: not a free page, only one user less. Whoever is left alone with a page writes to it without asking, so the one that goes counts until its other threads have forgotten the page.
 const SHARE_GONE: u32 = 0x40000000
-@overflow(wrap) fn drop_frame(mut w: World, f: u64) needs { std.Unsafe } {
+@overflow(wrap) fn drop_frame(mut w: World, f: u64) needs { K, std.Unsafe } {
     let q = w.side.refs + f * 4
-    if own(w, f) { let n = r32(q); if n > 1 { if w.drop_late { w.limbo.push(f.to_u32() | SHARE_GONE); return }; w32(q, n - 1); return } }
+    if own(w, f) { let n = r32(q); if n > 1 { if w.drop_late { w.limbo.push(f.to_u32() | SHARE_GONE); return }; if w.outs != 0 { let _ = K.count(q, -1) } else { w32(q, n - 1) }; return } }
     drop_last(mut w, f)
 }
 fn drop_last(mut w: World, f: u64) needs { std.Unsafe } {

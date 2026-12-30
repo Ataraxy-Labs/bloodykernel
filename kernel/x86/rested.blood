@@ -48,7 +48,7 @@ fn rested_all(mut w: World) needs { K, std.Unsafe } {
     free_these(mut w, false)
     free_these(mut w, true)
 }
-fn free_these(mut w: World, new: bool) needs { std.Unsafe } {
+fn free_these(mut w: World, new: bool) needs { K, std.Unsafe } {
     let list: Vec<u32> = if new { std.mem.take(mut w.limbo) } else { std.mem.take(mut w.resting) }
     let was = w.drop_late
     w.drop_late = false

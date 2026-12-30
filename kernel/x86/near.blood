@@ -102,8 +102,10 @@ fn space_take(mut w: World, m: u64) needs { K, std.Unsafe } {
 /// The space of the program this turn is about. Where only one thread has it, nobody but this seat could answer a fault in it, and this seat is here: then it is ours
 /// without its lock. (A second thread begins only after this turn.) Whoever comes from another seat takes the lock as ever.
 @inline fn space_sit(mut w: World, m: u64) needs { K, std.Unsafe } { if w.mms[m].threads || w.mms[m].users != 1 { space_take(mut w, m) } else { w.space = m; loan_due(mut w) } }
+/// Its lock itself, also where the space is ours without: it is to be kept while others have the one lock.
+fn space_hold(mut w: World, m: u64) needs { K, std.Unsafe } { if !w.spaces.contains(m) { w.space = NO_MM }; space_take(mut w, m) }
 fn spaces_free(mut w: World) needs { K, std.Unsafe } {
-    for m in w.spaces { let _ = K.swap32(1, 0, w.mms[m].card) }
+    for m in w.spaces { if !fork_keeps(w, m) { let _ = K.swap32(1, 0, w.mms[m].card) } }
     w.spaces.clear()
     w.space = NO_MM
 }
