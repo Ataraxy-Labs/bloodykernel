@@ -348,3 +348,7 @@ def elder(): # an elder that takes over children is told of those that ended bef
         os.write(w, struct.pack('i', b)); time.sleep(.3); os._exit(4)
     b = struct.unpack('i', os.read(r, 4))[0]; time.sleep(.8); x = signal.sigtimedwait([17], 2); return x.si_pid == b, x.si_status, sorted(os.waitstatus_to_exitcode(os.wait()[1]) for _ in range(2))
 T('taken over', lambda: child(elder))
+def peers():
+    s, t = socket.socketpair(); a = t.getpeername(); s.bind('\0fz-late'); b = t.getpeername(); u = socket.socket(); u.setblocking(False); l = socket.socket(); l.bind(('127.0.0.1', 0)); q = l.getsockname(); l.close(); e = u.connect_ex(q); time.sleep(.2)
+    return a, b, errno.errorcode[e], [sc(45, u.fileno(), st, 9, 0, 0, 0) for _ in range(3)], sc(44, u.fileno(), st, 1, 0x4000, 0, 0), socket.socket().getsockname()[1]
+T('names and ends of sockets', peers)

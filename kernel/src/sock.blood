@@ -617,7 +617,7 @@ fn so_take(mut w: World, f: u64, parts: [(u64, u64)], most_own: u64, mut own: Ve
     if w.socks[s].typ == 1 {
         if fam == UNIX && w.socks[s].st != 2 { return -22 }
         if fam != UNIX && flags & 1 != 0 && w.socks[s].st == 0 { return -22 } // no urgent byte
-        if fam != UNIX && w.socks[s].st != 2 { if w.socks[s].err != 0 { return so_error(mut w, s) }; return -107 }
+        if fam != UNIX && w.socks[s].st != 2 { if w.socks[s].err != 0 { return so_error(mut w, s) }; return if w.socks[s].fresh { 0 } else { -107 } } // after a connect that failed there is nothing more to come
         if flags & 1 != 0 {
             if fam == UNIX || fam == VSOCK { return -95 }
             let .Some(b) = w.socks[s].urgent else { return if opt_on(w, s, 1, 10) { -22 } else if nb || w.socks[s].rd { -22 } else { -22 } }
@@ -761,6 +761,8 @@ fn unix_find(mut w: World, s: u64, b: [u8], mut out: u64) -> i64 needs { K, std.
     for i in 0..w.socks.len() { if w.socks[i].live && w.socks[i].fam == UNIX && w.socks[i].bound && (if ino != 0 { w.socks[i].ino == ino } else { w.socks[i].name == name && w.socks[i].ns == w.socks[s].ns && w.socks[i].typ == w.socks[s].typ }) { if ino == 0 && walled_in(w) { if proc_index(w, w.socks[i].by) is .Some(q) { if !wall_reach(w, q, 1) { return -1 } } }; if w.socks[i].typ != w.socks[s].typ { return -91 }; out = i; return 0 } }
     -111
 }
+/// Whoever is joined to it already knows it by its name from now on.
+fn name_told(mut w: World, s: u64) { for i in 0..w.socks.len() { if w.socks[i].live && w.socks[i].fam == UNIX && w.socks[i].peer == s + 1 { w.socks[i].peer_name = w.socks[s].name.clone() } } }
 fn auto_name(mut w: World, s: u64) {
     while true {
         w.next_shm += 1
@@ -777,7 +779,7 @@ fn so_bind(mut w: World, f: u64, s: u64, b: [u8], va: u64) -> i64 needs { K, std
     if fam == NETLINK { if b.len() < 12 { return -22 }; let p = b[4].to_u32() | b[5].to_u32() << 8 | b[6].to_u32() << 16 | b[7].to_u32() << 24; let r = rt_bind(mut w, s, p); if r == 0 { w.socks[s].groups = nl_get(b.to_vec(), 8) }; return r }
     if fam == UNIX {
         if b.len() < 2 || b.len() > 110 || b[0] != 1 { return -22 }
-        if b.len() == 2 { if !w.socks[s].bound { auto_name(mut w, s) }; return 0 }
+        if b.len() == 2 { if !w.socks[s].bound { auto_name(mut w, s); name_told(mut w, s) }; return 0 }
         let name: Vec<u8> = b[2..].to_vec()
         if name[0] == 0 {
             if w.socks[s].bound { return -22 }
@@ -806,6 +808,7 @@ fn so_bind(mut w: World, f: u64, s: u64, b: [u8], va: u64) -> i64 needs { K, std
         }
         w.socks[s].name = name
         w.socks[s].bound = true
+        name_told(mut w, s)
         return 0
     }
     let a = Ad {}
