@@ -48,3 +48,8 @@ def order():
     got = []; S = [10, 12, 23]; [signal.signal(s, lambda *a: None) for s in S]; signal.pthread_sigmask(signal.SIG_BLOCK, S); me = os.getpid()
     os.kill(me, 10); sc(234, me, me, 12); sc(234, me, me, 23); return [signal.sigtimedwait(S, 0).si_signo for _ in S]
 T('order of signals', lambda: child(order))
+
+# a pipe nobody reads: nothing at all can still be written
+def nothing():
+    r, w = os.pipe(); os.close(r); v = (ctypes.c_uint64 * 2)(A(st), 0); return sc(1, w, st, 0), sc(20, w, v, 1), sc(1, w, st, 1)
+T('nothing into a broken pipe', nothing)

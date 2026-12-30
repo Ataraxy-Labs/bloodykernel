@@ -613,7 +613,7 @@ fn write_file(mut w: World, f: u64, va: u64, want: u64, at_pos: Option<u64>) -> 
         if k > 0 && at_pos.is_none() { w.pos_to(f, pos + k.to_u64()) }
         return k
     }
-    if kind == F_WRITE_END || kind == F_BOTH { let p = w.files[f].a; return pipe_write(mut w, p, va, n, wait) }
+    if kind == F_WRITE_END || kind == F_BOTH { if n == 0 { return 0 }; let p = w.files[f].a; return pipe_write(mut w, p, va, n, wait) } // nothing at all is written even where nobody reads
     if kind == F_PAIR { let p = w.files[f].b; return pipe_write(mut w, p, va, n, wait) }
     if kind == F_PTM || kind == F_TTY { return if at_pos.is_some() { -29 } else { tty_write(mut w, f, va, n) } }
     if kind == F_MEM { return mem_file(mut w, f, va, n, at_pos, true) }
@@ -690,6 +690,7 @@ fn sys_vec(mut w: World, fd: u64, va: u64, count: u64, pos: Option<u64>, writing
     if w.files[f].kind == F_NET { if pos.is_some() { return -29 }; let told: u32 = 0; return if writing { net_send(mut w, f, parts, 0, 0, 0) } else { net_take(mut w, f, parts, 0, mut told) } }
     let t = w.cur
     if writing && (w.files[f].kind == F_WRITE_END || w.files[f].kind == F_PAIR || w.files[f].kind == F_BOTH) {
+        if sum == 0 && w.files[f].kind != F_PAIR { return 0 }
         // a pipe gets the parts as one piece
         // (a very large one in pieces: what is already in the pipe is skipped, and a megabyte looked at)
         let all: Vec<u8> = []
