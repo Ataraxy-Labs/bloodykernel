@@ -260,6 +260,7 @@ fn new_mode(w: World, up: Node, mode: u32) -> u32 {
 fn openat_go(mut w: World, dir: u64, va: u64, flags0: u32, mode: u32) -> i64 needs { K, std.Unsafe } {
     // whoever only wants the place neither makes nor empties anything, whatever else they say
     let flags = if flags0 & O_PATH != 0 { flags0 & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) } else { flags0 }
+    if flags & 0x100000 != 0 { flags = flags | 0x1000 } // half of O_SYNC is the whole of it
     if flags & O_CREAT != 0 && flags & O_DIRECTORY != 0 { return -22 } // since 6.4: it made a file, not a folder
     if flags & O_TMPFILE != 0 && (flags & O_DIRECTORY == 0 || flags & 3 == 0) { return -22 }
     if fds_full(w) { let name: Vec<u8> = []; let r = get_text(mut w, va, 4096, mut name); return if r < 0 { r } else if name.len() == 0 { -2 } else { -24 } }
@@ -845,7 +846,7 @@ fn sys_lseek(mut w: World, fd: u64, off0: i64, how: u64) -> i64 needs { K, std.U
     let b = base.to_i64()
     if (off > 0 && b > 0x7fffffffffffffff - off) { return -75 }
     let p = b + off
-    if p < 0 || p.to_u64() > size && k == F_REG && block_file(w, f) { return -22 }
+    if p < 0 || k == F_REG && p.to_u64() > (if block_file(w, f) { size } else if w.node(ino).sb != 0 { 0x7fffffffffffffff } else { 0xffffffff000 }) { return -22 }
     w.pos_to(f, p.to_u64())
     p
 }
@@ -1997,7 +1998,7 @@ fn sys_epoll_wait(mut w: World, ep: u64, va: u64, most: u64, wait: Option<u64>) 
 fn epoll_wait_(mut w: World, ep: u64, va: u64, most: u64, wait: Option<u64>) -> i64 needs { K, std.Unsafe } {
     let e = open_of(w, ep)
     if e == 0 { return -9 }
-    if w.files[e].kind != F_EPOLL || most == 0 || most > 0x7fffffff { return -22 }
+    if w.files[e].kind != F_EPOLL || most == 0 || most > 0x7fffffff / 12 { return -22 }
     let timer: u64 = 0
     let gone = false
     eyes_net(mut w, e) // before those left over from last time are told: what came meanwhile stands behind them, but before the next
@@ -2173,6 +2174,7 @@ fn sys_fcntl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsa
         2 => { w.procs[p].fds[i].cloexec = v & 1 != 0; 0 }
         3 => w.files[f].flags.to_i64(),
         4 => {
+            if v & ~w.files[f].flags.to_u64() & 0x40000 != 0 { let ino = w.files[f].ino; if ino != 0 && ino & PROC == 0 { let n = seen(w, w.files[f].m, ino, w.node(ino)); if fs_user(w.procs[me(w)]) != n.uid && !power_of(w, n, 3) { return -1 } } } // as for open
             if (v ^ w.files[f].flags.to_u64()) & 0x2000 != 0 { async_set(mut w, f, fd, v & 0x2000 != 0) }
             file_shut(mut w, f)
             w.files[f].flags = w.files[f].flags & ~O_SET | v.to_u32() & O_SET

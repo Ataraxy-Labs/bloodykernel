@@ -449,7 +449,11 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         291 => statx_told(mut w, a, b, c, e),
         81 => save_sync(mut w, 0),
         82 | 83 => { let f = open_true(w, a); if f == 0 { return -9 }; if w.files[f].kind == F_REG || w.files[f].kind == F_DIR { let i = w.files[f].ino; if i & PROC != 0 { 0 } else { save_sync(mut w, i) } } else if w.files[f].kind == F_LOOP { 0 } else { -22 } }
-        85 => { if b & ~0x80800u64 != 0 || (a != 0 && a != 1 && a != 7) { return -22 }; let f = file_new(mut w, F_TIMER, 0, b.to_u32() & O_NONBLOCK | 2); w.pos_to(f, a); fd_new(mut w, f, b & 0x80000 != 0, 0) }
+        85 => {
+            if b & ~0x80800u64 != 0 || (a != 0 && a != 1 && a != 7 && a != 8 && a != 9) { return -22 }
+            if a > 7 { if !right_in(w, 0, 35) { return -1 }; a = if a == 8 { 0 } else { 7 } } // those that would wake a sleeping machine; this one never sleeps
+            let f = file_new(mut w, F_TIMER, 0, b.to_u32() & O_NONBLOCK | 2); w.pos_to(f, a); fd_new(mut w, f, b & 0x80000 != 0, 0)
+        }
         86 | 87 => {
             let f = open_of(w, a)
             if f == 0 { return -9 }

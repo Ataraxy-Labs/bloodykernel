@@ -57,7 +57,7 @@ def disk():
     except OSError: p = '/dev/vda' # a Linux without loop devices
     ctypes.set_errno(0); c.mount(p.encode(), b'd', b'ext4', 0, None); os.makedirs('d/u', exist_ok=True); os.chmod('d/u', 0o777); return ctypes.get_errno()
 T('disk', disk)
-
+T('far in a file on it', lambda: (lambda f: [sc(8, f, x, 0) for x in (1 << 40, 1 << 44, 1 << 62)])(os.open('d/u/far', 0x42)))
 # a map may reach far past the end of its file. A touch there is a bus error, and leaves nothing behind
 def past(at):
     h = os.open('d/u/p', 66); os.ftruncate(h, 100); a = sc(9, 0, P, 3, 1, h, at); ctypes.memset(a, 1, 1)

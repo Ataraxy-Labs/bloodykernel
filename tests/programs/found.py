@@ -186,3 +186,17 @@ def also():
     time.sleep(.2); o = [sc(247, 0, 0, st, 3, 0), sc(247, 1, e, st, 5, 0)]; o += [[hex(x[1]) for x in p.poll(0)]]
     r = sc(25, m, 0x3000, 0x3000, 0) == m, sc(25, m, 0x3000, 0x4000, 1), sc(25, m, 0x3000, 0x1000, 0) == m, sc(28, m + 0x1000, 0x1000, 4); return o, r
 T('waitid, poll, mremap', lambda: child(also))
+T('timers that wake a machine', lambda: [sc(283, k, 0x80000) > 2 for k in (8, 9)])
+T('half of O_SYNC', lambda: hex(sc(72, os.open('f', 0x100000), 3, 0)))
+def not_mine():
+    os.chmod('.', 0o777); open('mine', 'w').close(); os.chmod('mine', 0o666); f = os.open('mine', 2); a = sc(72, f, 4, 0x40000); sc(72, f, 4, 0); os.setresgid(1000, 1000, 1000); os.setresuid(1000, 1000, 1000); return a, sc(72, f, 4, 0x40000), sc(2, b'mine', 0x40000, 0)
+T('O_NOATIME', lambda: child(not_mine))
+def bounds(): m = sc(9, 0, 0x4000, 3, 0x22, -1, 0); e = sc(291, 0); return sc(10, m, 0x1000, 8 | 1), sc(10, m, 0x1000, 16), sc(25, m, 0x2000, 0x1fff, 5), [sc(232, e, st, n, 0) for n in (1, 178956970, 178956971, 0)]
+T('a few edges', bounds)
+def letters_out(): # over UDP: there are no urgent ones, and a word beside a message that means nothing is refused
+    import socket; u = socket.socket(2, 2); u.setblocking(False); o = [sc(45, u.fileno(), st, 9, 1, 0, 0)]
+    for k in (77, 1):
+        try: o.append(u.sendmsg([b'x'], [(1, k, b'abcd')], 0, ('127.0.0.1', 9)))
+        except OSError as e: o.append(errno.errorcode[e.errno])
+    return o[:2]
+T('letters over UDP', letters_out)
