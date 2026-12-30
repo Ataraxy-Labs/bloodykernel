@@ -104,13 +104,19 @@ fn net_wait(mut w: World, f: u64, what: u32, nonblock: bool) -> i64 needs { K } 
     net_want(mut w, f, what)
     if most != 0 { hold_on(mut w, .Some(most), 0) } else { BLOCK }
 }
+/// The parts of a call that says where they are in a list. Those of no length are left out, but they too have to lie where a program can have memory.
 fn parts_of(mut w: World, va: u64, count: u64, mut parts: Vec<(u64, u64)>) -> i64 needs { K, std.Unsafe } {
     if count > 1024 { return -90 }
+    let left: u64 = 0x7ffff000 // together never more than one call may move
     for i in 0..count {
         let .Some(a) = get64(mut w, va + i * 16) else { return -14 }
         let .Some(l) = get64(mut w, va + i * 16 + 8) else { return -14 }
         if l > 0x7fffffffffffffff { return -22 }
-        if l > 0 { parts.push((a, std.num.min(l, 0x7ffff000))) }
+        if count == 1 { l = std.num.min(l, left) } // a single one is cut before it is looked at
+        if !could_be(w, a, l) { return -14 }
+        l = std.num.min(l, left)
+        left -= l
+        if l > 0 { parts.push((a, l)) }
     }
     0
 }

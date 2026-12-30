@@ -508,7 +508,7 @@ fn near_call(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
     } else {
         // the space's lock keeps the program's pages where they are while they are copied to or from
         let s = r64(page + S_SPACE)
-        if s == 0 || (if x == N_STAT { what != 1 && what != 4 && what != 5 } else if x == N_PREAD { what != 1 || n == 0 || r64(f + X_10) >= MOST } else if x == N_PREADV { what != 1 || n == 0 || n > PIECES_MOST || r64(f + X_SI) % 8 != 0 || r64(f + X_10) >= MOST } else if what == 4 { true } else { n == 0 || (n > RING && (what != 1 || more_ & 1 == 0)) || (x == N_READ) == (what == 3) }) { return false }
+        if s == 0 || (if x == N_STAT { what != 1 && what != 4 && what != 5 } else if x == N_PREAD { what != 1 || n == 0 || n > 0x7ffff000 || r64(f + X_10) >= MOST } else if x == N_PREADV { what != 1 || n == 0 || n > PIECES_MOST || r64(f + X_SI) % 8 != 0 || r64(f + X_10) >= MOST } else if what == 4 { true } else { n == 0 || (n > RING && (what != 1 || more_ & 1 == 0 || n > 0x7ffff000)) || (x == N_READ) == (what == 3) }) { return false }
         if !K.swap32(0, 1, s) { return false }
         w64(page + S_NEAR, 1)
         rc = if x == N_STAT { facts_near(page, a, b, e, c, s, r64(f + X_SI)) } else if what == 1 { file_near(page, a, b, e, c, s, r64(f + X_SI), n, if x == N_PREAD || x == N_PREADV { r64(f + X_10) } else { AT_PLACE }, x == N_PREADV) } else { pipe_near(page, a, b, e, c, s, r64(f + X_SI), n, x == N_WRITE) }
@@ -581,7 +581,7 @@ fn pieces_copy(page: u64, s: u64, table: u64, size: u64, room: u64, pos: u64, li
         let h = spot_near(page + S_KEEP, s, list + i * 8, false)
         if h == 0 { return LONG }
         v[i] = r64(h)
-        if i % 2 == 1 { if v[i] > RING * 4 { return LONG }; all += v[i] }
+        if i % 2 == 1 { if v[i] > RING * 4 || v[i - 1] > LIMIT - RING * 4 { return LONG }; all += v[i] } // a piece that can be nowhere is told of before any is filled
     }
     if all == 0 || all > RING * 4 { return LONG }
     let done: u64 = 0

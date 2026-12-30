@@ -159,3 +159,11 @@ T('mprotect far over a gap', lambda: child(far))
 def parts(): # a program's memory is given and taken by what its maps say
     m = sc(9, 0, 0x4000, 3, 0x22, -1, 0); b = ctypes.create_string_buffer(0x1000); [sc(10, m + 0x1000 * k, 0x1000, p) for k, p in ((1, 2), (2, 1), (3, 4))]; return [[sc(n, os.getpid(), struct.pack('QQ', A(b), 512), 1, struct.pack('QQ', m + o, 512), 1, 0) for n in (310, 311)] for o in (0xf00, 0x1000, 0x1f00, 0x2000, 0x3000)]
 T('process_vm by the maps', lambda: child(parts))
+
+# a call is told where memory is before anything else is looked at: no bytes at a place that is none, and a length that ends nowhere
+def places():
+    f = os.open('t', 0x42); os.write(f, b'0123456789'); r, w = os.pipe2(os.O_NONBLOCK); n = os.open('/dev/null', 2); K = 0xffff888000000000; o = [[sc(k, x, p, l) for p, l in ((K, 0), (A(st), 1 << 62), (A(st), -1), (1, 0))] for k, x in ((0, f), (1, f), (0, n), (1, n), (0, r), (1, w))]
+    V = lambda *l: struct.pack('%dQ' % (2 * len(l)), *[y & (1 << 64) - 1 for x in l for y in x]); g = A(st)
+    o += [[sc(k, x, V(*l), len(l), 0, 0) for l in (((K, 0),), ((g, 3), (K, 5)), ((K, 0), (g, 3)), ((g, 1), (g, -1)), ((g, 0),))] for k, x in ((295, f), (296, f), (20, w), (20, n), (278, w))]
+    return o, [sc(k, f, st, l, p) for k in (17, 18) for l, p in ((5, (1 << 63) - 1), (5, (1 << 63) - 5), (0, (1 << 63) - 1))], sc(295, f, V((g, 1)), 1, (1 << 63) - 1, 0)
+T('places that are none', places)

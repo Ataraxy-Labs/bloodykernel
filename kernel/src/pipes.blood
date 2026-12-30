@@ -239,18 +239,12 @@ fn sys_vmsplice(mut w: World, fd: u64, va: u64, count: u64, flags: u64) -> i64 n
     let out = w.files[f].flags & 3 != 0 || w.files[f].kind == F_WRITE_END
     if !pipe_reads(w.files[f].kind) && !pipe_writes(w.files[f].kind) { return -9 }
     let nb = flags & 2 != 0
-    if count > 1024 { return -22 }
     let q = w.files[f].a
     let parts: Vec<(u64, u64)> = []
+    let rc = parts_of(mut w, va, count, mut parts)
+    if rc < 0 { return if rc == -90 { -22 } else { rc } }
     let sum: u64 = 0
-    for i in 0..count {
-        let .Some(a) = get64(mut w, va + i * 16) else { return -14 }
-        let .Some(l) = get64(mut w, va + i * 16 + 8) else { return -14 }
-        if l > 0x7fffffffffffffff { return -22 }
-        l = std.num.min(l, 0x7ffff000 - sum)
-        sum += l
-        if l > 0 { parts.push((a, l)) }
-    }
+    for x in parts { sum += x.1 }
     if sum == 0 { return 0 }
     if !out {
         let total: i64 = 0

@@ -527,8 +527,10 @@ fn read_file(mut w: World, f: u64, va: u64, want: u64, at_pos: Option<u64>) -> i
     let flags = w.files[f].flags
     if at_pos.is_some() && no_place(kind) { return -29 }
     if flags & 3 == 1 || flags & O_PATH != 0 { return -9 }
+    if !could_be(w, va, want) { return -14 }
     let n = std.num.min(want, 0x7ffff000)
     let pos = at_pos ?? w.pos_of(f)
+    if kind == F_REG && pos.wrapping_add(want) >> 63 != 0 { return -22 }
     let wait = flags & O_NONBLOCK != 0
     if kind == F_REG {
         if w.files[f].b == SECRET { return -22 }
@@ -671,6 +673,7 @@ fn write_file(mut w: World, f: u64, va: u64, want: u64, at_pos: Option<u64>) -> 
     let flags = w.files[f].flags
     if at_pos.is_some() && no_place(kind) { return -29 }
     if flags & 3 == 0 || flags & O_PATH != 0 { return -9 }
+    if !could_be(w, va, want) { return -14 }
     let n = std.num.min(want, 0x7ffff000)
     let wait = flags & O_NONBLOCK != 0
     if kind == F_REG {
@@ -678,6 +681,7 @@ fn write_file(mut w: World, f: u64, va: u64, want: u64, at_pos: Option<u64>) -> 
         let ino = w.files[f].ino
         if w.rec_on && flags & O_APPEND != 0 { note_stat(mut w, ino) }
         let pos = if flags & O_APPEND != 0 { w.node(ino).size } else { at_pos ?? w.pos_of(f) }
+        if flags & O_APPEND == 0 && pos.wrapping_add(want) >> 63 != 0 { return -22 }
         w.hush = w.files[f].b == QUIET
         if w.listen { w.at_m = w.files[f].m }
         let k = file_write(mut w, ino, pos, va, n)
@@ -745,17 +749,12 @@ fn sys_vec(mut w: World, fd: u64, va: u64, count: u64, pos: Option<u64>, writing
     if f == 0 { return -9 }
     if pos.is_some() && no_place(w.files[f].kind) { return -29 }
     if w.files[f].flags & O_PATH != 0 || w.files[f].flags & 3 == (if writing { 0 } else { 1 }) { return -9 }
-    if count > 1024 { return -22 }
     let parts: Vec<(u64, u64)> = []
+    let rc = parts_of(mut w, va, count, mut parts)
+    if rc < 0 { return if rc == -90 { -22 } else { rc } }
     let sum: u64 = 0
-    for i in 0..count {
-        let .Some(a) = get64(mut w, va + i * 16) else { return -14 }
-        let .Some(l) = get64(mut w, va + i * 16 + 8) else { return -14 }
-        if l > 0x7fffffffffffffff { return -22 }
-        l = std.num.min(l, 0x7ffff000 - sum) // together never more than one call may move
-        sum += l
-        if l > 0 { parts.push((a, l)) }
-    }
+    for x in parts { sum += x.1 }
+    if pos is .Some(p) { if p.wrapping_add(sum) >> 63 != 0 { return -22 } }
     if w.files[f].kind == F_SO { if pos.is_some() { return -29 }; return if writing { so_send(mut w, f, parts, .None, 0, [], [], .None) } else { so_read(mut w, f, parts) } }
     if w.files[f].kind == F_KMSG && writing { return klog_write(mut w, parts, sum) } // one message
     if w.files[f].kind == F_TUN { return if writing { tun_write(mut w, f, parts) } else { tun_read(mut w, f, parts) } } // one packet, however many parts

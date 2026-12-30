@@ -1384,10 +1384,12 @@ fn so_call2(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u6
         203 => { let x: Vec<u8> = []; let rc = raw_in(mut w, b, c & 0xffffffff, mut x); if rc < 0 { return rc }; so_connect(mut w, f, x) }
         204 => { let x = own_name(w, s, false); ad_out(mut w, x, b, c) }
         205 => { if w.socks[s].st != 2 && fam != NETLINK { return -107 }; if fam != UNIX && fam != NETLINK && w.socks[s].typ == 1 && w.socks[s].peer == 0 && w.socks[s].wr { return -107 }; let x = own_name(w, s, true); ad_out(mut w, x, b, c) }
-        206 => { let x: Vec<u8> = []; if e != 0 && g & 0xffffffff != 0 { let rc = raw_in(mut w, e, g & 0xffffffff, mut x); if rc < 0 { return rc } }; so_send(mut w, f, [(b, std.num.min(c, 0x7ffff000))], .None, d, x, [], .None) }
+        206 => { let x: Vec<u8> = []; if e != 0 && g & 0xffffffff != 0 { let rc = raw_in(mut w, e, g & 0xffffffff, mut x); if rc < 0 { return rc } }; let c = std.num.min(c, 0x7ffff000); if !could_be(w, b, c) { return -14 }; so_send(mut w, f, [(b, c)], .None, d, x, [], .None) }
         207 => {
             let got = got_none(); let none: Vec<u8> = []
-            let k = so_take(mut w, f, [(b, std.num.min(c, 0x7ffff000))], 0, mut none, d, mut got)
+            let c = std.num.min(c, 0x7ffff000)
+            if !could_be(w, b, c) { return -14 }
+            let k = so_take(mut w, f, [(b, c)], 0, mut none, d, mut got)
             for x in got.gifts { file_drop(mut w, x.to_u64()) }
             if k >= 0 && e != 0 {
                 let x: Vec<u8> = if fam == UNIX { if got.any && got.name.len() > 0 { unix_bytes(got.name) } else { [] } } else if fam == NETLINK { if got.name.len() != 0 { got.name.clone() } else { rt_bytes(0) } } else if fam == PACKET { got.name.clone() } else if w.socks[s].typ != 1 && got.any && fam != VSOCK { ad_bytes(fam, got.ad) } else { [] }

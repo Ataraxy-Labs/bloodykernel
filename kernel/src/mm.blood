@@ -394,6 +394,9 @@ fn show_code(w: World, f: u64) needs { K, std.Unsafe } {
 fn tagged(w: World, va: u64) -> u64 { if !TAGS || pr_get(w, w.tasks[w.cur].proc, 55, 0) & 1 == 0 { return 0 }; let v = untag(va); if v < LIMIT { v } else { 0 } }
 /// Whether a call may begin at `va` at all.
 @inline fn in_reach(w: World, va: u64) -> bool { va <= LIMIT || tagged(w, va) != 0 }
+/// Whether [va, va + n) lies where a program can have memory at all, whatever is there: Linux asks that first, also for no bytes and for a length that is cut later.
+@inline fn could_be(w: World, va: u64, n: u64) -> bool { (va <= LIMIT && n <= LIMIT - va) || past_reach(w, va, n) }
+fn past_reach(w: World, va: u64, n: u64) -> bool { let v = tagged(w, va); v != 0 && n <= LIMIT - v }
 /// The host address behind a guest address, faulted in and allowed for reading or writing; 0 if the program may not.
 @overflow(wrap) fn user(mut w: World, va: u64, write: bool) -> u64 needs { K, std.Unsafe } {
     if va < LIMIT {
