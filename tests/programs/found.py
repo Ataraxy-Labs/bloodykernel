@@ -176,3 +176,7 @@ T('recv of nothing', nothing_in)
 def memfd_more():
     f = os.memfd_create('m', 2); os.write(f, b'x' * 9000); return [sc(285, f, m, 4096, 4096) for m in (0, 1, 3, 8, 0x10, 0x11, 0x20, 0x40, 0x41)], os.fstat(f).st_size
 T('fallocate of a memfd', memfd_more)
+def odd_flags():
+    f = os.open('t', 2); r, w = os.pipe(); d = ctypes.create_string_buffer(b'abc', 16); V = lambda n: struct.pack('QQ', A(d), n); g = (0, 8, 0x10, 0x30, 0x100); return [[sc(k, x, V(n), 1, p, 0, fl) for fl in g] for k, x in ((327, f), (328, f), (328, w)) for n, p in ((3, 0), (0, 0), (3, -1))], sc(327, r, V(3), 1, -1, 0, 8), sc(20, w, V(0), 1)
+T('flags of one read or write', odd_flags)
+T('flock', lambda: (lambda f: [sc(73, x, k) for x in (f, 99) for k in (1, 8, 11, 3, 0, 0x23, 0x101)])(os.open('t', 2)))

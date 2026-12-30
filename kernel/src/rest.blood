@@ -177,15 +177,32 @@ fn rest_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u
         275 => get_attr(mut w, a, b, c, d),
         277 => filter_add(mut w, a, b, c),
         286 | 287 => {
-            if g & ~0x3fu64 != 0 { return -95 }
-            // files in memory and through an overlay can't say beforehand whether they would wait
-            if g & 8 != 0 { let f = open_of(w, a); if f != 0 && w.files[f].kind == F_REG { return -95 } }
-            if nr == 287 && g & 0x30 == 0x30 { return -22 }
+            if d.to_i64() < -1 { return -22 }
+            if g != 0 {
+                let f = open_of(w, a)
+                if f == 0 || w.files[f].flags & O_PATH != 0 || w.files[f].flags & 3 == (if nr == 287 { 0 } else { 1 }) { return -9 }
+                let k = w.files[f].kind
+                if d.to_i64() != -1 && no_place(k) { return -29 }
+                let parts: Vec<(u64, u64)> = []
+                let rc = parts_of(mut w, b, c, mut parts)
+                if rc < 0 { return if rc == -90 { -22 } else { rc } }
+                if parts.len() == 0 { return 0 } // whoever moves nothing hears nothing of flags either
+                if g & ~0x3fu64 != 0 { return -95 }
+                if g & 0x30 == 0x30 { return -22 }
+                if g & 8 != 0 {
+                    // files in memory and through an overlay can't say beforehand whether they would wait
+                    if !(pipe_reads(k) || pipe_writes(k) || k == F_PAIR || k == F_SO || k == F_NET || k == F_COUNT) { return -95 }
+                    let was = w.files[f].flags
+                    w.files[f].flags = was | O_NONBLOCK
+                    let r = sys_vec(mut w, a, b, c, .None, nr == 287)
+                    w.files[f].flags = was
+                    return r
+                }
+            }
             if nr == 287 && g & 0x30 != 0 {
                 // to the end of the file, or not there although it was opened so
                 let f = open_of(w, a)
                 if f == 0 { return -9 }
-                if d.to_i64() < -1 { return -22 }
                 if w.files[f].kind != F_REG { return sys_vec(mut w, a, b, c, .None, true) }
                 let was = w.files[f].flags
                 let at_ = if g & 0x10 != 0 { w.node(w.files[f].ino).size } else if d.to_i64() == -1 { w.pos_of(f) } else { d }
@@ -195,8 +212,6 @@ fn rest_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u
                 if k > 0 && d.to_i64() == -1 { w.pos_to(f, at_ + k.to_u64()) }
                 return k
             }
-            if g & 8 != 0 { let f = open_of(w, a); if f != 0 && w.files[f].kind != F_REG { return -95 } }
-            if d.to_i64() < -1 { return -22 }
             sys_vec(mut w, a, b, c, if d.to_i64() == -1 { .None } else { .Some(d) }, nr == 287)
         }
         60 | 264 | 265 | 428 | 429 | 430 | 431 | 432 | 433 | 442 | 443 | 457 | 458 | 467 => mount_call(mut w, nr, a, b, c, d, e),
