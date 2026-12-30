@@ -313,6 +313,98 @@ def blocks(d,disk):
             z=struct.unpack('<Q',b[q:q+8])[0]; e=b[q+8:q+8+z]; q+=8+z; x=open('%s/b%d.%d'%(d,j,i),'rb').read(); os.unlink('%s/b%d.%d'%(d,j,i)); i+=1; t+=1
             if x!=e: k=next((k for k in range(min(len(x),z)) if x[k]!=e[k]),-1); no(d,'file',j,i-1,'after mount: length',len(x),z,'first at',k)
     return t
-for w in (places, grow, cuts, over, shared, blocks, rules):
+# 8. files get longer page by page: what a stat, statfs and lseek say right after it, what stands behind the end, a map that somebody has, limits, and a file system that gets full
+def ends(d,disk):
+    n='%s/ends'%d; go=till(); r=random.Random(seed); t=0; free=lambda: os.statvfs(d).f_bfree; B=os.statvfs(d).f_bsize
+    # memory that was somebody's before
+    for i in range(3): open(n+'x','wb').write(b'\xee'*2000000); os.unlink(n+'x')
+    while go() or t<6:
+        t+=1; os.path.exists(n) and os.unlink(n); disk and os.sync(); f=os.open(n,os.O_CREAT|os.O_RDWR|os.O_TRUNC|os.O_APPEND,0o644); b=bytearray(); cut=0; u=free(); how=r.choice(((100,),(4096,),(300,1000,5000),(9000,16384,70000),(4095,1),(1,4095,4096)))
+        for _ in range(12):
+            for _ in range(r.randrange(1,60)):
+                k=r.choice(how); v=bytes([r.randrange(1,256)])*k; b+=v
+                if os.write(f,v)!=k: no('short')
+            s=os.fstat(f); P=-(-len(b)//B); x=r.random()
+            if s.st_size!=len(b): no(d,'length',s.st_size,len(b))
+            if s.st_blocks<P*B//512 or s.st_blocks>P*B//512+(0 if not disk else 1e9 if cut else 64): no(d,'blocks',s.st_blocks,'for',P,'blocks',how)
+            q=u-free()
+            if (q!=P if not disk else q<P-8): no(d,'statfs: used',q,'by',P,'blocks',how)
+            if os.lseek(f,len(b)-1,3)!=len(b)-1 or os.lseek(f,0,4)!=len(b): no(d,'hole in it',os.lseek(f,0,4),len(b))
+            try: no(d,'data behind the end',os.lseek(f,len(b),3))
+            except OSError: pass
+            if x<.3 and B==4096: # what lies behind the end is zeros
+                z=P*B+5; os.ftruncate(f,z); b+=bytes(z-len(b)); y=os.pread(f,9000,z-9000 if z>9000 else 0)
+                if y!=b[-9000:]: no(d,'behind the end stood',set(y)-set(b[-9000:]))
+            elif x<.5: z=r.randrange(len(b)); os.ftruncate(f,z); del b[z:]; cut=1 # what it leaves is given back with the next save
+            elif x<.6 and disk: os.fdatasync(f)
+            if len(b)>6000000: break
+        if os.pread(f,len(b)+9,0)!=b: no(d,'reads otherwise',how)
+        os.close(f)
+    e=bytes(b); os.unlink(n+'l') if os.path.exists(n+'l') else 0
+    # somebody has it mapped, far behind its end, and sees each byte that is there
+    f=os.open(n+'m',os.O_CREAT|os.O_RDWR|os.O_TRUNC,0o644); os.write(f,b'M'); N=1<<21; ctypes.memset(Q,0,64000)
+    def wr():
+        while os.lseek(f,0,1)<N-3000: os.write(f,b'M'*777)
+        p(1,1)
+    def rd():
+        h=os.open(n+'m',os.O_RDONLY); at=0; h2=ctypes.c_void_p; c.mmap.restype=h2; c.mmap.argtypes=[h2,ctypes.c_size_t,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_long]; a=c.mmap(None,N,1,1,h,0)
+        while 1:
+            over=g(1); z=os.fstat(h).st_size; y=ctypes.string_at(a+at,z-at)
+            if y.count(b'M')!=len(y): no(d,'map of a file that grows: not there at',at+next(i for i in range(len(y)) if y[i]!=77),'of',z); break
+            at=max(z-3000,0)
+            if over: break
+    par([wr,rd,rd]); os.close(f); os.unlink(n+'m')
+    # its list of pages is long and was only looked at so far
+    f=os.open(n+'w',os.O_CREAT|os.O_RDWR|os.O_TRUNC|os.O_APPEND,0o644); os.write(f,b'0'); os.ftruncate(f,8000*4096); h=os.open(n+'w',os.O_WRONLY); os.pwrite(h,b'0',400000); os.close(h); [os.pread(f,1,o*4096) for o in range(0,8000,300)]
+    os.ftruncate(f,5000*4096); [os.write(f,b'w'*4096) for _ in range(2200)]; b=os.pread(f,2200*4096,5000*4096); b==b'w'*(2200*4096) or no(d,'behind a long hole',len(b),b.count(b'w')); any(os.pread(f,3000*4096,1000*4096)) and no(d,'a hole is full'); os.close(f); os.unlink(n+'w')
+    # limits that end in a page that is not there yet
+    def lim():
+        signal.signal(signal.SIGXFSZ,signal.SIG_IGN); h=os.open(n+'r',os.O_CREAT|os.O_RDWR|os.O_TRUNC,0o644); [os.write(h,b'r'*1000) for _ in range(8)]; resource.setrlimit(resource.RLIMIT_FSIZE,(12288,resource.RLIM_INFINITY)); x=0
+        try:
+            while 1: x+=os.write(h,b'r'*1500)
+        except OSError as z: z.errno==errno.EFBIG or no(d,'limit',z)
+        (x,os.fstat(h).st_size)==(4288,12288) or no(d,'limit',x,os.fstat(h).st_size); os.close(h); os.unlink(n+'r')
+    par([lim])
+    if not disk:
+        s=os.memfd_create('s',2); [os.write(s,b's'*4096) for _ in range(4)]; fcntl.fcntl(s,1033,4)
+        try: os.write(s,b'x'); no('a sealed file grew')
+        except OSError as z: z.errno==errno.EPERM or no('seal',z)
+        # exactly as much goes in as there is room for, by one or by four
+        for four in (1,4,4,4):
+            os.makedirs(MEM+'/full',exist_ok=True); assert c.mount(b'tmpfs',(MEM+'/full').encode(),b'tmpfs',0,b'size=1200k')==0; ctypes.memset(Q,0,64000)
+            def fill(j):
+                h=os.open(MEM+'/full/%d'%j,os.O_CREAT|os.O_RDWR|os.O_APPEND,0o644); r=random.Random(j+t); k=0
+                while 1:
+                    v=b'%c'%(97+j)*r.choice((100,300,5000) if four>1 else (300,))
+                    try: k+=os.write(h,v)
+                    except OSError as z: z.errno==errno.ENOSPC or no('full',z); break
+                p(10+j,k); os.fstat(h).st_size==k or no('full: length',os.fstat(h).st_size,k)
+            par([lambda j=j:fill(j) for j in range(four)]); s=os.statvfs(MEM+'/full'); L=[os.stat(MEM+'/full/%d'%j) for j in range(four)]
+            if s.f_bfree!=0 or sum(x.st_blocks for x in L)!=2400 or sum(-(-x.st_size//4096) for x in L)!=300: no('full by',four,'free',s.f_bfree,[(x.st_size,x.st_blocks) for x in L])
+            for j in range(four): open(MEM+'/full/%d'%j,'rb').read()==b'%c'%(97+j)*g(10+j) or no('full: bytes of',j); os.unlink(MEM+'/full/%d'%j)
+            os.statvfs(MEM+'/full').f_bfree==300 or no('not all came back',os.statvfs(MEM+'/full').f_bfree); assert c.umount2((MEM+'/full').encode(),0)==0
+    else:
+        # a disk that gets full: what was taken is there after a new mount
+        s=os.statvfs(d); h=os.open(n+'f',os.O_CREAT|os.O_RDWR,0o644); ctypes.memset(Q,0,64000); left=2000
+        while os.statvfs(d).f_bfree>left+200:
+            z=os.fstat(h).st_size; k=min(os.statvfs(d).f_bfree-left,30000)*s.f_bsize
+            if c.fallocate(h,0,ctypes.c_long(z),ctypes.c_long(k)): break
+        os.sync(); u=os.statvfs(d).f_bfree
+        def fill(j):
+            h=os.open(n+'f%d'%j,os.O_CREAT|os.O_RDWR|os.O_APPEND|os.O_TRUNC,0o644); r=random.Random(j+t); k=0
+            while 1:
+                try: k+=os.write(h,b'%c'%(97+j)*r.choice((100,300,5000)))
+                except OSError as z: z.errno==errno.ENOSPC or no(d,'full',z); break
+            p(10+j,k)
+            try: os.fsync(h)
+            except OSError as z: no(d,'full: fsync',z)
+        par([lambda j=j:fill(j) for j in range(4)]); z=sum(g(10+j) for j in range(4))
+        if ('blood' in os.uname().release and z<(u-400)*s.f_bsize) or z>u*s.f_bsize: no(d,'full at',z//s.f_bsize,'blocks of',u)
+        os.close(h); os.sync(); assert c.umount2(d.encode(),0)==0; assert m()==0
+        for j in range(4): open(n+'f%d'%j,'rb').read()==b'%c'%(97+j)*g(10+j) or no(d,'full: bytes of',j,'after mount',os.stat(n+'f%d'%j).st_size,g(10+j)); os.unlink(n+'f%d'%j)
+        os.unlink(n+'f'); open(n,'rb').read()==e or no(d,'the last one after mount')
+    return t
+MEM = '/tmp/mem'
+for w in (places, grow, cuts, over, shared, blocks, rules, ends):
     for d, disk in (('/tmp/mem', 0), ('/tmp/disk', 1))[:2 if DISK else 1]:
         b = g(8000); w(d, disk); print(w.__name__, 'on a disk' if disk else 'in memory', 'right' if g(8000) == b else 'wrong', flush=True); seed += 1

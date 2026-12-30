@@ -220,6 +220,13 @@ fn near_rest(mut w: World, k: u64) needs { K, std.Unsafe } {
     for i in 0..r64(q) { drop_frame(mut w, (r32(q + K_PAGES + i * 4) & ~K_EMPTY).to_u64()) }
     w64(q, 0)
 }
+/// The stock of a seat is made full again once it is low.
+@inline fn near_fill(mut w: World, q: u64) needs { K, std.Unsafe } {
+    if r64(q) < (if w.fill_on { 64 } else { 16 }) {
+        while r64(q) < KEEP_MOST { let x = frame_dirty(mut w); if x == 0 { break }; let mark_ = if w.empty_on && !w.was_dirty { w.k_ns[0] += 1; K_EMPTY } else { 0u32 }; w32(q + K_PAGES + r64(q) * 4, x.to_u32() | mark_); w64(q, r64(q) + 1) }
+        w64(q + K_REFS, w.side.refs); w64(q + K_OWNER, w.side.owner); w64(q + K_ID, w.id.to_u64()); w64(q + K_HOST, w.b.host)
+    }
+}
 /// Before the program of this seat goes on: whether its faults may be answered without the lock, and what for.
 fn near_open(mut w: World, k: u64) needs { K, std.Unsafe } {
     let page = w.seats[k].page
@@ -261,10 +268,7 @@ fn near_open(mut w: World, k: u64) needs { K, std.Unsafe } {
     w64(c + C_ROOT, w.mms[m].root); w64(c + C_SOLO, if (w.mms[m].threads || w.mms[m].users != 1) && w.near_tease != 3 { 0 } else { 1 })
     // where memory is short nobody keeps a stock: four seats' would be a program's worth. Without one every fault goes the long way, which makes room
     if room_near(w) || w.lean { near_rest(mut w, k); return }
-    if r64(q) < (if w.fill_on { 64 } else { 16 }) {
-        while r64(q) < KEEP_MOST { let x = frame_dirty(mut w); if x == 0 { break }; let mark_ = if w.empty_on && !w.was_dirty { w.k_ns[0] += 1; K_EMPTY } else { 0u32 }; w32(q + K_PAGES + r64(q) * 4, x.to_u32() | mark_); w64(q, r64(q) + 1) }
-        w64(q + K_REFS, w.side.refs); w64(q + K_OWNER, w.side.owner); w64(q + K_ID, w.id.to_u64()); w64(q + K_HOST, w.b.host)
-    }
+    near_fill(mut w, q)
     w64(q + K_TEASE, w.near_tease)
     w64(page + S_WASH + W_TELL, if w.tell_first { 1 } else { 0 })
     w64(q + K_ROWS, if w.row_near { 16 } else { 0 })

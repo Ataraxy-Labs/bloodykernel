@@ -1,4 +1,4 @@
-/// write and pwrite without the one lock: over bytes a plain file has already, and behind its end as long as its last page has room.
+/// write and pwrite without the one lock: over bytes a plain file has already, and behind its end.
 ///
 /// Reads may go on while somebody has the one lock, because whoever changes what a card says takes it back first. For writes that would not do: all over the kernel the length and the times of a
 /// file are read, something is done, and then they are written back. So here it is one or the other: while a turn goes on nobody writes on this road, and a turn begins only when nobody does.
@@ -14,7 +14,12 @@
 /// What is new about the file lies on the card of its pages: its length, and when it was last written (P_TIME). The seat notes which card that is, and the next turn, whoever's it is, brings it home.
 /// What a stat remembers of the file is gone before its first byte changes, and nobody remembers anything new without a turn.
 ///
-/// Broken rules for tests: calls_tease=14 nobody looks whether a turn goes on, 15 the mark is not asked for, 16 the time is not noted, 17 two may write to one file at once. writes=off: all go the long way.
+/// A page that is new at the end comes out of the stock the seat has for page faults (near.blood), and is entered in the file's table right away, as a page that may be written. Nothing is made ahead that a file could show:
+/// what lies in the stock belongs to no file. World learns of such pages when a turn begins, as of the length: all from the old end to the new one are new, for nothing else is let in there (`pages_came`).
+/// Whether there is room for them is said beforehand: a turn ends with a word for each disk and each file system in memory (A_GROW) that says how many pages each seat may add to it before the next one. All seats
+/// together never get more than is left, so a page is never made that has no place. When little is left the word is 0, and the long way finds out where exactly it ends.
+///
+/// Broken rules for tests: calls_tease=22 new pages are not counted, 23 nor put on the list for the disk, 24 what was in a new page before stays, 25 nobody asks whether there is room. calls_tease=14 nobody looks whether a turn goes on, 15 the mark is not asked for, 16 the time is not noted, 17 two may write to one file at once. writes=off: all go the long way.
 namespace kern
 
 /// Words of a seat's page, behind those of forks.blood: that it writes; how many cards have news, and which.
@@ -23,12 +28,16 @@ const S_NEWS: u64 = 80904
 const S_NEWS_AT: u64 = 80912
 const NEWS_MOST: u64 = 16
 const S_FSIZE: u64 = 81040 // how long the program may make a file
+const S_MADE: u64 = 81048 // how many pages this seat has put into files since the last turn
 /// Words of the page all seats read, each in a line of its own but for the last two: a turn goes on; somebody wrote since the last one; the number that all cards have to have, and when the disks are due.
 const A_HELD: u64 = A_SAID + 320
 const A_WROTE: u64 = A_SAID + 384
 const A_ERA: u64 = A_SAID + 448
 const A_BEAT: u64 = A_SAID + 456
-/// Words of the card of a file's pages: who writes to it now; whether anybody may (the number | 2 | 1 when it lies on a disk); when it was written, 0: World knows.
+/// How many pages each seat may add until the next turn, for each of the file systems in `grows`; the first word is not used.
+const A_GROW: u64 = A_SAID + 512
+const GROW_WORDS: u64 = 8
+/// Words of the card of a file's pages: who writes to it now; whether anybody may (the number | which word of A_GROW << 3 | 4 when new pages may come at its end | 2 | 1 when it lies on a disk); when it was written, 0: World knows.
 const P_BUSY: u64 = 4
 const P_WRITE: u64 = 48
 const P_TIME: u64 = 56
@@ -54,13 +63,59 @@ fn writes_wait(mut w: World) needs { K, std.Unsafe } {
 /// The last thing.
 @inline fn writes_go(mut w: World) needs { K, std.Unsafe } {
     if w.cards == 0 { return }
-    if w.beat_was != w.disks.next { w.beat_was = w.disks.next; w64(w.cards + A_BEAT, w.disks.next) }
+    // while files grow `beat_was` is NEVER after each turn, so that every other turn has only this one thing to look at
+    if w.beat_was != w.disks.next { w.beat_was = w.disks.next; w64(w.cards + A_BEAT, w.disks.next); if w.grow_live != 0 { grows_say(mut w) } }
     std.sync.fence(.Release)
     w32(w.cards + A_HELD, 0)
+}
+/// So many turns after the last new page the words are kept right; then they are 0, and most turns have nothing to do for them.
+const GROW_TURNS: u64 = 64
+@inline fn grows_live(mut w: World) { w.grow_live = GROW_TURNS; w.beat_was = NEVER }
+fn grows_say(mut w: World) needs { std.Unsafe } {
+    w.grow_live -= 1
+    if w.grow_live != 0 { w.beat_was = NEVER }
+    for i in 1..GROW_WORDS { if w.grows[i] == 0 { break }; w64(w.cards + A_GROW + i * 8, if w.grow_live == 0 { 0 } else { grow_left(w, w.grows[i]) }) }
+}
+/// Which file system in memory or which disk a file takes its room from; 0: nobody counts. One without a limit may get one later, so it has a word too.
+@inline fn grow_key(w: World, n: Node) -> u64 { if n.disk != 0 { w.disks.kept[n.disk.to_u64() - 1].fs + 1 } else if n.sb != 0 { 1u64 << 32 | n.sb.to_u64() } else { 0 } }
+/// How many pages each seat may add there. For a disk as `light_io` has it, with a write of the greatest length to spare.
+fn grow_left(w: World, key: u64) -> u64 {
+    let n: u64 = 0
+    if key >> 32 != 0 { let s = key & 0xffffffff; if s < w.sbs.len() { n = if w.sbs[s].room == 0 { NEAR_MOST } else { less(w.sbs[s].room, w.sbs[s].used) } } } else if key <= w.disks.all.len() {
+        let d = key - 1
+        let full = less(w.disks.all[d].free, 64) * w.disks.all[d].bs
+        n = less(std.num.min(less(full, 65536 + RING) / PG, std.num.min(16384, w.disks.total / 16)), w.disks.all[d].dirties)
+    }
+    std.num.min(n / w.seats.len(), NEAR_MOST)
+}
+/// No seat has more in its stock.
+const NEAR_MOST: u64 = 96
+/// Which word is about this file system. When all are taken the last one changes hands, and every file is asked about again.
+fn grow_word(mut w: World, key: u64) -> u64 needs { std.Unsafe } {
+    if key == 0 { return 0 }
+    let i: u64 = 1
+    while i < GROW_WORDS && w.grows[i] != 0 && w.grows[i] != key { i += 1 }
+    if i == GROW_WORDS { i = GROW_WORDS - 1; writes_void(w) }
+    w.grows[i] = key; grows_live(mut w)
+    i
+}
+/// Pages `a` to `b` of a file came without the lock, all behind its end: what `page_to_write` and `page_of` do for one.
+fn pages_came(mut w: World, ino: u32, n: Node, a: u64, b: u64) needs { K, std.Unsafe } {
+    grows_live(mut w)
+    if w.calls_tease == 22 { return }
+    w64(n.pages - 8, r64(n.pages - 8) + (b - a))
+    if n.sb != 0 { w.sbs[n.sb.to_u64()].used += b - a }
+    if w.asides.len() > 0 { for i in a..b { aside_used(mut w, ino, i) } }
+    if n.disk == 0 || w.calls_tease == 23 { return }
+    let s = n.disk.to_u64() - 1
+    let d = w.disks.kept[s].fs
+    for i in a..b { listed(mut w, s, i); if strip_set(mut w.disks.kept[s].dirty, i) { w.disks.kept[s].ndirty += 1; w.disks.all[d].dirties += 1 } }
+    disk_hot(mut w, s)
 }
 /// As `touch` and the new length would have it. The card stays out and says the same as World; the counters have moved already.
 fn writes_home(mut w: World, k: u64) needs { K, std.Unsafe } {
     let page = w.seats[k].page
+    w64(page + S_MADE, 0)
     let m = r64(page + S_NEWS)
     if m == 0 { return }
     w64(page + S_NEWS, 0)
@@ -70,13 +125,15 @@ fn writes_home(mut w: World, k: u64) needs { K, std.Unsafe } {
         let n = w.nodes.get(ino.to_u64())
         if w.calls_tease != 16 { n.mtime = r64(c + P_TIME); n.ctime = n.mtime }
         w64(c + P_TIME, 0)
+        let had = pages_in(n.size)
         n.size = r64(c + P_SIZE)
+        if pages_in(n.size) > had { pages_came(mut w, ino, n, had, pages_in(n.size)) }
         if n.disk != 0 { disk_note(mut w, ino, n) }
         w.nodes.put(mut w.heap, ino.to_u64(), n)
     }
 }
 /// No card says any more that its file may be written.
-fn writes_void(w: World) needs { std.Unsafe } { if w.cards != 0 { w64(w.cards + A_ERA, r64(w.cards + A_ERA) + 4) } }
+fn writes_void(w: World) needs { std.Unsafe } { if w.cards != 0 { w64(w.cards + A_ERA, r64(w.cards + A_ERA) + 256) } }
 /// Page `i` of a file has just been written: whether that may be done again without the lock.
 fn page_hot_now(w: World, ino: u32, i: u64) needs { std.Unsafe } {
     if w.cards == 0 || !w.writes_on { return }
@@ -93,17 +150,24 @@ fn page_hot_now(w: World, ino: u32, i: u64) needs { std.Unsafe } {
 }
 /// The page goes to its disk now: the next write has to put it on the list again.
 @inline fn page_cold(n: Node, i: u64) needs { std.Unsafe } { let p = pg_row(n, i); if p != 0 && r32(p) & HOT != 0 { w32(p, r32(p) & ~HOT) } }
+/// Up to here (512 GB) a table lies in the kernel's small memory, whose addresses never mean anything else.
+const WIDEST: u64 = 1 << 27
 /// The program goes on after a write to open file `i`, whose card is out. Only when that write was in this very turn (`drop_ids` says so) it is certain that the file gives no rights to whoever runs it.
 fn write_tell(mut w: World, i: u64) needs { K, std.Unsafe } {
     let ino = w.files[i].ino
     if !w.writes_on || w.clean_ino != ino || w.asides.len() > 0 || must_land(w, i, 0) { return }
     let n = w.nodes.get(ino.to_u64())
     let q = card_pages(w.cards, n.pages)
-    if n.pages == 0 || r64(q + P_KEY) != n.pages || n.mode & 0xc00 != 0 || n.seals & 28 != 0 || n.ov != 0 { return }
+    if n.pages == 0 || n.room > WIDEST || r64(q + P_KEY) != n.pages || n.mode & 0xc00 != 0 || n.seals & 28 != 0 || n.ov != 0 { return }
     if n.disk != 0 { let d = w.disks.kept[n.disk.to_u64() - 1].fs; if !w.disks.all[d].on || w.disks.all[d].fixed || w.disks.all[d].raw || w.disks.all[d].broken || w.disks.all[d].sq != 0 || w.disks.all[d].us != 0 || w.disks.all[d].fat != 0 { return } }
     // somebody may want to hear of it
     if w.listen && (w.overs.len() > 0 || n.nlink == 0 || n.dent == 0 || ear_near(w, ino) || ear_near(w, w.dents.get(n.dent.to_u64()).parent)) { return }
-    w64(q + P_WRITE, r64(w.cards + A_ERA) | 2 | (if n.disk != 0 { 1 } else { 0 }))
+    // Only a file that has more than one page already: most are written once and stay small. A disk with small blocks has to hear which of them are written, and what a lost page held may not be zeros
+    let more = n.size > PG && n.host_len <= n.size && w.lost.len() == 0 && (n.disk == 0 || w.disks.all[w.disks.kept[n.disk.to_u64() - 1].fs].bs == PG)
+    // the next pages come out of the stock, which a short turn does not look after
+    if more && r64(w.seats[w.who].page + S_SPACE) != 0 && !room_near(w) && !w.lean { near_fill(mut w, w.seats[w.who].page + S_KEEP) }
+    let word = if more { let key = grow_key(w, n); grow_word(mut w, key) } else { 0 }
+    w64(q + P_WRITE, r64(w.cards + A_ERA) | word << 3 | (if more { 4 } else { 0 }) | 2 | (if n.disk != 0 { 1 } else { 0 }))
 }
 
 // ---- without the one lock from here on
@@ -155,20 +219,24 @@ fn write_near(page: u64, who: u64, b: u64, e: u64, c: u64, s: u64, va: u64, n: u
     rc
 }
 /// Whether the card `q` is about the file of the open card `c`, and says that it may be written. Every five seconds what is new goes to the disks, and only the long way looks at that.
-fn may_near(a: u64, c: u64, q: u64) -> bool needs { K, std.Unsafe } {
+@overflow(wrap) fn may_near(a: u64, c: u64, q: u64) -> bool needs { K, std.Unsafe } {
     let what = r64(c + F_WHAT); let may_ = r64(q + P_WRITE)
-    (what == 1 || what == 4) && r64(c + F_MORE) & M_WRITE != 0 && r64(q + P_KEY) == r64(c + F_KEY) && r64(q + P_INO) == r64(c + F_INO) && may_ & ~1u64 == r64(a + A_ERA) | 2 && (may_ & 1 == 0 || K.blk_since() < r64(a + A_BEAT))
+    (what == 1 || what == 4) && r64(c + F_MORE) & M_WRITE != 0 && r64(q + P_KEY) == r64(c + F_KEY) && r64(q + P_INO) == r64(c + F_INO) && may_ & ~0xffu64 == r64(a + A_ERA) && may_ & 2 != 0 && (may_ & 1 == 0 || K.blk_since() < r64(a + A_BEAT))
 }
-fn card_write(page: u64, c: u64, q: u64, s: u64, va: u64, n: u64, from_: u64, first: u64, at_: u64) -> i64 needs { K, std.Unsafe } {
+@overflow(wrap) fn card_write(page: u64, c: u64, q: u64, s: u64, va: u64, n: u64, from_: u64, first: u64, at_: u64) -> i64 needs { K, std.Unsafe } {
     let table = r64(q + P_KEY); let size = r64(q + P_SIZE); let room = r64(q + P_ROOM)
     let pos = if r64(c + F_MORE) & M_APPEND != 0 { size } else if at_ == AT_PLACE { r64(c + F_POS) } else { at_ }
-    // it may grow, but not leave a gap. A page that is new at the end is not there yet, and so for the long way, as are limits and places far away
-    if pos > size || pos + n > std.num.min(r64(page + S_FSIZE), MOST) || room == FAR { return LONG }
+    // it may grow, but not leave a gap. Limits and places far away are for the long way
+    if pos > size || pos + n > std.num.min(r64(page + S_FSIZE), MOST) { return LONG }
     let t = day_near(page, K.ticks())
     if t == 0 { return LONG }
     let host = r64(page + S_KEEP + K_HOST)
-    let i = pos / PG
-    while i * PG < pos + n { if hot_near(page, table, room, i) == 0 { return LONG }; i += 1 }
+    let i = pos / PG; let end = pages_in(pos + n); let had = pages_in(size)
+    let g: u64 = 0
+    while i < end && i < had { g = hot_near(page, table, room, i); if g == 0 { return LONG }; i += 1 }
+    // from here on there was no page yet
+    let new = i
+    if new < end && !new_near(page, q, table, room, new, end) { return LONG }
     if r64(q + P_TIME) == 0 {
         // the first since the last turn. What a stat says of the file is over before anybody can see a new byte
         let m = r64(page + S_NEWS)
@@ -180,24 +248,53 @@ fn card_write(page: u64, c: u64, q: u64, s: u64, va: u64, n: u64, from_: u64, fi
         std.sync.fence(.Release)
     }
     w64(q + P_TIME, t)
-    let done: u64 = 0
-    while done < n {
-        let k = std.num.min(n - done, PG - (pos + done) % PG)
-        let to = host + hot_near(page, table, room, (pos + done) / PG) * PG + (pos + done) % PG
-        if n == first { let _ = K.copy(to, from_ + done, k) } else { let _ = user_near(page, s, va, done, to, k, false) }
-        done += k
-    }
+    if new == end && pos / PG + 1 == end { let to = host + g * PG + pos % PG; if n == first { let _ = K.copy(to, from_, n) } else { let _ = user_near(page, s, va, 0, to, n, false) } } else { pages_write(page, table, room, s, va, n, from_, first, pos, new) }
     // the new length last: whoever reads up to there finds the bytes
     if pos + n > size { std.sync.fence(.Release); w64(q + P_SIZE, pos + n) }
     if at_ == AT_PLACE { w64(c + F_POS, pos + n) }
     n.to_i64()
 }
-/// The frame of page `i` of a file, when it may be written; else 0. As in file_copy a part of the table may not exist.
-@inline fn hot_near(page: u64, table: u64, room: u64, i: u64) -> u64 needs { K, std.Unsafe } {
+/// The bytes of a write to several pages, or to new ones: those from `new` on are put there out of the seat's stock.
+fn pages_write(page: u64, table: u64, room: u64, s: u64, va: u64, n: u64, from_: u64, first: u64, pos: u64, new: u64) needs { K, std.Unsafe } {
+    let host = r64(page + S_KEEP + K_HOST)
+    let done: u64 = 0
+    while done < n {
+        let i = (pos + done) / PG
+        let k = std.num.min(n - done, PG - (pos + done) % PG)
+        let mine = if i >= new { stock_near(page) } else { 0u32 }
+        let to = host + (if i >= new { (mine & ~K_EMPTY).to_u64() } else { hot_near(page, table, room, i) }) * PG + (pos + done) % PG
+        if n == first { let _ = K.copy(to, from_ + done, k) } else { let _ = user_near(page, s, va, done, to, k, false) }
+        if i >= new {
+            // the rest of it is zeros before anybody can find it
+            if mine & K_EMPTY == 0 && k < PG && r64(page + S_CTEASE) != 24 { let _ = K.fill(to + k, 0, PG - k) }
+            std.sync.fence(.Release)
+            w32(row_near(table, room, i), mine | HOT)
+        }
+        done += k
+    }
+}
+/// Whether pages `i` to `end`, behind the end of the file, may be put there out of the seat's stock.
+fn new_near(page: u64, q: u64, table: u64, room: u64, i: u64, end: u64) -> bool needs { K, std.Unsafe } {
+    let may_ = r64(q + P_WRITE); let made = r64(page + S_MADE) + (end - i); let word = may_ >> 3 & 31
+    if may_ & 4 == 0 || end > room || r64(page + S_KEEP) < end - i { return false }
+    if word != 0 && made > r64(r64(page + S_CARDS) + A_GROW + word * 8) && r64(page + S_CTEASE) != 25 { return false }
+    for j in i..end { let p = row_near(table, room, j); if p == 0 || K.there(p) & 2 == 0 || r32(p) != 0 { return false } }
+    w64(page + S_MADE, made)
+    true
+}
+/// The next page of the seat's stock, with the mark whether it is empty.
+@inline fn stock_near(page: u64) -> u32 needs { std.Unsafe } { let q = page + S_KEEP; let n = r64(q) - 1; w64(q, n); r32(q + K_PAGES + n * 4) }
+/// Where the entry of page `i` of a file lies, 0 when that part of the table does not exist, as in file_copy.
+@overflow(wrap) @inline fn row_near(table: u64, room: u64, i: u64) -> u64 needs { K, std.Unsafe } {
     if i >= room { return 0 }
     let p = i * 4 + table
     if room > FLAT { let y = table + i / 1024 * 8; if K.there(y) == 0 { return 0 }; let t = r64(y); if t == 0 { return 0 }; p = t + i % 1024 * 4 }
-    if K.there(p) == 0 { return 0 }
+    if K.there(p) == 0 { 0 } else { p }
+}
+/// The frame of page `i` of a file, when it may be written; else 0.
+@overflow(wrap) @inline fn hot_near(page: u64, table: u64, room: u64, i: u64) -> u64 needs { K, std.Unsafe } {
+    let p = row_near(table, room, i)
+    if p == 0 { return 0 }
     let g = r32(p)
     if g & HOT == 0 && r64(page + S_CTEASE) != 15 { 0 } else { (g & ~HOT).to_u64() }
 }
