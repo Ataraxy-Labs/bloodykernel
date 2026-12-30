@@ -42,7 +42,7 @@ const S_OUTS: u64 = 79144 // not 0 once a road has opened something since the se
 const S_OPENS: u64 = 79152 // 1: answers about opens may be given, 2: files too
 const S_SERIAL: u64 = 79160
 const S_SEAT: u64 = 79200
-const S_FREEN: u64 = 79208
+const S_FREEN: u64 = 79208 // how many of the free numbers are listed, and above bit 8 the edge: the free ones that are not listed are not below it
 const S_FREE: u64 = 79216
 const FREES: u64 = 4
 /// Words of a space's card, behind the ranges: whether a road opened or closed something since the last turn; how many numbers are free, which; whose they are.
@@ -91,7 +91,7 @@ fn opens_ready(mut w: World) needs { std.Unsafe } {
     let n: u64 = 0
     let i = w.procs[p].fd_low
     while n < FREES && i < most { if i >= w.procs[p].fds.len() || w.procs[p].fds[i].file == 0 { w64(l + 8 + n * 8, i); n += 1 }; i += 1 }
-    w64(l, n)
+    w64(l, i << 8 | n)
     if crew { w64(l - C_NUMN + C_NUMWHO, w.procs[p].serial) }
     w64(page + S_SERIAL, w.procs[p].serial); w64(page + S_SEAT, k)
     w64(page + S_OPENS, if crew { 7 } else { 3 })
@@ -235,7 +235,7 @@ fn open_near(page: u64, f: u64, s: u64, x: u64) -> i64 needs { K, std.Unsafe } {
     let crew = may_ & 4 != 0
     let l = if crew { s + C_NUMN } else { page + S_FREEN }
     if crew && r64(s + C_NUMWHO) != r64(page + S_SERIAL) { return LONG }
-    let n = r64(l)
+    let n = r64(l) & 255
     if may_ & 2 == 0 || n == 0 || n > FREES { return LONG }
     let g = r64(page + S_CARDS)
     let who = r64(page + S_CALLS)
@@ -265,7 +265,7 @@ fn open_near(page: u64, f: u64, s: u64, x: u64) -> i64 needs { K, std.Unsafe } {
     let _ = K.swap32(1, 0, c)
     if !fine { return LONG }
     for j in 1..n { w64(l + j * 8, r64(l + 8 + j * 8)) }
-    w64(l, n - 1)
+    w64(l, r64(l) - 1)
     w64(page + S_NAMED, r64(page + S_NAMED) + 1)
     fd.to_i64()
 }
@@ -277,12 +277,16 @@ fn shut_near(page: u64, b: u64, e: u64, c: u64, fd: u64, l: u64) -> i64 needs { 
     if !fine {} else if ours { w64(b, 0); w64(c + C_OUT, 0) } else { fine = r64(c + F_WHAT) == 1 && r64(c + F_MORE) & 1 != 0 && shut_later(page, b, fd, l) }
     let _ = K.swap32(1, 0, c)
     if !fine { return LONG }
-    // the number is free again. All that are not in this list lie above all that ever were in it since the turn that made it
-    let n = std.num.min(r64(l), FREES)
+    // the number is free again. It goes into the list only from below the edge; what a full list has no room for is the new edge
+    let n = r64(l) & 255
+    let edge = r64(l) >> 8
+    if fd >= edge { return 0 }
+    let new = fd
+    if n >= FREES { n = FREES - 1; edge = std.num.max(fd, r64(l + FREES * 8)); new = std.num.min(fd, r64(l + FREES * 8)) }
     let j = n
-    while j > 0 && r64(l + j * 8) > fd { if j < FREES { w64(l + 8 + j * 8, r64(l + j * 8)) }; j -= 1 }
-    if j < FREES { w64(l + 8 + j * 8, fd) }
-    w64(l, std.num.min(n + 1, FREES))
+    while j > 0 && r64(l + j * 8) > new { w64(l + 8 + j * 8, r64(l + j * 8)); j -= 1 }
+    w64(l + 8 + j * 8, new)
+    w64(l, edge << 8 | n + 1)
     0
 }
 /// World will hear that this descriptor is closed. The card is out first and `S_SHUTS` is looked at after that; who takes that word away looks at the cards afterwards.

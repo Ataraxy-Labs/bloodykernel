@@ -290,9 +290,10 @@ const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040
         if x >= 470 { return 1 }
         // three old calls that `asked` turns into others: stat, lstat, access
         let n = if x == 4 || x == 6 { 79u64 } else if x == 21 { 48u64 } else { CALLS86[x].to_u64() }
-        if n >= 320 || SHORT[n / 64] >> n % 64 & 1 == 0 { return 1 }
-        let g = if n >= 63 && n <= 68 { light_io(mut w, n) } else { 0 }
-        if g == 0 && n >= 63 && n <= 68 { return 1 }
+        let io = n >= 63 && n <= 68; let rights = n == 52 || n == 55 // fchmod, fchown
+        if !rights && (n >= 320 || SHORT[n / 64] >> n % 64 & 1 == 0) { return 1 }
+        let g = if io { light_io(mut w, n) } else if rights { light_rights(w) } else { 0 }
+        if g == 0 && (io || rights) { return 1 }
         // when memory is short the long road makes room. Not here: what that writes into F_DO (forget these pages) would be wiped out below, and by our caller
         if w.frames_made >= w.disks.look_at || K.kern_short() != 0 { return 1 }
         if w.heap.wait.len() > 0 { w.heap.settle() }
@@ -309,6 +310,8 @@ const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040
             63 => { calm_ = w.files[g].kind == F_REG || w.files[g].kind == F_NULL || w.files[g].kind == F_ZERO; let rc = read_file(mut w, g, b, c, .None); let p = w.tasks[t].proc; w.procs[p].syscr += 1; if rc > 0 { w.procs[p].rchar += rc.to_u64() }; rc }
             64 => { calm_ = w.files[g].kind == F_REG || w.files[g].kind == F_NULL || w.files[g].kind == F_ZERO; let rc = write_file(mut w, g, b, c, .None); let p = w.tasks[t].proc; w.procs[p].syscw += 1; if rc > 0 { w.procs[p].wchar += rc.to_u64() }; rc }
             80 => stat_open(mut w, a, b),
+            52 => { w.at_m = w.files[g].m; sys_chmod(mut w, w.files[g].ino, b.to_u32()) }
+            55 => { w.at_m = w.files[g].m; sys_chown(mut w, w.files[g].ino, b.to_u32(), c.to_u32()) }
             22 => {
                 let d = six.d & 0xffffffff
                 let rc = sys_epoll_wait(mut w, a, b, c & 0xffffffff, if d >> 31 != 0 { .None } else { .Some(d * 1000000) })
@@ -383,9 +386,32 @@ fn talks(w: World, t: u64, f: u64) -> bool needs { std.Unsafe } {
     let k = w.files[g].kind
     k == F_READ_END || k == F_WRITE_END || k == F_PAIR || k == F_COUNT || k == F_SO
 }
-/// Calls that make and remove names: open, rename, mkdir, rmdir, link, unlink, symlink, openat, mkdirat, unlinkat, renameat, renameat2. Mostly nobody is woken by them, so
-/// that no alarm has to be there. A name on a disk that has to be asked for takes the whole turn (`seat_odd`).
-const NAMES: [u64; 12] = [2, 82, 83, 84, 86, 87, 88, 257, 258, 263, 264, 316]
+/// Calls that make and remove names or say whose a file is: open, rename, mkdir, rmdir, creat, link, unlink, symlink, chmod, fchmod, chown, fchown, lchown, openat, mkdirat, fchownat, unlinkat, renameat,
+/// linkat, symlinkat, fchmodat, renameat2, fchmodat2. Mostly nobody is woken by them, so that no alarm has to be there. A name on a disk that has to be asked for takes the whole turn (`seat_odd`).
+const NAMES: [u64; 5] = [0x4, 0x7dfc0000, 0, 0, 0x1000000000001796]
+@inline fn names_nr(x: u64) -> bool { if x < 320 { NAMES[x / 64] >> x % 64 & 1 != 0 } else { x == 452 } }
+/// Such a call by a program about which nothing is rare: `step`, `front` and `disk_call` would look at what else a call can need, one after the other, and find that it is nothing. False: they have to.
+fn names_step(mut w: World, t: u64) -> bool needs { K, std.Unsafe } {
+    if !w.lean_still || w.group_on || w.mine_n > 0 || w.tasks[t].fill_to != 0 || w.heap.wait.len() > 0 || w.swap_due.len() > 0 || w.swaps.len() > 0 || w.disks.fats.len() > 0 || w.disks.prompt || w.disks.lands.len() > 0 { return false }
+    if w.disks.hot.len() + w.disks.open_.len() > 0 && K.blk_since() > w.disks.next { return false }
+    for e in w.disks.all { if e.on && !e.fixed && e.ifree < e.nhot + 16 { return false } }
+    w.asked_in = false; w.tasks[t].hears = false; w.tasks[t].timed = false; w.tasks[t].away = false
+    if w.mounted { w.start_m = 0; w.at_m = 0 }
+    let nr = asked(mut w)
+    disk_fits(mut w)
+    w.may_hold = may_hold(w, nr)
+    w.in_call = true
+    w.disks.call_from = w.frames_made + 1
+    let rc = call(mut w, nr)
+    w.disks.call_from = 0
+    if w.disks.call_full { rc = full_again(mut w, nr, rc) }
+    w.in_call = false; w.may_hold = false
+    if w.disk_held { w.disk_held = false; if rc < 0 { rc = BLOCK } }
+    if rc == BLOCK { all_rest(mut w) }
+    let id = w.tasks[t].tid
+    step_ends(mut w, t, id, nr, 0, rc)
+    true
+}
 /// Either kind of call where `short_one` had no answer (`r` as it said): it is asked in full, but the rest of the turn is only gone through when it changed more than who is ready.
 fn seat_steps(mut w: World, k: u64, t: u64, f: u64, r: u64) -> u64 needs { K, std.Unsafe } {
     if w.tasks[t].short_at != w.stir || w.stir != w.still_stir || w.calls & 63 == 63 || w.made > w.sweep_at || net_first(w) || w.disks.flight != 0 || w.disks.landing != 0 { return r }
@@ -394,7 +420,7 @@ fn seat_steps(mut w: World, k: u64, t: u64, f: u64, r: u64) -> u64 needs { K, st
     near_back(mut w, k)
     w.calls += 1
     w.tick_ = 0
-    step(mut w)
+    if !names_nr(r64(f + X_AX) & 0xffffffff) || !names_step(mut w, t) { step(mut w) }
     w.tick_ = 0
     if w.ended || w.stopped.len() > 0 || w.pour_ || !w.loaded || w.cur != t || w.tasks[t].state == 2 { return 2 }
     let nr = r64(f + 64)
@@ -404,7 +430,7 @@ fn seat_steps(mut w: World, k: u64, t: u64, f: u64, r: u64) -> u64 needs { K, st
     call_done(mut w)
     rouse(mut w)
     if r64(f + F_CARD) != w.stir { who_card(mut w, f, t) }
-    calls_tell(mut w)
+    tell_after(mut w, t, f)
     w.seats[k].turn_at = w.turn_at
     0
 }
@@ -444,6 +470,12 @@ fn reads_plain(w: World, t: u64, fd: u64) -> u64 {
     if f == 0 || w.files[f].kind != F_READ_END || w.files[f].flags & (O_NONBLOCK | O_PATH) != 0 || w.pipes[w.files[f].a].packet { return ALL }
     w.files[f].a
 }
+/// `calls_tell` after a short way. A call that names a file, but opens and closes nothing, leaves the free descriptors and the signals' rules as this seat's last turn wrote them. Not with threads: theirs lie
+/// on the card of their space, and each turn takes them back.
+fn tell_after(mut w: World, t: u64, f: u64) needs { K, std.Unsafe } {
+    let x = r64(f + X_AX) & 0xffffffff
+    if names_nr(x) && x != 2 && x != 85 && x != 257 && w.cards != 0 && !w.mms[w.procs[w.tasks[t].proc].mm].threads { small_tell(w); owe_tell(mut w); if w.brought.len() > 0 { brought_out(mut w) } } else { calls_tell(mut w) }
+}
 /// The short way of a seat, with the lock in hand: what `seat_turn` would find unchanged is not looked at. Answers what `short_one` does, 1 also when anything asks for the
 /// whole turn. What moves `stir` or `events`, leaves pages to forget, or wants another seat's or the poller's eye goes the long way after the answer.
 fn seat_short(mut w: World, k: u64) -> u64 needs { K, std.Unsafe } {
@@ -459,7 +491,7 @@ fn seat_short(mut w: World, k: u64) -> u64 needs { K, std.Unsafe } {
     user_done(mut w)
     let r = short_one(mut w, t, f)
     if r == 1 && w.timer_on && r64(f + X_AX) & 0xffffffff == 0 { r = seat_waits(mut w, k, t, f); if r != 1 { return r } }
-    if (r == 1 || r == 3) && (w.timer_on && talks(w, t, f) || NAMES.any({ y => y == r64(f + X_AX) & 0xffffffff })) { return seat_steps(mut w, k, t, f, r) }
+    if (r == 1 || r == 3) && (w.timer_on && talks(w, t, f) || names_nr(r64(f + X_AX) & 0xffffffff)) { return seat_steps(mut w, k, t, f, r) }
     if r == 2 && w.timer_on && w.tasks[t].state == 1 { let nr = r64(f + 64); watch_news(mut w, t, nr); return seat_hands(mut w, k, t, f) }
     if r == 4 { return if seat_passes(mut w, k, t, f) { 0 } else { 2 } }
     // all it did was wake somebody: he is called, and this program goes on. Its alarm is set, so whoever gets no processor now has his turn when that rings
@@ -468,7 +500,7 @@ fn seat_short(mut w: World, k: u64) -> u64 needs { K, std.Unsafe } {
     if w.poke || w.repoll || r64(f + F_DO) & 14 != 0 || w.tasks[t].pending | w.procs[w.tasks[t].proc].pending != 0 { return 2 }
     if told { rouse(mut w) }
     if r64(f + F_CARD) != w.stir { who_card(mut w, f, t) }
-    calls_tell(mut w)
+    tell_after(mut w, t, f)
     w.seats[k].turn_at = w.turn_at // a call that asks for processor time has charged for it up to now
     0
 }
@@ -558,6 +590,13 @@ fn light_io(mut w: World, n: u64) -> u64 needs { K, std.Unsafe } {
     if must_land(w, f, 0) { return 0 }
     let e = k - 1
     if w.disks.all[e].dirties <= std.num.min(16384, w.disks.total / 16) && (w.disks.all[e].dirties * PG + len + 65536) / w.disks.all[e].bs + 64 <= w.disks.all[e].free { f } else { 0 }
+}
+/// The open file whose rights or owner change, when that is one in memory: on a disk `names_step` has to look first. 0: the long way.
+fn light_rights(w: World) -> u64 needs { std.Unsafe } {
+    let f = open_true(w, r64(w.c.frame + X_DI))
+    if f == 0 || w.overs.len() > 0 { return 0 }
+    let ino = w.files[f].ino
+    if ino == 0 || ino & PROC != 0 || w.nodes.get(ino.to_u64()).disk != 0 { 0 } else { f }
 }
 fn rare_things(mut w: World, t: u64) {
     let p = w.tasks[t].proc
@@ -967,7 +1006,7 @@ fn stat_open(mut w: World, fd: u64, out: u64) -> i64 needs { K, std.Unsafe } {
     let blocks = blocks_told(mut w, n) + aside_count(w, ino, n) * 8
     let to = user(mut w, out, true)
     if to == 0 { return -14 }
-    six_to(to, Six { a: dev, b: id, c: n.nlink.to_u64(), d: (n.mode | (if n.kind == N_FILE { 0x8000 } else if n.kind == N_DIR { 0x4000 } else { 0xa000 })).to_u64() | n.uid.to_u64() << 32, e: n.gid.to_u64(), g: n.rdev.to_u64() })
+    six_to(to, Six { a: dev, b: id, c: links_told(mut w, n, ino).to_u64(), d: (n.mode | (if n.kind == N_FILE { 0x8000 } else if n.kind == N_DIR { 0x4000 } else { 0xa000 })).to_u64() | n.uid.to_u64() << 32, e: n.gid.to_u64(), g: n.rdev.to_u64() })
     six_to(to + 48, Six { a: n.size, b: 4096, c: blocks, d: stamp_s(n.atime), e: stamp_n(n.atime), g: stamp_s(n.mtime) })
     six_to(to + 96, Six { a: stamp_n(n.mtime), b: stamp_s(n.ctime), c: stamp_n(n.ctime), d: 0, e: 0, g: 0 })
     0
@@ -980,7 +1019,7 @@ fn put_stat(mut w: World, va: u64, n: Node, id: u64, ino: u32) -> i64 needs { K,
 /// The 144 bytes of a stat.
 fn stat_words(mut w: World, s: u64, n: Node, id: u64, ino: u32) needs { K, std.Unsafe } {
     let _ = K.fill(s, 0, 144)
-    w64(s, dev_number(w)); w64(s + 8, id); w64(s + 16, links_told(w, n).to_u64()); w32(s + 24, n.mode | kind_bits(n.kind)); w32(s + 28, uid_seen(w, n.uid)); w32(s + 32, gid_seen(w, n.gid))
+    w64(s, dev_number(w)); w64(s + 8, id); w64(s + 16, links_told(mut w, n, ino).to_u64()); w32(s + 24, n.mode | kind_bits(n.kind)); w32(s + 28, uid_seen(w, n.uid)); w32(s + 32, gid_seen(w, n.gid))
     w64(s + 40, n.rdev.to_u64()); w64(s + 48, if n.kind == N_BLOCK { 0 } else { size_told(w, n) }); w64(s + 56, read_size(ino).to_u64()); w64(s + 64, if n.sb != 0 { blocks_of(w, n, ino) } else { blocks_told(mut w, n) + aside_count(w, ino, n) * 8 })
     w64(s + 72, stamp_s(n.atime)); w64(s + 80, stamp_n(n.atime))
     w64(s + 88, stamp_s(n.mtime)); w64(s + 96, stamp_n(n.mtime))

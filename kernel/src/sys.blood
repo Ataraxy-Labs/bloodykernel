@@ -855,6 +855,11 @@ fn step(mut w: World) needs { K, std.Unsafe } {
     if who_was.len() > 0 && t < w.tasks.len() && w.tasks[t].state != 2 { mine_moved(mut w, t, who_was[0]) }
     if (w.group_on || w.mine_n > 0) && t < w.tasks.len() && w.tasks[t].state != 2 { if w.tasks[t].own_in { own_swap(mut w, t) }; mirror(mut w, w.tasks[t].proc); if who_was.len() > 0 { mine_join(mut w, w.tasks[t].proc) } }
     if w.asyncs.len() > 0 { if w.dir_news.len() > 0 { let l = w.dir_news.clone(); w.dir_news = []; for x in l { dir_told(mut w, x) } }; if w.events != before { async_look(mut w) } }
+    step_ends(mut w, t, id, nr, was, rc)
+}
+/// The second half of `step`: task `t` gets its answer, or lies down when there is none yet.
+fn step_ends(mut w: World, t: u64, id: u32, nr: u64, was: u8, rc: i64) needs { K, std.Unsafe } {
+    let f = w.c.frame
     // exec and the end of a task leave nothing to answer
     if t >= w.tasks.len() || w.tasks[t].state == 2 { return }
     if w.tasks[t].tr && trace_mid(mut w, t, nr, rc, was, id) { return }

@@ -1,0 +1,35 @@
+memory own names: right 181 names 080acea7
+memory the same names: right one of four each time links right
+memory folders that move: right ['A', 'B']
+memory plain: ok ok ok ok ok ok ok 6
+memory again: ok ok ok ok ok ok ok 6
+memory moved away: ENOENT ENOENT ENOENT ENOENT ENOENT ENOENT ENOENT -
+memory again: ENOENT ENOENT ENOENT ENOENT ENOENT ENOENT ENOENT -
+memory a new one: ok ok ok ok ok ok ENOENT 6
+memory the first shut: ok EACCES ok EACCES ok EACCES EACCES 3
+memory it may be passed: ok ok ok ok ok ok ok 6
+memory the last may only be read: ok EACCES ok EACCES ok EACCES ok 3
+memory not entered: ok EACCES ok EACCES ok EACCES EACCES 3
+memory not listed: ok ok ok ok ok ok ok 6
+memory theirs: ok ok ok ok ok ok ok 6
+memory no more: ok EACCES ok EACCES ok EACCES EACCES 3
+memory exchanged: ok ok ok ok ok ok ok 6
+memory and back: ok ok ok ok ok ok ok 6
+memory a link: ok ok ok ok ok ok ok 6
+memory a link elsewhere: ok ok ok ok ok ok ok 6
+memory a file: ENOTDIR ENOTDIR ENOTDIR ENOTDIR ENOTDIR ENOTDIR ENOTDIR -
+memory a folder: ok ok ok ok ok ok ok 6
+memory mounted over: ok ok ok ok ok ok ENOENT 6
+memory unmounted: ok ok ok ok ok ok ok 6
+memory mounted higher up: ENOENT ENOENT ENOENT ENOENT ENOENT ENOENT ENOENT -
+memory with folders: ok ok ok ok ok ok ENOENT 6
+memory unmounted: ok ok ok ok ok ok ok 6
+memory bound: ok ok ok ok ok ok ok 6
+memory only to read: EROFS EROFS EROFS EROFS EROFS EROFS EROFS 0
+memory no more: ok ok ok ok ok ok ok 6
+memory from where it stands: ok ok ok ok ok ok ok ok ['r1', 'r2', 'r4', 'r5', 'r6'] ENOENT ENOENT
+memory made anew: ok ok ok ok ok ok ENOENT 6
+memory other tops: ok ok ok ok ok ['a', 'b'] ['a', 'b', 'c']
+memory another view: ok ok ok ['a', 'b', 'v', 'v4'] ['a', 'b', 'c', 'v2', 'v3']
+memory times: 1100 1100 1111 1100 1100 1100 1100 1100 1111 0100 0000
+memory descriptors: right

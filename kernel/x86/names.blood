@@ -155,6 +155,76 @@ fn note_lay(mut w: World, op: u64, n: u64, rc: i64) -> u64 needs { K, std.Unsafe
     e
 }
 
+/// The way to a folder. A program makes, renames and removes one name after the other in the same few folders, and each time the whole path was gone from its start. So each seat remembers where the last
+/// ones led: for which number of `who_asks`, the text up to the last name (its bytes eight in a word, zeros behind), the folder and its mount. It stands on every folder a name was looked up in on the way,
+/// as an answer does, but not on the folder it leads to: that one changes with every name. Whether the program may look into that is asked anew. A way with links or `..` in it is not remembered, nor one
+/// through /proc.
+pub struct Trail { who: u64 = 0, len: u64 = 0, text: Vec<u64> = [], dir: u32 = 0, m: u32 = 0, deps: Vec<(u64, u64)> = [] }
+const WAYS: u64 = 4
+/// Where the last name of `path` begins. 0: there is only one, or nothing may be remembered now.
+fn way_cut(mut w: World, start: u32, m: u32, path: [u8]) -> u64 needs { std.Unsafe } {
+    if !w.ways_on || w.rules != 0 || w.rec_on || w.disks.served.len() > 0 || w.mounted && m == 0 || !note_may(w) { return 0 }
+    if path[0] != '/' { let p = me(w); if start != w.procs[p].cwd || m != w.procs[p].own.cwd_m { return 0 } }
+    let i = path.len()
+    while i > 0 && path[i - 1] == '/' { i -= 1 }
+    while i > 0 && path[i - 1] != '/' { i -= 1 }
+    w.way_deps.clear()
+    if i > PATH_MOST { 0 } else { i }
+}
+@inline fn way_place(w: World, cut: u64, c: u8) -> u64 { w.who * WAYS + (cut + c.to_u64()) % WAYS }
+/// A name that is not the last is looked up in `dir`.
+fn way_step(mut w: World, dir: u32) { w.way_deps.push(if dir & PROC != 0 { SQ_NONE } else { gen_node(dir) }) }
+fn way_keep(mut w: World, path: [u8], cut: u64, dir: u32, m: u32) needs { std.Unsafe } {
+    if dir & PROC != 0 || w.way_deps.len() > 20 || w.way_deps.contains(SQ_NONE) { return }
+    let i = way_place(w, cut, if cut > 1 { path[cut - 2] } else { 0 })
+    while w.ways.len() <= i { w.ways.push(Trail {}) }
+    let l: Vec<(u64, u64)> = []
+    for g in w.way_deps { l.push((g, r64(w.names + g * 8))) }
+    let text: Vec<u64> = Vec.filled((cut + 7) / 8, 0)
+    for k in 0..cut { text[k / 8] = text[k / 8] | path[k].to_u64() << (k % 8 * 8) }
+    w.ways[i] = Trail { who: w.procs[w.tasks[w.cur].proc].who, len: cut, text: move text, dir, m, deps: move l }
+}
+/// What `walk_own` would find, for a path that is a remembered way and one plain name behind it. The text is taken from the program once, into the seat's page, for the program may change it meanwhile.
+/// False: the long way has to look, and nothing has happened yet. It also says what is wrong with a path.
+@overflow(wrap) fn way_find(mut w: World, fd: u64, va: u64, follow: bool, mut out: Walked) -> bool needs { K, std.Unsafe } {
+    if !w.ways_on || w.rules != 0 || w.rec_on || w.trace || w.overs.len() > 0 || w.disks.served.len() > 0 || w.disks.fats.len() > 0 || !note_may(w) { return false }
+    let h = user(mut w, va, false)
+    if h == 0 { return false }
+    let room = std.num.min(PG - va % PG, PATH_MOST)
+    let n = text_len(h, room)
+    if n == 0 || n == room { return false }
+    let b = w.seats[w.who].page + S_PATH
+    w64(b + n / 8 * 8, 0)
+    let _ = K.copy(b, h, n)
+    if text_len(b, n) != n { return false }
+    let i = n
+    while i > 0 && r8(b + i - 1) != '/' { i -= 1 }
+    let len = n - i
+    if i == 0 || len == 0 || len > 255 || (r8(b + i) == '.' && (len == 1 || len == 2 && r8(b + i + 1) == '.')) || (r8(b) != '/' && fd & 0xffffffff != NO_DIR) { return false }
+    let k = way_place(w, i, if i > 1 { r8(b + i - 2) } else { 0 })
+    if k >= w.ways.len() || w.ways[k].len != i || w.ways[k].who != w.procs[w.tasks[w.cur].proc].who { return false }
+    for j in 0..i / 8 { if w.ways[k].text[j] != r64(b + j * 8) { return false } }
+    if i % 8 != 0 && (w.ways[k].text[i / 8] ^ r64(b + i / 8 * 8)) << (64 - i % 8 * 8) != 0 { return false }
+    if w.calls_tease != 28 { for d in w.ways[k].deps { if r64(w.names + d.0 * 8) != d.1 { return false } } }
+    let dir = w.ways[k].dir; let m = w.ways[k].m
+    if w.nodes.get(dir.to_u64()).kind != N_DIR || !w.nodes.get(dir.to_u64()).loaded || w.mounted && m == 0 { return false }
+    if w.procs[me(w)].own.user != 0 || w.procs[me(w)].euid != 0 || w.procs[me(w)].caps & 6 == 0 { let x = w.node(dir); if !may(w, seen(w, m, dir, x), 1) { return false } }
+    if w.mounted { look_through(mut w, m) }
+    let d = head(w, name_hash_at(w.heads_n, dir, b + i, len))
+    while d != 0 { let e = w.dents.get(d.to_u64()); if e.parent == dir && e.len.to_u64() == len && same_bytes(e.name, b + i, len) { break }; d = e.next }
+    let ino = if d == 0 { 0 } else { w.dents.get(d.to_u64()).ino }
+    if ino & PROC != 0 { return false }
+    if ino != 0 && w.mounted { let nm = m; let top_ = ino; over(w, mut nm, mut top_); if nm != m || top_ != ino { return false } }
+    let link = ino != 0 && w.kind_of(ino) == N_LINK
+    if link && follow { return false }
+    if w.noting { w.noted = raw_bytes(b, n); for x in w.ways[k].deps { w.deps.push(x.0) }; note_dep(mut w, dir); w.hit_deps = w.deps.len(); w.hit_m = m; if ino != 0 { note_dep(mut w, ino); w.hit_dir = dir; w.hit_left = len; w.hit_ino = ino } else { w.miss_dir = dir; w.miss_left = len } }
+    if ino == 0 || !out.bare { out.name = raw_bytes(b + i, len) }
+    w.by_task = false; w.start_m = 0; w.at_m = m
+    out.slash = false; out.link = link; out.dir = dir; out.ino = ino; out.m = if ino == 0 { 0 } else { m }; out.dm = m; out.pm = m
+    true
+}
+fn same_bytes(a: u64, b: u64, n: u64) -> bool needs { std.Unsafe } { for i in 0..n { if r8(a + i) != r8(b + i) { return false } }; true }
+
 // ---- without the one lock from here on
 
 /// Answers stat or access of a path from what is remembered. The space's lock is held.

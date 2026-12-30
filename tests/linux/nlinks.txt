@@ -1,0 +1,20 @@
+memory new: 2 above 2
+memory two in it: 4 2 4
+memory files, links, pipes: 4 2 2
+memory less of them: 4
+memory one gone: 3
+memory another name: 3
+memory moved: 2 3 2
+memory over an empty one: 3 2
+memory and in the same: 3
+memory a file moved: 3 2
+memory a folder for a file: 2 3
+memory and back: 3 2
+memory a folder for a folder: 3 3 3 2
+memory gone but open: 0 0 above 3
+memory open, others change it: [3, 4, 5, 4, 3, 3]
+memory by turns: right 0 right 0 right 0
+memory four at once: right True
+overlay: 1 1 3 3 and more 1 1 1 4 3 on top 6 4 4
+groups: 1 2 4 3
+others: 2 2 1 2

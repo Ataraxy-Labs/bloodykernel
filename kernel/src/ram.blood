@@ -202,7 +202,8 @@ fn Table.spot<T: std.Copy>(mut t: Table<T>, mut h: Heap, i: u64) -> u64 needs { 
     p - 1 + i % PER * size
 }
 fn Table.put<T: std.Copy>(mut t: Table<T>, mut h: Heap, i: u64, move v: T) needs { K, std.Unsafe } {
-    let p: std.ffi.MutPtr<T> = std.ffi.MutPtr.from_raw(t.spot(mut h, i))
+    let q = if i / PER < t.pages.len() { t.pages[i / PER] } else { 0 }
+    let p: std.ffi.MutPtr<T> = std.ffi.MutPtr.from_raw(if q & 1 != 0 { q - 1 + i % PER * std.mem.size_of<T>() } else { t.spot(mut h, i) })
     p.write(move v)
     if i >= t.len { t.len = i + 1 }
 }
