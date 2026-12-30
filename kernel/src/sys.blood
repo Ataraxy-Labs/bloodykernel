@@ -429,7 +429,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         69 => if d.to_i64() < 0 { -22 } else { sys_vec(mut w, a, b, c, .Some(d), false) },
         70 => if d.to_i64() < 0 { -22 } else { sys_vec(mut w, a, b, c, .Some(d), true) },
         71 => sys_copy(mut w, b, a, c, 0, d, false),
-        285 => if g != 0 { -22 } else { sys_copy(mut w, a, c, b, d, e, true) },
+        285 => if g & 0xffffffff != 0 { -22 } else { sys_copy(mut w, a, c, b, d, e, true) },
         72 => {
             let wait: Option<u64> = .None
             let rc = wait_of(mut w, e, mut wait)
