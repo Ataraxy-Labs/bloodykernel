@@ -1,0 +1,201 @@
+/// write and pwrite without the one lock: over bytes a plain file has already.
+///
+/// Reads may go on while somebody has the one lock, because whoever changes what a card says takes it back first. For writes that would not do: all over the kernel the length and the times of a
+/// file are read, something is done, and then they are written back. So here it is one or the other: while a turn goes on nobody writes on this road, and a turn begins only when nobody does.
+/// - A seat that writes says so on its page (S_WRITES), then makes sure that the word A_WROTE is not 0, and then looks whether a turn goes on (A_HELD). If so it takes that back and goes the long way.
+/// - Whoever takes the one lock sets A_HELD and then looks at A_WROTE. Only when that is not 0 it goes through the seats, waits for those that write, and writes down in World what they did.
+/// Each step with a barrier before the next one, so one of the two sees the other. A turn finds World right from its start to its end, and need not know that this road exists. Without the one lock nobody
+/// waits for it, so there is no circle; and all that could take long (pages of the program that are not there) is done before a seat says that it writes.
+///
+/// Which bytes may be written: a page whose entry in the file's table carries the mark HOT. `file_write` sets it once the page is in memory, belongs to this file alone and, for a file on a disk, is on the list
+/// of what has to be written there. When the disk has got it the mark goes (`file_put_out`), and so it does with the page. So what is written here is never forgotten: the page still waits for its disk.
+/// Which files: those that a long write has just looked at (`write_tell`), until anything is changed about their node (`node_moves`), a file gets a new attribute, or somebody wants to hear of changes.
+/// Those two have one number for all files (A_ERA): a word on a card that was written under another one says nothing.
+/// What is new about the file lies on the card of its pages: its length, and when it was last written (P_TIME). The seat notes which card that is, and the next turn, whoever's it is, brings it home.
+/// What a stat remembers of the file is gone before its first byte changes, and nobody remembers anything new without a turn.
+///
+/// Broken rules for tests: calls_tease=14 nobody looks whether a turn goes on, 15 the mark is not asked for, 16 the time is not noted, 17 two may write to one file at once. writes=off: all go the long way.
+namespace kern
+
+/// Words of a seat's page, behind those of forks.blood: that it writes; how many cards have news, and which.
+const S_WRITES: u64 = 80896
+const S_NEWS: u64 = 80904
+const S_NEWS_AT: u64 = 80912
+const NEWS_MOST: u64 = 16
+const S_FSIZE: u64 = 81040 // how long the program may make a file
+/// Words of the page all seats read, each in a line of its own but for the last two: a turn goes on; somebody wrote since the last one; the number that all cards have to have, and when the disks are due.
+const A_HELD: u64 = A_SAID + 320
+const A_WROTE: u64 = A_SAID + 384
+const A_ERA: u64 = A_SAID + 448
+const A_BEAT: u64 = A_SAID + 456
+/// Words of the card of a file's pages: who writes to it now; whether anybody may (the number | 2 | 1 when it lies on a disk); when it was written, 0: World knows.
+const P_BUSY: u64 = 4
+const P_WRITE: u64 = 48
+const P_TIME: u64 = 56
+/// Bits of F_MORE: the file was opened to be written, and need not be on the disk when a write is over; every write goes to its end.
+const M_WRITE: u64 = 2
+const M_APPEND: u64 = 4
+
+// ---- with the one lock
+
+/// The first thing in a turn: from here on nobody writes, and World knows of all that was written.
+@inline fn writes_stop(mut w: World) needs { K, std.Unsafe } {
+    if w.cards == 0 { return }
+    w.clean_ino = 0
+    if w.calls_tease != 14 { let _ = K.swap32(0, 1, w.cards + A_HELD) }
+    if r32(w.cards + A_WROTE) != 0 { writes_wait(mut w) }
+}
+fn writes_wait(mut w: World) needs { K, std.Unsafe } {
+    w32(w.cards + A_WROTE, 0)
+    std.sync.fence(.SeqCst)
+    if w.calls_tease != 14 { for k in 0..w.seats.len() { while r32(w.seats[k].page + S_WRITES) != 0 { let _ = K.add(0, w.seats[k].page + S_WRITES) } } }
+    for k in 0..w.seats.len() { writes_home(mut w, k) }
+}
+/// The last thing.
+@inline fn writes_go(mut w: World) needs { K, std.Unsafe } {
+    if w.cards == 0 { return }
+    if w.beat_was != w.disks.next { w.beat_was = w.disks.next; w64(w.cards + A_BEAT, w.disks.next) }
+    std.sync.fence(.Release)
+    w32(w.cards + A_HELD, 0)
+}
+/// As `touch` and the new length would have it. The card stays out and says the same as World; the counters have moved already.
+fn writes_home(mut w: World, k: u64) needs { K, std.Unsafe } {
+    let page = w.seats[k].page
+    let m = r64(page + S_NEWS)
+    if m == 0 { return }
+    w64(page + S_NEWS, 0)
+    for i in 0..m {
+        let c = r64(page + S_NEWS_AT + i * 8)
+        let ino = r64(c + P_INO).to_u32()
+        let n = w.nodes.get(ino.to_u64())
+        if w.calls_tease != 16 { n.mtime = r64(c + P_TIME); n.ctime = n.mtime }
+        w64(c + P_TIME, 0)
+        n.size = r64(c + P_SIZE)
+        if n.disk != 0 { disk_note(mut w, ino, n) }
+        w.nodes.put(mut w.heap, ino.to_u64(), n)
+    }
+}
+/// No card says any more that its file may be written.
+fn writes_void(w: World) needs { std.Unsafe } { if w.cards != 0 { w64(w.cards + A_ERA, r64(w.cards + A_ERA) + 4) } }
+/// Page `i` of a file has just been written: whether that may be done again without the lock.
+fn page_hot_now(w: World, ino: u32, i: u64) needs { std.Unsafe } {
+    if w.cards == 0 || !w.writes_on { return }
+    let n = w.nodes.get(ino.to_u64())
+    if n.pages == 0 || i >= n.room || n.room == FAR { return }
+    let p = pg_row(n, i)
+    if p == 0 || r32(p) & HOT != 0 { return }
+    if n.disk != 0 {
+        let s = n.disk.to_u64() - 1
+        // where a disk has small blocks, only some of the page may be meant for it
+        if !strip_has(w.disks.kept[s].dirty, i) || (w.disks.parts.len() > 0 && w.disks.parts.contains(s << 32 | i)) { return }
+    }
+    w32(p, r32(p) | HOT)
+}
+/// The page goes to its disk now: the next write has to put it on the list again.
+@inline fn page_cold(n: Node, i: u64) needs { std.Unsafe } { let p = pg_row(n, i); if p != 0 && r32(p) & HOT != 0 { w32(p, r32(p) & ~HOT) } }
+/// The program goes on after a write to open file `i`, whose card is out. Only when that write was in this very turn (`drop_ids` says so) it is certain that the file gives no rights to whoever runs it.
+fn write_tell(mut w: World, i: u64) needs { K, std.Unsafe } {
+    let ino = w.files[i].ino
+    if !w.writes_on || w.clean_ino != ino || w.asides.len() > 0 || must_land(w, i, 0) { return }
+    let n = w.nodes.get(ino.to_u64())
+    let q = card_pages(w.cards, n.pages)
+    if n.pages == 0 || r64(q + P_KEY) != n.pages || n.mode & 0xc00 != 0 || n.seals & 28 != 0 || n.ov != 0 { return }
+    if n.disk != 0 { let d = w.disks.kept[n.disk.to_u64() - 1].fs; if !w.disks.all[d].on || w.disks.all[d].fixed || w.disks.all[d].raw || w.disks.all[d].broken || w.disks.all[d].sq != 0 || w.disks.all[d].us != 0 || w.disks.all[d].fat != 0 { return } }
+    // somebody may want to hear of it
+    if w.listen && (w.overs.len() > 0 || n.nlink == 0 || n.dent == 0 || ear_near(w, ino) || ear_near(w, w.dents.get(n.dent.to_u64()).parent)) { return }
+    w64(q + P_WRITE, r64(w.cards + A_ERA) | 2 | (if n.disk != 0 { 1 } else { 0 }))
+}
+
+// ---- without the one lock from here on
+
+/// A turn went on just then, or somebody else wrote to the file.
+const AGAIN: i64 = -99998
+/// So long (in ticks, 100 us, and longer for a long write, since the one that goes on may copy as much) a write waits for that to be over, with nothing in hand that anybody could want. If it went the long way at once it would stand at the gate, and once a few do so there is
+/// always one with the lock and one who comes by: then all go the long way for good, though the short one is open to each.
+const TURN_WAIT: u64 = 2400
+/// Whether a write of `n` bytes may try now. `since`: when it began to wait, 0: it has not tried yet.
+fn turn_over(a: u64, n: u64, mut since: u64) -> bool needs { K, std.Unsafe } {
+    let most = TURN_WAIT + n / 4
+    if since == 0 && r32(a + A_HELD) == 0 { return true }
+    let now = K.ticks()
+    if since == 0 { since = now }
+    while r32(a + A_HELD) != 0 { if now - since > most { return false }; now = K.ticks() }
+    now - since <= most
+}
+
+/// Writes `n` bytes from `va` to the file whose open card is `c`. The space's lock is held. `at_`: where to, or AT_PLACE: where the file stands, which then moves.
+fn write_near(page: u64, who: u64, b: u64, e: u64, c: u64, s: u64, va: u64, n: u64, at_: u64) -> i64 needs { K, std.Unsafe } {
+    // the program's pages first. They stay where they are as long as the space's lock is held, so nothing can go wrong half way
+    let first = std.num.min(n, PG - va % PG)
+    let from_ = spot_near(page + S_KEEP, s, va, false)
+    if from_ == 0 { return LONG }
+    let k = first
+    while k < n { if va + k >= LIMIT || spot_near(page + S_KEEP, s, va + k, false) == 0 { return LONG }; k += PG }
+    if !K.swap32(0, 1, c) { return LONG }
+    let a = r64(page + S_CARDS)
+    let _ = K.swap32(0, 1, page + S_WRITES)
+    if r32(a + A_WROTE) == 0 { let _ = K.swap32(0, 1, a + A_WROTE) }
+    std.sync.fence(.SeqCst)
+    let rc = AGAIN
+    if r32(a + A_HELD) == 0 {
+        rc = LONG
+        // all that was read up to here may have changed in a turn that is over by now, so it is read again
+        let q = card_pages(a, r64(c + F_KEY))
+        if r64(page + S_CALLS) == who && r64(page + S_ROADS) & 32 != 0 && r64(b) == e && r64(c + C_OUT) != 0 && may_near(a, c, q) {
+            let mine = K.swap32(0, 1, q + P_BUSY)
+            let tries: u64 = 0
+            while !mine && tries < 200 { mine = r32(q + P_BUSY) == 0 && K.swap32(0, 1, q + P_BUSY); tries += 1 }
+            rc = if mine || r64(page + S_CTEASE) == 17 { card_write(page, c, q, s, va, n, from_, first, at_) } else { AGAIN }
+            if mine { std.sync.fence(.Release); w32(q + P_BUSY, 0) }
+        }
+    }
+    std.sync.fence(.Release)
+    w32(page + S_WRITES, 0)
+    let _ = K.swap32(1, 0, c)
+    rc
+}
+/// Whether the card `q` is about the file of the open card `c`, and says that it may be written. Every five seconds what is new goes to the disks, and only the long way looks at that.
+fn may_near(a: u64, c: u64, q: u64) -> bool needs { K, std.Unsafe } {
+    let what = r64(c + F_WHAT); let may_ = r64(q + P_WRITE)
+    (what == 1 || what == 4) && r64(c + F_MORE) & M_WRITE != 0 && r64(q + P_KEY) == r64(c + F_KEY) && r64(q + P_INO) == r64(c + F_INO) && may_ & ~1u64 == r64(a + A_ERA) | 2 && (may_ & 1 == 0 || K.blk_since() < r64(a + A_BEAT))
+}
+fn card_write(page: u64, c: u64, q: u64, s: u64, va: u64, n: u64, from_: u64, first: u64, at_: u64) -> i64 needs { K, std.Unsafe } {
+    let table = r64(q + P_KEY); let size = r64(q + P_SIZE); let room = r64(q + P_ROOM)
+    let pos = if at_ == AT_PLACE { r64(c + F_POS) } else { at_ }
+    // bytes that are new at the end, places far away and limits: the long way
+    if r64(c + F_MORE) & M_APPEND != 0 || pos >= size || n > size - pos || pos + n > r64(page + S_FSIZE) || room == FAR { return LONG }
+    let t = day_near(page, K.ticks())
+    if t == 0 { return LONG }
+    let host = r64(page + S_KEEP + K_HOST)
+    let i = pos / PG
+    while i * PG < pos + n { if hot_near(page, table, room, i) == 0 { return LONG }; i += 1 }
+    if r64(q + P_TIME) == 0 {
+        // the first since the last turn. What a stat says of the file is over before anybody can see a new byte
+        let m = r64(page + S_NEWS)
+        if m >= NEWS_MOST { return LONG }
+        w64(page + S_NEWS_AT + m * 8, q); w64(page + S_NEWS, m + 1)
+        w64(q + P_FACTS, 0)
+        let g = r64(page + S_NAMES)
+        if g != 0 { let x = g + gen_node(r64(q + P_INO).to_u32()) * 8; w64(x, r64(x) + 1); let y = g + gen_table(table) * 8; w64(y, r64(y) + 1) }
+        std.sync.fence(.Release)
+    }
+    w64(q + P_TIME, t)
+    let done: u64 = 0
+    while done < n {
+        let k = std.num.min(n - done, PG - (pos + done) % PG)
+        let to = host + hot_near(page, table, room, (pos + done) / PG) * PG + (pos + done) % PG
+        if n == first { let _ = K.copy(to, from_ + done, k) } else { let _ = user_near(page, s, va, done, to, k, false) }
+        done += k
+    }
+    if at_ == AT_PLACE { w64(c + F_POS, pos + n) }
+    n.to_i64()
+}
+/// The frame of page `i` of a file, when it may be written; else 0. As in file_copy a part of the table may not exist.
+@inline fn hot_near(page: u64, table: u64, room: u64, i: u64) -> u64 needs { K, std.Unsafe } {
+    if i >= room { return 0 }
+    let p = i * 4 + table
+    if room > FLAT { let y = table + i / 1024 * 8; if K.there(y) == 0 { return 0 }; let t = r64(y); if t == 0 { return 0 }; p = t + i % 1024 * 4 }
+    if K.there(p) == 0 { return 0 }
+    let g = r32(p)
+    if g & HOT == 0 && r64(page + S_CTEASE) != 15 { 0 } else { (g & ~HOT).to_u64() }
+}

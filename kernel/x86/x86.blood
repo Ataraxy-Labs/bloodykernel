@@ -1187,8 +1187,10 @@ fn seats_here() -> u64 needs { K } { let n: u64 = 0; let _ = K.get_sys(0xfff1, 0
             let stir0 = v[0].stir
             let copied0 = if tell { held_copied() } else { 0 }
             let wide0 = wide_of(v[0], true)
+            writes_stop(mut v[0])
             let to = take_turn(mut v[0], k, back, why, heard, c, bell)
             spaces_free(mut v[0])
+            writes_go(mut v[0])
             if tell { held_note(mut v[0], row, from_, got, stir0, copied0, wide0) }
             ears = if v[0].poller == k + 1 { if v[0].poll_input { 3 } else { 2 } } else { 0 }
             to

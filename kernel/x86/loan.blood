@@ -85,7 +85,7 @@ fn no_list(q: u64) needs { std.Unsafe } { w64(q + K_NOLIST, r64(q + K_NOLIST) + 
     // can make it: so it is asked for before it is read, as in file_copy
     let seen = (list + k * 4) / PG
     if fine && K.there(list + k * 4) == 0 { fine = false; no_list(q) }
-    if fine { let f = r32(list + k * 4).to_u64(); fine = f != 0 && f != zero && near_own(q, f * PG) }
+    if fine { let f = (r32(list + k * 4) & ~HOT).to_u64(); fine = f != 0 && f != zero && near_own(q, f * PG) }
     if fine {
         std.sync.fence(.Acquire)
         let prot = r64(c + C_RANGES + v * 24 + 16).to_u32()
@@ -101,7 +101,7 @@ fn no_list(q: u64) needs { std.Unsafe } { w64(q + K_NOLIST, r64(q + K_NOLIST) + 
             let y = list + i * 4
             if y / PG != seen && i < last { if K.there(y) == 0 { no_list(q); break }; seen = y / PG }
             if i < last && r64(x) == 0 {
-                let f = r32(list + i * 4).to_u64()
+                let f = (r32(list + i * 4) & ~HOT).to_u64()
                 if f != 0 && f != zero && near_own(q, f * PG) { w32(d + L_LIST + n * 4, f.to_u32()); n += 1; w64(x, entry(f, prot, true, true)) }
             }
             p += PG; x += 8

@@ -118,6 +118,7 @@ fn sys_inotify(mut w: World, nr: u64, a: u64, b: u64, c: u64) -> i64 needs { K, 
     let wd = w.files[f].b.to_u32()
     hold_ino(mut w, t.ino)
     ear_noted(mut w, t.ino)
+    writes_void(w)
     w.ears.push(Ear { file: f.to_u32(), wd, ino: t.ino, mask })
     // one more changes only what its own mask says; the whole list is looked at when one goes
     if !w.listen || (mask & 0x39 != 0 && !w.ears_use) { ears_weigh(mut w) }

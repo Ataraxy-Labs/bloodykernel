@@ -347,7 +347,7 @@ fn in_files(w: World, m: u64) -> (u64, u64) needs { K, std.Unsafe } {
 /// How many of the `n` entries at `q` show the frames that the file's table lists from `c` on. Programs ask for this while they work, so nothing is looked up twice.
 @overflow(wrap) fn same_in(q: u64, c: u64, n: u64) -> u64 needs { std.Unsafe } {
     let k: u64 = 0; let j: u64 = 0
-    while j < n { let e = r64(q + j * 8); if e & 1 != 0 && e & 0xfffffffff000 == RAM + r32(c + j * 4).to_u64() * PG { k += 1 }; j += 1 }
+    while j < n { let e = r64(q + j * 8); if e & 1 != 0 && e & 0xfffffffff000 == RAM + (r32(c + j * 4) & ~HOT).to_u64() * PG { k += 1 }; j += 1 }
     k
 }
 fn in_range(w: World, m: u64, v: Range) -> u64 needs { K, std.Unsafe } {

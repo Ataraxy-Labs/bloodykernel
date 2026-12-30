@@ -1239,7 +1239,7 @@ fn disk_hot(mut w: World, s: u64) {
 }
 /// Whether file `f` lies on a real disk, or is one.
 /// A mount with sync (1) or without it (2); 0: nothing was said.
-fn disk_prompt(mut w: World, ino: u32, how: u8) needs { std.Unsafe } { let k = disk_of(w, ino); if how != 0 && k > 0 { w.disks.all[k - 1].prompt = how == 1; if how == 1 { w.disks.prompt = true } } }
+fn disk_prompt(mut w: World, ino: u32, how: u8) needs { std.Unsafe } { let k = disk_of(w, ino); if how != 0 && k > 0 { w.disks.all[k - 1].prompt = how == 1; if how == 1 { w.disks.prompt = true }; writes_void(w) } }
 fn disk_prompted(w: World, ino: u32) -> bool needs { std.Unsafe } { let k = disk_of(w, ino); k > 0 && w.disks.all[k - 1].prompt }
 /// What chattr can set here beside what every file system knows: S on ext4.
 fn disk_marks(w: World, ino: u32) -> u32 needs { std.Unsafe } { let k = disk_of(w, ino); if k > 0 && !w.disks.all[k - 1].raw && w.disks.all[k - 1].sq == 0 && w.disks.all[k - 1].us == 0 && w.disks.all[k - 1].fat == 0 { 8 } else { 0 } }
@@ -1342,6 +1342,8 @@ fn disk_part(mut w: World, ino: u32, i: u64, lo: u64, hi: u64) needs { K, std.Un
     if strip_has(w.disks.kept[s].dirty, i) { now = now | (w.disks.parts.lookup(key) ?? all) }
     if lo == hi && lo > 0 { now = now & (1u32 << ((lo + bs - 1) / bs).to_u32()) - 1 }
     disk_moved(w, key >> 32)
+    // from now on somebody has to say which blocks of it are written, and writes.blood does not
+    if now != all { let n = w.nodes.get(ino.to_u64()); if n.pages != 0 && i < n.room { page_cold(n, i) } }
     if now == all { let _ = w.disks.parts.remove(key) } else { let _ = w.disks.parts.insert(key, now) }
     w.disks.part_now = true
 }
@@ -1577,6 +1579,7 @@ fn file_put_out(mut w: World, s: u64, k: i32, bs: u64, buf: u64) -> bool needs {
             let bits: u32 = if some_ { w.disks.parts.lookup(s << 32 | i) ?? 0xffffffff } else { 0xffffffff }
             if some_ { let _ = w.disks.parts.remove(s << 32 | i) }
             let f = pg(n, i).to_u64()
+            page_cold(n, i)
             for z in 0..std.num.max(PG / bs, 1) {
                 let l = i * PG / bs + z
                 if l >= end { break }
@@ -1779,9 +1782,9 @@ fn disk_sync_of(mut w: World, d: u64, only0: Vec<u64>, light: bool) -> i64 needs
             w.disks.kept[s].ino = i
             let _ = w.disks.all[d].nodes.insert(i.to_u64(), w.disks.kept[s].node)
             if n.kind == N_LINK && !link_out(mut w, s) { fine = false; break }
-            // whatever memory has of it is new to the disk
+            // whatever memory has of it is new to the disk. A page of zeros is not put on the list, so the next write to it has to do that (writes.blood)
             w.disks.kept[s].known = true
-            if n.kind == N_FILE && n.pages != 0 { let x: u64 = 0; let last = std.num.min(n.room, pages_in(n.size)); while true { x = pg_next(n, x, last); if x >= last { break }; if !only_read(w, s, x, pg(n, x)) { page_hot(mut w, s, x) }; x += 1 } }
+            if n.kind == N_FILE && n.pages != 0 { let x: u64 = 0; let last = std.num.min(n.room, pages_in(n.size)); while true { x = pg_next(n, x, last); if x >= last { break }; if only_read(w, s, x, pg(n, x)) { page_cold(n, x) } else { page_hot(mut w, s, x) }; x += 1 } }
         }
     }
     if fine { for s in list { let n = w.nodes.get(w.disks.kept[s].node.to_u64()); if n.kind == N_DIR && n.nlink > 0 && w.disks.kept[s].ino != 0 && !dir_out(mut w, s) { fine = false; break } } }

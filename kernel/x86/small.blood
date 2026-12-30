@@ -15,7 +15,7 @@ namespace kern
 
 const S_MASK: u64 = 704
 const S_ALONE: u64 = 712 // no alarm is set: nobody waits for this processor
-const S_TIMED: u64 = 720 // the clock on A_SAID is the program's
+const S_TIMED: u64 = 720 // 1: the clock on A_SAID is the program's, 2: it says the time of day
 const S_SMALL: u64 = 728 // this road is open
 const S_FEW: u64 = 736 // the 32 or 64 bits just read from the program
 const S_DICE: u64 = 79360 // 256 random bytes on their way
@@ -50,7 +50,7 @@ fn small_tell(w: World) needs { std.Unsafe } {
     let q = w.seats[w.who].page
     w64(q + S_MASK, w.tasks[w.cur].mask)
     w64(q + S_ALONE, if w.timer_on { 0 } else { 1 })
-    w64(q + S_TIMED, if w.quick && !w.sp.any { 1 } else { 0 })
+    w64(q + S_TIMED, if !w.quick { 0 } else if w.sp.any { 2 } else { 3 })
     w64(q + S_SMALL, if w.small_on { 1 } else { 0 })
 }
 
@@ -84,7 +84,7 @@ fn small_near(page: u64, f: u64, x: u64) -> bool needs { K, std.Unsafe } {
 /// The same sum as `real_clock` and the programs' own page.
 @overflow(wrap) fn clock_near(page: u64, s: u64, id: u64, va: u64) -> i64 needs { K, std.Unsafe } {
     let wall = id == 0 || id == 5 || id == 8
-    if r64(page + S_TIMED) == 0 || !(wall || id == 1 || id == 4 || id == 6 || id == 7 || id == 9) { return LONG }
+    if r64(page + S_TIMED) & 1 == 0 || !(wall || id == 1 || id == 4 || id == 6 || id == 7 || id == 9) { return LONG }
     let q = r64(page + S_CARDS) + A_SAID + D_CLOCK
     let n = r64(q)
     if n == 0 || n & 1 != 0 { return LONG }
@@ -95,6 +95,17 @@ fn small_near(page: u64, f: u64, x: u64) -> bool needs { K, std.Unsafe } {
     let t = base + ns(K.ticks() - tick) + (if wall { shift } else { 0 - boot })
     w64(page + S_FEW, t / 1000000000); w64(page + S_FEW + 8, t % 1000000000)
     if user_near(page, s, va, 0, page + S_FEW, 16, true) { 0 } else { LONG }
+}
+/// The time of day at `now` (in ticks), as `wall_clock` says it. 0: it is being set.
+@overflow(wrap) fn day_near(page: u64, now: u64) -> u64 needs { std.Unsafe } {
+    if r64(page + S_TIMED) & 2 == 0 { return 0 }
+    let q = r64(page + S_CARDS) + A_SAID + D_CLOCK
+    let n = r64(q)
+    if n == 0 || n & 1 != 0 { return 0 }
+    std.sync.fence(.Acquire)
+    let t = r64(q + 16) + ns(now - r64(q + 8)) + r64(q + 24)
+    std.sync.fence(.Acquire)
+    if r64(q) != n { 0 } else { t }
 }
 /// Asks for the mask, or sets it to what it is.
 fn mask_near(page: u64, s: u64, how: u64, set: u64, old: u64, size: u64) -> i64 needs { K, std.Unsafe } {

@@ -171,6 +171,7 @@ fn fcntl_more(mut w: World, f: u64, fd: u64, cmd: u64, v: u64) -> i64 needs { K,
         if w.asyncs[a].id == 0 { w.asyncs[a].kind = 1; w.asyncs[a].id = me_ }
         hold_ino(mut w, ino)
         ear_noted(mut w, ino)
+        writes_void(w)
         w.ears.push(Ear { file: f.to_u32(), wd: m, ino, mask })
         ears_weigh(mut w)
         return 0
@@ -226,7 +227,7 @@ fn sys_prlimit(mut w: World, pid: u64, what: u64, new: u64, old: u64) -> i64 nee
         rest.push((what, v, h))
         w.procs[p].limits = rest
         if what == 7 { w.procs[p].nofile = v }
-        if what == 1 { w.procs[p].fsize = v }
+        if what == 1 { w.procs[p].fsize = v; if w.cards != 0 { for i in 0..w.seats.len() { w64(w.seats[i].page + S_CALLS, 0) } } }
         if what == 0 && v != 0xffffffffffffffff { cpu_watched(mut w) }
     }
     if old != 0 && (!put64(mut w, old, had.0) || !put64(mut w, old.wrapping_add(8), had.1)) { return -14 }

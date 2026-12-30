@@ -347,8 +347,10 @@ fn own_far(mut w: World, ino: u32, old: Node) -> Node needs { K, std.Unsafe } {
     w.set_node(ino, n)
     n
 }
+/// In an entry of such a table: the page may be written without the one lock (x86/writes.blood).
+const HOT: u32 = 0x80000000
 /// The frame of page `i`, which has to be below n.room; 0 for none.
-@inline fn pg(n: Node, i: u64) -> u32 needs { std.Unsafe } { if n.room <= FLAT { return r32(i * 4 + n.pages) }; let c = if n.room == FAR { far_table(n, i) } else { r64(n.pages + i / 1024 * 8) }; if c == 0 { 0 } else { r32(c + i % 1024 * 4) } }
+@inline fn pg(n: Node, i: u64) -> u32 needs { std.Unsafe } { if n.room <= FLAT { return r32(i * 4 + n.pages) & ~HOT }; let c = if n.room == FAR { far_table(n, i) } else { r64(n.pages + i / 1024 * 8) }; if c == 0 { 0 } else { r32(c + i % 1024 * 4) & ~HOT } }
 /// Where the entry of page `i` lies, 0 if there is no table for it. The entries after it follow up to the next multiple of 1024, in a flat table up to `room`.
 @inline fn pg_row(n: Node, i: u64) -> u64 needs { std.Unsafe } { if n.room <= FLAT { return i * 4 + n.pages }; let c = if n.room == FAR { far_table(n, i) } else { r64(n.pages + i / 1024 * 8) }; if c == 0 { 0 } else { c + i % 1024 * 4 } }
 /// Writes it, and keeps the word before the table right, which says how many pages there are.
@@ -484,6 +486,7 @@ fn cap_gone(mut w: World, ino: u32, n: Node) needs { K, std.Unsafe } { if (w.att
 fn drop_ids(mut w: World, ino: u32) needs { K, std.Unsafe } {
     let m = w.node(ino)
     cap_gone(mut w, ino, m)
+    w.clean_ino = ino
     if m.mode & 0xc00 == 0 || m.kind != N_FILE || right_in(w, 0, 4) { return }
     let gone: u32 = if m.mode & 8 != 0 || !in_group(w, m.gid) { 0xc00 } else { 0x800 }
     if m.mode & gone != 0 { m.mode = m.mode & ~gone; w.set_node(ino, m) }
@@ -579,6 +582,7 @@ fn file_write(mut w: World, ino: u32, pos: u64, va: u64, n0: u64) -> i64 needs {
         }
         if !filled { let _ = K.copy(at(w, f) + (pos + done) % PG, from_, first) }
         if put > first && !filled { let _ = K.copy(at(w, f) + first, second, PG - first) }
+        page_hot_now(w, ino, (pos + done) / PG)
         done += put
     }
     if done == 0 { let m = w.node(ino); m.size = had; w.set_node(ino, m); return -14 }

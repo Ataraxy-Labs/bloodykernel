@@ -371,7 +371,7 @@ fn show_piece(mut w: World, v: Range, page: u64, s: u64, asked: u64, wide: u64, 
     let code = v.prot & X != 0; let clean = w.side.code; let apart = w.outs != 0
     let plain = entry(0, v.prot, false, false)
     while k < end {
-        let f = r32(list + k * 4).to_u64()
+        let f = (r32(list + k * 4) & ~HOT).to_u64()
         if r64(q) == 0 {
             if f == 0 { if holes { whole = false } } else if r32(owner + f / CHUNK * 4) & 0x7fffffff == id {
                 let u = refs + f * 4
