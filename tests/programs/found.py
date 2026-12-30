@@ -243,3 +243,15 @@ def to_pipe(): # a page of a file, or a piece of a page, takes a page's place
     for v in (V((at, 200000)), V((at + 100, 200000)), V(*[(at + i * 4096, 10) for i in range(20)])): r, w = os.pipe(); o += [sc(278, w, v, len(v) // 16, 2), sc(278, w, v, len(v) // 16, 2) if len(v) < 99 else 0]
     return o, [sc(278, x, 0, 0, 0) for x in (f, r, 99)], sc(40, w, r, st, 5)
 T('into a pipe', to_pipe)
+def torn(): # a page that cannot be read whole does not go into a pipe
+    m = sc(9, 0, 0x4000, 3, 0x22, -1, 0); ctypes.memset(m, 97, 0x3000); sc(11, m + 0x3000, 0x1000); o = []
+    for had, off, n in ((0, 0x2ffe, 9), (0, 0x1ff0, 5000), (0, 0x0ff0, 20000), (100, 0x2fff, 2), (100, 0x1ff0, 4106), (0, 0x3000, 1)):
+        r, w = os.pipe2(2048); os.write(w, b'x' * had) if had else 0; k = sc(1, w, m + off, n); os.close(w); o.append((k, len(os.read(r, 99999))))
+    return o
+T('a torn write', torn)
+def full(): # how much of a long write a pipe takes
+    o = []
+    for room, had, n in ((4096, 8, 4097), (4096, 9, 5959), (65536, 4095, 1 << 17), (65536, 1, 1 << 17), (65536, 4000, 131172), (65536, 100, 65436), (65536, 100, 65437)):
+        for vec in (0, 1): r, w = os.pipe2(2048); sc(72, w, 1031, room); os.write(w, BIG[:had]); k = os.writev(w, [BIG[had:had + 7], BIG[had + 7:had + n]]) if vec else os.write(w, BIG[had:had + n]); os.close(w); o.append((k, b''.join(iter(lambda: os.read(r, 1 << 20), b'')) == BIG[:had + k]))
+    return o
+T('a long write', full)

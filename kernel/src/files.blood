@@ -483,6 +483,10 @@ fn pipe_read(mut w: World, p: u64, va: u64, n: u64, nonblock: bool, peek: bool) 
     touched(mut w, p)
     k.to_i64()
 }
+/// How much of a write of `n` bytes goes first behind the last bytes of a pipe: what is over whole pages, if the last page still has room for it.
+fn pipe_first(w: World, p: u64, n: u64, done: u64) -> u64 needs { std.Unsafe } { let used = waiting(w, p) % PG; if done == 0 && used != 0 && used + n % PG <= PG && !w.pipes[p].packet { n % PG } else { 0 } }
+/// How much of a write of more than a page fits now: whole pages after that, or all of it.
+fn pipe_fits(free: u64, left: u64, first: u64) -> u64 { if free >= left { left } else if free < first { 0 } else { first + (free - first) / PG * PG } }
 fn pipe_write(mut w: World, p: u64, va: u64, n: u64, nonblock: bool) -> i64 needs { K, std.Unsafe } {
     let t = w.cur
     pipe_shut(mut w, p)
@@ -492,13 +496,20 @@ fn pipe_write(mut w: World, p: u64, va: u64, n: u64, nonblock: bool) -> i64 need
     let free = pipe_free(w, p)
     let left = n - done
     // up to 4096 bytes go in one piece or not at all
-    if free == 0 || (n <= PG && free < left) { return if nonblock { if done > 0 { done.to_i64() } else { -11 } } else { BLOCK } }
-    let k = std.num.min(free, left)
+    let first = pipe_first(w, p, n, done)
+    let k = pipe_fits(free, left, first)
+    if k == 0 || (n <= PG && k < left) { return if nonblock { if done > 0 { done.to_i64() } else { -11 } } else { BLOCK } }
     if !pipe_may(mut w, p, k) { return if done > 0 { done.to_i64() } else { -12 } }
     let got: u64 = 0
     while got < k {
         let h = user(mut w, va + done + got, false)
-        if h == 0 { if done + got == 0 { return -14 }; break }
+        if h == 0 { // a page that can't be read whole is not written
+            let whole = if got < first { 0 } else { first + (got - first) / PG * PG }
+            let m = w.pipes[p].data.len() - (got - whole)
+            w.pipes[p].data.truncate(m); w.pipes[p].total -= got - whole; got = whole
+            if done + got == 0 { return -14 }
+            break
+        }
         let c = std.num.min(k - got, PG - (va + done + got) % PG)
         let _ = K.copy_out(mut w.page, h, c)
         pipe_came(mut w, p)
@@ -794,7 +805,8 @@ fn pipe_give(mut w: World, p: u64, all: [u8], sum: u64, nonblock: bool) -> i64 n
     let left = sum - std.num.min(done, sum)
     let free = pipe_free(w, p)
     if left > 0 && (free == 0 || (sum <= PG && free < left)) { return if nonblock { if done > 0 { done.to_i64() } else { -11 } } else { BLOCK } }
-    let k = std.num.min(all.len(), std.num.min(free, left))
+    let k = std.num.min(all.len(), pipe_fits(free, left, pipe_first(w, p, sum, done)))
+    if left > 0 && k == 0 { return if nonblock { if done > 0 { done.to_i64() } else { -11 } } else { BLOCK } }
     if k > 0 && !pipe_may(mut w, p, k) { return if done > 0 { done.to_i64() } else { -12 } }
     pipe_came(mut w, p)
     w.pipes[p].data.push_bytes(all[..k])
