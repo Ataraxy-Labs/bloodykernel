@@ -103,3 +103,4 @@ def seeks(): m = ctypes.c_uint64(512); return [[sc(8, f, 5, h) for h in (0, 1, 2
 T('places in what has none', seeks)
 def odd_time(): signal.pthread_sigmask(0, [10]); os.kill(os.getpid(), 10); m = ctypes.c_uint64(512); return sc(128, A(m), 0, struct.pack('qq', 0, 1 << 40), 8), sc(128, A(m), 0, struct.pack('qq', 0, 0), 8)
 T('a time that is none', lambda: child(odd_time))
+T('utimensat', lambda: (sc(280, -100, b'f', 0, 1), sc(280, -100, b'f', 0, 0x100)))
