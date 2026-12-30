@@ -613,11 +613,18 @@ static void time_start(const char *line) {
     if (!best) { a0 = apic_at(&t0, &g0); while (ns_of(k_ticks() - t0) < 20000000) pause_(); a1 = apic_at(&t1, &g1); if (a0 > a1) { best = ns_of(t1 - t0); apic_per_ns = (u)(((W)(a0 - a1) << 32) / best); } } // a busy host: as long as before
     aw(0x380, 0); aw(0x320, 32); if (best && apic_per_ns) return; aw(0x380, 0xffffffff); aw(0x320, 0x10020); }
   k_out(0x43, 0x34); k_out(0x40, 0); k_out(0x40, 0);
-  U p0 = pit(); u t0 = k_ticks(); U a0 = ar(0x390), gone = 0, last = p0;
-  while (gone < 23864) { U q = pit(); gone += (last - q) & 0xffff; last = q; }
-  u t1 = k_ticks(); U a1 = ar(0x390); u ns = (u)gone * 1000000000 / 1193182;
-  aw(0x380, 0); aw(0x320, 32); apic_per_ns = (u)(((W)(a0 - a1) << 32) / ns); if (per_tick) return;
-  per_tick = ((W)ns << 32) / (t1 - t0); tick0 = t1;
+  // The timer goes round every 55 ms, and a round nobody saw (a busy host had stopped us) would make every clock in here too slow. So two stretches of 10 ms in a row must agree to a hundredth.
+  U gone, before = 0, last = pit(); u t0 = k_ticks(), t1 = t0, long_ = 0, ns; U a0 = ar(0x390), a1 = a0;
+  for (int i = 0; i < 20; i++) {
+    u t = k_ticks(); U a = ar(0x390); gone = 0;
+    while (gone < 11932) { U q = pit(); gone += (last - q) & 0xffff; last = q; }
+    t1 = k_ticks(); a1 = ar(0x390);
+    u each = (t1 - t) * 1000 / gone; int same = long_ && each < long_ + long_ / 100 && long_ < each + each / 100;
+    if (same) { gone += before; break; }
+    long_ = each; before = gone; t0 = t; a0 = a; }
+  ns = (u)gone * 1000000000 / 1193182;
+  aw(0x380, 0); aw(0x320, 32); apic_per_ns = ((u)(a0 - a1) << 32) / ns; if (per_tick) return;
+  per_tick = (ns << 32) / (t1 - t0); tick0 = t1;
   U s = cmos(0), y = cmos(9); wall0 = (y < 24 || y > 98 ? 1767225600 : days(2000 + y, cmos(8), cmos(7)) * 86400 + cmos(4) * 3600 + cmos(2) * 60 + s) * 1000000000ul;
 }
 // Every touch of the timer goes out to the host. So the one that ends a turn (`c` 1) is left alone while half of it is still to come, wanted or not: a turn may end a little early, and
