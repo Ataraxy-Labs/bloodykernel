@@ -1,6 +1,6 @@
 # The tests
 
-`programs/` has small Python programs that ask the kernel odd questions and print the answers. `linux/` has what a real Linux 6.18 printed (6.12 for `told`, `copies` and `segments`). `run.py` starts each program in a machine of its own and compares the two.
+`programs/` has small Python programs that ask the kernel odd questions and print the answers. `linux/` has what a real Linux 6.18 printed (6.12 for `told`, `copies`, `segments` and `pivots`). `run.py` starts each program in a machine of its own and compares the two.
 
 ```sh
 tools/disk.sh tests out/tests.ext4
