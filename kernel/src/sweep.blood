@@ -426,6 +426,7 @@ fn remap(mut w: World, a: u64, old0: u64, new0: u64, flags: u64, to0: u64) -> i6
     let to = if fixed { to0 } else { gap(mut w, m, new) }
     if to == 0 { return -12 }
     i = range_at(w, m, a)
+    if i == w.mms[m].maps.len() { return -14 } // it was put onto itself, and what lay there has just gone
     if old == 0 {
         let v = w.mms[m].maps[i]
         hold_ino(mut w, v.ino)
