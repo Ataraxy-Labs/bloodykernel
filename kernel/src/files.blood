@@ -477,7 +477,12 @@ fn pipe_read(mut w: World, p: u64, va: u64, n: u64, nonblock: bool, peek: bool) 
     pipe_opens(mut w, p)
     w.pipes[p].from_ += if w.pipes[p].packet { packets_read(mut w, p, n) } else { k }
     if w.pipes[p].from_ == w.pipes[p].data.len() { w.pipes[p].data.clear(); w.pipes[p].from_ = 0 }
-    else if w.pipes[p].from_ > 131072 { let c = w.pipes[p].from_; w.pipes[p].data.drop_front(c); w.pipes[p].from_ = 0 }
+    else if w.pipes[p].from_ > 131072 && w.pipes[p].from_ * 2 >= w.pipes[p].data.len() {
+        // never more than was read since the last time, and in one piece: with 1 MB waiting, moving all of it after each 128 KB cost ten times what the bytes themselves did
+        let c = w.pipes[p].from_; let n = w.pipes[p].data.len() - c; let a = bytes_at(mut w.pipes[p].data)
+        let _ = K.copy(a, a + c, n)
+        w.pipes[p].data.truncate(n); w.pipes[p].from_ = 0
+    }
     if lent { lent_back(mut w, p) }
     pipe_pays(mut w, p)
     touched(mut w, p)

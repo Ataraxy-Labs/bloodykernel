@@ -142,6 +142,8 @@ fn ask_host(mut w: World, ino: u32, n: Node) -> Node needs { K, std.Unsafe } {
 }
 fn c_bytes(p: u64) -> Vec<u8> needs { std.Unsafe } { let v: Vec<u8> = []; let i = p; while r8(i) != 0 { v.push(r8(i)); i += 1 }; v }
 fn c_text(p: u64) -> str needs { std.Unsafe } { std.text.from_utf8_lossy(c_bytes(p)) }
+/// Where the bytes of a list lie, for as long as it neither grows nor goes.
+fn bytes_at(mut v: Vec<u8>) -> u64 needs { K } { K.copy_out(mut v, 0, 0) }
 fn raw_bytes(p: u64, n: u64) -> Vec<u8> needs { K } { let v: Vec<u8> = Vec.filled(n, 0); let _ = K.copy_out(mut v, p, n); v }
 
 @overflow(wrap) fn name_hash(chains: u64, dir: u32, name: [u8]) -> u64 {
