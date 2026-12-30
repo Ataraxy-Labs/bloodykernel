@@ -1,0 +1,252 @@
+-- Facts about numbers that the proofs in Lib.antt use. No fact here speaks of the code.
+from Prim.Native.Nat use bit_and, bit_or, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use
+    Bool, List, Some, cond, eqb, false, inl, inr, leb, length, ltb, not, true, ◌&&◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.pagetable.specs use Piece, ReadOnly, SameBut, frame
+from native.Bits use
+    bit_and-div-two-pow, bit_and-two-pow, bit_and-two-pow-sub-one, bit_or-div-two-pow,
+    bit_or-mod-two-pow, bit_or-zero, bit_or_comm, eq_of_test_bit-eq, test_bit, test_bit-bit_and, test_bit-bit_not, test_bit-bit_or,
+    test_bit-div-two-pow, test_bit-mod-two-pow, test_bit-mul-two-pow, test_bit-two-pow, test_bit_def,
+    test_bit_of_lt-two-pow, mul-two-pow-bit_or, zero-bit_or
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from native.List use get_elem?, get_elem?-eq-none, set
+from native.Nat use mod-eq_of_lt, sub-zero
+from std.Path use ap, refl, sym, ◌∙◌
+
+-- every bit of `e & ~2`, for a word of 64 bits
+pub ro_bit : (e b : ℕ) → e < 2 ^ 64 → test_bit (bit_and e (2 ^ 64 - 1 - 2)) b ≡ (not (eqb b 1) && test_bit e b)
+ro_bit e b h =
+    test_bit-bit_and e (2 ^ 64 - 1 - 2) b
+    ∙ ap (λ x. test_bit e b && x) (test_bit-bit_not 64 2 b ∙ ap (λ x. ltb b 64 && not x) (test_bit-two-pow 1 b))
+    ∙ grind (test_bit_of_lt-two-pow 64 e b h)
+
+pub rw_bit : (e b : ℕ) → test_bit (bit_or e 2) b ≡ (eqb b 1 || test_bit e b)
+rw_bit e b = rw (test_bit-bit_or, test_bit-two-pow 1 b) grind_qf
+
+-- a frame number, bit by bit
+pub frame_bit : (e b : ℕ) → test_bit (frame e) b ≡ (ltb b 36 && test_bit e (12 + b))
+frame_bit e b = rw (test_bit-mod-two-pow, test_bit-div-two-pow)
+
+-- entries that differ at most in one bit outside the frame number have the same frame
+pub same_frame : (p x y : ℕ) → (p < 12) ⊎ (48 ≤ p) → SameBut p x y → frame x ≡ frame y
+same_frame p x y out same = eq_of_test_bit-eq _ _ λ b. rw (frame_bit x b, frame_bit y b) (grind (same (12 + b)))
+
+pub frame_mask : (e : ℕ) → (bit_and e 0xfffffffff000 - 0) / 4096 ≡ frame e
+frame_mask e =
+    ap (λ x. x / 4096) (sub-zero (bit_and e 0xfffffffff000))
+    ∙ bit_and-div-two-pow 12 e 0xfffffffff000
+    ∙ bit_and-two-pow-sub-one 36 (e / 2 ^ 12)
+
+-- the test `x & 2 ^ p == 0`, for places that the code uses
+none_of : (b : Bool) (n : ℕ) → 0 < n → eqb (cond b n 0) 0 ≡ not b
+none_of true n h = grind
+none_of false n h = refl
+
+pub ro_test : (e : ℕ) → eqb (bit_and e 2) 0 ≡ not (test_bit e 1)
+ro_test e = ap (λ x. eqb x 0) (bit_and-two-pow 1 e) ∙ none_of (test_bit e 1) 2 omega
+
+pub key_place : (prot : ℕ) → bit_and (prot / 2 ^ 24) 15 * 2 ^ 59 % 2 ^ 64 ≡ prot / 2 ^ 24 % 16 * 2 ^ 59
+key_place prot =
+    ap (λ x. x * 2 ^ 59 % 2 ^ 64) (bit_and-two-pow-sub-one 4 (prot / 2 ^ 24)) ∙ omega
+
+-- ---- what `entry` puts together, its four choices as truth values
+
+abbrev pub word : (f k : ℕ) (user write run shared : Bool) → ℕ
+word f k user write run shared =
+    bit_or (bit_or (bit_or (bit_or (bit_or (bit_or (bit_or (0 + f * 4096) 97) 512) (k * 2 ^ 59))
+      (cond user 4 0)) (cond write 2 0)) (cond run 0 0x8000000000000000)) (cond shared 0x100000000000000 0)
+
+-- `n` bits from place `lo` on
+abbrev pub field : ℕ → ℕ → ℕ → ℕ
+field lo n x = x / 2 ^ lo % 2 ^ n
+
+field-or : (lo n a b : ℕ) → field lo n (bit_or a b) ≡ bit_or (field lo n a) (field lo n b)
+field-or lo n a b = ap (λ x. x % 2 ^ n) (bit_or-div-two-pow lo a b) ∙ bit_or-mod-two-pow n (a / 2 ^ lo) (b / 2 ^ lo)
+
+parts : (lo n f k : ℕ) (u w r s : Bool) → field lo n (word f k u w r s)
+    ≡ bit_or (bit_or (bit_or (bit_or (bit_or (bit_or (bit_or (field lo n (0 + f * 4096)) (field lo n 97)) (field lo n 512))
+        (field lo n (k * 2 ^ 59))) (field lo n (cond u 4 0))) (field lo n (cond w 2 0)))
+        (field lo n (cond r 0 0x8000000000000000))) (field lo n (cond s 0x100000000000000 0))
+parts lo n f k u w r s = rw (field-or, field-or, field-or, field-or, field-or, field-or, field-or)
+
+pub word-frame : (f k : ℕ) (u w r s : Bool) → f < 2 ^ 36 → frame (word f k u w r s) ≡ f
+word-frame f k u w r s h =
+    let first : field 12 36 (0 + f * 4096) ≡ f = omega in
+    let key : field 12 36 (k * 2 ^ 59) ≡ 0 = omega in
+    parts 12 36 f k u w r s ∙ rw (first, key) (grind (bit_or-zero))
+
+pub word-write : (f k : ℕ) (u w r s : Bool) → test_bit (word f k u w r s) 1 ≡ w
+word-write f k u w r s =
+    let first : field 1 1 (0 + f * 4096) ≡ 0 = omega in
+    let key : field 1 1 (k * 2 ^ 59) ≡ 0 = omega in
+    test_bit_def (word f k u w r s) 1 ∙ ap (λ x. eqb x 1) (parts 1 1 f k u w r s) ∙ rw (first, key) (grind (bit_or-zero))
+
+pub word-present : (f k : ℕ) (u w r s : Bool) → test_bit (word f k u w r s) 0 ≡ true
+word-present f k u w r s =
+    let first : field 0 1 (0 + f * 4096) ≡ 0 = omega in
+    let key : field 0 1 (k * 2 ^ 59) ≡ 0 = omega in
+    test_bit_def (word f k u w r s) 0 ∙ ap (λ x. eqb x 1) (parts 0 1 f k u w r s) ∙ rw (first, key) (grind (bit_or-zero))
+
+pub word-user : (f k : ℕ) (u w r s : Bool) → test_bit (word f k u w r s) 2 ≡ u
+word-user f k u w r s =
+    let first : field 2 1 (0 + f * 4096) ≡ 0 = omega in
+    let key : field 2 1 (k * 2 ^ 59) ≡ 0 = omega in
+    test_bit_def (word f k u w r s) 2 ∙ ap (λ x. eqb x 1) (parts 2 1 f k u w r s) ∙ rw (first, key) (grind (bit_or-zero))
+
+pub word-small : (f k : ℕ) (u w r s : Bool) → test_bit (word f k u w r s) 7 ≡ false
+word-small f k u w r s =
+    let first : field 7 1 (0 + f * 4096) ≡ 0 = omega in
+    let key : field 7 1 (k * 2 ^ 59) ≡ 0 = omega in
+    test_bit_def (word f k u w r s) 7 ∙ ap (λ x. eqb x 1) (parts 7 1 f k u w r s) ∙ rw (first, key) (grind (bit_or-zero))
+
+pub word-shared : (f k : ℕ) (u w r s : Bool) → f < 2 ^ 36 → test_bit (word f k u w r s) 56 ≡ s
+word-shared f k u w r s h =
+    let first : field 56 1 (0 + f * 4096) ≡ 0 = omega in
+    let key : field 56 1 (k * 2 ^ 59) ≡ 0 = omega in
+    test_bit_def (word f k u w r s) 56 ∙ ap (λ x. eqb x 1) (parts 56 1 f k u w r s) ∙ rw (first, key) (grind (bit_or-zero))
+
+pub word-run : (f k : ℕ) (u w r s : Bool) → f < 2 ^ 36 → k < 16 → test_bit (word f k u w r s) 63 ≡ not r
+word-run f k u w r s h small =
+    let first : field 63 1 (0 + f * 4096) ≡ 0 = omega in
+    let key : field 63 1 (k * 2 ^ 59) ≡ 0 = omega in
+    test_bit_def (word f k u w r s) 63 ∙ ap (λ x. eqb x 1) (parts 63 1 f k u w r s) ∙ rw (first, key) (grind (bit_or-zero))
+
+pub word-key : (f k : ℕ) (u w r s : Bool) → f < 2 ^ 36 → k < 16 → field 59 4 (word f k u w r s) ≡ k
+word-key f k u w r s h small =
+    let first : field 59 4 (0 + f * 4096) ≡ 0 = omega in
+    let key : field 59 4 (k * 2 ^ 59) ≡ k = omega in
+    parts 59 4 f k u w r s ∙ rw (first, key) (grind (bit_or-zero, zero-bit_or))
+
+-- the four tests in `entry`
+pub user_test : (prot : ℕ) → bit_and prot 7 ≡ prot % 8
+user_test = bit_and-two-pow-sub-one 3
+
+pub write_test : (prot : ℕ) → bit_and prot 2 ≡ cond (test_bit prot 1) 2 0
+write_test = bit_and-two-pow 1
+
+pub run_test : (prot : ℕ) → bit_and prot 4 ≡ cond (test_bit prot 2) 4 0
+run_test = bit_and-two-pow 2
+
+pub wide_test : (e : ℕ) → eqb (bit_and e 128) 0 ≡ not (test_bit e 7)
+wide_test e = ap (λ x. eqb x 0) (bit_and-two-pow 7 e) ∙ none_of (test_bit e 7) 128 omega
+
+pub mark_test : (e : ℕ) → eqb (bit_and e 0x100000000) 0 ≡ not (test_bit e 32)
+mark_test e = ap (λ x. eqb x 0) (bit_and-two-pow 32 e) ∙ none_of (test_bit e 32) 0x100000000 omega
+
+-- ---- a piece of a 2 MB page
+
+-- every bit of `e & ~0x80`, for a word of 64 bits
+pub small_bit : (e b : ℕ) → e < 2 ^ 64 → test_bit (bit_and e (2 ^ 64 - 1 - 128)) b ≡ (not (eqb b 7) && test_bit e b)
+small_bit e b h =
+    test_bit-bit_and e (2 ^ 64 - 1 - 128) b
+    ∙ ap (λ x. test_bit e b && x) (test_bit-bit_not 64 128 b ∙ ap (λ x. ltb b 64 && not x) (test_bit-two-pow 7 b))
+    ∙ grind (test_bit_of_lt-two-pow 64 e b h)
+
+-- To add `i` pages to an entry of an aligned frame changes nothing above the frame number and nothing below it.
+pub step_frame : (s i : ℕ) → frame s % 512 ≡ 0 → i < 512 → frame (s + i * 4096) ≡ frame s + i
+step_frame s i aligned h = omega
+
+step_low : (s i b : ℕ) → b < 12 → test_bit (s + i * 4096) b ≡ test_bit s b
+step_low s i b h =
+    let low : (s + i * 2 ^ 12) % 2 ^ 12 ≡ s % 2 ^ 12 = omega in
+    grind (test_bit-mod-two-pow 12 (s + i * 2 ^ 12) b, test_bit-mod-two-pow 12 s b, low)
+
+step_high : (s i b : ℕ) → frame s % 512 ≡ 0 → i < 512 → 48 ≤ b → test_bit (s + i * 4096) b ≡ test_bit s b
+step_high s i b aligned h far =
+    let high : (s + i * 4096) / 2 ^ 48 ≡ s / 2 ^ 48 = omega in
+    let place : 48 + (b - 48) ≡ b = omega in
+    ap (test_bit (s + i * 4096)) (sym place)
+    ∙ sym (test_bit-div-two-pow 48 (s + i * 4096) (b - 48))
+    ∙ ap (λ x. test_bit x (b - 48)) high
+    ∙ test_bit-div-two-pow 48 s (b - 48)
+    ∙ ap (test_bit s) place
+
+pub step_bits : (s i b : ℕ) → frame s % 512 ≡ 0 → i < 512 → (b < 12) ⊎ (48 ≤ b) → test_bit (s + i * 4096) b ≡ test_bit s b
+step_bits s i b aligned h (inl near) = step_low s i b near
+step_bits s i b aligned h (inr far) = step_high s i b aligned h far
+
+pub small_frame : (e : ℕ) → e < 2 ^ 64 → frame (bit_and e (2 ^ 64 - 1 - 128)) ≡ frame e
+small_frame e h = same_frame 7 _ e (inl omega) λ b other. small_bit e b h ∙ grind
+
+pub is_piece : (e i : ℕ) → e < 2 ^ 64 → frame e % 512 ≡ 0 → i < 512 → Piece e i (bit_and e (2 ^ 64 - 1 - 128) + i * 4096)
+is_piece e i h aligned inside =
+    let s = bit_and e (2 ^ 64 - 1 - 128) in
+    let same : frame s ≡ frame e = small_frame e h in
+    let even : frame s % 512 ≡ 0 = ap (λ x. x % 512) same ∙ aligned in
+    (step_frame s i even inside ∙ ap (λ x. x + i) same,
+      (λ b out other. step_bits s i b even inside out ∙ small_bit e b h ∙ grind),
+      step_bits s i 7 even inside (inl omega) ∙ small_bit e 7 h ∙ grind)
+
+-- ---- a mark above a frame number
+pub marked : (t : ℕ) → t < 2 ^ 32 → bit_or t 0x100000000 ≡ t + 2 ^ 32
+marked t h = grind (bit_or_comm, mul-two-pow-bit_or 32 1 t h)
+
+-- a word below 2^33 with the mark is the mark and a rest below 2^32
+pub mark_room : (t : ℕ) → t < 2 ^ 33 → test_bit t 32 ≡ true → 2 ^ 32 ≤ t
+mark_room t h set = grind (test_bit_def t 32)
+
+pub mark_none : (t : ℕ) → t < 2 ^ 32 → test_bit t 32 ≡ false
+mark_none t h = test_bit_of_lt-two-pow 32 t 32 h omega
+
+pub mark_seen : (t : ℕ) → t < 2 ^ 32 → test_bit (t + 2 ^ 32) 32 ≡ true
+mark_seen t h = let one : (t + 2 ^ 32) / 2 ^ 32 % 2 ≡ 1 = omega in test_bit_def (t + 2 ^ 32) 32 ∙ ap (λ x. eqb x 1) one
+
+-- two words with the same bits are the same
+pub same_word : (x y : ℕ) → ReadOnly x → ReadOnly y → SameBut 1 x y → x ≡ y
+same_word x y rx ry same = eq_of_test_bit-eq x y λ b. grind (same b, rx, ry)
+
+-- A piece of the page, half way through a fork: as in `e`, but read-only.
+abbrev pub RoPiece : ℕ → ℕ → ℕ → Type 0
+RoPiece e i v = (frame v ≡ frame e + i) × ReadOnly v × (test_bit v 7 ≡ false)
+    × ((b : ℕ) → (b < 12) ⊎ (48 ≤ b) → b ≢ 7 → b ≢ 1 → test_bit v b ≡ test_bit e b)
+
+pub ro_piece : (e i v v' : ℕ) → Piece e i v → ReadOnly v' → SameBut 1 v' v → RoPiece e i v'
+ro_piece e i v v' piece ro same =
+    (same_frame 1 v' v (inl omega) same ∙ piece.0, ro, same 7 omega ∙ piece.2,
+      λ b out other write. same b write ∙ piece.1 b out other)
+
+pub piece_after : (e e' i v : ℕ) → RoPiece e i v → ReadOnly e' → SameBut 1 e' e → Piece e' i v
+piece_after e e' i v piece ro same =
+    (piece.0 ∙ ap (λ x. x + i) (sym (same_frame 1 e' e (inl omega) same)),
+      (λ b out other. grind (piece.1, ro, piece.3 b out other, same b)),
+      piece.2)
+
+-- a piece of a read-only page is read-only
+pub piece_ro : (e i v : ℕ) → ReadOnly e → Piece e i v → ReadOnly v
+piece_ro e i v ro piece = piece.1 1 (inl omega) omega ∙ ro
+
+-- a loop writes entry `i`: what holds before `i` in the old table holds before `i + 1` in the new one
+pub write_next : (P : ℕ → ℕ → Type 0) (xs : List ℕ) (i x : ℕ) → i < length xs → P i x
+    → ((j v : ℕ) → j < i → get_elem? xs j ≡ Some v → P j v)
+    → (j v : ℕ) → j < i + 1 → get_elem? (set xs i x) j ≡ Some v → P j v
+write_next P xs i x inside here before j v close found =
+    let cases : (j ≡ i) ⊎ (j < i) = omega in
+    elim cases [
+      | inl same ↦ grind (at_set_same, here, same, found)
+      | inr earlier ↦ before j v earlier (grind (at_set_other, earlier, found))
+    ]
+
+-- and what holds from `i` on still holds from `i + 1` on
+pub write_rest : (P : ℕ → ℕ → Type 0) (xs : List ℕ) (i x : ℕ)
+    → ((j v : ℕ) → i ≤ j → get_elem? xs j ≡ Some v → P j v)
+    → (j v : ℕ) → i + 1 ≤ j → get_elem? (set xs i x) j ≡ Some v → P j v
+write_rest P xs i x before j v far found = before j v omega (grind (at_set_other, far, found))
+
+-- an entry that is there is in the table
+pub is_inside : (xs : List ℕ) (j v : ℕ) → length xs ≡ 512 → get_elem? xs j ≡ Some v → j < 512
+is_inside xs j v size found =
+    let cases : (j < 512) ⊎ (512 ≤ j) = omega in
+    elim cases [ inl near ↦ near | inr far ↦ grind (get_elem?-eq-none xs {n = j}, far, size, found) ]
+
+-- what the test of the mark says
+pub no_mark : (t : ℕ) → bit_and t 0x100000000 ≡ 0 → test_bit t 32 ≡ false
+no_mark t h = grind (mark_test t, h)
+
+pub has_mark : (t : ℕ) → bit_and t 0x100000000 ≢ 0 → test_bit t 32 ≡ true
+has_mark t h = grind (mark_test t, h)
+
+pub rest_same : (t : ℕ) → t < 2 ^ 33 → test_bit t 32 ≡ false → t ≡ t % 2 ^ 32
+rest_same t h none = let zero : t / 2 ^ 32 % 2 ≡ 0 = grind (test_bit_def t 32) in omega
+
+pub rest_less : (t : ℕ) → t < 2 ^ 33 → test_bit t 32 ≡ true → t - 2 ^ 32 ≡ t % 2 ^ 32
+rest_less t h set = let room : 2 ^ 32 ≤ t = mark_room t h set in omega

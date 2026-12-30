@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Some, length, ◌≡◌
+from Rattle.pagetable.crate.given use wide_fork-given, wide_table-given
+from Rattle.pagetable.crate.proofs.Facts use RoPiece
+from Rattle.pagetable.specs use Piece
+from native.List use get_elem?
+
+-- The entries before `i` are written, and each says the same as the 2 MB entry.
+abbrev pub wide_table {𝓁} : wide_table-given {𝓁, _}
+wide_table = record {
+  loop-i = λ now.
+    (now.i ≤ 512) × (now.i-end ≡ 512) × (length now.a.old ≡ 512) ×
+    ((j v : ℕ) → j < now.i → get_elem? now.a.old j ≡ Some v → Piece now.p.now j v);
+}
+
+-- The entries before `i` are read-only already, the others are as they were.
+abbrev pub wide_fork {𝓁} : wide_fork-given {𝓁, _}
+wide_fork = record {
+  loop-i = λ now.
+    (now.i ≤ 512) × (now.i-end ≡ 512) × (length now.a.old ≡ 512) ×
+    ((j v : ℕ) → j < now.i → get_elem? now.a.old j ≡ Some v → RoPiece now.p.old j v) ×
+    ((j v : ℕ) → now.i ≤ j → get_elem? now.a.old j ≡ Some v → Piece now.p.old j v);
+}

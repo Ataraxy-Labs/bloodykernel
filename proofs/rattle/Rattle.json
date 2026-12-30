@@ -1,0 +1,12 @@
+{
+  "name": "pagetable",
+  "version": "0.1.0",
+  "crates": {
+    "pagetable": {
+      "path": ".",
+      "deps": [
+        "std"
+      ]
+    }
+  }
+}

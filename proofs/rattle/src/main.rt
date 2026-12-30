@@ -1,0 +1,198 @@
+#![targets("x86_64-linux")]
+
+ghost { from native.Bits use test_bit };
+
+// kernel/x86/x86.blood
+const RAM: u64 = 0;
+const PG: u64 = 4096;
+const W: u32 = 2;
+const X: u32 = 4;
+const E_USER: u64 = 4;
+const E_NX: u64 = 0x8000000000000000;
+const E_SHARED: u64 = 0x100000000000000;
+const E_MET: u64 = 0x200;
+const E_WRITE: u64 = 2;
+
+// Blood: @inline fn is_ro(e: u64) -> bool { e & E_WRITE == 0 }
+#[total]
+fn is_ro(e: u64) -> bool
+    ensures { result ≡ not (test_bit e 1) }
+{
+    e & E_WRITE == 0
+}
+
+// Blood: @inline fn make_ro(e: u64) -> u64 { e & ~E_WRITE }
+#[total]
+fn make_ro(e: u64) -> u64
+    ensures read_only { specs.ReadOnly result }
+    ensures rest { specs.SameBut 1 result e }
+    ensures frame { specs.frame result ≡ specs.frame e }
+{
+    e & !E_WRITE
+}
+
+// Blood: @inline fn make_rw(e: u64) -> u64 { e | E_WRITE }
+#[total]
+fn make_rw(e: u64) -> u64
+    ensures writable { test_bit result 1 ≡ true }
+    ensures rest { specs.SameBut 1 result e }
+    ensures frame { specs.frame result ≡ specs.frame e }
+{
+    e | E_WRITE
+}
+
+// Blood: @inline fn pkey_bits(prot: u32) -> u64 { (prot >> 24 & 15).to_u64() << 59 }
+#[total]
+fn pkey_bits(prot: u32) -> u64
+    ensures { result ≡ prot / 2 ^ 24 % 16 * 2 ^ 59 }
+{
+    ((prot >> 24 & 15) as u64) << 59
+}
+
+// Blood: @inline fn entry(f: u64, prot: u32, writable: bool, shared: bool) -> u64 {
+//     (RAM + f * PG) | 0x61 | E_MET | pkey_bits(prot) | (if prot & 7 != 0 { E_USER } else { 0 }) | (if writable && prot & W != 0 { E_WRITE } else { 0 }) | (if prot & X != 0 { 0 } else { E_NX }) | (if shared { E_SHARED } else { 0 })
+// }
+#[total]
+fn entry(f: u64, prot: u32, writable: bool, shared: bool) -> u64
+    requires { f < 2 ^ 36 }
+    ensures frame { specs.frame result ≡ f }
+    ensures write { test_bit result 1 ≡ (writable && test_bit prot 1) }
+    ensures present { test_bit result 0 ≡ true }
+    ensures user { test_bit result 2 ≡ not (eqb (prot % 8) 0) }
+    ensures not_wide { test_bit result 7 ≡ false }
+    ensures shared { test_bit result 56 ≡ shared }
+    ensures key { result / 2 ^ 59 % 16 ≡ prot / 2 ^ 24 % 16 }
+    ensures never_run { test_bit result 63 ≡ not (test_bit prot 2) }
+{
+    (RAM + f * PG) | 0x61 | E_MET | pkey_bits(prot) | (if prot & 7 != 0 { E_USER } else { 0 }) | (if writable && prot & W != 0 { E_WRITE } else { 0 }) | (if prot & X != 0 { 0 } else { E_NX }) | (if shared { E_SHARED } else { 0 })
+}
+
+// kernel/src/mm.blood
+// Blood: @inline fn frame_of(e: u64) -> u64 { ((e & 0xfffffffff000) - RAM) / PG }
+#[total]
+fn frame_of(e: u64) -> u64
+    ensures { result ≡ specs.frame e }
+{
+    ((e & 0xfffffffff000) - RAM) / PG
+}
+
+// kernel/x86/huge.blood
+const E_BIG: u64 = 0x80;
+const WIDE_LATER: u64 = 0x100000000;
+
+// Blood: @inline fn is_wide(e: u64) -> bool { e & E_BIG != 0 }
+#[total]
+fn is_wide(e: u64) -> bool
+    ensures { result ≡ test_bit e 7 }
+{
+    e & E_BIG != 0
+}
+
+// Blood: fn wide_table(w: World, p: u64) -> u64 needs { std.Unsafe }
+// There `p` is the address of the entry, the seat `s` is looked up in `w`, and `a` is the address of the page of frame `t`.
+// Here all three are references: `*p` for r64(p), `*s` for r64(s), and `a[i]` for the word at a + i * 8.
+#[total]
+fn wide_table(p: &u64, s: &mut u64, a: &mut [u64; 512]) -> u64
+    requires aligned { specs.frame p.now % 512 ≡ 0 }
+    requires seat { s.old < 2 ^ 33 }
+    ensures table { result ≡ s.old % 2 ^ 32 }
+    ensures seat { s.new ≡ result }
+    ensures written { test_bit s.old 32 ≡ true → specs.SaysTheSame p.now a.new }
+    ensures read_only { test_bit s.old 32 ≡ true → specs.ReadOnly p.now → specs.AllReadOnly a.new }
+    ensures untouched { test_bit s.old 32 ≡ false → a.new ≡ a.old }
+{
+    let mut t = *s;                                     // let t = r64(s)
+    if t & WIDE_LATER == 0 { return t; }                // if t & WIDE_LATER == 0 { return t }
+    t -= WIDE_LATER;                                    // t -= WIDE_LATER
+    let e = *p & !E_BIG;                                // let e = r64(p) & ~E_BIG
+    for i in 0..512u64 { a[i as usize] = e + i * PG; }  // for i in 0..512u64 { w64(a + i * 8, e + i * PG) }
+    *s = t;                                             // w64(s, t)
+    t
+}
+
+// Blood: fn wide_fork(mut w: World, n: u64, p: u64, q: u64)
+// `sp` and `sq` are the seats of `p` and `q`, `a` is the page of the table behind `p`, and `new` is the frame that frame_dirty gave.
+// Left out: the lines that count pages and note the new table for the program's end, and the call of wide_table,
+// which gives back the seat's word at once here, since the mark is not set.
+#[total]
+fn wide_fork(p: &mut u64, sp: &mut u64, a: &mut [u64; 512], q: &mut u64, sq: &mut u64, new: u64)
+    requires aligned { specs.frame p.old % 512 ≡ 0 }
+    requires seat { sp.old < 2 ^ 33 }
+    requires new { new < 2 ^ 32 }
+    requires before { test_bit sp.old 32 ≡ false → specs.SaysTheSame p.old a.old }
+    ensures parent { specs.ReadOnly p.new × specs.SameBut 1 p.new p.old }
+    ensures child { q.new ≡ p.new }
+    ensures parent_seat { sp.new ≡ sp.old }
+    ensures parent_table { test_bit sp.old 32 ≡ false → specs.SaysTheSame p.new a.new }
+    ensures child_seat { (test_bit sq.new 32 ≡ true) × (sq.new % 2 ^ 32 ≡ new) × (sq.new < 2 ^ 33) }
+{
+    let e = *p;                                         // let e = r64(p)
+    if !is_ro(e) {                                      // if !is_ro(e) {
+        if *sp & WIDE_LATER == 0 {                      // if r64(wide_seat(w, p)) & WIDE_LATER == 0 { let t = at(w, wide_table(w, p));
+            for i in 0..512u64 { a[i as usize] = make_ro(a[i as usize]); } // for i in 0..512u64 { let a = t + i * 8; w64(a, make_ro(r64(a))) } }
+        }
+        *p = make_ro(e);                                // w64(p, make_ro(e))
+    }
+    *sq = new | WIDE_LATER;                             // wide_note(mut w, n, q, new | WIDE_LATER)
+    *q = make_ro(e);                                    // w64(q, make_ro(e))
+}
+
+// ---- Not in the kernel: claims about two or more of these functions together.
+
+#[total]
+fn frame_of_entry(f: u64, prot: u32, writable: bool, shared: bool) -> u64
+    requires { f < 2 ^ 36 }
+    ensures { result ≡ f }
+{
+    frame_of(entry(f, prot, writable, shared))
+}
+
+#[total]
+fn make_ro_twice(e: u64) -> (u64, u64)
+    ensures same { result.0 ≡ result.1 }
+    ensures once { specs.ReadOnly result.1 × specs.SameBut 1 result.1 e }
+{
+    (make_ro(make_ro(e)), make_ro(e))
+}
+
+// The mark is seen where it was set and not where it was not, and the frame number comes back.
+#[total]
+fn mark_and_take_off(f: u64) -> (bool, bool, u64)
+    requires { f < 2 ^ 32 }
+    ensures { (result.0 ≡ false) × (result.1 ≡ true) × (result.2 ≡ f) }
+{
+    let t = f | WIDE_LATER;
+    (f & WIDE_LATER != 0, t & WIDE_LATER != 0, t - WIDE_LATER)
+}
+
+// A fork, and then the child asks for its table: it gets all 512 entries, and may write through none of them.
+#[total]
+fn child_asks(p: &mut u64, sp: &mut u64, a: &mut [u64; 512], new: u64, b: &mut [u64; 512]) -> u64
+    requires aligned { specs.frame p.old % 512 ≡ 0 }
+    requires seat { sp.old < 2 ^ 33 }
+    requires new { new < 2 ^ 32 }
+    requires before { test_bit sp.old 32 ≡ false → specs.SaysTheSame p.old a.old }
+    ensures table { result ≡ new }
+    ensures same { specs.SaysTheSame p.new b.new }
+    ensures read_only { specs.AllReadOnly b.new }
+    ensures parent { specs.ReadOnly p.new × specs.SameBut 1 p.new p.old }
+{
+    let mut q = 0;
+    let mut sq = 0;
+    wide_fork(p, sp, a, &mut q, &mut sq, new);
+    wide_table(&q, &mut sq, b)
+}
+
+// Runs the functions once, with numbers.
+#[unconfined]
+fn main() {
+    let f = 0x12200;
+    let mut p = entry(f, 3, true, false);
+    println!("entry {:x}, frame {:x}, read-only {}", p, frame_of(p), is_ro(p));
+    let mut a = [0u64; 512];
+    let mut b = [0u64; 512];
+    let mut sp = 0x777 | WIDE_LATER;
+    let t = child_asks(&mut p, &mut sp, &mut a, 0x888, &mut b);
+    println!("after a fork {:x}, read-only {}", p, is_ro(p));
+    println!("the child's table {:x}: first {:x}, last {:x}, read-only {} {}", t, b[0], b[511], is_ro(b[0]), is_ro(b[511]));
+}

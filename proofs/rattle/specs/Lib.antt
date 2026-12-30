@@ -1,0 +1,33 @@
+-- The words that the contracts in src/main.rt use. A bit is `test_bit word place`, places count from 0.
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use List, Some, false, length, true, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use test_bit
+from native.List use get_elem?
+
+-- The frame number in an entry: the 36 bits from place 12 on.
+abbrev pub frame : ℕ → ℕ
+frame e = e / 2 ^ 12 % 2 ^ 36
+
+-- The write bit, place 1, is not set.
+abbrev pub ReadOnly : ℕ → Type 0
+ReadOnly e = test_bit e 1 ≡ false
+
+-- Two words have the same bits everywhere except at one place.
+abbrev pub SameBut : ℕ → ℕ → ℕ → Type 0
+SameBut place x y = (b : ℕ) → b ≢ place → test_bit x b ≡ test_bit y b
+
+-- Two entries have the same bits outside the frame number, except for place 7 ("this is a 2 MB page").
+abbrev pub SameRights : ℕ → ℕ → Type 0
+SameRights x y = (b : ℕ) → (b < 12) ⊎ (48 ≤ b) → b ≢ 7 → test_bit x b ≡ test_bit y b
+
+-- `v` is what a table of 4 kB pages says at `i`, if it says the same as the 2 MB entry `e`.
+abbrev pub Piece : ℕ → ℕ → ℕ → Type 0
+Piece e i v = (frame v ≡ frame e + i) × SameRights v e × (test_bit v 7 ≡ false)
+
+-- All 512 entries of a table say the same as the 2 MB entry `e`.
+abbrev pub SaysTheSame : ℕ → List ℕ → Type 0
+SaysTheSame e table = (length table ≡ 512) × ((i v : ℕ) → get_elem? table i ≡ Some v → Piece e i v)
+
+-- No entry of a table may be written through.
+abbrev pub AllReadOnly : List ℕ → Type 0
+AllReadOnly table = (i v : ℕ) → get_elem? table i ≡ Some v → ReadOnly v

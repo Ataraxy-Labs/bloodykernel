@@ -1,0 +1,215 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, cond, eqb, false, inl, inr, length, not, true, ◌&&◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.pagetable.crate.needs use
+    child_asks-wide_table-requires-clause-aligned-goal, entry-needs, frame_of-returns-goal, is_ro-returns-goal,
+    is_wide-returns-goal, main-child_asks-t-requires-clause-before-goal, make_ro-needs, make_ro_twice-returns-clause-same-goal,
+    make_rw-needs, mark_and_take_off-overflow_sub-result-goal, mark_and_take_off-returns-goal, pkey_bits-returns-goal,
+    wide_fork-loop-i-init-goal, wide_fork-loop-i-preserved-goal, wide_fork-returns-clause-child-goal,
+    wide_fork-returns-clause-child_seat-goal, wide_fork-returns-clause-parent_table-goal,
+    wide_table-loop-i-preserved-goal, wide_table-overflow_sub-t-goal, wide_table-returns-clause-read_only-goal,
+    wide_table-returns-clause-table-goal, wide_table-returns-clause-untouched-goal,
+    wide_table-returns-clause-written-goal, wide_table-returns-then-t-eq0-clause-read_only-goal,
+    wide_table-returns-then-t-eq0-clause-table-goal, wide_table-returns-then-t-eq0-clause-written-goal
+from Rattle.pagetable.specs use AllReadOnly, Piece, ReadOnly, SameBut, SaysTheSame, frame
+from native.Bits use test_bit
+from native.List use length-set
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub mod Facts
+from Rattle.pagetable.crate.proofs.Facts use
+    RoPiece, frame_mask, has_mark, is_inside, is_piece, key_place, mark_none, mark_room, mark_seen, mark_test, marked,
+    no_mark, piece_after, piece_ro, rest_less, rest_same, ro_bit, ro_piece, ro_test, run_test, rw_bit, same_frame,
+    same_word, user_test, wide_test, word, word-frame,
+    word-key, word-run, word-shared, word-small, word-present, word-user, word-write,
+    write_next, write_rest, write_test
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+abbrev key : ℕ → ℕ
+key prot = prot / 2 ^ 24 % 16
+
+abbrev user : ℕ → Bool
+user prot = not (eqb (prot % 8) 0)
+
+tests : (prot : ℕ) → (bit_and prot 7 ≡ prot % 8) × (bit_and prot 2 ≡ cond (test_bit prot 1) 2 0) × (bit_and prot 4 ≡ cond (test_bit prot 2) 4 0)
+tests prot = (user_test prot, write_test prot, run_test prot)
+
+pub is_ro-returns {𝓁} : is_ro-returns-goal {𝓁}
+is_ro-returns known = ro_test known.args.e
+
+pub is_wide-returns {𝓁} : is_wide-returns-goal {𝓁}
+is_wide-returns known = grind (wide_test known.args.e)
+
+pub make_ro {𝓁} : make_ro-needs {𝓁}
+make_ro = record {
+  returns-clause-read_only = λ known. ro_bit known.args.e 1 known.ranges.e;
+  returns-clause-rest = λ known b other. ro_bit known.args.e b known.ranges.e ∙ grind;
+  returns-clause-frame = λ known. same_frame 1 _ known.args.e (inl omega) λ b other. ro_bit known.args.e b known.ranges.e ∙ grind;
+}
+
+pub make_rw {𝓁} : make_rw-needs {𝓁}
+make_rw = record {
+  returns-clause-writable = λ known. rw_bit known.args.e 1;
+  returns-clause-rest = λ known b other. rw_bit known.args.e b ∙ grind;
+  returns-clause-frame = λ known. same_frame 1 _ known.args.e (inl omega) λ b other. rw_bit known.args.e b ∙ grind;
+}
+
+pub pkey_bits-returns {𝓁} : pkey_bits-returns-goal {𝓁}
+pkey_bits-returns known = key_place known.args.prot
+
+pub frame_of-returns {𝓁} : frame_of-returns-goal {𝓁}
+frame_of-returns known = frame_mask known.args.e
+
+-- The word that `entry` makes is `word` at the four choices. Each clause is then a fact about `word`.
+pub entry {𝓁} : entry-needs {𝓁}
+entry = record {
+  overflow_mul-result = λ known. omega (known.requires);
+  overflow_add-result = λ known. omega (known.requires);
+  returns-clause-frame = λ known. grind (tests known.args.prot, word-frame known.args.f (key known.args.prot) (user known.args.prot) (known.args.writable && test_bit known.args.prot 1) (test_bit known.args.prot 2) known.args.shared);
+  returns-clause-write = λ known. grind (tests known.args.prot, word-write known.args.f (key known.args.prot) (user known.args.prot) (known.args.writable && test_bit known.args.prot 1) (test_bit known.args.prot 2) known.args.shared);
+  returns-clause-present = λ known. grind (tests known.args.prot, word-present known.args.f (key known.args.prot) (user known.args.prot) (known.args.writable && test_bit known.args.prot 1) (test_bit known.args.prot 2) known.args.shared);
+  returns-clause-user = λ known. grind (tests known.args.prot, word-user known.args.f (key known.args.prot) (user known.args.prot) (known.args.writable && test_bit known.args.prot 1) (test_bit known.args.prot 2) known.args.shared);
+  returns-clause-not_wide = λ known. grind (tests known.args.prot, word-small known.args.f (key known.args.prot) (user known.args.prot) (known.args.writable && test_bit known.args.prot 1) (test_bit known.args.prot 2) known.args.shared);
+  returns-clause-shared = λ known. grind (tests known.args.prot, word-shared known.args.f (key known.args.prot) (user known.args.prot) (known.args.writable && test_bit known.args.prot 1) (test_bit known.args.prot 2) known.args.shared);
+  returns-clause-key = λ known. grind (tests known.args.prot, word-key known.args.f (key known.args.prot) (user known.args.prot) (known.args.writable && test_bit known.args.prot 1) (test_bit known.args.prot 2) known.args.shared);
+  returns-clause-never_run = λ known. grind (tests known.args.prot, word-run known.args.f (key known.args.prot) (user known.args.prot) (known.args.writable && test_bit known.args.prot 1) (test_bit known.args.prot 2) known.args.shared);
+}
+
+pub make_ro_twice-returns-clause-same {𝓁} : make_ro_twice-returns-clause-same-goal {𝓁}
+make_ro_twice-returns-clause-same known =
+    same_word _ _ known.make_ro-2.ensures.read_only known.make_ro-3.ensures.read_only
+      λ b other. known.make_ro-2.ensures.rest b other ∙ known.make_ro.ensures.rest b other ∙ sym (known.make_ro-3.ensures.rest b other)
+
+-- ---- the 2 MB page
+
+pub wide_table-returns-then-t-eq0-clause-table {𝓁} : wide_table-returns-then-t-eq0-clause-table-goal {𝓁}
+wide_table-returns-then-t-eq0-clause-table known =
+    rest_same known.args.s.old known.requires.seat (no_mark known.args.s.old known.if-t-eq0.is)
+
+pub wide_table-returns-then-t-eq0-clause-written {𝓁} : wide_table-returns-then-t-eq0-clause-written-goal {𝓁}
+wide_table-returns-then-t-eq0-clause-written known set =
+    absurd (grind only (set, no_mark known.args.s.old known.if-t-eq0.is))
+
+pub wide_table-returns-then-t-eq0-clause-read_only {𝓁} : wide_table-returns-then-t-eq0-clause-read_only-goal {𝓁}
+wide_table-returns-then-t-eq0-clause-read_only known set =
+    absurd (grind only (set, no_mark known.args.s.old known.if-t-eq0.is))
+
+pub wide_table-overflow_sub-t {𝓁} : wide_table-overflow_sub-t-goal {𝓁}
+wide_table-overflow_sub-t known =
+    mark_room known.args.s.old known.requires.seat (has_mark known.args.s.old known.if-t-eq0.is)
+
+pub wide_table-loop-i-preserved {𝓁} : wide_table-loop-i-preserved-goal {𝓁}
+wide_table-loop-i-preserved known =
+    let e = known.args.p.now in
+    let i = known.loop-i.i in
+    let (_, _, size, before) = known.loop-i.invariant in
+    let inside : i < 512 = known.loop-i-test.is in
+    let here : Piece e i (known.e.result + i * 4096) =
+      subst (λ x. Piece e i (x + i * 4096)) (sym known.e.is) (is_piece e i known.ranges.p known.requires.aligned inside) in
+    (omega, refl, length-set _ _ _ ∙ size,
+      λ j v close. write_next (Piece e) known.loop-i.a i _ omega here before j v omega)
+
+pub wide_table-returns-clause-table {𝓁} : wide_table-returns-clause-table-goal {𝓁}
+wide_table-returns-clause-table known =
+    known.t.is ∙ rest_less known.args.s.old known.requires.seat (has_mark known.args.s.old known.if-t-eq0.is)
+
+pub wide_table-returns-clause-written {𝓁} : wide_table-returns-clause-written-goal {𝓁}
+wide_table-returns-clause-written known _ =
+    let (_, _, size, before) = known.loop-i.invariant in
+    subst (SaysTheSame known.args.p.now) (sym known.end-a)
+      (size, λ j v found. before j v (let near = is_inside known.loop-i.a j v size found in omega) found)
+
+pub wide_table-returns-clause-read_only {𝓁} : wide_table-returns-clause-read_only-goal {𝓁}
+wide_table-returns-clause-read_only known _ ro =
+    let (_, _, size, before) = known.loop-i.invariant in
+    subst AllReadOnly (sym known.end-a)
+      λ j v found. piece_ro known.args.p.now j v ro
+        (before j v (let near = is_inside known.loop-i.a j v size found in omega) found)
+
+pub wide_table-returns-clause-untouched {𝓁} : wide_table-returns-clause-untouched-goal {𝓁}
+wide_table-returns-clause-untouched known none =
+    absurd (grind only (none, has_mark known.args.s.old known.if-t-eq0.is))
+
+pub wide_fork-loop-i-init {𝓁} : wide_fork-loop-i-init-goal {𝓁}
+wide_fork-loop-i-init known =
+    let (size, all) = known.requires.before (no_mark known.args.sp.old known.if-sp-eq0.is) in
+    (omega, refl, size, (λ j v none. absurd omega), λ j v _ found. all j v found)
+
+pub wide_fork-loop-i-preserved {𝓁} : wide_fork-loop-i-preserved-goal {𝓁}
+wide_fork-loop-i-preserved known =
+    let e = known.args.p.old in
+    let i = known.loop-i.i in
+    let (_, _, size, before, rest) = known.loop-i.invariant in
+    let inside : i < 512 = known.loop-i-test.is in
+    let here = ro_piece e i known.element-a.value _ (rest i known.element-a.value omega known.element-a.is)
+      known.make_ro-a.ensures.read_only known.make_ro-a.ensures.rest in
+    (omega, refl, length-set _ _ _ ∙ size,
+      (λ j v close. write_next (RoPiece e) known.loop-i.a i _ omega here before j v omega),
+      λ j v far. write_rest (Piece e) known.loop-i.a i _ rest j v omega)
+
+pub wide_fork-returns-clause-child {𝓁} : wide_fork-returns-clause-child-goal {𝓁}
+wide_fork-returns-clause-child known =
+    let made = known.make_ro-q.ensures in
+    known.end-q ∙ elim known.if-not-is_ro.branch [
+      | inl way ↦
+          same_word _ _ made.read_only way.make_ro-p.ensures.read_only
+            (λ b other. made.rest b other ∙ sym (way.make_ro-p.ensures.rest b other))
+          ∙ sym way.p-is
+      | inr way ↦
+          same_word _ _ made.read_only (grind only (known.is_ro.ensures.value, way.if-not-is_ro.is)) made.rest
+          ∙ sym way.p-is
+    ] ∙ sym known.end-p
+
+pub wide_fork-returns-clause-parent_table {𝓁} : wide_fork-returns-clause-parent_table-goal {𝓁}
+wide_fork-returns-clause-parent_table known none =
+    elim known.if-not-is_ro.branch [
+      | inl way ↦ elim way.if-sp-eq0.branch [
+          | inl written ↦
+              let made = way.make_ro-p.ensures in
+              let (_, _, size, before, _) = written.loop-i.invariant in
+              let p-is = known.end-p ∙ way.p-is in
+              let a-is = known.end-a ∙ way.a-is ∙ written.a-is in
+              subst (λ x. SaysTheSame x known.args.a.new) (sym p-is)
+                (subst (SaysTheSame way.make_ro-p.result) (sym a-is)
+                  (size, λ j v found. piece_after known.args.p.old _ j v
+                    (before j v (let near = is_inside written.loop-i.a j v size found in omega) found)
+                    made.read_only made.rest))
+          | inr later ↦ absurd (grind only (none, has_mark known.args.sp.old later.if-sp-eq0.is))
+        ]
+      | inr way ↦
+          subst (λ x. SaysTheSame x known.args.a.new) (sym (known.end-p ∙ way.p-is))
+            (subst (SaysTheSame known.args.p.old) (sym (known.end-a ∙ way.a-is)) (known.requires.before none))
+    ]
+
+pub wide_fork-returns-clause-child_seat {𝓁} : wide_fork-returns-clause-child_seat-goal {𝓁}
+wide_fork-returns-clause-child_seat known =
+    let new = known.args.new in
+    let sum : known.args.sq.new ≡ new + 2 ^ 32 = known.end-sq ∙ marked new known.requires.new in
+    (ap (λ x. test_bit x 32) sum ∙ mark_seen new known.requires.new, omega (sum, known.requires.new), omega (sum, known.requires.new))
+
+-- ---- the claims about more than one function
+
+pub mark_and_take_off-overflow_sub-result {𝓁} : mark_and_take_off-overflow_sub-result-goal {𝓁}
+mark_and_take_off-overflow_sub-result known = omega (known.t.is, marked known.args.f known.requires)
+
+pub mark_and_take_off-returns {𝓁} : mark_and_take_off-returns-goal {𝓁}
+mark_and_take_off-returns known =
+    let f = known.args.f in
+    let sum : known.t.result ≡ f + 2 ^ 32 = known.t.is ∙ marked f known.requires in
+    (grind (mark_test f, mark_none f known.requires),
+      grind (mark_test known.t.result, mark_seen f known.requires, sum),
+      omega only (sum))
+
+pub child_asks-wide_table-requires-clause-aligned {𝓁} : child_asks-wide_table-requires-clause-aligned-goal {𝓁}
+child_asks-wide_table-requires-clause-aligned known =
+    let said = known.wide_fork.ensures in
+    ap (λ x. frame x % 512) said.child
+    ∙ ap (λ x. x % 512) (same_frame 1 _ known.args.p.old (inl omega) said.parent.1)
+    ∙ known.requires.aligned
+
+pub main-child_asks-t-requires-clause-before {𝓁} : main-child_asks-t-requires-clause-before-goal {𝓁}
+main-child_asks-t-requires-clause-before known none =
+    absurd (grind only (none, known.sp.is, marked 0x777 omega, mark_seen 0x777 omega))
