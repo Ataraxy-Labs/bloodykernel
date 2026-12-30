@@ -167,3 +167,9 @@ def places():
     o += [[sc(k, x, V(*l), len(l), 0, 0) for l in (((K, 0),), ((g, 3), (K, 5)), ((K, 0), (g, 3)), ((g, 1), (g, -1)), ((g, 0),))] for k, x in ((295, f), (296, f), (20, w), (20, n), (278, w))]
     return o, [sc(k, f, st, l, p) for k in (17, 18) for l, p in ((5, (1 << 63) - 1), (5, (1 << 63) - 5), (0, (1 << 63) - 1))], sc(295, f, V((g, 1)), 1, (1 << 63) - 1, 0)
 T('places that are none', places)
+def nothing_in():
+    import socket; o = []
+    for typ in (1, 2):
+        a, b = socket.socketpair(socket.AF_UNIX, typ); a.setblocking(False); o += [sc(45, a.fileno(), st, 0, 0, 0, 0), sc(0, a.fileno(), st, 0), sc(b.send(b'x') and 45, a.fileno(), st, 0, 0, 0, 0)]
+    b.close(); return o
+T('recv of nothing', nothing_in)

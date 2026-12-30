@@ -616,7 +616,11 @@ fn so_take(mut w: World, f: u64, parts: [(u64, u64)], most_own: u64, mut own: Ve
             return if parts.len() > 0 { if put_bytes(mut w, parts[0].0, [b]) { 1 } else { -14 } } else { own.push(b); 1 }
         }
         if tls_rx(w, s) { return tls_take(mut w, f, parts, most_own, mut own, flags, mut got) }
-        if sum == 0 { return 0 }
+        if sum == 0 { // who asks for nothing waits all the same until there is something
+            if w.socks[s].list.len() > 0 { return 0 }
+            if w.socks[s].err != 0 && !(fam != UNIX && w.socks[s].rd && w.socks[s].err == 32) { return so_error(mut w, s) }
+            return if w.socks[s].rd { 0 } else { so_wait(mut w, w.socks[s].in_time, nb) }
+        }
         let all = flags & 0x100 != 0
         let i: u64 = 0 // while peeking: how far we looked
         let off: u64 = 0
@@ -689,6 +693,7 @@ fn so_out(mut w: World, f: u64, most: u64, nb: bool, mut out: Vec<u8>) -> i64 ne
     k
 }
 fn so_read(mut w: World, f: u64, parts: [(u64, u64)]) -> i64 needs { K, std.Unsafe } {
+    if !parts.any({ x => x.1 != 0 }) { return 0 } // unlike recv
     let g = got_none(); let none: Vec<u8> = []
     let k = so_take(mut w, f, parts, 0, mut none, 0, mut g)
     for x in g.gifts { file_drop(mut w, x.to_u64()) }
