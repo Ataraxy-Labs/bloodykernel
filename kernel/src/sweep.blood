@@ -424,7 +424,7 @@ fn remap(mut w: World, a: u64, old0: u64, new: u64, flags: u64, to0: u64) -> i64
     // to a place of its own, as long as it was, may go what lies in several maps, with nothing between some
     if !(fixed && old == new) && std.num.min(old, new) > w.mms[m].maps[i].end - a { return -14 }
     if new > old && w.mms[m].maps[i].flags & LOCKED != 0 && !lock_fits(w, m, new - old) { return -11 }
-    if new > old && no_room(w, new - old, false) { return -12 }
+    if new > old && no_room(w, new - old, false) || flags & 1 == 0 { return -12 } // a second view of shared pages is a move as well
     if fixed && to0 < 0x10000 { return -1 }
     if fixed { unmap(mut w, m, to0, to0 + new) }
     if old > new { unmap(mut w, m, a + new, a + old); old = new }

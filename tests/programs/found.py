@@ -405,3 +405,10 @@ def comes_along(): # names, descriptors and words that are easy to miss
     for f in (r, a.fileno()): o.append((sc(260, f, b'', 5, 6, 0x1000), sc(452, f, b'', 0o640, 0x1000), os.fstat(f).st_uid, oct(os.fstat(f).st_mode)))
     clock = [int(x.split('-')[0], 16) for x in open('/proc/self/maps') if '[vvar]' in x][0]; o.append([sc(28, clock, 4096, h) for h in (4, 9, 10, 11, 16, 17, 20, 19)]); return o
 T('what comes along', comes_along)
+def said_right(): # how much waits, a second view of shared pages, and who gets no signal
+    a, b = socket.socketpair(1, 5); a.send(b'q' * 5); a.send(b'w' * 7); sc(16, b.fileno(), 0x541b, st); n = struct.unpack('i', st.raw[:4])[0]
+    m = sc(9, 0, 8192, 3, 0x21, -1, 0); r = sc(25, m, 0, 4096, 0), type(sc(25, m, 0, 4096, 1)), sc(25, m, L(-1), 4096, 0)
+    def quiet():
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL); u = socket.socket(2, 2); sc(48, u.fileno(), 1); return sc(44, u.fileno(), st, 1, 0, struct.pack('!BBH4s8x', 2, 0, 9, socket.inet_aton('127.0.0.1')), 16)
+    v = socket.socket(); sc(48, v.fileno(), 0); v.listen(); return n, r, child(quiet), sc(45, v.fileno(), st, 9, 0x40, 0, 0)
+T('said right', said_right)
