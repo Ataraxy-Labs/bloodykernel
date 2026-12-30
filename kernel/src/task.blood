@@ -441,7 +441,7 @@ fn exit_proc(mut w: World, p: u64, status: u32) needs { K, std.Unsafe } {
     if mine != 0 { let q = w.sp.pids[mine.to_u64()].first; if q != pid { heir = q } }
     let up = w.procs[p].ppid
     while up > 1 { let .Some(k) = proc_index(w, up) else { break }; if w.procs[k].own.pid != mine { break }; if w.procs[k].subreaper && w.procs[k].state == 0 { heir = up; break }; if w.procs[k].ppid == up { break }; up = w.procs[k].ppid }
-    for i in 1..w.procs.len() { if w.procs[i].ppid == pid && w.procs[i].state != 2 { w.procs[i].ppid = heir; w.kid_news += 1; let s = w.procs[i].orphan_sig; if s != 0 { signal_proc(mut w, i, Info { sig: s, code: 0, pid, value: 0, addr: 0 }) }; if heir != 1 { w.events += 1 } else if w.procs[i].state == 1 { w.procs[i].state = 2 } } }
+    for i in 1..w.procs.len() { if w.procs[i].ppid == pid && w.procs[i].state != 2 { w.procs[i].ppid = heir; w.procs[i].exit_sig = 17; w.kid_news += 1; let s = w.procs[i].orphan_sig; if s != 0 { signal_proc(mut w, i, Info { sig: s, code: 0, pid, value: 0, addr: 0 }) }; if heir != 1 { w.events += 1; if w.procs[i].state == 1 && !w.procs[i].held { tell_end(mut w, i) } } else if w.procs[i].state == 1 { w.procs[i].state = 2 } } } // who ended before is told of too
     vfork_done(mut w, p)
     not_here(mut w)
     if w.sp.any { let s = w.procs[p].space; drop_view(mut w, s) }

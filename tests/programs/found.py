@@ -340,3 +340,11 @@ T('a wake with a change', shared_word)
 def turned_user(): # another user for files alone: nobody may look into it any more
     a = sc(157, 3); sc(122, 1000); b = sc(157, 3); sc(157, 4, 1); sc(122, 1000); d = sc(157, 3); sc(123, 1000); return a, b, d, sc(157, 3)
 T('dumpable', lambda: child(turned_user))
+def elder(): # an elder that takes over children is told of those that ended before, too
+    got = []; sc(157, 36, 1); signal.pthread_sigmask(signal.SIG_BLOCK, [17]); r, w = os.pipe(); a = os.fork()
+    if a == 0:
+        b = sc(56, 0, 0, 0, 0, 0)
+        if b == 0: os._exit(3)
+        os.write(w, struct.pack('i', b)); time.sleep(.3); os._exit(4)
+    b = struct.unpack('i', os.read(r, 4))[0]; time.sleep(.8); x = signal.sigtimedwait([17], 2); return x.si_pid == b, x.si_status, sorted(os.waitstatus_to_exitcode(os.wait()[1]) for _ in range(2))
+T('taken over', lambda: child(elder))
