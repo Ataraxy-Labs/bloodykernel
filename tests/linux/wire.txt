@@ -1,0 +1,60 @@
+family (1, 8, [(0, 28), (1, 26)])
+new (65534, '0x90', 1420, b'wireguard\x00', False)
+new (65534, '0x90', 1420, b'wireguard\x00', False)
+shown b'wg0\x00' True True (5002,) True True ['10.9.0.1/32', 'fd09::1/128'] ['0000', '00000000000000000000000000000000', '0000000000000000', '0000000000000000', '01000000']
+errors ENODEV ENOTSUP ENOTSUP EBADR EBADR ERANGE EINVAL EINVAL ENOTSUP ENOTSUP ENODEV ENOTSUP True
+somebody else EPERM EPERM
+not made 1
+taken over [['fd09::1/128'], ['10.9.0.1/32', '10.0.0.0/8', 'fd09::/16']]
+mac ENOTSUP EEXIST
+up (65534, '0x100d1', 1420, b'wireguard\x00', False)
+udp [(True, ('10.9.0.1', 77), True), (True, ('10.9.0.1', 77), True), (True, ('10.9.0.1', 77), True), (True, ('10.9.0.1', 77), True)]
+tcp 10.9.0.1 ('10.9.0.2', 80) ('10.9.0.2', 80) 10.9.0.1
+2 MB True b''
+nobody listens ECONNREFUSED
+udp [(True, ('fd09::1', 77), True), (True, ('fd09::1', 77), True), (True, ('fd09::1', 77), True), (True, ('fd09::1', 77), True)]
+tcp fd09::1 ('fd09::2', 80) ('fd09::2', 80) fd09::1
+2 MB True b''
+nobody listens ECONNREFUSED
+counted True True True
+handshake now True
+nobody has it ENOKEY
+nobody knows where EDESTADDRREQ
+by IPv6 True [True, True]
+not by the tunnel nothing nothing
+as himself None 10.0.0.2
+answered 92 True
+sent (b'one', ('10.7.0.1', 1))
+back 5 (b'reply', 80, ('10.0.0.1', 5001))
+two (b'two', ('10.7.0.1', 1)) again nothing nothing
+not counted True
+out of order (b'z', ('10.7.0.1', 1)) (b'x', ('10.7.0.1', 1)) (b'y', ('10.7.0.1', 1)) nothing nothing
+far ahead (b'far', ('10.7.0.1', 1)) nothing (b'just', ('10.7.0.1', 1)) nothing (b'far', ('10.7.0.1', 1)) nothing
+one bit of the counter nothing
+one bit of the inside nothing
+one bit of the tag nothing
+one bit of the whose nothing
+one bit of the kind nothing
+cut nothing nothing nothing nothing nothing nothing
+from elsewhere nothing nothing and then (b'good', ('10.7.0.1', 1))
+other keys nothing
+first message again 0
+an older time 0
+a stranger 0
+wrong sum 0
+one bit of the first 0
+other shared key 92 False
+new keys True (b'new', ('10.7.0.1', 1))
+roams (b'moved', ('10.7.0.1', 1))
+there now b'there'
+shown True
+it asks 92 [b'wait', b'more'] (b'hello', ('10.7.0.1', 1))
+kept alive b'' 32
+port taken EADDRINUSE
+left ['lo', 'veth0']
+there (65534, '0x90', 1420, b'wireguard\x00', False)
+from C (b'from C', ('10.9.0.1', 99))
+to C (b'to C', ('10.9.0.2', 99))
+still taken EADDRINUSE
+off ENETUNREACH
+free None
