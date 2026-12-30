@@ -1813,7 +1813,7 @@ fn twins(w: World, f: u64, have: u32) -> u32 {
 }
 fn sys_poll(mut w: World, va: u64, n: u64, wait: Option<u64>) -> i64 needs { K, std.Unsafe } {
     if n > 65536 { return -22 }
-    if n == 0 && !could_be(w, va, 1) { return -14 }
+    if n == 0 && !could_be(w, va, 0) { return -14 }
     let hits: i64 = 0
     let timer: u64 = 0
     for i in 0..n {

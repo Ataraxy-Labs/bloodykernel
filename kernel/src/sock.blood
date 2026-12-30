@@ -956,7 +956,7 @@ fn so_connect(mut w: World, f: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
         return 0
     }
     if so_silent(w, s) { return -114 }
-    if w.socks[s].fresh { w.socks[s].fresh = false; if w.socks[s].err != 0 { return so_error(mut w, s) }; return if w.socks[s].st == 2 { 0 } else { -103 } }
+    if w.socks[s].fresh { w.socks[s].fresh = false; if w.socks[s].err != 0 { w.socks[s].rd = false; w.socks[s].wr = false; return so_error(mut w, s) }; return if w.socks[s].st == 2 { 0 } else { -103 } }
     if w.socks[s].st != 0 { return -106 }
     if w.socks[s].err != 0 { return so_error(mut w, s) }
     if walled_in(w) && !wall_port(w, a.port.to_u64(), 2) { return -13 }
@@ -981,7 +981,7 @@ fn so_connect(mut w: World, f: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
     }
     if k == OUTSIDE { return k }
     if k == -110 && nb { return so_unheard(mut w, s, a, p.src.port) }
-    if k == -110 || k == -111 || k == -113 { if nb { w.socks[s].err = (-k).to_u32(); w.socks[s].fresh = true; so_stir(mut w, s); return -115 }; return k }
+    if k == -110 || k == -111 || k == -113 { if nb { w.socks[s].err = (-k).to_u32(); w.socks[s].fresh = true; so_stir(mut w, s); return -115 }; w.socks[s].rd = false; w.socks[s].wr = false; return k } // refused: it can be used again
     if k < 0 { return k }
     if w.nets_on { src = net_near(w, net, a) }
     let from_ = if is_any(w.socks[s].me) { Ad { port: w.socks[s].me.port, ..src } } else { w.socks[s].me }
