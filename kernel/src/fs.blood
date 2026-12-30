@@ -280,7 +280,7 @@ fn load_dir(mut w: World, dir: u32) needs { K, std.Unsafe } {
 fn own_pages(mut w: World, ino: u32, need: u64) -> Node needs { K, std.Unsafe } {
     let n = w.node(ino)
     if n.by == w.id && n.room >= need && n.pages != 0 { return n }
-    let room = if n.room >= need { n.room } else if need > TWO || need > SPARSE && pages_held(n) * PG < need / 128 { FAR } else { std.num.max(need, if n.room > 1 { std.num.min(n.room * 2, TWO) } else { 1 }) }
+    let room = if n.room >= need { n.room } else if need > TWO || need > SPARSE && pages_held(n) * PG < need / 128 { FAR } else { std.num.max(need, if n.room != 0 { std.num.min(n.room * (if n.room < 4096 { 4 } else { 2 }), TWO) } else { 1 }) }
     if room == FAR { return own_far(mut w, ino, n) }
     let mine = n.by == w.id && !w.forked
     let a: u64 = 0
