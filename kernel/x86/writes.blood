@@ -174,9 +174,9 @@ fn write_tell(mut w: World, i: u64) needs { K, std.Unsafe } {
 
 /// A turn went on just then, or somebody else wrote to the file.
 const AGAIN: i64 = -99998
-/// So long (in ticks, 100 us, and longer for a long write, since the one that goes on may copy as much) a write waits for that to be over, with nothing in hand that anybody could want. If it went the long way at once it would stand at the gate, and once a few do so there is
+/// So long (in ticks, 400 us, and longer for a long write, since the one that goes on may copy as much) a write waits for that to be over, with nothing in hand that anybody could want. If it went the long way at once it would stand at the gate, and once a few do so there is
 /// always one with the lock and one who comes by: then all go the long way for good, though the short one is open to each.
-const TURN_WAIT: u64 = 2400
+const TURN_WAIT: u64 = 9600
 /// Whether a write of `n` bytes may try now. `since`: when it began to wait, 0: it has not tried yet.
 fn turn_over(a: u64, n: u64, mut since: u64) -> bool needs { K, std.Unsafe } {
     let most = TURN_WAIT + n / 4
