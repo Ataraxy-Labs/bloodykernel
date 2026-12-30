@@ -1,0 +1,38 @@
+tcp nothing there [(1, -11, 0)]
+tcp one [(1, 1, 4)] b'a' the rest [(1, 5, 0)] b'bcdef' again [(1, -11, 0)]
+tcp three at once [(1, 1, 4), (2, 2, 4), (3, 3, 0)] b'a' b'bc' b'def'
+tcp no bytes asked [(1, 0, 4)] bad address [(1, -14, 0)] still there [(1, 3, 0)] b'abc'
+tcp only looked at [(1, 3, 4)] taken [(1, 3, 0)]
+tcp number bad [(1, -9, 0)] a file [(1, -88, 0)] a pipe [(1, -88, 0)]
+tcp wrong words [(1, -22, 0)] [(1, -9, 0)]
+tcp linked [(1, 2, 4), (2, 2, 4)] [(3, 2, 0), (4, 0, 0)] [(5, -11, 0), (6, -125, 0)] [(7, -11, 0), (8, 0, 0)]
+tcp behind a drain [] [(1, 1, 0), (2, 1, 4), (3, 1, 4)] [(4, 1, 0)]
+tcp the end [(1, 0, 4)] [(1, 0, 4)] [(1, 0, 4)]
+tcp gone [(1, 0, 4)]
+tcp shut here [(1, 1, 0)] [(1, 0, 0)]
+tcp a file that does not wait [(1, 4, 4)] [(1, 4, 4)] False
+unix nothing there [(1, -11)]
+unix one [(1, 1)] b'a' the rest [(1, 5)] b'bcdef' again [(1, -11)]
+unix three at once [(1, 1), (2, 2), (3, 3)] b'a' b'bc' b'def'
+unix no bytes asked [(1, 0)] bad address [(1, -14)] still there [(1, 3)] b'abc'
+unix only looked at [(1, 3)] taken [(1, 3)]
+unix number bad [(1, -9)] a file [(1, -88)] a pipe [(1, -88)]
+unix wrong words [(1, -22)] [(1, -9)]
+unix linked [(1, 2), (2, 2)] [(3, 2), (4, 0)] [(5, -11), (6, -125)] [(7, -11), (8, 0)]
+unix behind a drain [] [(1, 1), (2, 1), (3, 1)] [(4, 1)]
+unix the end [(1, 0)] [(1, 0)] [(1, 0)]
+unix gone [(1, 0)]
+unix shut here [(1, 1)] [(1, 0)]
+unix a file that does not wait [(1, 4)] [(1, 4)] False
+cut off [(1, -104)] [(1, 0)]
+no connection [(1, -107)]
+one that listens [(1, -107)]
+letters [(1, -11)]
+records [(1, 2)] [(1, 3)]
+with a descriptor [(1, 1)] its end True [(1, 1)]
+may wait [(1, 2, 4)] [(1, 2, 0)] [] [(1, 3, 0)] b'efg'
+registered 0
+registered [(1, 2, 4)] [(1, -9, 0)] [(1, 1, 0)]
+told 1 1 [(1, 1, 0)] 0
+more answers than room [(0, 1), (1, 1), (2, 1), (3, 1)] [(4, 1), (5, 1), (6, 1), (7, 1)]
+two who take 20000 True

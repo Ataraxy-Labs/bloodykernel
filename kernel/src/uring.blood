@@ -1152,6 +1152,28 @@ fn ring_file(w: World, fd: u64, slot: bool, mut f: u64) -> i64 {
     if w.files[f].kind != F_URING { return -95 }
     0
 }
+/// An entry that takes from a connection what is there is over as soon as it is begun, and so is one that finds nothing and does not wait (MSG_DONTWAIT): nothing about it has to be
+/// written down. Whoever reads with a ring hands in nearly nothing else. False: it has to wait, is another kind, or something special is going on; then it goes the way of all
+/// entries, and nothing has happened yet.
+fn ring_takes(mut w: World, r: u64, s: [u64; 8]) -> bool needs { K, std.Unsafe } {
+    let how = s[3] >> 32
+    if how & ~64u64 != 0 || s[5] != 0 || w.urings[r].drains || w.urings[r].next_drain || w.lr.on || w.trace || w.tf.any || w.disks.user || w.uf_ranges.len() > 0 || op_check(w, r, s) != 0 { return false }
+    let fd = s[0] >> 32
+    let f = if op_bits(s) & 1 == 0 { open_of(w, fd) } else if fd < w.urings[r].files.len() { w.urings[r].files[fd].to_u64() } else { 0 }
+    if f == 0 || w.files[f].kind != F_SO { return false }
+    let a = w.files[f].a
+    if w.socks[a].typ != 1 || w.socks[a].st != 2 || w.socks[a].tls.len() > 0 || !(w.socks[a].fam == UNIX || fam_ip(w.socks[a].fam)) { return false }
+    if w.many { let m = w.procs[me(w)].mm; space_take(mut w, m); opens_due(mut w, m) }
+    let n = op_len(s)
+    if n > 0x7ffff000 || !could_be(w, s[2], n) { return false }
+    let got = got_none(); let none: Vec<u8> = []
+    let rc = so_take(mut w, f, [(s[2], n)], 0, mut none, 64, mut got)
+    if rc == -11 && how == 0 { return false }
+    let more: u32 = if rc >= 0 && more_in(w, f) { 4 } else { 0 }
+    for x in got.gifts { file_drop(mut w, x.to_u64()) }
+    cqe(mut w, r, s[4], rc, more)
+    true
+}
 fn ring_submit(mut w: World, r: u64, most: u64) -> u64 needs { K, std.Unsafe } {
     let head = ring_get(mut w, r, 0)
     let tail = ring_get(mut w, r, 4)
@@ -1170,6 +1192,7 @@ fn ring_submit(mut w: World, r: u64, most: u64) -> u64 needs { K, std.Unsafe } {
         if h == 0 { break }
         let s: [u64; 8] = [0; 8]
         for q in 0..8u64 { s[q] = r64(h + q * 8) }
+        if s[0] & 0xfffffeff == 27 && chain.len() == 0 && ring_takes(mut w, r, s) { continue }
         let link = op_bits(s) & 12 != 0
         if op_bits(s) & 64 != 0 { w.urings[r].no_drain = true }
         // entries Linux turns away before it has read their flags don't carry a chain on
