@@ -427,7 +427,7 @@ fn seat_steps(mut w: World, k: u64, t: u64, f: u64, r: u64) -> u64 needs { K, st
     call_done(mut w)
     rouse(mut w)
     if r64(f + F_CARD) != w.stir { who_card(mut w, f, t) }
-    calls_tell(mut w)
+    tell_after(mut w, t, f)
     w.seats[k].turn_at = w.turn_at
     0
 }
@@ -467,6 +467,12 @@ fn reads_plain(w: World, t: u64, fd: u64) -> u64 {
     if f == 0 || w.files[f].kind != F_READ_END || w.files[f].flags & (O_NONBLOCK | O_PATH) != 0 || w.pipes[w.files[f].a].packet { return ALL }
     w.files[f].a
 }
+/// `calls_tell` after a short way. A call that names a file, but opens and closes nothing, leaves the free descriptors and the signals' rules as this seat's last turn wrote them. Not with threads: theirs lie
+/// on the card of their space, and each turn takes them back.
+fn tell_after(mut w: World, t: u64, f: u64) needs { K, std.Unsafe } {
+    let x = r64(f + X_AX) & 0xffffffff
+    if names_nr(x) && x != 2 && x != 85 && x != 257 && w.cards != 0 && !w.mms[w.procs[w.tasks[t].proc].mm].threads { small_tell(w); owe_tell(mut w); if w.brought.len() > 0 { brought_out(mut w) } } else { calls_tell(mut w) }
+}
 /// The short way of a seat, with the lock in hand: what `seat_turn` would find unchanged is not looked at. Answers what `short_one` does, 1 also when anything asks for the
 /// whole turn. What moves `stir` or `events`, leaves pages to forget, or wants another seat's or the poller's eye goes the long way after the answer.
 fn seat_short(mut w: World, k: u64) -> u64 needs { K, std.Unsafe } {
@@ -491,7 +497,7 @@ fn seat_short(mut w: World, k: u64) -> u64 needs { K, std.Unsafe } {
     if w.poke || w.repoll || r64(f + F_DO) & 14 != 0 || w.tasks[t].pending | w.procs[w.tasks[t].proc].pending != 0 { return 2 }
     if told { rouse(mut w) }
     if r64(f + F_CARD) != w.stir { who_card(mut w, f, t) }
-    calls_tell(mut w)
+    tell_after(mut w, t, f)
     w.seats[k].turn_at = w.turn_at // a call that asks for processor time has charged for it up to now
     0
 }
