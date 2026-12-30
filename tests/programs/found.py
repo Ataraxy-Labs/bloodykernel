@@ -134,3 +134,17 @@ def letters():
     a, b = U('la'), U('lb'); a.connect('lb'); b.connect('la'); a.send(b'one'); b.send(b'two'); o = [sc(42, a.fileno(), struct.pack('H14s', 0, b''), 16)] + [t(x.recv, 9) for x in (a, b, b)] + [t(b.send, b'x'), t(a.recv, 9), t(a.send, b'x')]
     d, e = U('ld'), U('le'); a.connect('ld'); d.connect('la'); a.send(b'old'); p = select.poll(); p.register(a, 5); o += [t(e.connect, 'la'), t(e.sendto, b'x', 'ld'), t(d.connect, 'le'), p.poll(0)[0][1], t(d.recv, 9), t(a.send, b'x'), t(a.send, b'x'), t(a.sendto, b'x', 'ld')]; return o
 T('letters', lambda: child(letters))
+
+# of several children the one made first, wherever its place is
+def eldest(end):
+    def kid(k):
+        p = os.fork()
+        if p == 0: time.sleep(20) if not end else time.sleep(.1 * (3 - k)); os._exit(k)
+        return p
+    ps = [kid(k) for k in range(3)]; os.kill(ps[0], 9) if not end else 0; os.waitpid(ps[0], 0); ps.append(kid(3))
+    if not end: [os.kill(p, 19) for p in ps[1:]]
+    time.sleep(.6); o = [ps.index(os.waitpid(-1, 0 if end else os.WUNTRACED)[0]) for _ in ps[1:]]
+    if not end: [os.kill(p, 9) for p in ps[1:]]
+    return o
+T('the eldest child first', lambda: (child(lambda: eldest(True)), child(lambda: eldest(False))))
+T('waitid of nobody', lambda: [sc(247, k, i, st, 5, 0) for k in (1, 2) for i in (0, -1, -5)])
