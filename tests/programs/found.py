@@ -101,3 +101,5 @@ T('O_PATH', place)
 
 def seeks(): m = ctypes.c_uint64(512); return [[sc(8, f, 5, h) for h in (0, 1, 2, 9)] for f in (sc(290, 0, 0), sc(291, 0), sc(289, -1, A(m), 8, 0), sc(283, 1, 0), sc(294, 0), os.pipe()[0])]
 T('places in what has none', seeks)
+def odd_time(): signal.pthread_sigmask(0, [10]); os.kill(os.getpid(), 10); m = ctypes.c_uint64(512); return sc(128, A(m), 0, struct.pack('qq', 0, 1 << 40), 8), sc(128, A(m), 0, struct.pack('qq', 0, 0), 8)
+T('a time that is none', lambda: child(odd_time))

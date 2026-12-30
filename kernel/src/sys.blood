@@ -240,6 +240,10 @@ fn sig_drop(mut w: World, p: u64, s: u32) {
 }
 fn sys_sigtimedwait(mut w: World, set: u64, info: u64, time: u64) -> i64 needs { K, std.Unsafe } {
     let .Some(m) = get64(mut w, set) else { return -14 }
+    // a time that is none is refused even when a signal is there
+    let wait: Option<u64> = .None
+    let rc = wait_of(mut w, time, mut wait)
+    if rc < 0 { return rc }
     let t = w.cur
     let p = me(w)
     let have = (w.tasks[t].pending | w.procs[p].pending) & m & ~(bit(9) | bit(19)) // nobody can take a kill for themselves
@@ -254,9 +258,6 @@ fn sys_sigtimedwait(mut w: World, set: u64, info: u64, time: u64) -> i64 needs {
         }
         return s.to_i64()
     }
-    let wait: Option<u64> = .None
-    let rc = wait_of(mut w, time, mut wait)
-    if rc < 0 { return rc }
     if time_up(w) || wait == .Some(0) { return -11 }
     hold_on(mut w, wait, 0)
 }
