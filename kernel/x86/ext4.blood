@@ -8,7 +8,7 @@ namespace kern
 /// A stretch of a file: blocks `at` to `at + n` of it lie at `to` on the disk. `raw`: they were set aside and hold nothing yet.
 @derive(Copy) pub struct Ext { at: u64, n: u64, to: u64, raw: bool }
 /// What is remembered about a file or folder that belongs to a disk.
-pub struct Kept { fs: u64, node: u32, ino: u32, hot: bool, up: u32, known: bool, exts: Vec<Ext>, tree: Vec<u64>, dirty: Vec<Strip>, ndirty: u64, listed: Vec<Strip>, attrs: Vec<Attr>, attrs_known: bool, attrs_hot: bool, sectors: u64 = 0, gone_: Vec<Strip> = [], holes: Vec<(u64, u64)> = [], fat: Vec<u8> = [], links: u32 = 0, asked: Vec<(u64, u64)> = [], shifted: bool = false } // asked: blocks from, to of the file that are to have a place though nothing was written there (fallocate). links: what a folder of ext4 says, itself, its dot and the ".." of each folder in it; 1 is too many to count, 0 not known. holes: blocks of the disk it no longer has, given back with the next update
+pub struct Kept { fs: u64, node: u32, ino: u32, hot: bool, up: u32, known: bool, exts: Vec<Ext>, tree: Vec<u64>, dirty: Vec<Strip>, ndirty: u64, listed: Vec<Strip>, attrs: Vec<Attr>, attrs_known: bool, attrs_hot: bool, sectors: u64 = 0, gone_: Vec<Strip> = [], holes: Vec<(u64, u64)> = [], fat: Vec<u8> = [], links: u32 = 0, asked: Vec<(u64, u64)> = [], shifted: bool = false, bare: bool = false } // asked: blocks from, to of the file that are to have a place though nothing was written there (fallocate). links: what a folder of ext4 says, itself, its dot and the ".." of each folder in it; 1 is too many to count, 0 not known. holes: blocks of the disk it no longer has, given back with the next update
 pub struct Disk {
     few: bool = false, // no more than 65000 links for a folder: this disk has no word for "too many"
     k: i32, on: bool, raw: bool, fixed: bool, bs: u64, blocks: u64, groups: u64, per: u64, iper: u64, isz: u64, first: u64, dsz: u64, sbb: u64, sbo: u64, sums: bool, gsum: bool, seed: u32
@@ -1184,9 +1184,11 @@ fn disk_blocks(w: World, n: Node) -> u64 {
     }
     k
 }
+/// All blocks of what file `s` has in memory count as written.
+fn parts_gone(mut w: World, s: u64) { if w.disks.parts.len() > 0 { for x in w.disks.parts.keys() { if x >> 32 == s { let _ = w.disks.parts.remove(x) } } } }
 /// Room for what is remembered about one more file: where one was that is gone, else at the end.
 fn kept_new(mut w: World, move k: Kept) -> u64 {
-    if w.disks.spare.try_pop() is .Some(s) { if w.disks.parts.len() > 0 { for x in w.disks.parts.keys() { if x >> 32 == s.to_u64() { let _ = w.disks.parts.remove(x) } } }; w.disks.kept[s.to_u64()] = k; return s.to_u64() }
+    if w.disks.spare.try_pop() is .Some(s) { parts_gone(mut w, s.to_u64()); w.disks.kept[s.to_u64()] = k; return s.to_u64() }
     w.disks.kept.push(k)
     w.disks.kept.len() - 1
 }
@@ -1322,7 +1324,7 @@ fn disk_new(mut w: World, up: u32, ino: u32) -> u32 needs { std.Unsafe } {
     let had: Vec<Attr> = []
     if w.attrs.len() > 0 { if w.attrs.remove(ino) is .Some(all) { for x in all { for f in [1u8, 4, 6] { let q = std.bytes.of_str(family_name(f)); if begins(x.0, q) { had.push(Attr { family: f, name: x.0[q.len()..].to_vec(), value: x.1.clone() }) } } } } }
     let hot = had.len() > 0
-    let s = 1 + kept_new(mut w, Kept { fs: d, node: ino, ino: 0, links: if w.disks.all[d].iper > 1 && w.nodes.get(ino.to_u64()).kind == N_DIR { 2 } else { 0 }, hot: false, up: 0, known: true, exts: [], tree: if w.disks.all[d].us != 0 { [0, NEVER, 0, 1, NEVER] } else { [] }, dirty: [], ndirty: 0, listed: [], attrs: move had, attrs_known: hot, attrs_hot: hot })
+    let s = 1 + kept_new(mut w, Kept { fs: d, node: ino, ino: 0, links: if w.disks.all[d].iper > 1 && w.nodes.get(ino.to_u64()).kind == N_DIR { 2 } else { 0 }, hot: false, up: 0, known: true, exts: [], tree: if w.disks.all[d].us != 0 { [0, NEVER, 0, 1, NEVER] } else { [] }, dirty: [], ndirty: 0, listed: [], attrs: move had, attrs_known: hot, attrs_hot: hot, bare: w.nodes.get(ino.to_u64()).kind == N_FILE && w.nodes.get(ino.to_u64()).pages != 0 })
     disk_hot(mut w, s - 1)
     s.to_u32()
 }
@@ -1784,6 +1786,8 @@ fn disk_sync_of(mut w: World, d: u64, only0: Vec<u64>, light: bool) -> i64 needs
             if n.kind == N_LINK && !link_out(mut w, s) { fine = false; break }
             // whatever memory has of it is new to the disk. A page of zeros is not put on the list, so the next write to it has to do that (writes.blood)
             w.disks.kept[s].known = true
+            // it was written before it had its name (O_TMPFILE): nobody noted which blocks
+            if w.disks.kept[s].bare { w.disks.kept[s].bare = false; parts_gone(mut w, s) }
             if n.kind == N_FILE && n.pages != 0 { let x: u64 = 0; let last = std.num.min(n.room, pages_in(n.size)); while true { x = pg_next(n, x, last); if x >= last { break }; if only_read(w, s, x, pg(n, x)) { page_cold(n, x) } else { page_hot(mut w, s, x) }; x += 1 } }
         }
     }
