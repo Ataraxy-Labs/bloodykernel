@@ -156,3 +156,6 @@ T('futex: wake and change', wake_ops)
 def far():
     m = sc(9, 0, 0x6000, 3, 0x22, -1, 0); sc(11, m + 0x4000, 0x2000); return [(sc(10, m + 0x1000, n, p), [x.split()[1] for x in open('/proc/self/maps') if m <= int(x.split('-')[0], 16) < m + 0x4000]) for n, p in ((1 << 47, 1), (1 << 63, 0))], sc(10, m, -1, 1), sc(10, 0xffff800000000000, 4096, 1)
 T('mprotect far over a gap', lambda: child(far))
+def parts(): # a program's memory is given and taken by what its maps say
+    m = sc(9, 0, 0x4000, 3, 0x22, -1, 0); b = ctypes.create_string_buffer(0x1000); [sc(10, m + 0x1000 * k, 0x1000, p) for k, p in ((1, 2), (2, 1), (3, 4))]; return [[sc(n, os.getpid(), struct.pack('QQ', A(b), 512), 1, struct.pack('QQ', m + o, 512), 1, 0) for n in (310, 311)] for o in (0xf00, 0x1000, 0x1f00, 0x2000, 0x3000)]
+T('process_vm by the maps', lambda: child(parts))

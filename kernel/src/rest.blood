@@ -128,6 +128,10 @@ fn sys_vm(mut w: World, pid: u64, mine: u64, n: u64, theirs: u64, m: u64, flags:
         if x >= ln { i += 1; x = 0; continue }
         if y >= rn { j += 1; y = 0; continue }
         let k = std.num.min(std.num.min(ln - x, rn - y), PG - (ra + y) % PG)
+        // what the map says counts, not what the processor would let through: it cannot tell a page only to be written from any other
+        let there_ = w.procs[w.tasks[o].proc].mm
+        let r = range_at(w, there_, untag(ra.wrapping_add(y)))
+        if r == w.mms[there_].maps.len() || w.mms[there_].maps[r].prot & (if write { W } else { 1 }) == 0 { return if done == 0 { -14 } else { done.to_i64() } }
         let ok = false
         if write { ok = from_user(mut w, w.bounce, la.wrapping_add(x), k); w.cur = o; ok = ok && to_user(mut w, ra.wrapping_add(y), w.bounce, k); w.cur = back }
         else { w.cur = o; ok = from_user(mut w, w.bounce, ra.wrapping_add(y), k); w.cur = back; ok = ok && to_user(mut w, la.wrapping_add(x), w.bounce, k) }
