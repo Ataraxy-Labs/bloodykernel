@@ -125,6 +125,8 @@ fn due(w: World, t: u64) -> u64 {
     while left != 0 { let s = left.trailing_zeros().to_u32() + 1; left = left & (left - 1); if w.tasks[t].by != 0 || !ignored(w, p, s) { out = out | bit(s) } }
     out
 }
+/// Which of the signals in `have` comes first: those sent to the thread itself before those for the whole program, and of each the lowest number.
+fn first_signal(w: World, t: u64, have: u64) -> u32 { let own_ = have & w.tasks[t].pending; (if own_ != 0 { own_ } else { have }).trailing_zeros().to_u32() + 1 }
 fn take_signal(mut w: World, t: u64, s: u32) -> Info {
     let b = bit(s)
     let p = w.tasks[t].proc
@@ -188,7 +190,7 @@ fn deliver_one(mut w: World) -> bool needs { K, std.Unsafe } {
         if w.tasks[t].mask & bit(s) != 0 { signal_with(mut w, t, x); return true }
         if ignored(w, p, s) { return true }
     } else {
-        if now & bit(s) == 0 { s = now.trailing_zeros().to_u32() + 1 }
+        if now & bit(s) == 0 || s == 1 { s = first_signal(w, t, now) }
         if w.tasks[t].by != 0 && now & bit(9) != 0 { s = 9 }
         x = take_signal(mut w, t, s)
         if w.tasks[t].by != 0 && s != 9 { unwind(mut w, t); w.tasks[t].nr = left_nr(w, t); let _ = park(mut w, t, s, PH_SIGNAL, .Some(x)); return false }

@@ -244,8 +244,7 @@ fn sys_sigtimedwait(mut w: World, set: u64, info: u64, time: u64) -> i64 needs {
     let p = me(w)
     let have = (w.tasks[t].pending | w.procs[p].pending) & m & ~(bit(9) | bit(19)) // nobody can take a kill for themselves
     if have != 0 {
-        let s: u32 = 1
-        while have & bit(s) == 0 { s += 1 }
+        let s = first_signal(w, t, have)
         let x = take_signal(mut w, t, s)
         if info != 0 {
             let b = w.small + 512

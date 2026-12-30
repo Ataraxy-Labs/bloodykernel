@@ -10,8 +10,7 @@ fn sig_read(mut w: World, f: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe 
     while done + 128 <= n {
         let have = sig_waiting(w, f)
         if have == 0 { break }
-        let s: u32 = 1
-        while have & bit(s) == 0 { s += 1 }
+        let s = first_signal(w, t, have)
         let x = take_signal(mut w, t, s)
         let q = w.small + 1024
         let _ = K.fill(q, 0, 128)

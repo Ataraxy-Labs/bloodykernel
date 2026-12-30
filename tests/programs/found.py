@@ -42,3 +42,9 @@ T('group 1 is not everybody', lambda: child(group_one))
 # the first program of the machine gets no signal that it did not ask for
 def first(): return [sc(62, 1, s) for s in (10, 12, 36)], time.sleep(.3), os.path.exists('/proc/1/stat')
 T('signals to number 1', first)
+
+# those for the thread come before those for the program
+def order():
+    got = []; S = [10, 12, 23]; [signal.signal(s, lambda *a: None) for s in S]; signal.pthread_sigmask(signal.SIG_BLOCK, S); me = os.getpid()
+    os.kill(me, 10); sc(234, me, me, 12); sc(234, me, me, 23); return [signal.sigtimedwait(S, 0).si_signo for _ in S]
+T('order of signals', lambda: child(order))
