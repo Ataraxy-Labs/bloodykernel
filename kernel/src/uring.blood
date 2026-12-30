@@ -11,7 +11,7 @@ pub struct Uring { file: u32, sq: u32, cq: u32, flags: u32, ino: u32 = 0, ino_s:
 pub struct Who { id: u32, uid: u32, euid: u32, suid: u32, gid: u32, egid: u32, sgid: u32, groups: Vec<u32>, permitted: u32, caps: u32 }
 fn who_now(w: World, id: u32) -> Who { let p = w.procs[me(w)]; Who { id, uid: p.uid, euid: p.euid, suid: p.suid, gid: p.gid, egid: p.egid, sgid: p.sgid, groups: p.groups.clone(), permitted: p.permitted, caps: p.caps } }
 fn who_set(mut w: World, x: Who) { let p = me(w); w.procs[p].uid = x.uid; w.procs[p].euid = x.euid; w.procs[p].suid = x.suid; w.procs[p].gid = x.gid; w.procs[p].egid = x.egid; w.procs[p].sgid = x.sgid; w.procs[p].groups = x.groups.clone(); w.procs[p].permitted = x.permitted; w.procs[p].caps = x.caps }
-pub struct Op { id: u64, ring: u64, t: u64, s: Vec<u64>, chain: Vec<Vec<u64>>, file: u32 = 0, begun: bool = false, asked: bool = false, done: u64 = 0, limit: u64 = 0, deadline: u64 = 0, futex: u64 = 0,
+pub struct Op { id: u64, ring: u64, t: u64, s: [u64; 8], chain: Vec<[u64; 8]>, file: u32 = 0, begun: bool = false, asked: bool = false, done: u64 = 0, limit: u64 = 0, deadline: u64 = 0, futex: u64 = 0,
     kill: i64 = 0, lt: u64 = 0, lt_data: u64 = 0, lt_flags: u64 = 0, has_lt: bool = false, target: u64 = 0, at: u64 = 0, every: u64 = 0, last: u32 = 0, tries: u64 = 0, keys: Vec<(u64, u64)>, bits: u32 = 0, hit: i64 = -1, tags: Vec<u64>, dead: bool = false, k1: u32 = 0, k2: u32 = 0 }
 
 /// Stands for "the file of the entry that is running" where a call takes a descriptor.
@@ -23,19 +23,28 @@ fn len_get(mut w: World, va: u64) -> Option<u32> needs { K, std.Unsafe } { if va
 fn len_put(mut w: World, va: u64, n: u32) -> bool needs { K, std.Unsafe } { if va == OPLEN { w.op_len = n; true } else { put32(mut w, va, n) } }
 const CQE_MORE: u32 = 2
 
-fn op_code(s: Vec<u64>) -> u64 { s[0] & 255 }
-fn op_bits(s: Vec<u64>) -> u64 { s[0] >> 8 & 255 }
-fn op_prio(s: Vec<u64>) -> u64 { s[0] >> 16 & 0xffff }
-fn op_len(s: Vec<u64>) -> u64 { s[3] & 0xffffffff }
-fn op_how(s: Vec<u64>) -> u64 { s[3] >> 32 }
+@inline fn op_code(s: [u64; 8]) -> u64 { s[0] & 255 }
+@inline fn op_bits(s: [u64; 8]) -> u64 { s[0] >> 8 & 255 }
+@inline fn op_prio(s: [u64; 8]) -> u64 { s[0] >> 16 & 0xffff }
+@inline fn op_len(s: [u64; 8]) -> u64 { s[3] & 0xffffffff }
+@inline fn op_how(s: [u64; 8]) -> u64 { s[3] >> 32 }
 
 /// The host address of a word both sides see. 0 when the program took its memory away.
 fn ring_word(mut w: World, r: u64, entries: bool, off: u64) -> u64 needs { K, std.Unsafe } {
     let va = if entries { w.urings[r].va_s } else { w.urings[r].va }
     if va != 0 { return user(mut w, va + off, true) }
     let ino = if entries { w.urings[r].ino_s } else { w.urings[r].ino }
-    let f = page_to_write(mut w, ino, off / PG)
+    let f = ring_page(w, ino, off / PG)
+    if f == 0 { f = page_to_write(mut w, ino, off / PG) }
     if f == 0 { 0 } else { at(w, f) + off % PG }
+}
+/// The page of what a ring and its program share, when it is there and nobody keeps an eye on who writes: what `page_to_write` finds nearly always, and a call asks a dozen
+/// times. 0 says nothing.
+@inline fn ring_page(w: World, ino: u32, i: u64) -> u64 needs { std.Unsafe } {
+    let n = w.nodes.get(ino.to_u64())
+    if n.kind != N_FILE || n.disk != 0 || n.sb != 0 || i >= n.room || n.room > FLAT || i * PG >= n.size || n.pages == 0 || w.saves.len() | w.swaps.len() | w.asides.len() != 0 { return 0 }
+    let f = (r32(i * 4 + n.pages) & ~HOT).to_u64()
+    if f != 0 && own(w, f) { f } else { 0 }
 }
 fn ring_get(mut w: World, r: u64, off: u64) -> u32 needs { K, std.Unsafe } { let h = ring_word(mut w, r, false, off); if h == 0 { return 0 }; let v = r32(h); if w.many { std.sync.fence(.SeqCst) }; v }
 fn ring_put(mut w: World, r: u64, off: u64, v: u32) needs { K, std.Unsafe } { let h = ring_word(mut w, r, false, off); if h != 0 { if w.many { std.sync.fence(.SeqCst) }; w32(h, v) } }
@@ -261,10 +270,10 @@ fn op_at(w: World, id: u64) -> Option<u64> {
     while a < b { let m = (a + b) / 2; if w.ops[m].id < id { a = m + 1 } else { b = m } }
     if a < w.ops.len() && w.ops[a].id == id && !w.ops[a].dead { .Some(a) } else { .None }
 }
-fn op_push(mut w: World, r: u64, t: u64, move chain: Vec<Vec<u64>>) -> u64 {
+fn op_push(mut w: World, r: u64, t: u64, move chain: Vec<[u64; 8]>) -> u64 {
     w.next_op += 1
     let id = w.next_op
-    let s = chain[0].clone()
+    let s = chain[0]
     chain.drop_front(1)
     let o = Op { id, ring: r, t, s, chain: [], keys: [], tags: [] }
     if chain.len() > 0 && op_code(chain[0]) == 15 { o.has_lt = true; o.lt_data = chain[0][4]; o.lt = chain[0][2]; o.lt_flags = op_how(chain[0]) | op_bits(chain[0]) << 32; chain.drop_front(1) }
@@ -293,7 +302,7 @@ fn tag_out(mut w: World, r: u64, tag: u64, file: u32, buf: u64) needs { K, std.U
     cqe(mut w, r, tag, 0, 0)
 }
 /// Whether an entry can be run at all. Anything else ends the whole batch, as in Linux.
-fn op_check(w: World, r: u64, s: Vec<u64>) -> i64 {
+fn op_check(w: World, r: u64, s: [u64; 8]) -> i64 {
     let c = op_code(s); let fl = op_bits(s)
     if c > 62 || c == 58 { return -22 }
     if w.urings[r].ruled {
@@ -327,8 +336,8 @@ fn needs_file(c: u64) -> bool { (c >= 1 && c <= 6) || (c >= 8 && c <= 10) || c =
 
 fn uring_sys(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64) -> i64 needs { K, std.Unsafe } {
     let f = w.c.frame
-    let keep: Vec<u64> = []
-    for i in 0..6u64 { keep.push(r64(f + i * 8)) }
+    let keep: [u64; 6] = [0; 6]
+    for i in 0..6u64 { keep[i] = r64(f + i * 8) }
     w64(f, a); w64(f + 8, b); w64(f + 16, c); w64(f + 24, d); w64(f + 32, e); w64(f + 40, g)
     let on = w.filters_on
     w.filters_on = false
@@ -383,7 +392,8 @@ fn buf_next(mut w: World, r: u64, id: u64) -> Option<(u64, u32, u32)> needs { K,
 fn group_word(mut w: World, r: u64, i: u64, off: u64) -> u64 needs { K, std.Unsafe } {
     let ino = w.urings[r].groups[i].ino
     if ino == 0 { let va = w.urings[r].groups[i].va; return user(mut w, va.wrapping_add(off), false) }
-    let f = page_to_write(mut w, ino, off / PG)
+    let f = ring_page(w, ino, off / PG)
+    if f == 0 { f = page_to_write(mut w, ino, off / PG) }
     if f == 0 { 0 } else { at(w, f) + off % PG }
 }
 /// The buffer was used for `n` bytes. True when the program will get more in the same one.
@@ -447,7 +457,7 @@ fn op_wait(mut w: World, k: u64, until: u64) -> i64 { let t = w.cur; w.tasks[t].
 
 /// One try at an entry, with the eyes of the thread that asked. BLOCK: later.
 fn op_run(mut w: World, k: u64) -> i64 needs { K, std.Unsafe } {
-    let s = w.ops[k].s.clone()
+    let s = w.ops[k].s
     let r = w.ops[k].ring
     let id = w.ops[k].id
     let c = op_code(s); let fl = op_bits(s); let how = op_how(s); let len = op_len(s); let prio = op_prio(s)
@@ -778,14 +788,14 @@ fn zc_able(w: World, f: u64) -> bool {
 /// What a TCP connection takes in before the other end reads. Beyond that Linux still holds the sender's memory.
 const TAKEN_IN: u64 = 98304
 /// The second answer of a zero-copy send, for when the memory is free. We copied it, so that is told when Linux would: a hidden entry waits for the other end.
-fn zc_free(mut w: World, r: u64, t: u64, f: u64, s: Vec<u64>, res: i64) needs { K, std.Unsafe } {
+fn zc_free(mut w: World, r: u64, t: u64, f: u64, s: [u64; 8], res: i64) needs { K, std.Unsafe } {
     let told: u64 = op_prio(s) & 8
     if res > 0 && w.files[f].kind == F_SO {
         let a = w.files[f].a; let o = w.socks[a].peer
         let most = if o != 0 && w.socks[o - 1].rcv != 0 { w.socks[o - 1].rcv / 2 } else { TAKEN_IN }
         if o != 0 && w.socks[a].typ == 1 && fam_ip(w.socks[a].fam) && w.socks[o - 1].have > most && w.ops.len() < 4096 { // beyond so many it is told early
             let until: u64 = w.socks[o - 1].taken + w.socks[o - 1].have - most
-            let wait_: Vec<u64> = [ZC_WAIT, a, o - 1, until, s[4], 0, told, 0]
+            let wait_: [u64; 8] = [ZC_WAIT, a, o - 1, until, s[4], 0, told, 0]
             let _ = op_push(mut w, r, t, [wait_])
             w.socks[o - 1].lent = true
             return
@@ -808,7 +818,7 @@ fn zc_wait(mut w: World, k: u64) -> i64 needs { K } {
     w.op_flags = 8
     if w.ops[k].s[6] != 0 { -0x80000000 } else { 0 }
 }
-fn ring_message(mut w: World, r: u64, to: u64, s: Vec<u64>) -> i64 needs { K, std.Unsafe } {
+fn ring_message(mut w: World, r: u64, to: u64, s: [u64; 8]) -> i64 needs { K, std.Unsafe } {
     let how = op_how(s)
     if w.urings[to].off { return -77 }
     if s[2] == 0 {
@@ -870,7 +880,7 @@ fn wake_ops(mut w: World, key: (u64, u64), most: u64, bits: u32) -> u64 {
 
 fn op_end(mut w: World, id: u64, res: i64, flags: u32, lt_res: i64) -> u64 needs { K, std.Unsafe } {
     let .Some(k) = op_at(w, id) else { return 0 }
-    let chain: Vec<Vec<u64>> = std.mem.take(mut w.ops[k].chain)
+    let chain: Vec<[u64; 8]> = std.mem.take(mut w.ops[k].chain)
     let o = w.ops[k].clone()
     w.ops[k].dead = true; w.ops[k].kill = 1; w.ops[k].ring = 0xffffffffffffffff; w.ops[k].file = 0; w.ops[k].deadline = 0; w.ops[k].has_lt = false; w.ops[k].bits = 0
     w.ops_dead += 1
@@ -1141,7 +1151,7 @@ fn ring_submit(mut w: World, r: u64, most: u64) -> u64 needs { K, std.Unsafe } {
     let n = std.num.min(most, std.num.min(tail.wrapping_sub(head), w.urings[r].sq).to_u64())
     let wide: u64 = if w.urings[r].flags & 0x400 != 0 { 128 } else { 64 }
     let sent: u64 = 0
-    let chain: Vec<Vec<u64>> = []
+    let chain: Vec<[u64; 8]> = []
     let bad: i64 = 0; let bad_at: u64 = 0
     let t = w.cur
     while sent < n {
@@ -1151,8 +1161,8 @@ fn ring_submit(mut w: World, r: u64, most: u64) -> u64 needs { K, std.Unsafe } {
         if i >= w.urings[r].sq { let d = ring_get(mut w, r, 32); ring_put(mut w, r, 32, d.wrapping_add(1)); continue }
         let h = ring_word(mut w, r, true, i.to_u64() * wide)
         if h == 0 { break }
-        let s: Vec<u64> = []
-        for q in 0..8u64 { s.push(r64(h + q * 8)) }
+        let s: [u64; 8] = [0; 8]
+        for q in 0..8u64 { s[q] = r64(h + q * 8) }
         let link = op_bits(s) & 12 != 0
         if op_bits(s) & 64 != 0 { w.urings[r].no_drain = true }
         // entries Linux turns away before it has read their flags don't carry a chain on
@@ -1165,7 +1175,7 @@ fn ring_submit(mut w: World, r: u64, most: u64) -> u64 needs { K, std.Unsafe } {
         if link && !early && sent < n { continue }
         if bad != 0 {
             let alone = chain.len() == 1
-            if alone { cqe(mut w, r, chain[0][4], bad, 0) } else { for j in 0..chain.len() { let id = op_push(mut w, r, t, [chain[j].clone()]) ; if op_at(w, id) is .Some(q) { w.ops[q].kill = if j == bad_at { bad } else { -125 } } } }
+            if alone { cqe(mut w, r, chain[0][4], bad, 0) } else { for j in 0..chain.len() { let id = op_push(mut w, r, t, [chain[j]]) ; if op_at(w, id) is .Some(q) { w.ops[q].kill = if j == bad_at { bad } else { -125 } } } }
             chain = []; bad = 0
             if alone && w.urings[r].flags & 128 == 0 { break }
             continue
@@ -1289,8 +1299,8 @@ fn sys_uring_register(mut w: World, fd: u64, op0: u64, va: u64, n: u64) -> i64 n
     if op > 34 { return -22 }
     if fd & 0xffffffff == 0xffffffff {
         if op != 31 || n != 1 { return -22 }
-        let s: Vec<u64> = []
-        for q in 0..8u64 { let .Some(x) = get64(mut w, va.wrapping_add(q * 8)) else { return -14 }; s.push(x) }
+        let s: [u64; 8] = [0; 8]
+        for q in 0..8u64 { let .Some(x) = get64(mut w, va.wrapping_add(q * 8)) else { return -14 }; s[q] = x }
         if s[0] & 0xffff != 40 || s[2] != 0 { return -22 }
         let g: u64 = 0
         let rc = ring_file(w, s[0] >> 32, false, mut g)
