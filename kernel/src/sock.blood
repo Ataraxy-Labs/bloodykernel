@@ -293,6 +293,13 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
             if dest.len() > 0 { return if w.socks[s].st == 2 { -106 } else { -95 } }
             if w.socks[s].st != 2 { return -107 }
         } else {
+            if flags & WITH_CONNECT != 0 && w.tasks[t].done == 0 {
+                // the connect is part of the call. Linux, too, keeps the bytes until it is answered, unless the other end gave it a cookie before; who does not wait has sent nothing
+                if dest.len() == 0 { return -22 }
+                let r = so_connect(mut w, f, dest, nb)
+                if r != 0 { return r }
+                w.tasks[t].limit = 0
+            }
             if w.socks[s].err != 0 && w.tasks[t].done > 0 { return w.tasks[t].done.to_i64() } // what went before the connection broke counts; the error waits for the next call
             if w.socks[s].err != 0 { let e = so_error(mut w, s); return if e == -32 { pipe_broke(mut w, flags) } else { e } }
             if w.socks[s].st != 2 { return pipe_broke(mut w, flags) }
@@ -434,6 +441,7 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
     sum.to_i64()
 }
 const HELD_NOW: u64 = 0x100000000
+const WITH_CONNECT: u64 = 0x20000000 // MSG_FASTOPEN
 /// What a sendmsg says beside its bytes about this one datagram: through how many hops, of what class (-1: as the socket says) and from which address.
 @derive(Copy) pub struct Say { hops: i32 = -1, tos: i32 = -1, from_: Ad = Ad {} }
 /// The hop limit and class a datagram to `to` arrives with.
@@ -937,9 +945,8 @@ fn unix_part(mut w: World, s: u64, was: u64) needs { K, std.Unsafe } {
     if lost && was != 0 && w.socks[was - 1].peer == s + 1 { w.socks[was - 1].err = 104; so_stir(mut w, was - 1) }
     for x in all { file_drop(mut w, x.to_u64()) }
 }
-fn so_connect(mut w: World, f: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
+fn so_connect(mut w: World, f: u64, b: [u8], nb: bool) -> i64 needs { K, std.Unsafe } {
     let s = w.files[f].a
-    let nb = w.files[f].flags & O_NONBLOCK != 0
     let fam = w.socks[s].fam
     let typ = w.socks[s].typ
     if b.len() < 2 { return -22 }
@@ -1536,7 +1543,7 @@ fn so_call2(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u6
         }
         202 => so_accept(mut w, f, b, c, 0),
         242 => so_accept(mut w, f, b, c, d),
-        203 => { let x: Vec<u8> = []; let rc = raw_in(mut w, b, c & 0xffffffff, mut x); if rc < 0 { return rc }; so_connect(mut w, f, x) }
+        203 => { let x: Vec<u8> = []; let rc = raw_in(mut w, b, c & 0xffffffff, mut x); if rc < 0 { return rc }; so_connect(mut w, f, x, w.files[f].flags & O_NONBLOCK != 0) }
         204 => { let x = own_name(w, s, false); ad_out(mut w, x, b, c) }
         205 => { if w.socks[s].st != 2 && fam != NETLINK { return -107 }; if fam != UNIX && fam != NETLINK && w.socks[s].typ == 1 && w.socks[s].peer == 0 && w.socks[s].wr { return -107 }; let x = own_name(w, s, true); ad_out(mut w, x, b, c) }
         206 => { let x: Vec<u8> = []; if e != 0 && g & 0xffffffff != 0 { let rc = raw_in(mut w, e, g & 0xffffffff, mut x); if rc < 0 { return rc } }; let c = std.num.min(c, 0x7ffff000); if !could_be(w, b, c) { return -14 }; so_send(mut w, f, [(b, c)], .None, d, x, [], .None) }

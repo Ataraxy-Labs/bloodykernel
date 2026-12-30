@@ -1,0 +1,14 @@
+waiting 5 (b'first', 4) b'back' then 4 b'more' again EISCONN EISCONN True
+not waiting EINPROGRESS writable True error 0 ('TimeoutError', 4) then 4 b'more'
+waiting 5 (b'first', 4) b'back' then 4 b'more' again EISCONN EISCONN True
+not waiting EINPROGRESS writable True error 0 ('TimeoutError', 4) then 4 b'more'
+sendmsg 9 (b'in pieces', 4)
+nothing to send 0 True
+much 3000000 [3000000]
+nobody there ECONNREFUSED ECONNREFUSED EPIPE
+  not waiting EINPROGRESS True ECONNREFUSED
+no address EINVAL none ECONNREFUSED
+without the flag EPIPE EPIPE
+udp 1 b'x'
+unix ENOTSUP
+a full queue EINPROGRESS EALREADY EAGAIN False
