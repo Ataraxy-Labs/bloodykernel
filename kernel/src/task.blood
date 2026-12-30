@@ -789,6 +789,8 @@ fn map_elf(mut w: World, m: u64, ino: u32, e: Elf, base: u64) -> u64 needs { K, 
         // nor over the stack
         if z > w.mms[m].stack - STACK_SIZE { return 0 }
         cut(mut w, m, a, std.num.max(b, z))
+        // two parts may share a page: it is the later one's, and the earlier one is in view already
+        if a < top { zap(mut w, m, a, top) }
         if s.file > 0 { hold_ino(mut w, ino); let v = Range { start: a, end: b, prot: s.prot, flags: 0, ino, off: s.off / PG * PG }; add(mut w, m, v); show_early(mut w, m, v, base.wrapping_add(e.entry)) }
         if s.mem > s.file {
             if end % PG != 0 && s.file > 0 && s.prot & W != 0 { let h = user(mut w, end, true); if h == 0 { return 0 }; let _ = K.fill(h, 0, PG - end % PG) }
