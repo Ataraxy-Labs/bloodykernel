@@ -260,7 +260,10 @@ fn open_near(page: u64, f: u64, s: u64, x: u64) -> i64 needs { K, std.Unsafe } {
     w64(b, who - 1 << 32 | no)
     std.sync.fence(.SeqCst)
     // the card is out; only now is it certain that whoever takes the file away from here on sees it
-    let fine = r64(page + S_WHO) == me_ && r64(page + S_CALLS) == who && (if e == 0 { r64(page + S_CTEASE) == 12 || steps_good(page, a) } else { r64(e) == was && (r64(page + S_CTEASE) == 12 || note_good(a, e)) })
+    let fine = r64(page + S_WHO) == me_ && r64(page + S_CALLS) == who && (if e == 0 { r64(page + S_CTEASE) == 12 || steps_good(page, a) } else { r64(page + S_CTEASE) == 12 || note_good(a, e) })
+    // its number last, as in steps_good
+    std.sync.fence(.Acquire)
+    if e != 0 && r64(e) != was { fine = false }
     if !fine { w64(b, 0); w64(c + C_OUT, 0) }
     let _ = K.swap32(1, 0, c)
     if !fine { return LONG }

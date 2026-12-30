@@ -85,7 +85,10 @@ fn folder_near(page: u64, c: u64, s: u64, va: u64) -> i64 needs { K, std.Unsafe 
     let q = r64(c + F_KEY)
     let _ = K.copy(page + S_FACTS, q + PL_FACTS, STAT_BYTES)
     std.sync.fence(.Acquire)
-    if r64(q) != r64(c + V_SEEN) || !plate_good(r64(page + S_NAMES), q) || !user_near(page, s, va, 0, page + S_FACTS, STAT_BYTES, true) { return LONG }
+    if !plate_good(r64(page + S_NAMES), q) { return LONG }
+    // its number last, as in steps_good
+    std.sync.fence(.Acquire)
+    if r64(q) != r64(c + V_SEEN) || !user_near(page, s, va, 0, page + S_FACTS, STAT_BYTES, true) { return LONG }
     0
 }
 /// fcntl with F_GETFD and F_SETFD of what a road has opened, whose lock is held.

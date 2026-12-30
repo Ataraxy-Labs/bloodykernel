@@ -186,7 +186,10 @@ fn steps_good(page: u64, a: u64) -> bool needs { std.Unsafe } {
     std.sync.fence(.Acquire)
     for i in 0..r64(page + S_STEPN) {
         let e = r64(page + S_STEPS + i * 16)
-        if r64(e) != r64(page + S_STEPS + i * 16 + 8) || !(if i == 0 { note_good(a, e) } else { plate_good(a, e) }) { return false }
+        if !(if i == 0 { note_good(a, e) } else { plate_good(a, e) }) { return false }
+        // its number last: when it is written anew while its counters are looked at, those are the new ones, and what was read before is not
+        std.sync.fence(.Acquire)
+        if r64(e) != r64(page + S_STEPS + i * 16 + 8) { return false }
     }
     true
 }
