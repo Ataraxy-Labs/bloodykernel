@@ -564,7 +564,7 @@ fn blocks_told(mut w: World, n: Node) -> u64 needs { K, std.Unsafe } {
     let from_ = pages_in(n.host_len)
     let k = from_
     let top_ = std.num.min(pages_in(n.size), n.room)
-    while k < top_ { if pg(n, k) != 0 { from_ += 1 }; k += 1 }
+    while true { k = pg_next(n, k, top_); if k >= top_ { break }; from_ += 1; k += 1 }
     std.num.min(from_, pages_in(n.size)) * 8
 }
 /// The next data (or hole) from a place in a file on: by the blocks it has on its disk and what was written since; -1 for files where nothing is known of holes.
@@ -588,9 +588,9 @@ fn hole_seek(mut w: World, ino: u32, from_: u64, data: bool, size: u64) -> i64 n
         if !there {
             // written and not on the disk yet: page by page
             let p = at_ / PG
-            let i = p / 64
-            if i < w.disks.kept[s].dirty.len() && w.disks.kept[s].dirty[i] >> (p % 64).to_u8() & 1 != 0 { there = true }
-            stop_ = std.num.min(stop_, if w.disks.kept[s].ndirty == 0 { size } else { (p + 1) * PG })
+            let q = strip_next(w.disks.kept[s].dirty, p)
+            if q == p { there = true }
+            stop_ = std.num.min(stop_, if q == p { (p + 1) * PG } else if q == NEVER { size } else { q * PG })
         }
         if there == data { return at_.to_i64() }
         at_ = stop_

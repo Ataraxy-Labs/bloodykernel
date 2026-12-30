@@ -3,3 +3,5 @@ folders that move ("[0, 'EACCES', 'ENOTDIR', 'EACCES', 0, 0, 'EACCES', 'EACCES',
 fallocate (['ENOSPC', 'ENOSPC', (36865, 8), 'ENOSPC', 'ENOSPC', 'ENOSPC', (1099511627777, 8), 0, (524288, 1024), 0, (524288, 8)], True, True)
 disk 0
 touches past the end ({7}, True, 0)
+one byte far out (({1}, True, 8, True, 1, True, True, b'x', 0, True, 8), True, True)
+further out, in memory (1, 8, True, True)

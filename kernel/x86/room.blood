@@ -34,13 +34,14 @@ fn files_in(mut w: World) -> u64 needs { K, std.Unsafe } {
     let was: u64 = 0xffffffffffffffff
     let room: u64 = 0
     let pages: u64 = 0
+    let z = Node { kind: 0 }
     for q in w.disks.head..len {
         let x = w.disks.queue[q]
-        if x >> 32 != was { was = x >> 32; let z = w.nodes.get(w.disks.kept[was].node.to_u64()); pages = z.pages; room = if z.disk.to_u64() == was + 1 && pages != 0 { z.room } else { 0 } }
+        if x >> 32 != was { was = x >> 32; z = w.nodes.get(w.disks.kept[was].node.to_u64()); pages = z.pages; room = if z.disk.to_u64() == was + 1 && pages != 0 { z.room } else { 0 } }
         let i = x & 0xffffffff
         if i >= room { continue }
         // as `pg` finds it, without asking for the file each time
-        let c = if room <= FLAT { pages } else { r64(pages + i / 1024 * 8) }
+        let c = if room <= FLAT { pages } else if room == FAR { far_table(z, i) } else { r64(pages + i / 1024 * 8) }
         if c != 0 && r32(c + (if room <= FLAT { i } else { i % 1024 }) * 4) != 0 { n += 1 }
     }
     w.disks.seen = n; w.disks.seen_head = w.disks.head; w.disks.seen_len = len; w.disks.seen_at = now
@@ -234,15 +235,14 @@ fn reclaim(mut w: World, want: u64, in_view: bool) needs { K, std.Unsafe } {
             let z = w.nodes.get(ino.to_u64())
             let f = if z.disk.to_u64() != s + 1 || i >= z.room || z.pages == 0 { 0 } else { pg(z, i).to_u64() }
             if f == 0 { list_clear(mut w, s, i); continue }
-            let dirty = i / 64 < w.disks.kept[s].dirty.len() && w.disks.kept[s].dirty[i / 64] >> i % 64 & 1 != 0
+            let dirty = strip_has(w.disks.kept[s].dirty, i)
             // without a place on the disk it can only stay
             let stuck = dirty || w.disks.kept[s].ino == 0 || (i + 1) * PG > z.host_len + PG || z.host_len == 0
             if stuck || round < 2 && users(w, f) > 1 { w.disks.queue.push(x); continue }
             if users(w, f) > 1 { w.disks.queue.push(x); continue }
             pg_put(mut w, z, i, 0)
             list_clear(mut w, s, i)
-            while w.disks.kept[s].gone_.len() <= i / 64 { w.disks.kept[s].gone_.push(0) }
-            w.disks.kept[s].gone_[i / 64] = w.disks.kept[s].gone_[i / 64] | 1u64 << i % 64
+            let _ = strip_set(mut w.disks.kept[s].gone_, i)
             drop_frame(mut w, f)
             got += 1
         }
@@ -250,14 +250,53 @@ fn reclaim(mut w: World, want: u64, in_view: bool) needs { K, std.Unsafe } {
         if got >= want { return }
     }
 }
-fn list_clear(mut w: World, s: u64, i: u64) { if i / 64 < w.disks.kept[s].listed.len() { w.disks.kept[s].listed[i / 64] = w.disks.kept[s].listed[i / 64] & ~(1u64 << i % 64) } }
+/// One bit for each page of a file, kept for those 512 together of which one has it: what is noted about a file follows from its pages, not from how far out they lie. The strips are in order.
+@derive(Copy) pub struct Strip { at: u64, bits: [u64; 8] }
+/// Which strip has page `i`, or which is the first behind it.
+fn strip_of(l: [Strip], i: u64) -> u64 {
+    let k = i / 512
+    let n = l.len()
+    if k < n && l[k].at == k { return k } // nothing is left out before it
+    if n == 0 || l[n - 1].at < k { return n }
+    let lo: u64 = 0; let hi = n
+    while lo < hi { let m = (lo + hi) / 2; if l[m].at < k { lo = m + 1 } else { hi = m } }
+    lo
+}
+fn strip_has(l: [Strip], i: u64) -> bool { let x = strip_of(l, i); x < l.len() && l[x].at == i / 512 && l[x].bits[i % 512 / 64] >> i % 64 & 1 != 0 }
+/// True: it did not have it before.
+fn strip_set(mut l: Vec<Strip>, i: u64) -> bool {
+    let x = strip_of(l, i)
+    if x == l.len() || l[x].at != i / 512 { l.insert_copy(x, Strip { at: i / 512, bits: [0; 8] }) ?? () }
+    let b = 1u64 << i % 64
+    if l[x].bits[i % 512 / 64] & b != 0 { return false }
+    l[x].bits[i % 512 / 64] = l[x].bits[i % 512 / 64] | b
+    true
+}
+/// True: it had it.
+fn strip_clear(mut l: Vec<Strip>, i: u64) -> bool {
+    let x = strip_of(l, i)
+    let b = 1u64 << i % 64
+    if x == l.len() || l[x].at != i / 512 || l[x].bits[i % 512 / 64] & b == 0 { return false }
+    l[x].bits[i % 512 / 64] = l[x].bits[i % 512 / 64] & ~b
+    for y in l[x].bits { if y != 0 { return true } }
+    let _ = l.try_remove(x)
+    true
+}
+/// The first page from `i` on that has it, or NEVER.
+fn strip_next(l: [Strip], i: u64) -> u64 {
+    let x = strip_of(l, i)
+    let k = if x < l.len() && l[x].at == i / 512 { i % 512 } else { 0 }
+    while x < l.len() {
+        while k < 512 { let y = l[x].bits[k / 64] >> k % 64; if y & 1 != 0 { return l[x].at * 512 + k }; k = if y == 0 { (k / 64 + 1) * 64 } else { k + 1 } }
+        x += 1; k = 0
+    }
+    NEVER
+}
+fn list_clear(mut w: World, s: u64, i: u64) { let _ = strip_clear(mut w.disks.kept[s].listed, i) }
 /// Page `i` of a file of a disk is in memory: remembers when it came.
 fn listed(mut w: World, s: u64, i: u64) {
-    while w.disks.kept[s].listed.len() <= i / 64 { w.disks.kept[s].listed.push(0) }
-    let b = 1u64 << i % 64
-    if w.disks.kept[s].listed[i / 64] & b != 0 { return }
-    w.disks.kept[s].listed[i / 64] = w.disks.kept[s].listed[i / 64] | b
-    if i / 64 < w.disks.kept[s].gone_.len() && w.disks.kept[s].gone_[i / 64] & b != 0 { w.disks.back += 1; w.disks.kept[s].gone_[i / 64] = w.disks.kept[s].gone_[i / 64] & ~b }
+    if !strip_set(mut w.disks.kept[s].listed, i) { return }
+    if w.disks.kept[s].gone_.len() > 0 && strip_clear(mut w.disks.kept[s].gone_, i) { w.disks.back += 1 }
     w.disks.queue.push(s << 32 | i)
 }
 /// How many pages this program has in view, its tables included.

@@ -328,7 +328,7 @@ fn vf_file_out(mut w: World, s: u64) -> bool needs { K, std.Unsafe } {
         let shown = false
         for m in w.mms { if m.users > 0 { for y in m.maps { if y.ino == ino { shown = true } } } }
         if shown {
-            for i in 0..std.num.min(std.num.min(w.disks.kept[s].dirty.len() * 64, pages_in(n.size)), n.room) { if w.disks.kept[s].dirty[i / 64] >> i % 64 & 1 != 0 && pg(n, i) != 0 { unshow(mut w, ino, i, pg(n, i).to_u64()) } }
+            for i in 0..std.num.min(pages_in(n.size), n.room) { if strip_has(w.disks.kept[s].dirty, i) && pg(n, i) != 0 { unshow(mut w, ino, i, pg(n, i).to_u64()) } }
             if w.many { settle(mut w, 0); forget_now(mut w) }
         }
         let buf = K.blk_get(65536)
@@ -337,7 +337,7 @@ fn vf_file_out(mut w: World, s: u64) -> bool needs { K, std.Unsafe } {
         let x: u64 = 0
         let fine = true
         for i in 0..pages_in(n.size) {
-            let dirty = i / 64 < w.disks.kept[s].dirty.len() && w.disks.kept[s].dirty[i / 64] >> i % 64 & 1 != 0
+            let dirty = strip_has(w.disks.kept[s].dirty, i)
             if !dirty && i * 8 + 8 <= old { continue }
             let f = if n.pages != 0 && i < n.room { pg(n, i).to_u64() } else { 0 }
             for z in 0..8u64 {

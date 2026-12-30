@@ -256,7 +256,7 @@ fn load_dir(mut w: World, dir: u32) needs { K, std.Unsafe } {
 fn own_pages(mut w: World, ino: u32, need: u64) -> Node needs { K, std.Unsafe } {
     let n = w.node(ino)
     if n.by == w.id && n.room >= need && n.pages != 0 { return n }
-    let room = if n.room >= need { n.room } else if need > TWO { FAR } else { std.num.max(need, if n.room > 1 { std.num.min(n.room * 2, TWO) } else { 1 }) }
+    let room = if n.room >= need { n.room } else if need > TWO || need > SPARSE && pages_held(n) * PG < need / 128 { FAR } else { std.num.max(need, if n.room > 1 { std.num.min(n.room * 2, TWO) } else { 1 }) }
     if room == FAR { return own_far(mut w, ino, n) }
     let mine = n.by == w.id && !w.forked
     let a: u64 = 0
@@ -290,6 +290,8 @@ fn own_pages(mut w: World, ino: u32, need: u64) -> Node needs { K, std.Unsafe } 
 const FLAT: u64 = 65536
 /// Up to that many (1 TB) the first step is one table. A file with something further out has `room` FAR and five steps of 512 before the last table, each only where something is.
 const TWO: u64 = 1 << 28
+/// From 64 GB on a file with less in it than that one table would take has the five steps too.
+const SPARSE: u64 = 1 << 24
 const FAR: u64 = 1 << 51
 /// The last table for page `i`, 0 if there is none.
 fn far_table(n: Node, i: u64) -> u64 needs { std.Unsafe } {
@@ -451,7 +453,7 @@ fn page_of(mut w: World, ino: u32, i: u64) -> u64 needs { K, std.Unsafe } {
 fn page_to_write(mut w: World, ino: u32, i: u64) -> u64 needs { K, std.Unsafe } {
     // whatever does not come by loop_write (a shared map, splice) would never reach the file behind a loop device: refused, not lost
     if w.nodes.get(ino.to_u64()).kind == N_BLOCK && w.nodes.get(ino.to_u64()).rdev >> 8 == 7 { return 0 }
-    // behind the end there is nothing to write to, and nothing may be noted either
+    // behind the end there is nothing to write to, and nothing may be noted either: the notes are as long as the place is far
     if i * PG >= w.nodes.get(ino.to_u64()).size { return 0 }
     if w.saves.len() > 0 { save_mark(mut w, ino, i, i + 1) }
     if w.swaps.len() > 0 && swap_at(w, ino) >= 0 { return 0 } // the pages of programs lie there

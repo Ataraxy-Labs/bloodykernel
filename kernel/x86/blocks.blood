@@ -25,9 +25,13 @@ fn raw_close(mut w: World, k: i32) needs { K, std.Unsafe } {
     let ino = w.disks.all[d].root
     let n = w.nodes.get(ino.to_u64())
     if n.pages == 0 { return }
-    for i in 0..n.room {
+    let next_: u64 = 0
+    while true {
+        let i = pg_next(n, next_, n.room)
+        if i >= n.room { break }
+        next_ = i + 1
         let f = pg(n, i).to_u64()
-        if f == 0 || i / 64 < w.disks.kept[n.disk.to_u64() - 1].dirty.len() && w.disks.kept[n.disk.to_u64() - 1].dirty[i / 64] >> i % 64 & 1 != 0 { continue }
+        if strip_has(w.disks.kept[n.disk.to_u64() - 1].dirty, i) { continue }
         unshow(mut w, ino, i, f)
         pg_put(mut w, n, i, 0)
         list_clear(mut w, n.disk.to_u64() - 1, i)

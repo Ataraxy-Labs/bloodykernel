@@ -479,7 +479,7 @@ fn zero_range(mut w: World, ino: u32, a: u64, b: u64) -> bool needs { K, std.Uns
 fn whole_in(mut w: World, ino: u32) -> i64 needs { K, std.Unsafe } {
     let l = pages_in(w.node(ino).host_len)
     let k: u64 = 0
-    for i in 0..l { if page_ready(w, ino, i) == 0 { k += 1 } }
+    for i in 0..l { if page_ready(w, ino, i) == 0 { k += 1; if k > w.disks.total { return -12 } } }
     if k > 64 && !room_for(mut w, k) { return -12 }
     if k > 0 { for i in 0..l { if page_of(mut w, ino, i) == 0 { return -5 } } }
     0

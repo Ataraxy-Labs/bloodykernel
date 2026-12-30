@@ -63,3 +63,13 @@ def past(at):
     h = os.open('d/u/p', 66); os.ftruncate(h, 100); a = sc(9, 0, P, 3, 1, h, at); ctypes.memset(a, 1, 1)
 def beyond(): m = free(); r = [user(lambda: past(x << 30)) for x in (1, 100, 1000, *range(900, 930))]; return set(r), soon(lambda: m - free() < 9), os.stat('d/u/p').st_blocks
 T('touches past the end', beyond)
+
+# files with one byte each, a long way out
+FAR = (1 << 40) - (1 << 20)
+def far():
+    m = free(); t = time.time(); h = [os.open('d/u/f%d' % i, 66) for i in range(60)]; r = {os.pwrite(x, b'x', FAR) for x in h}; a = m - free() < 9; x = h[0]
+    r = r, a, os.fstat(x).st_blocks, os.lseek(x, 0, 3) == FAR, os.pwrite(x, b'y', FAR // 2), os.lseek(x, 0, 3) == FAR // 2, os.lseek(x, FAR // 2, 4) == FAR // 2 + P, os.pread(x, 2, FAR), sc(285, x, 3, P, FAR - P), os.lseek(x, 0, 3) == FAR, os.fstat(x).st_blocks
+    [os.close(x) for x in h]; [os.unlink('d/u/f%d' % i) for i in range(60)]; return r, soon(lambda: m - free() < 9), time.time() - t < 30
+T('one byte far out', far)
+def sparse(): h = os.open('s', 66); t = time.time(); return os.pwrite(h, b'x', 1 << 61), os.fstat(h).st_blocks, os.lseek(h, 0, 3) == 1 << 61, time.time() - t < 5
+T('further out, in memory', sparse)
