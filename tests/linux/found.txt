@@ -17,3 +17,4 @@ a time that is none ("('EINVAL', 10)", 0)
 utimensat ('EINVAL', 0)
 memfd 0x8002
 no descriptor left ("(['EMFILE', False, 'EMFILE', 3, 'ENOENT', 'EFAULT', 'EMFILE', 'EMFILE', 'EMFILE', 'EMFILE', 'ECHILD', 'ENOENT'], True, b'hi')", 0)
+descriptors with no bytes [(0, b''), (0, b'')]

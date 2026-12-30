@@ -292,6 +292,7 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
             }
             held_out(mut w, s)
         }
+        if sum == 0 { for x in gifts { file_drop(mut w, x.to_u64()) }; return 0 } // no bytes, no message: what was to go with them goes nowhere
         while true {
             let done = w.tasks[t].done
             if done >= sum { return done.to_i64() }

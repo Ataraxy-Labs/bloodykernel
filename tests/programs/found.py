@@ -114,3 +114,13 @@ def no_more():
     p = sc(56, 0x1000 | 17, 0, st, 0, 0); os._exit(0) if p == 0 else 0; a += [p, sc(61, -1, st, 0, 0)]
     os.close(last); a.append(sc(240, b'q1', 0, 0, 0)); n = sc(43, u.fileno(), 0, 0); return a, n == last, os.read(n, 9)
 T('no descriptor left', lambda: child(lambda: (signal.alarm(20), no_more())[1]))
+
+# descriptors sent along with no bytes at all are let go of, and the pipe ends
+def with_nothing():
+    import socket; o = []
+    for typ in (1, 2):
+        a, b = socket.socketpair(socket.AF_UNIX, typ); r, w = os.pipe2(os.O_NONBLOCK); n = a.sendmsg([], [(1, 1, struct.pack('i', w))]); os.close(w); b.close()
+        try: o.append((n, os.read(r, 9)))
+        except OSError as e: o.append((n, errno.errorcode[e.errno]))
+    return o
+T('descriptors with no bytes', with_nothing)
