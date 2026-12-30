@@ -153,3 +153,6 @@ def wake_ops():
     for op, arg, cmp, with_ in ((0, -1, 0, 7), (1, -1, 2, 0), (1, 1, 0, -1), (1, 5, 5, 0), (3, -2, 4, 0), (4, 1, 1, 0), (8, 4, 0, 0), (5, 0, 0, 0), (0, 1, 6, 0)): o.append((sc(202, p, 0x85, 1, 1, p + 4, op << 28 | cmp << 24 | (arg & 0xfff) << 12 | with_ & 0xfff), hex(m[1])))
     return o, sc(202, p, 0x85, 1, 1, p + 2, 0)
 T('futex: wake and change', wake_ops)
+def far():
+    m = sc(9, 0, 0x6000, 3, 0x22, -1, 0); sc(11, m + 0x4000, 0x2000); return [(sc(10, m + 0x1000, n, p), [x.split()[1] for x in open('/proc/self/maps') if m <= int(x.split('-')[0], 16) < m + 0x4000]) for n, p in ((1 << 47, 1), (1 << 63, 0))], sc(10, m, -1, 1), sc(10, 0xffff800000000000, 4096, 1)
+T('mprotect far over a gap', lambda: child(far))

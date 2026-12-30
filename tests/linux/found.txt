@@ -22,3 +22,4 @@ letters ("[0, 'EAGAIN', 'ECONNRESET', b'one', 1, b'x', 'ENOTCONN', 'EPERM', 'EPE
 the eldest child first (('[1, 2, 3]', 0), ('[1, 2, 3]', 0))
 waitid of nobody ['EINVAL', 'EINVAL', 'EINVAL', 'ECHILD', 'EINVAL', 'EINVAL']
 futex: wake and change ([(0, '0xffffffff'), (0, '0xfffffffe'), (0, '0xffffffff'), (0, '0x4'), (0, '0x0'), (0, '0x1'), (0, '0x10'), ('ENOSYS', '0x10'), ('ENOSYS', '0x1')], 'EINVAL')
+mprotect far over a gap ("([('ENOMEM', ['rw-p', 'r--p']), ('ENOMEM', ['rw-p', '---p'])], 'ENOMEM', 'ENOMEM')", 0)
