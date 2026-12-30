@@ -332,7 +332,13 @@ fn file_tell(mut w: World, i: u64) -> bool needs { K, std.Unsafe } {
     let c = card_file(w.cards, i)
     if kind == F_READ_END || kind == F_WRITE_END {
         let p = w.files[i].a
-        if p >= C_PIPES || !pipe_tell(mut w, p) { return false }
+        if p >= C_PIPES { return false }
+        // one program that writes and reads by turns: a pipe that stays in for now gets the card of its end all the same. Else only the end whose turn it is when the pipe goes out would have one, and
+        // that is always the same end. Not for two programs that hand bytes to and fro: theirs stays in, and each look at the card would be for nothing
+        let who = w.cur.to_u32() + 1
+        let later = w.pipes[p].stays > 0 && w.pipes[p].hand == who
+        w.pipes[p].hand = who
+        if !pipe_tell(mut w, p) && !later { return false }
         if r64(c + C_OUT) == 0 { card_put(w, c, if kind == F_READ_END { 2 } else { 3 }, 0, p, 0) }
         return true
     }
@@ -528,6 +534,8 @@ fn near_call(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
         }
         if rc != LONG { let q = page + S_DID + 16; w64(q, r64(q) + 1); w64(q + 8, r64(q + 8) + rc.to_u64()) }
     } else {
+        // a pipe that is in, as when two programs hand one byte to and fro: seen before any lock is taken. `pipe_near` looks again with its lock
+        if (what == 2 || what == 3) && x != N_STAT { let p = r64(c + F_KEY); if p >= C_PIPES || r64(card_pipe(a, p) + C_OUT) == 0 { return false } }
         // the space's lock keeps the program's pages where they are while they are copied to or from
         let s = r64(page + S_SPACE)
         if s == 0 || (if x == N_STAT { what != 1 && what != 4 && what != 5 } else if x == N_PREAD { what != 1 || n == 0 || n > 0x7ffff000 || r64(f + X_10) >= MOST } else if x == N_PREADV { what != 1 || n == 0 || n > PIECES_MOST || r64(f + X_SI) % 8 != 0 || r64(f + X_10) >= MOST } else if what == 4 { true } else { n == 0 || (n > RING && (what != 1 || more_ & 1 == 0 || n > 0x7ffff000)) || (x == N_READ) == (what == 3) }) { return false }
