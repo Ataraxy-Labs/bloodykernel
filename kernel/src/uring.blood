@@ -6,7 +6,7 @@ pub struct BufGroup { id: u32, ring: bool = false, va: u64 = 0, ino: u32 = 0, n:
 pub struct Uring { file: u32, sq: u32, cq: u32, flags: u32, ino: u32 = 0, ino_s: u32 = 0, va: u64 = 0, va_s: u64 = 0, array: u64 = 0, live: bool = true, orphan: bool = false, no_drain: bool = false, drains: bool = false, next_drain: bool = false, fired: u64 = 0, off: bool = false, owner: u32 = 0,
     files: Vec<u32>, file_tags: Vec<u64>, has_files: bool = false, bufs: Vec<(u64, u64)>, buf_tags: Vec<u64>, has_bufs: bool = false, hint: u64 = 0, from_: u32 = 0, span: u32 = 0,
     event: u32 = 0, event_late: bool = false, late: Vec<(u64, i64, u32)>, posted: u64 = 0, groups: Vec<BufGroup>, who: Vec<Who>, next_who: u32 = 1,
-    ruled: bool = false, ok_reg: Vec<u32>, ok_op: Vec<u32>, ok_flags: u32 = 0, must: u32 = 0 }
+    near_: u64 = 0, near_at: u64 = 0, ruled: bool = false, ok_reg: Vec<u32>, ok_op: Vec<u32>, ok_flags: u32 = 0, must: u32 = 0 }
 /// Whose rights an entry may borrow.
 pub struct Who { id: u32, uid: u32, euid: u32, suid: u32, gid: u32, egid: u32, sgid: u32, groups: Vec<u32>, permitted: u32, caps: u32 }
 fn who_now(w: World, id: u32) -> Who { let p = w.procs[me(w)]; Who { id, uid: p.uid, euid: p.euid, suid: p.suid, gid: p.gid, egid: p.egid, sgid: p.sgid, groups: p.groups.clone(), permitted: p.permitted, caps: p.caps } }
@@ -30,11 +30,16 @@ const CQE_MORE: u32 = 2
 @inline fn op_how(s: [u64; 8]) -> u64 { s[3] >> 32 }
 
 /// The host address of a word both sides see. 0 when the program took its memory away.
-fn ring_word(mut w: World, r: u64, entries: bool, off: u64) -> u64 needs { K, std.Unsafe } {
+@inline fn ring_word(mut w: World, r: u64, entries: bool, off: u64) -> u64 needs { K, std.Unsafe } {
+    // the page with the counters is asked for nearly every time. Within one call it stays where it was found
+    if !entries && off < PG && w.urings[r].near_at == w.ring_turn { w.urings[r].near_ + off } else { ring_far(mut w, r, entries, off) }
+}
+fn ring_far(mut w: World, r: u64, entries: bool, off: u64) -> u64 needs { K, std.Unsafe } {
     let va = if entries { w.urings[r].va_s } else { w.urings[r].va }
     if va != 0 { return user(mut w, va + off, true) }
     let ino = if entries { w.urings[r].ino_s } else { w.urings[r].ino }
     let f = ring_page(w, ino, off / PG)
+    if f != 0 && !entries && off < PG && w.ring_turn & 1 != 0 { w.urings[r].near_ = at(w, f); w.urings[r].near_at = w.ring_turn }
     if f == 0 { f = page_to_write(mut w, ino, off / PG) }
     if f == 0 { 0 } else { at(w, f) + off % PG }
 }
@@ -197,7 +202,7 @@ fn ring_resize(mut w: World, r: u64, va: u64, n: u64) -> i64 needs { K, std.Unsa
     let b = node_new(mut w, Node { kind: N_FILE, mode: 0x180, nlink: 0, size: pages_in(sq * each) * PG })
     hold_ino(mut w, b)
     let old = [w.urings[r].ino, w.urings[r].ino_s]
-    w.urings[r].ino = a; w.urings[r].ino_s = b; w.urings[r].array = array
+    w.urings[r].near_at = 0; w.urings[r].ino = a; w.urings[r].ino_s = b; w.urings[r].array = array
     w.urings[r].sq = sq.to_u32(); w.urings[r].cq = cq.to_u32()
     w.urings[r].flags = had & ~0x18u32 | x[2]
     for o in old { release_ino(mut w, o) }
@@ -222,7 +227,7 @@ fn ring_left(mut w: World, r: u64) needs { K, std.Unsafe } {
 }
 fn rings_sweep(mut w: World) needs { K, std.Unsafe } { for r in 0..w.urings.len() { if w.urings[r].live && w.urings[r].orphan { ring_left(mut w, r) } } }
 fn ring_closed(mut w: World, r: u64) needs { K, std.Unsafe } {
-    w.urings[r].live = false
+    w.urings[r].live = false; w.urings[r].near_at = 0
     let k = w.ops.len()
     while k > 0 { k -= 1; if k < w.ops.len() && w.ops[k].ring == r { let f = w.ops[k].file.to_u64(); let _ = w.ops.try_remove(k); if f != 0 { file_drop(mut w, f) } } }
     let fs = w.urings[r].files.clone()
@@ -1116,6 +1121,8 @@ fn ops_some(mut w: World) -> bool needs { K, std.Unsafe } {
 /// Asks the waiting entries again. Answers may let others go on, so until nothing changes.
 fn ops_move(mut w: World) needs { K, std.Unsafe } {
     if w.moving { return }
+    // all of them ended at their first try, as most do: nobody is left to ask
+    if w.ops_dead == w.ops.len() && !w.has_epoll { rings_sweep(mut w); w.ops_seen = w.events; w.ops.clear(); w.ops_dead = 0; w.ops_odd.clear(); w.ops_soon = 0; w.ops_known = false; return }
     w.moving = true
     if !ops_some(mut w) { ops_all(mut w) }
     w.moving = false
@@ -1187,7 +1194,14 @@ fn ring_submit(mut w: World, r: u64, most: u64) -> u64 needs { K, std.Unsafe } {
     ring_put(mut w, r, 0, head.wrapping_add(sent.to_u32()))
     sent
 }
+/// `ring_turn` is odd as long as one such call goes on: so long the ring's first page is remembered (ring_word), for nothing in it takes the page away.
 fn sys_uring_enter(mut w: World, fd: u64, submit: u64, least: u64, flags: u64, arg_: u64, size: u64) -> i64 needs { K, std.Unsafe } {
+    w.ring_turn += 1
+    let rc = ring_enter(mut w, fd, submit, least, flags, arg_, size)
+    w.ring_turn += 1
+    rc
+}
+fn ring_enter(mut w: World, fd: u64, submit: u64, least: u64, flags: u64, arg_: u64, size: u64) -> i64 needs { K, std.Unsafe } {
     let t = w.cur
     if flags & ~0xffu64 != 0 { return -22 }
     if flags & 64 != 0 { return -22 }

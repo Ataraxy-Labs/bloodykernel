@@ -205,7 +205,7 @@ pub struct World {
     ops_wide: u64 = 0
     ops_known: bool = false
     op_len: u32 = 0
-    moving: bool = false
+    moving: bool = false, ring_turn: u64 = 2
     ring_slots: Vec<(u32, u32, u32)>
     /// vsock.blood: our number for the host, and who is connected with it
     vs: Vsk = Vsk { far: [] }
