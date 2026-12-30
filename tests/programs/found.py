@@ -180,3 +180,9 @@ def odd_flags():
     f = os.open('t', 2); r, w = os.pipe(); d = ctypes.create_string_buffer(b'abc', 16); V = lambda n: struct.pack('QQ', A(d), n); g = (0, 8, 0x10, 0x30, 0x100); return [[sc(k, x, V(n), 1, p, 0, fl) for fl in g] for k, x in ((327, f), (328, f), (328, w)) for n, p in ((3, 0), (0, 0), (3, -1))], sc(327, r, V(3), 1, -1, 0, 8), sc(20, w, V(0), 1)
 T('flags of one read or write', odd_flags)
 T('flock', lambda: (lambda f: [sc(73, x, k) for x in (f, 99) for k in (1, 8, 11, 3, 0, 0x23, 0x101)])(os.open('t', 2)))
+def also():
+    import socket; a, b = socket.socketpair(); f = os.open('t', 2); m = sc(9, 0, 0x4000, 3, 0x22, -1, 0); sc(10, m + 0x1000, 0x1000, 1); p = select.poll(); p.register(a, 0x7fff); p.register(f, 0x7fff); e = os.fork()
+    if e == 0: os._exit(0)
+    time.sleep(.2); o = [sc(247, 0, 0, st, 3, 0), sc(247, 1, e, st, 5, 0)]; o += [[hex(x[1]) for x in p.poll(0)]]
+    r = sc(25, m, 0x3000, 0x3000, 0) == m, sc(25, m, 0x3000, 0x4000, 1), sc(25, m, 0x3000, 0x1000, 0) == m, sc(28, m + 0x1000, 0x1000, 4); return o, r
+T('waitid, poll, mremap', lambda: child(also))

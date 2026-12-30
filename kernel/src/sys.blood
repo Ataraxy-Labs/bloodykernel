@@ -107,10 +107,11 @@ fn sys_mremap(mut w: World, a0: u64, old0: u64, new0: u64, flags: u64) -> i64 ne
     let new = (new0 + PG - 1) / PG * PG
     let m = w.procs[me(w)].mm
     let i = range_at(w, m, a)
-    if i == w.mms[m].maps.len() || w.mms[m].maps[i].end < a + old { return -14 }
+    if i == w.mms[m].maps.len() { return -14 }
     let v = w.mms[m].maps[i]
     if v.flags & SEALED != 0 { return -1 }
-    if new <= old { if new < old { pages_go(mut w, m, (old - new) / PG); unmap(mut w, m, a + new, a + old) }; return a.to_i64() }
+    if new <= old { if new < old { if sealed(w, m, a + new, a + old) { return -1 }; pages_go(mut w, m, (old - new) / PG); unmap(mut w, m, a + new, a + old) }; return a.to_i64() } // over any number of maps
+    if v.end < a + old { return -14 }
     if v.flags & LOCKED != 0 && !lock_fits(w, m, new - old) { return -11 }
     let room = if i + 1 < w.mms[m].maps.len() { w.mms[m].maps[i + 1].start } else { MMAP_TOP }
     if v.end == a + old && a + new <= room && a + new <= MMAP_TOP {

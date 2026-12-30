@@ -509,7 +509,7 @@ fn op_run(mut w: World, k: u64) -> i64 needs { K, std.Unsafe } {
             let have = ready(mut w, f)
             let got = have & (want | 24)
             if have & 1 != 0 { got = got | want & 0x40 }
-            if have & 4 != 0 { got = got | want & 0x100 }
+            if have & 4 != 0 { got = got | want & also_out(w, f) }
             let d: u64 = 0
             timer_deadline(w, f, mut d)
             if len & 1 == 0 {

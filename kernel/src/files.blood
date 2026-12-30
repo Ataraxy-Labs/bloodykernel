@@ -1729,6 +1729,8 @@ fn hold_on(mut w: World, wait: Option<u64>, timer: u64) -> i64 needs { K } {
 }
 fn time_up(w: World) -> bool needs { K } { let d = w.tasks[w.cur].limit; d != 0 && quiet_clock(w) >= d }
 
+/// What else poll says of a file with room to write: local sockets and those for letters say it a third time.
+fn also_out(w: World, f: u64) -> u32 { if w.files[f].kind == F_SO && (w.socks[w.files[f].a].fam == UNIX || w.socks[w.files[f].a].typ != 1) { 0x300 } else { 0x100 } }
 fn sys_poll(mut w: World, va: u64, n: u64, wait: Option<u64>) -> i64 needs { K, std.Unsafe } {
     if n > 65536 { return -22 }
     let hits: i64 = 0
@@ -1743,7 +1745,7 @@ fn sys_poll(mut w: World, va: u64, n: u64, wait: Option<u64>) -> i64 needs { K, 
                 got = ready(mut w, f) & (e & 0xffff | 24)
                 // the usual twins of "readable" and "writable"
                 if got & 1 != 0 { got = got | e & 0x40 }
-                if ready(mut w, f) & 4 != 0 { got = got | e & 0x100 }
+                if ready(mut w, f) & 4 != 0 { got = got | e & also_out(w, f) }
                 // the number was closed meanwhile: that is only seen once the old file has something to say
                 if got != 0 && w.keeps && w.op_file == 0 { let now_ = slot_of(w, me(w), fd.to_u64()); if now_ != f { got = if now_ == 0 { 32 } else { ready(mut w, now_) & (e & 0xffff | 24) } } }
                 if got & 10 != 0 && w.files[f].kind == F_TEXT { told_mounts(mut w, f) }

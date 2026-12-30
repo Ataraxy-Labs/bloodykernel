@@ -413,7 +413,7 @@ fn remap(mut w: World, a: u64, old0: u64, new0: u64, flags: u64, to0: u64) -> i6
     let m = w.procs[me(w)].mm
     let old = (old0 + PG - 1) / PG * PG
     let new = (new0 + PG - 1) / PG * PG
-    if flags & 4 != 0 && old != new { return -22 }
+    if flags & 4 != 0 && old0 != new0 { return -22 }
     let fixed = flags & 2 != 0
     if fixed && (to0 % PG != 0 || to0 >= LIMIT || new > LIMIT - to0 || (to0 < a + old && a < to0 + new)) { return -22 }
     if fixed && to0 < 0x10000 { return -1 }

@@ -29,3 +29,4 @@ recv of nothing ['EAGAIN', 0, 0, 'EAGAIN', 0, 0]
 fallocate of a memfd ([0, 0, 0, 'ENOTSUP', 'ENOTSUP', 'ENOTSUP', 'ENOTSUP', 'ENOTSUP', 'ENOTSUP'], 9000)
 flags of one read or write ([[3, 'ENOTSUP', 3, 'EINVAL', 'ENOTSUP'], [0, 0, 0, 0, 0], [3, 'ENOTSUP', 3, 'EINVAL', 'ENOTSUP'], [3, 'ENOTSUP', 3, 'EINVAL', 'ENOTSUP'], [0, 0, 0, 0, 0], [3, 'ENOTSUP', 3, 'EINVAL', 'ENOTSUP'], ['ESPIPE', 'ESPIPE', 'ESPIPE', 'ESPIPE', 'ESPIPE'], ['ESPIPE', 'ESPIPE', 'ESPIPE', 'ESPIPE', 'ESPIPE'], [3, 3, 3, 'EINVAL', 'ENOTSUP']], 3, 0)
 flock [0, 0, 'EINVAL', 'EINVAL', 'EINVAL', 0, 'EINVAL', 'EBADF', 'EBADF', 'EINVAL', 'EINVAL', 'EINVAL', 0, 'EINVAL']
+waitid, poll, mremap ("(['ECHILD', 0, ['0x304', '0x145']], (True, 'EFAULT', True, 'ENOMEM'))", 0)
