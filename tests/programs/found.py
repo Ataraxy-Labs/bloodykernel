@@ -38,3 +38,7 @@ def group_one():
     if p == 0: os._exit(0)
     return sc(247, 2, 1, st, 4, 0), os.waitpid(p, 0)[1]
 T('group 1 is not everybody', lambda: child(group_one))
+
+# the first program of the machine gets no signal that it did not ask for
+def first(): return [sc(62, 1, s) for s in (10, 12, 36)], time.sleep(.3), os.path.exists('/proc/1/stat')
+T('signals to number 1', first)

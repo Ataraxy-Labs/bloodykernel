@@ -166,10 +166,11 @@ fn pid_used(w: World, n: u32) -> bool { w.tasks.any({ t => t.tid == n && t.state
 /// Whether space `s` is `outer`, or lies in it.
 fn pid_within(w: World, s0: u32, outer: u32) -> bool { let s = s0; while true { if s == outer { return true }; if s == 0 { return false }; s = w.sp.pids[s.to_u64()].up }; false }
 /// The first program of a space gets no signal from inside that it didn't ask for, and only the two hard ones from outside.
-fn first_in(w: World, p: u64) -> bool { let s = w.procs[p].own.pid; s != 0 && w.sp.pids[s.to_u64()].first == w.procs[p].pid }
+/// The machine's own first program is one, too.
+fn first_in(w: World, p: u64) -> bool { let s = w.procs[p].own.pid; if s == 0 { p == w.main && w.procs[p].pid == 1 } else { w.sp.pids[s.to_u64()].first == w.procs[p].pid } }
 fn shielded(w: World, target: u64, sig: u32) -> bool {
     let s = w.procs[target].own.pid
-    if s == 0 || w.sp.pids[s.to_u64()].first != w.procs[target].pid || sig == 0 || sig >= 65 { return false }
+    if !first_in(w, target) || sig == 0 || sig >= 65 { return false }
     let own_ = w.procs[target].acts[sig.to_u64()].handler == 0
     let from_in = pid_within(w, w.procs[me(w)].own.pid, s)
     // held back for now: it may ask for it before it takes it

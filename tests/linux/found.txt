@@ -1,3 +1,4 @@
 wait ("(('ECHILD', 'ECHILD', 'ECHILD'), (True, 5), ('ECHILD', True, 6))", 0)
 wait for a new program ('True', 0)
 group 1 is not everybody ("('ECHILD', 0)", 0)
+signals to number 1 ([0, 0, 0], None, True)

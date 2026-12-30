@@ -195,7 +195,7 @@ fn deliver_one(mut w: World) -> bool needs { K, std.Unsafe } {
     }
     let a = w.procs[p].acts[s.to_u64()]
     if a.handler == 0 {
-        if x.code <= 0 && s != 9 && s != 19 && w.sp.any && first_in(w, p) { return true }
+        if (x.code <= 0 || (x.code == 128 && 0x5d8 & bit(s) == 0)) && s != 9 && s != 19 && first_in(w, p) { return true } // 128: a terminal's or a clock's, but not a fault of its own
         if stops(s) { if stops_now(w, t, s) { hold_proc(mut w, p, s); if w.tasks[t].by != 0 { let _ = trace_trap(mut w) }; return false }; return true }
         if w.trace { w.log("signal $s ends process ${w.procs[p].pid} at pc ${hex8(r64(f + F_PC))} address ${hex8(x.addr)}") }
         if wants(w, t, 6) { w.tasks[t].ret = s.to_u64(); let _ = event(mut w, t, 6, s.to_u64(), PH_DIE); return false }
