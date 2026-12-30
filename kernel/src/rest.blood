@@ -180,9 +180,10 @@ fn rest_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u
             if d.to_i64() < -1 { return -22 }
             if g != 0 {
                 let f = open_of(w, a)
-                if f == 0 || w.files[f].flags & O_PATH != 0 || w.files[f].flags & 3 == (if nr == 287 { 0 } else { 1 }) { return -9 }
+                if f == 0 || w.files[f].flags & O_PATH != 0 { return -9 }
                 let k = w.files[f].kind
                 if d.to_i64() != -1 && no_place(k) { return -29 }
+                if w.files[f].flags & 3 == (if nr == 287 { 0 } else { 1 }) { return -9 }
                 let parts: Vec<(u64, u64)> = []
                 let rc = parts_of(mut w, b, c, mut parts)
                 if rc < 0 { return if rc == -90 { -22 } else { rc } }

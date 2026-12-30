@@ -314,3 +314,12 @@ def late_timer():
     for every in (0, 3600): sc(286, f, 0, struct.pack('4Q', every, 0, 0, 1000000), 0); time.sleep(.1); sc(287, f, st); v = struct.unpack('4Q', st.raw[:32]); o.append((v[:2], v[2] > 3590, v[3] > 1))
     return o, [hex(sc(72, os.open('.', k), 3)) for k in (0, 0x10000, 0x400)]
 T('a timer that has rung', late_timer)
+def first_fault(): # two things are wrong: which one is told
+    r, w = os.pipe(); f = big(); g = os.open('g3', 0x42, 0o600); p = ctypes.c_uint64(0); os.lseek(f, 1 << 40, 0); e = os.fork()
+    if e == 0: time.sleep(1); os._exit(0)
+    V = struct.pack('QQ', A(st), 8); a = [sc(286, 99, 4, struct.pack('4Q', 0, 0, 0, 0), 0), sc(109, e, -1), sc(109, 999999, -1), sc(247, 3, 99, st, 0, 0), sc(247, 3, 99, st, 4, 0), sc(77, 99, L(-1))]
+    b = [sc(275, w, ctypes.byref(p), r, 0, 9, 0), sc(275, w, 0, r, 0, 9, 0), sc(40, g, w, ctypes.byref(p), 9), sc(40, r, r, ctypes.byref(p), 9), sc(40, r, f, 0, 9), sc(327, w, V, 1, 5, 0, 4), sc(327, w, V, 1, L(-1), 0, 4)]
+    d = [sc(259, -100, b'x', 0o40755, 0), sc(259, -100, b'x', 0o120755, 0), sc(72, f, 1033, 99), sc(72, g, 1033, 99), sc(8, f, L(0x7ffffffffffff000), 1), sc(2, b'.', 2, 0), sc(2, b'.', 0x201, 0), [sc(53, k, t, q, st) for k in (2, 10) for t in (1, 4, 5) for q in (0, 99, -1)], sc(41, 2, 1, -1), sc(41, 2, 1, 999)]; os.waitpid(e, 0)
+    def user(): os.chmod('.', 0o755); os.setresgid(9, 9, 9); os.setresuid(9, 9, 9); return sc(2, b'.', 2, 0), sc(2, b'.', 0x201, 0)
+    return a, b, d, child(user)
+T('the first fault', first_fault)

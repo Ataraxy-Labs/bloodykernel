@@ -375,7 +375,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         43 => { let ino: u32 = 0; let rc = find_node(mut w, here, a, true, mut ino); if rc < 0 { return rc }; sys_statfs(mut w, b, ino) }
         44 => { let f = open_of(w, a); if f == 0 { return -9 }; w.at_m = w.files[f].m; let ino = w.files[f].ino; sys_statfs(mut w, b, ino) }
         45 => { let ino: u32 = 0; let rc = find_node(mut w, here, a, true, mut ino); if rc < 0 { return rc }; if w.node(ino).kind != N_DIR && (!may(w, seen(w, w.at_m, ino, w.node(ino)), 2) || (walled_in(w) && !wall_ok(w, ino, w.at_m, LL_TRUNC))) { return -13 }; resize(mut w, ino, b.to_i64(), true) }
-        46 => { let f = open_true(w, a); if f == 0 { return -9 }; w.at_m = w.files[f].m; if w.files[f].flags & 3 == 0 { return -22 }; if w.files[f].barred & 1 != 0 { return -13 }; let ino = w.files[f].ino; if w.files[f].kind != F_REG || (w.files[f].b == SECRET && w.node(ino).size != 0) { return -22 }; resize(mut w, ino, b.to_i64(), false) }
+        46 => { if b >> 63 != 0 { return -22 }; let f = open_true(w, a); if f == 0 { return -9 }; w.at_m = w.files[f].m; if w.files[f].flags & 3 == 0 { return -22 }; if w.files[f].barred & 1 != 0 { return -13 }; let ino = w.files[f].ino; if w.files[f].kind != F_REG || (w.files[f].b == SECRET && w.node(ino).size != 0) { return -22 }; resize(mut w, ino, b.to_i64(), false) }
         224 => sys_swapon(mut w, a, b),
         225 => sys_swapoff(mut w, a),
         47 => sys_fallocate(mut w, a, b, c, d),
@@ -455,9 +455,10 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             let f = file_new(mut w, F_TIMER, 0, b.to_u32() & O_NONBLOCK | 2); w.pos_to(f, a); fd_new(mut w, f, b & 0x80000 != 0, 0)
         }
         86 | 87 => {
+            if nr == 86 && b & 0xfffffffc != 0 { return -22 }
             let f = open_of(w, a)
             if f == 0 { return -9 }
-            if w.files[f].kind != F_TIMER || (nr == 86 && b & 0xfffffffc != 0) { return -22 }
+            if w.files[f].kind != F_TIMER { return -22 }
             let old = if nr == 86 { d } else { b }
             let now = quiet_clock(w)
             if old != 0 { let q = w.files[f].b; let at_ = w.files[f].a; if put_time(mut w, old, q) < 0 || put_time(mut w, old + 16, if at_ == 0 { 0 } else if at_ > now { at_ - now } else if q == 0 { 0 } else { q - (now - at_) % q }) < 0 { return -14 } }
@@ -625,11 +626,11 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         150 => { let q = (w.procs[p].gid, w.procs[p].egid, w.procs[p].sgid); if put32(mut w, a, gid_seen(w, q.0)) && put32(mut w, b, gid_seen(w, q.1)) && put32(mut w, c, gid_seen(w, q.2)) { 0 } else { -14 } }
         153 => { split_time(mut w); let x = cpu_time(mut w); let y = w.procs[p].sys; let q = (w.procs[p].cpu_kids, w.procs[p].sys_kids); if a != 0 && (!put64(mut w, a, (x - y) / 10000000) || !put64(mut w, a + 8, y / 10000000) || !put64(mut w, a + 16, (q.0 - q.1) / 10000000) || !put64(mut w, a + 24, q.1 / 10000000)) { return -14 }; (uptime(mut w) / 10000000).to_i64() }
         154 => {
+            if b.to_i32() < 0 { return -22 }
             let q = if a == 0 { p } else { proc_index(w, a.to_u32()) ?? { return -3 } }
             if q != p && w.procs[q].ppid != w.procs[p].pid { return -3 }
             if q != p && w.procs[q].execed { return -13 }
             let g_ = if b == 0 { w.procs[q].pid } else { b.to_u32() }
-            if b.to_i32() < 0 { return -22 }
             if w.procs[q].sid == w.procs[q].pid || w.procs[q].sid != w.procs[p].sid { return -1 }
             if g_ != w.procs[q].pid { let ok = false; for x in w.procs { if x.pgid == g_ && x.sid == w.procs[p].sid && x.state != 2 { ok = true } }; if !ok { return -1 } }
             w.procs[q].pgid = g_
@@ -763,10 +764,11 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         223 => { let f = open_of(w, a); let how = d & 0xffffffff; if f == 0 || w.files[f].flags & O_PATH != 0 { -9 } else if pipe_reads(w.files[f].kind) || pipe_writes(w.files[f].kind) { -29 } else if c >> 63 != 0 || how > 5 { -22 } else { 0 } }
         226 => {
             let a = untag(a)
-            if a % PG != 0 || c & ~15u64 != 0 { return -22 }
+            if a % PG != 0 { return -22 }
+            if b == 0 { return 0 }
+            if c & ~15u64 != 0 { return -22 }
             let c = c & 7 // 8 is for machines whose locks need another kind of memory
             if no_wx(w, c) || (c & 4 != 0 && w.procs[p].prs.len() > 0 && pr_get(w, p, 65, 0) & 1 != 0 && a < LIMIT && { let i = range_at(w, w.procs[p].mm, a); i < w.mms[w.procs[p].mm].maps.len() && w.mms[w.procs[p].mm].maps[i].prot & 4 == 0 }) { return -13 }
-            if b == 0 { return 0 }
             // what is mapped before a gap changes even when the rest of what was asked for can be nowhere
             let end = a.wrapping_add(b.wrapping_add(PG - 1) / PG * PG)
             if a >= LIMIT || end <= a { return -12 }

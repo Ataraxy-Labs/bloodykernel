@@ -358,6 +358,7 @@ fn open_node(mut w: World, ino0: u32, flags: u32) -> i64 needs { K, std.Unsafe }
     if (n.kind == N_CHAR || n.kind == N_BLOCK) && mnt_has(w, w.at_m, M_NODEV) { return -13 }
     if n.marks & 0x30 != 0 && ((n.marks & 0x10 != 0 && want & 2 != 0) || flags & O_TRUNC != 0 || (acc != 0 && flags & O_APPEND == 0)) { return -1 }
     // limits of a space of users: whoever may set them there does, whoever the file belongs to
+    if n.kind == N_DIR && want & 2 != 0 { return -21 }
     if want & 2 != 0 && most_is(ino) { if !right_in(w, w.procs[me(w)].own.user, 24) { return -13 } } else if !may(w, seen(w, w.at_m, ino, n), want) { return -13 }
     if flags & 0x40000 != 0 && ino & PROC == 0 && fs_user(w.procs[me(w)]) != seen(w, w.at_m, ino, n).uid && !power_of(w, seen(w, w.at_m, ino, n), 3) { return -1 } // only its owner may read it unseen
     if walled_in(w) && !wall_ok(w, ino, w.at_m, if n.kind == N_DIR { LL_LIST } else { (if want & 4 != 0 { LL_READ } else { 0 }) | (if want & 2 != 0 { LL_WRITE } else { 0 }) | (if flags & O_TRUNC != 0 { LL_TRUNC } else { 0 }) }) { return -13 }
@@ -857,7 +858,7 @@ fn sys_lseek(mut w: World, fd: u64, off0: i64, how: u64) -> i64 needs { K, std.U
         off = std.num.min(std.num.max(i * PG, off.to_u64()), size).to_i64()
     } else if how == 4 { off = size.to_i64() }
     let b = base.to_i64()
-    if (off > 0 && b > 0x7fffffffffffffff - off) { return -75 }
+    if (off > 0 && b > 0x7fffffffffffffff - off) { return -22 }
     let p = b + off
     if p < 0 || k == F_REG && p.to_u64() > (if block_file(w, f) { size } else if w.node(ino).sb != 0 { 0x7fffffffffffffff } else { 0xffffffff000 }) { return -22 }
     w.pos_to(f, p.to_u64())
@@ -1064,7 +1065,7 @@ fn may_take(mut w: World, m: u32, dir: u32, ino: u32) -> bool needs { K, std.Uns
 fn pinned(mut w: World, m: u32, ino: u32) -> bool needs { K, std.Unsafe } { let n = w.node(ino); n.kind == N_DIR && !may(w, seen(w, m, ino, n), 2) }
 fn sys_mknod(mut w: World, dir: u64, va: u64, mode: u32, dev: u32) -> i64 needs { K, std.Unsafe } {
     let k = mode & 0xf000
-    let kind = if k == 0 || k == 0x8000 { N_FILE } else if k == 0x1000 { N_FIFO } else if k == 0xc000 { N_SOCK } else if k == 0x2000 { N_CHAR } else if k == 0x6000 { N_BLOCK } else { return -22 }
+    let kind = if k == 0 || k == 0x8000 { N_FILE } else if k == 0x1000 { N_FIFO } else if k == 0xc000 { N_SOCK } else if k == 0x2000 { N_CHAR } else if k == 0x6000 { N_BLOCK } else { return if k == 0x4000 { -1 } else { -22 } }
     let t = nowhere()
     let rc = spot_for(mut w, dir, va, mut t, false)
     if rc < 0 { return rc }
@@ -2298,7 +2299,7 @@ fn sys_fcntl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsa
         }
         1031 => { let k = w.files[f].kind; if k != F_READ_END && k != F_WRITE_END && k != F_BOTH { return -9 }; let q = w.files[f].a; pipe_shut(mut w, q); let want = v & 0xffffffff; if want > 0x80000000 { return -22 }; let room: u64 = 4096; while room < want { room *= 2 }; if room > w.pipes[q].room && room > setting(w, "/proc/sys/fs/pipe-max-size", 1048576) && !right_in(w, 0, 24) { return -1 }; if room < waiting(w, q) { return -16 }; if room > 268435456 { return -12 }; w.pipes[q].room = room; noted(mut w, pipe_key(q)); room.to_i64() }
         1032 => { let k = w.files[f].kind; if k != F_READ_END && k != F_WRITE_END && k != F_BOTH { return -9 }; w.pipes[w.files[f].a].room.to_i64() }
-        1033 => { let ino = w.files[f].ino; if ino != 0 && w.node(ino).seals == 0 && w.node(ino).sb != 0 && w.node(ino).kind == N_FILE { return -1 }; if ino == 0 || w.node(ino).seals == 0 { return -22 }; let n = w.node(ino); if w.files[f].flags & 3 == 0 { return -1 }; if v & ~0x3fu64 != 0 { return -22 }; if n.seals & 1 != 0 { return -1 }; if v & 8 != 0 && n.seals & 8 == 0 && w.mms.any({ m => m.maps.any({ r => r.ino == ino && r.flags & (SHARED | NO_WRITE) == SHARED }) }) { return -16 }; n.seals = n.seals | v.to_u32() | (if v & 32 != 0 && n.mode & 0x49 != 0 { 30 } else { 0 }); w.set_node(ino, n); 0 }
+        1033 => { let ino = w.files[f].ino; if w.files[f].flags & 3 == 0 { return -1 }; if v & ~0x3fu64 != 0 { return -22 }; if ino != 0 && w.node(ino).seals == 0 && w.node(ino).sb != 0 && w.node(ino).kind == N_FILE { return -1 }; if ino == 0 || w.node(ino).seals == 0 { return -22 }; let n = w.node(ino); if n.seals & 1 != 0 { return -1 }; if v & 8 != 0 && n.seals & 8 == 0 && w.mms.any({ m => m.maps.any({ r => r.ino == ino && r.flags & (SHARED | NO_WRITE) == SHARED }) }) { return -16 }; n.seals = n.seals | v.to_u32() | (if v & 32 != 0 && n.mode & 0x49 != 0 { 30 } else { 0 }); w.set_node(ino, n); 0 }
         1034 => { let ino = w.files[f].ino; if ino != 0 && w.node(ino).seals == 0 && w.node(ino).sb != 0 && w.node(ino).kind == N_FILE { return 1 }; if ino == 0 || w.node(ino).seals == 0 { return -22 }; (w.node(ino).seals & 63).to_i64() }
         8 | 9 | 10 | 11 | 15 | 16 => fcntl_more(mut w, f, fd, cmd, v)
         1024 | 1025 | 1026 | 1027 | 1028 | 1035 | 1036 => fcntl_more(mut w, f, fd, cmd, v)

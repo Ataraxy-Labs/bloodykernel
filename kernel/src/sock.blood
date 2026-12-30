@@ -1327,7 +1327,7 @@ fn so_call2(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u6
         if b & ~0x8080fu64 != 0 { return -22 }
         if a == 2 || a == 10 {
             if w.net && my_net(w) == 0 && typ != 3 && !(typ == 2 && (c == 1 || c == 58)) { return NOT_MINE }
-            if typ == 0 || typ > 10 { return -22 }
+            if typ == 0 || typ > 10 || c.to_i32() < 0 || c.to_i32() > 262 { return -22 }
             if typ == 3 { let r = raw_new(mut w, a.to_u32(), c.to_u32()); return if r < 0 { r } else { so_file(mut w, r.to_u64(), b) } }
             if typ == 2 && c == (if a == 2 { 1 } else { 58 }) { if !may_ping(w) { return -13 }; let s = so_new(mut w, a.to_u32(), 2, c.to_u32()); return so_file(mut w, s, b) }
             if typ != 1 && typ != 2 { return -94 }
@@ -1368,7 +1368,7 @@ fn so_call2(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u6
             // such a socket can be made, but has no other end to be made with it
             let fits = if a == 2 && typ == 10 { true } else if typ == 1 { c == 0 || c == 6 } else if typ == 2 { c == 0 || c == 17 || c == (if a == 2 { 1 } else { 58 }) } else { typ == 3 && c != 0 }
             if (typ == 3 || typ == 10) && fits && !right_in(w, w.sp.nets[my_net(w).to_u64()].owner, 13) { return -1 }
-            return if fits { -95 } else if typ == 0 || typ > 5 || typ == 4 { -94 } else { -93 }
+            return if c.to_i32() < 0 || c.to_i32() > 262 { -22 } else if fits { -95 } else if typ == 0 || typ > 3 { -94 } else { -93 }
         }
         if a == 40 { return vs_new(mut w, typ.to_u64(), c, true) }
         if a != 1 { return -97 }
