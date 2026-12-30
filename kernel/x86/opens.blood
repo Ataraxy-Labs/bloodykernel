@@ -1,4 +1,4 @@
-/// open and close of a plain file for reading without the one lock, and "there is no such file" for an open.
+/// open and close of a plain file for reading, or of a folder, without the one lock, and "there is no such file" for an open.
 ///
 /// The long way remembers an open as it does a stat (names.blood, op 32): which file it was, which mount, and all it stood on. A road that finds this answer still right
 /// writes the open file on a card of its own seat and puts the lowest free descriptor on the board. World knows nothing of it. Most such files are looked at, read and closed
@@ -62,11 +62,12 @@ const O_M: u64 = 16
 
 /// The long way for openat: does it, and remembers. The flags are ours: close-on-exec and "large file" are all that may be there beside "for reading".
 fn open_told(mut w: World, dir: u64, va: u64, flags: u32, mode: u32) -> i64 needs { K, std.Unsafe } {
-    if !w.opens_on || !note_may(w) || flags & ~0xa0000u32 != 0 || w.leases.len() > 0 || walled_in(w) { return sys_openat(mut w, dir, va, flags, mode) }
+    let folder = flags & O_DIRECTORY != 0 && flags & ~0xac800u32 == 0 // that and close-on-exec, "large file", "do not wait" and "no link"
+    if !w.opens_on || !note_may(w) || (flags & ~0xa0000u32 != 0 && !folder) || w.leases.len() > 0 || walled_in(w) { return sys_openat(mut w, dir, va, flags, mode) }
     note_new(mut w)
     let rc = sys_openat(mut w, dir, va, flags, mode)
     if w.noting {
-        if rc == -2 && door_put(mut w, dir) {} else if rc < 0 { note_put(mut w, OP_OPEN, dir, rc) } else {
+        if rc == -2 && door_put(mut w, dir) {} else if folder { if rc >= 0 { let _ = plate_told(mut w, dir) } } else if rc < 0 { note_put(mut w, OP_OPEN, dir, rc) } else {
             let p = me(w)
             let i = slot_of(w, p, rc.to_u64())
             if i != 0 && i < files_most(w) && w.files[i].kind == F_REG && file_tell(mut w, i) { w.at_ino = w.files[i].ino; w.at_open_m = w.files[i].m; if w.at_open_m != w.hit_m || !plate_told(mut w, dir) { note_put(mut w, OP_OPEN, dir, 0) } }
@@ -165,7 +166,7 @@ fn opens_in(mut w: World, k: u64) needs { K, std.Unsafe } {
         }
         if r64(c + C_OUT) != 1 { card_free(w, c); continue }
         let pos = r64(c + F_POS); let ino = r64(c + F_INO).to_u32(); let fd = r64(c + V_FD); let m = r64(c + V_M).to_u32()
-        let p = r64(c + V_PROC); let serial = r64(c + V_SERIAL); let clo = r64(c + V_CLO) != 0
+        let p = r64(c + V_PROC); let serial = r64(c + V_SERIAL); let clo = r64(c + V_CLO) != 0; let folder = r64(c + F_WHAT) == 5; let flags = r64(c + V_FLAGS).to_u32()
         w64(c + C_OUT, 0)
         card_free(w, c)
         // first of all the board: another program may get this one's place in the list, and must not find the card there
@@ -175,14 +176,14 @@ fn opens_in(mut w: World, k: u64) needs { K, std.Unsafe } {
         if p >= w.procs.len() || w.procs[p].state != 0 || w.procs[p].serial != serial { continue }
         let was = w.at_m
         w.at_m = m
-        let f = file_new(mut w, F_REG, ino, 0x20000)
+        let f = if folder { file_new(mut w, F_DIR, ino, flags) } else { file_new(mut w, F_REG, ino, 0x20000) }
         w.at_m = was
         if w.mounted { w.files[f].m = m }
         if w.sp.any { w.files[f].netns = w.procs[p].own.net }
         w.files[f].pos = pos
         while w.procs[p].fds.len() <= fd { w.procs[p].fds.push(Fd {}) }
         w.procs[p].fds[fd] = Fd { file: f.to_u32(), cloexec: clo }
-        w.brought.push((p, fd))
+        if !folder { w.brought.push((p, fd)) }
     }
     // only its own turn may say so: a road of another seat may be writing it right now
     if k == w.who { w64(page + S_OUTS, 0) }
@@ -213,15 +214,16 @@ fn open_near(page: u64, f: u64, s: u64, x: u64) -> i64 needs { K, std.Unsafe } {
     if may_ == 0 || me_ == 0 || a == 0 { return LONG }
     let at_ = x == N_OPENAT
     let flags = (if at_ { r64(f + X_DX) } else { r64(f + X_SI) }) & 0xffffffff
-    if flags & ~0x88000u64 != 0 { return LONG }
+    let folder = flags & 0x10000 != 0
+    if flags & ~(if folder { 0xb8800u64 } else { 0x88000u64 }) != 0 { return LONG }
     let was: u64 = 0
-    let e = note_find(page, s, a, me_, if at_ { r64(f + X_DI) & 0xffffffff } else { NO_DIR }, if at_ { r64(f + X_SI) } else { r64(f + X_DI) }, OP_OPEN, mut was)
+    let e = note_find(page, s, a, me_, if at_ { r64(f + X_DI) & 0xffffffff } else { NO_DIR }, if at_ { r64(f + X_SI) } else { r64(f + X_DI) }, if folder { OP_FOLDER } else { OP_OPEN }, mut was)
     let q: u64 = 0
     if e == 0 {
         let rc = none_near(page, a, me_, if at_ { r64(f + X_DI) & 0xffffffff } else { NO_DIR })
         if rc != 0 { return rc }
         q = r64(page + S_FOUND)
-        if r32(q + PL_KIND) & 255 != N_FILE.to_u32() || !plate_may(page, q, 4) { return LONG }
+        if r32(q + PL_KIND) & 255 != (if folder { N_DIR } else { N_FILE }).to_u32() || !plate_may(page, q, 4) { return LONG }
     }
     let rc = if e == 0 { 0 } else { r64(e + N_RC) }
     if rc != 0 {
@@ -244,13 +246,14 @@ fn open_near(page: u64, f: u64, s: u64, x: u64) -> i64 needs { K, std.Unsafe } {
     let no = priv_no(k, i)
     let c = card_file(g, no)
     let fd = r64(l + 8)
-    let key = if e == 0 { r64(q + PL_KEY) } else { r64(e + N_FACTS + O_KEY) }
+    let key = if folder { q } else if e == 0 { r64(q + PL_KEY) } else { r64(e + N_FACTS + O_KEY) }
     let ino = if e == 0 { r32(q + PL_INO).to_u64() } else { r64(e + N_FACTS + O_INO) }
     let m = if e == 0 { r32(q + PL_M).to_u64() } else { r64(e + N_FACTS + O_M) }
     w64(page + S_OUTS, 1)
     if crew { w64(s + C_OUTS, 1) }
     if !K.swap32(0, 1, c) { return LONG }
-    w64(c + F_WHAT, 1); w64(c + F_POS, 0); w64(c + F_KEY, key); w64(c + F_INO, ino)
+    if folder { w64(c + V_FLAGS, (0x20000 | O_DIRECTORY).to_u64() | flags & 0x800 | flags >> 2 & 0x8000); w64(c + V_GEN, r64(q + PL_GINO)); w64(c + V_SEEN, r64(page + S_STEPS + r64(page + S_STEPN) * 16 - 8)) }
+    w64(c + F_WHAT, if folder { 5 } else { 1 }); w64(c + F_POS, 0); w64(c + F_KEY, key); w64(c + F_INO, ino)
     w64(c + V_FD, fd); w64(c + V_M, m); w64(c + V_PROC, who - 1); w64(c + V_SERIAL, r64(page + S_SERIAL)); w64(c + V_CLO, flags & 0x80000); w64(c + F_MORE, m << 8)
     w64(c + C_OUT, 1)
     let b = board_at(g, who - 1, fd)

@@ -136,6 +136,8 @@ pub struct World {
     plates_on: bool = true, plates: u64 = 0, plates_n: u64 = 0, plate_odd: bool = false, hit_dir: u32 = 0, hit_m: u32 = 0, hit_ino: u32 = 0, hit_left: u64 = 0, hit_deps: u64 = 0
     /// opens.blood: programs and descriptors whose files this turn brought into World
     brought: Vec<(u64, u64)> = []
+    /// lists.blood: where the names of folders lie as getdents gives them; `lists=off`
+    lists_on: bool = true, lists: u64 = 0
     /// names.blood: where the remembered answers lie (0: there are none), what is being noted just now, and everybody who has a number
     sigs_on: bool = true, names_on: bool = true, overs_on: bool = true, rows_on: bool = true, opens_on: bool = true, at_open_m: u32 = 0, notes_n: u64 = 0, names: u64 = 0, names_n: u64 = 0, noting: bool = false, noted: Vec<u8> = [], deps: Vec<u64> = [], whos: Vec<Vec<u64>> = [], who_turn: u64 = 1, at_ino: u32 = 0
     /// every right is given (--privileged)

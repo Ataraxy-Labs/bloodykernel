@@ -972,6 +972,7 @@ fn sys_getdents(mut w: World, fd: u64, va: u64, room: u64) -> i64 needs { K, std
     if !self_n.loaded && w.may_hold && dir_waits(mut w, dir) { return -11 }
     if w.mounted { look_through(mut w, w.files[f].m) }
     if w.listen { w.hush = w.files[f].b == QUIET; w.at_m = w.files[f].m; tell(mut w, dir, 1); w.hush = false }
+    if pos == 0 { let n = list_told(mut w, dir, va, room); if n != 0 { w.pos_to(f, ALL_SEEN); return n.to_i64() } }
     if pos < 1 { list.push((std.bytes.of_str("."), ino_of(w, dir, self_n), 1, 4)) }
     if pos < 2 { list.push((std.bytes.of_str(".."), ino_of(w, up, up_n), 2, 4)) }
     if dir & PROC != 0 {
@@ -1005,7 +1006,7 @@ fn sys_getdents(mut w: World, fd: u64, va: u64, room: u64) -> i64 needs { K, std
         w.pos_to(f, x.2)
     }
     if !put_bytes(mut w, va, b.view_of()) { w.pos_to(f, pos); return -14 }
-    if whole { w.pos_to(f, ALL_SEEN) }
+    if whole { if pos == 0 { list_put(mut w, dir, b.view_of()) }; w.pos_to(f, ALL_SEEN) }
     b.len().to_i64()
 }
 /// The number a name is, or `other` when it is none.
@@ -1164,6 +1165,7 @@ fn sys_unlink(mut w: World, dir: u64, va: u64, flags: u64) -> i64 needs { K, std
         let kept = save_remove(mut w, t.dir, t.name, t.ino)
         if kept < 0 { return kept }
         if n.ov != 0 { ov_emptied(mut w, n.ov.to_u64() - 1) }
+        folder_goes(mut w, t.ino)
         leave(mut w, t.dir, t.name)
         let m = w.node(t.ino)
         m.nlink = 0
@@ -1296,6 +1298,7 @@ fn sys_rename(mut w: World, dir: u64, va: u64, dir2: u64, va2: u64, flags: u64) 
         let old = w.node(b.ino)
         let below = w.overs.len() > 0 && ov_lower(mut w, b.dir, b.name, b.ino)
         if old.ov != 0 { ov_emptied(mut w, old.ov.to_u64() - 1) }
+        if old.kind == N_DIR { folder_goes(mut w, b.ino) }
         leave(mut w, b.dir, b.name)
         if old.kind == N_DIR { old = w.node(b.ino); old.nlink = 0; if old.sb != 0 { tm_gone(mut w, old.sb); old.sb = 0 }; w.set_node(b.ino, old) } else if !below { unlink_ino(mut w, b.ino) }
     }

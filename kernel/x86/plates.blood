@@ -57,7 +57,7 @@ const S_FACTS: u64 = 83328
 
 /// Where the two plates lie of which one may be about this name. As with the answers, a word for every 64 of them says where they are.
 @inline fn plate_at(a: u64, h: u64, n: u64) -> u64 needs { std.Unsafe } { let i = (h ^ h >> 29) % n & ~1u64; let p = r64(a + i / 64 * 8); if p == 0 { 0 } else { p + i % 64 * PLATE } }
-fn plates_room(mut w: World) needs { K } { if w.plates_on && w.names != 0 { w.plates_n = w.notes_n * 4; w.plates = K.pages((w.plates_n / 64 * 8 + PG - 1) / PG * PG) } }
+fn plates_room(mut w: World) needs { K } { if w.plates_on && w.names != 0 { w.plates_n = w.notes_n * 4; w.plates = K.pages((w.plates_n / 64 * 8 + PG - 1) / PG * PG); if w.lists_on { w.lists = K.pages(LISTS * 32) } } }
 /// What this seat's program is, for the number `me_`.
 fn cred_tell(w: World, k: u64, me_: u64) needs { std.Unsafe } {
     let c = w.seats[k].page + S_CRED

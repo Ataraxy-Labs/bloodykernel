@@ -1,0 +1,36 @@
+names ['../', './', 'b/', 'f', 'l@'] [] []
+back to the start 0 ['../', './', 'b/', 'f', 'l@']
+after one more 0 None ['../', './', 'b/', 'f', 'g', 'l@']
+made before reading ['../', './', 'b/', 'f', 'g', 'i', 'l@'] []
+made after reading 7 []
+renamed ['../', './', 'b/', 'f', 'i', 'k', 'l@', 'late']
+something else first ['../', './', 'b/', 'f', 'i', 'k', 'l@', 'late'] []
+and renamed ['../', './', 'b/', 'f', 'g', 'i', 'l@', 'late'] []
+too little room EINVAL some True the rest True []
+two descriptors, one place 8 []
+a stat True 0o40755 3
+its rights are new 0o40711
+one more link 4
+not a file EISDIR EISDIR EBADF
+opened a/f 0x10000 True ENOTDIR
+opened a/l 0x10000 True ENOTDIR
+opened a/l 0x20000 True ELOOP
+opened a 0x30000 True ('0x38000', 8)
+opened a/none 0x10000 True ENOENT
+opened a 0x2 True EISDIR
+opened a/ 0x10000 True ('0x18000', 8)
+opened a/. 0x10000 True ('0x18000', 8)
+opened a/b/.. 0x10000 True ('0x18000', 8)
+closed at exec 1 0 0 0 1 0 0
+kept over it b'6\n'
+gone after it b'9\n'
+a file too 1 0 0 b'x'
+empty ['../', './']
+removed ENOENT 0
+from the start ENOENT
+not there ENOENT
+another put over it ENOENT 0
+that one ['../', './', 'new']
+dots True
+dots after a move True
+many 702

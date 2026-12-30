@@ -1,0 +1,97 @@
+/// Open folders without the one lock: what a stat says of one, all its names at once, and whether it stays open for the next program. opens.blood opens and closes them, with a card like a plain file's whose
+/// F_WHAT is 5.
+///
+/// A list is what getdents gives for a whole folder, from the first name to the last. The long way keeps the last one it made (`list_put`), together with the folder's counter. That moves with every name
+/// that comes or goes there, and when the folder itself gets another place (which is what `..` tells) or is taken away. Nothing in a list depends on who asks. A program that has less room than the list is
+/// long, or has read a part already, goes the long way.
+/// Locks: the word of a list counts who copies from it. Who writes one has the one lock, marks the word and waits until nobody copies any more; who finds the mark goes the long way. So nobody ever
+/// copies names of another folder.
+/// Broken rule for tests: calls_tease=21 nobody looks whether a list is still right.
+namespace kern
+
+const LISTS: u64 = 128
+const LIST_MOST: u64 = 8192
+/// Words of a list: who copies; the folder, and behind it how long the list is; the folder's counter; where the names lie.
+const LI_INO: u64 = 8
+const LI_LEN: u64 = 12
+const LI_GEN: u64 = 16
+const LI_AT: u64 = 24
+const S_LISTS: u64 = 83480
+/// Of a folder's card: how it was opened, in our numbers; the folder's counter and the number of its plate (F_KEY) at that time.
+const V_FLAGS: u64 = 104
+const V_GEN: u64 = 112
+const V_SEEN: u64 = 120
+const N_FCNTL: u64 = 72
+const N_DENTS: u64 = 217
+/// An open that wants a folder. There are no answers for it, only plates.
+const OP_FOLDER: u64 = 33
+
+@inline fn list_at(a: u64, dir: u32) -> u64 { a + ((dir ^ dir >> 7) % 128).to_u64() * 32 }
+
+// ---- with the one lock
+
+/// `b` is all that getdents says of folder `dir`.
+fn list_put(mut w: World, dir: u32, b: [u8]) needs { K, std.Unsafe } {
+    if w.lists == 0 || dir & PROC != 0 || b.len() > LIST_MOST || w.nodes.get(dir.to_u64()).ov != 0 || calls_odd(w) { return }
+    let c = list_at(w.lists, dir)
+    let g = r64(w.names + gen_node(dir) * 8)
+    if r64(c + LI_AT) == 0 { if room_near(w) { return }; let p = K.pages_if(LIST_MOST); if p == 0 { return }; w64(c + LI_AT, p) } else if r32(c + LI_INO) == dir && r64(c + LI_GEN) == g { return }
+    let _ = K.add(GOING.to_i64(), c)
+    while K.add(0, c) != GOING.to_i64() {}
+    let _ = K.copy_in(r64(c + LI_AT), b, b.len())
+    w32(c + LI_INO, dir); w32(c + LI_LEN, b.len().to_u32()); w64(c + LI_GEN, g)
+    let _ = K.add(0 - GOING.to_i64(), c)
+}
+/// The long way for a whole folder whose list is still right: writes it to the program, and says how long it is. 0: it has to be made. An open folder whose program did something long before it read it comes here.
+fn list_told(mut w: World, dir: u32, va: u64, room: u64) -> u64 needs { K, std.Unsafe } {
+    if w.lists == 0 || dir & PROC != 0 || calls_odd(w) || !in_reach(w, va) { return 0 }
+    let l = list_at(w.lists, dir)
+    let n = r32(l + LI_LEN).to_u64()
+    if r32(l + LI_INO) != dir || n > room || (r64(l + LI_GEN) != r64(w.names + gen_node(dir) * 8) && w.calls_tease != 21) { return 0 }
+    let done: u64 = 0
+    while done < n {
+        let h = user(mut w, va + done, true)
+        if h == 0 { return 0 }
+        let k = std.num.min(n - done, PG - (va + done) % PG)
+        let _ = K.copy(h, r64(l + LI_AT) + done, k)
+        done += k
+    }
+    n
+}
+/// Folder `ino` is about to lose its name: before anything takes it for one that nobody has, the roads are asked. The counter first, then the cards.
+fn folder_goes(mut w: World, ino: u32) needs { K, std.Unsafe } { gen_up(w, gen_node(ino)); opens_all(mut w) }
+
+// ---- without the one lock from here on
+
+/// getdents of the open folder `c`, whose lock is held.
+fn list_near(page: u64, c: u64, s: u64, va: u64, room: u64) -> i64 needs { K, std.Unsafe } {
+    let dir = r64(c + F_INO).to_u32()
+    let g = r64(r64(page + S_NAMES) + gen_node(dir) * 8)
+    // read to its end: nothing more, as long as it is there
+    if r64(c + F_POS) == ALL_SEEN { return if r64(c + V_GEN) == g { 0 } else { LONG } }
+    if r64(c + F_POS) != 0 || r64(page + S_LISTS) == 0 { return LONG }
+    let l = list_at(r64(page + S_LISTS), dir)
+    let rc = LONG
+    if K.add(1, l) < GOING.to_i64() {
+        std.sync.fence(.Acquire)
+        let n = r32(l + LI_LEN).to_u64()
+        if r32(l + LI_INO) == dir && n != 0 && n <= room && (r64(l + LI_GEN) == g || r64(page + S_CTEASE) == 21) && user_near(page, s, va, 0, r64(l + LI_AT), n, true) { w64(c + F_POS, ALL_SEEN); rc = n.to_i64() }
+    }
+    let _ = K.add(-1, l)
+    rc
+}
+/// What a stat says of the open folder `c`, whose lock is held: what its plate says, if that is still right.
+fn folder_near(page: u64, c: u64, s: u64, va: u64) -> i64 needs { K, std.Unsafe } {
+    let q = r64(c + F_KEY)
+    let _ = K.copy(page + S_FACTS, q + PL_FACTS, STAT_BYTES)
+    std.sync.fence(.Acquire)
+    if r64(q) != r64(c + V_SEEN) || !plate_good(r64(page + S_NAMES), q) || !user_near(page, s, va, 0, page + S_FACTS, STAT_BYTES, true) { return LONG }
+    0
+}
+/// fcntl with F_GETFD and F_SETFD of what a road has opened, whose lock is held.
+fn stays_near(c: u64, how: u64, v: u64) -> i64 needs { std.Unsafe } {
+    if how == 1 { return if r64(c + V_CLO) != 0 { 1 } else { 0 } }
+    if how != 2 { return LONG }
+    w64(c + V_CLO, if v & 1 != 0 { 0x80000 } else { 0 })
+    0
+}
