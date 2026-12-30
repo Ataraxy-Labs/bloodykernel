@@ -280,7 +280,7 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
         // the other side shut both ways and is still there: it has no use for bytes, and breaks the connection
         if o != 0 && !near_ && w.socks[o - 1].rd && w.socks[o - 1].wr && sum > 0 && !tls_tx(w, s) {
             let most = if w.socks[s].snd != 0 { w.socks[s].snd } else { 1048576u64 }
-            w.socks[o - 1].err = 104; so_stir(mut w, o - 1); w.socks[s].wr = true; w.socks[s].err = 32; so_stir(mut w, s)
+            w.socks[o - 1].err = 104; so_stir(mut w, o - 1); w.socks[s].wr = true; w.socks[s].gone = true; w.socks[s].err = 32; so_stir(mut w, s)
             return std.num.min(sum, w.tasks[t].done + most).to_i64()
         }
         // the first bytes after the other side closed are lost on the way, the next ones are refused
@@ -351,7 +351,7 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
     // UDP
     if flags & 1 != 0 { return -95 }
     if w.socks[s].err != 0 { return so_error(mut w, s) }
-    if w.socks[s].wr { return pipe_broke(mut w, flags) }
+    if w.socks[s].wr && (dest.len() > 0 || w.socks[s].st == 2) { return pipe_broke(mut w, flags) }
     let more = flags & 0x8000 != 0 || (opt_on(w, s, 17, 1) && flags & HELD_NOW == 0)
     if w.socks[s].held_on {
         // the rest of a datagram that was begun: where it goes was said then
@@ -617,7 +617,7 @@ fn so_take(mut w: World, f: u64, parts: [(u64, u64)], most_own: u64, mut own: Ve
     if w.socks[s].typ == 1 {
         if fam == UNIX && w.socks[s].st != 2 { return -22 }
         if fam != UNIX && flags & 1 != 0 && w.socks[s].st == 0 { return -22 } // no urgent byte
-        if fam != UNIX && w.socks[s].st != 2 { if w.socks[s].err != 0 { return so_error(mut w, s) }; return if w.socks[s].fresh { 0 } else { -107 } } // after a connect that failed there is nothing more to come
+        if fam != UNIX && w.socks[s].st != 2 { if w.socks[s].err != 0 { return so_error(mut w, s) }; return if w.socks[s].fresh || w.socks[s].rd { 0 } else { -107 } } // after a connect that failed, and once shut, there is nothing more to come
         if flags & 1 != 0 {
             if fam == UNIX || fam == VSOCK { return -95 }
             let .Some(b) = w.socks[s].urgent else { return if opt_on(w, s, 1, 10) { -22 } else if nb || w.socks[s].rd { -22 } else { -22 } }
@@ -628,7 +628,7 @@ fn so_take(mut w: World, f: u64, parts: [(u64, u64)], most_own: u64, mut own: Ve
         }
         if tls_rx(w, s) { return tls_take(mut w, f, parts, most_own, mut own, flags, mut got) }
         if sum == 0 { // who asks for nothing waits all the same until there is something
-            if w.socks[s].list.len() > 0 { return 0 }
+            if w.socks[s].list.len() > 0 { if fam == UNIX { got_from(w, s, 0, mut got); let _ = gifts_out(mut w, s, 0, peek, mut got) }; return 0 } // what came along with the bytes is taken all the same
             if w.socks[s].err != 0 && !(fam != UNIX && w.socks[s].rd && w.socks[s].err == 32) { return so_error(mut w, s) }
             return if w.socks[s].rd { 0 } else { so_wait(mut w, w.socks[s].in_time, nb) }
         }
@@ -647,15 +647,14 @@ fn so_take(mut w: World, f: u64, parts: [(u64, u64)], most_own: u64, mut own: Ve
             }
             let who = w.socks[s].list[i].who
             if got.any && w.socks[s].pass && (who.pid != got.who.pid || who.uid != got.who.uid || who.gid != got.who.gid) { return so_done(mut w) }
-            if !got.any { got.any = true; got.who = who; got.name = w.socks[s].list[i].name.clone(); got.time = w.socks[s].list[i].time }
+            if !got.any { got_from(w, s, i, mut got) }
             let a = w.socks[s].list[i].at
             let k = std.num.min(std.num.min(sum - done, w.socks[s].list[i].data.len() - a), 65536)
             if most_own > 0 { own.push_bytes(w.socks[s].list[i].data[a..a + k]) } else if flags & 0x20 == 0 || fam == UNIX {
                 if msg_copy(mut w, parts, done, s, i, a, k) < k { if done > 0 { return so_done(mut w) }; return -14 }
             }
             w.tasks[t].done = done + k
-            let gave = w.socks[s].list[i].gifts.len() > 0
-            if gave { for x in w.socks[s].list[i].gifts.clone() { if peek { w.files[x.to_u64()].refs += 1 }; got.gifts.push(x) }; if !peek { gifts_land(mut w, w.socks[s].list[i].gifts.clone(), w.socks[s].list[i].by); w.socks[s].list[i].gifts = [] } }
+            let gave = gifts_out(mut w, s, i, peek, mut got)
             if peek { if a + k == w.socks[s].list[i].data.len() { i += 1 } else { return so_done(mut w) } } else {
                 w.socks[s].have -= k; sock_pays(mut w, s)
                 if a + k == w.socks[s].list[i].data.len() { let _ = w.socks[s].list.try_remove(i) } else { w.socks[s].list[i].at = a + k }
@@ -694,6 +693,16 @@ fn so_take(mut w: World, f: u64, parts: [(u64, u64)], most_own: u64, mut own: Ve
     if k < len { got.told = got.told | 0x20 }
     if flags & 0x20 != 0 { len.to_i64() } else { k.to_i64() }
 }
+/// Who sent message `i` of a stream, for whoever reads it.
+fn got_from(w: World, s: u64, i: u64, mut got: Got) { got.any = true; got.who = w.socks[s].list[i].who; got.name = w.socks[s].list[i].name.clone(); got.time = w.socks[s].list[i].time }
+/// The descriptors that came with it. Whether there were any.
+fn gifts_out(mut w: World, s: u64, i: u64, peek: bool, mut got: Got) -> bool {
+    let l = w.socks[s].list[i].gifts.clone()
+    if l.len() == 0 { return false }
+    for x in l { if peek { w.files[x.to_u64()].refs += 1 }; got.gifts.push(x) }
+    if !peek { gifts_land(mut w, l, w.socks[s].list[i].by); w.socks[s].list[i].gifts = [] }
+    true
+}
 fn so_done(mut w: World) -> i64 { let t = w.cur; let d = w.tasks[t].done; w.tasks[t].done = 0; d.to_i64() }
 /// For splice and sendfile: bytes that go through the kernel only.
 fn so_give(mut w: World, f: u64, move all: Vec<u8>, nb: bool) -> i64 needs { K, std.Unsafe } { so_send(mut w, f, [], .Some(all), if nb { 0x40 } else { 0 }, [], [], .None) }
@@ -729,7 +738,7 @@ fn so_state(w: World, z: Sock, s: u64, out: bool) -> u32 needs { K } {
         return if z.fam == UNIX && o != 0 && w.socks[o - 1].peer != s + 1 && w.socks[o - 1].list.len() > 10 { r } else { r | 4 }
     }
     if z.st == 0 { return if z.err != 0 || z.fresh { // a connect that failed leaves it hung up until the next one
-        r | 1 | 4 | 16 | SHUT } else { r | 20 } }
+        r | 1 | 4 | 16 | SHUT } else if z.rd { r | 21 | SHUT } else { r | 20 } }
     if z.rd { r = r | 1 | SHUT; if z.wr { r = r | 16 } }
     if !out { return r }
     let o = z.peer
@@ -761,8 +770,8 @@ fn unix_find(mut w: World, s: u64, b: [u8], mut out: u64) -> i64 needs { K, std.
     for i in 0..w.socks.len() { if w.socks[i].live && w.socks[i].fam == UNIX && w.socks[i].bound && (if ino != 0 { w.socks[i].ino == ino } else { w.socks[i].name == name && w.socks[i].ns == w.socks[s].ns && w.socks[i].typ == w.socks[s].typ }) { if ino == 0 && walled_in(w) { if proc_index(w, w.socks[i].by) is .Some(q) { if !wall_reach(w, q, 1) { return -1 } } }; if w.socks[i].typ != w.socks[s].typ { return -91 }; out = i; return 0 } }
     -111
 }
-/// Whoever is joined to it already knows it by its name from now on.
-fn name_told(mut w: World, s: u64) { for i in 0..w.socks.len() { if w.socks[i].live && w.socks[i].fam == UNIX && w.socks[i].peer == s + 1 { w.socks[i].peer_name = w.socks[s].name.clone() } } }
+/// Whoever is joined to it already knows it by its name from now on, and so the messages it sent before.
+fn name_told(mut w: World, s: u64) { for i in 0..w.socks.len() { if w.socks[i].live && w.socks[i].fam == UNIX && w.socks[i].peer == s + 1 { w.socks[i].peer_name = w.socks[s].name.clone(); for k in 0..w.socks[i].list.len() { if w.socks[i].list[k].name.len() == 0 { w.socks[i].list[k].name = w.socks[s].name.clone() } } } } }
 fn auto_name(mut w: World, s: u64) {
     while true {
         w.next_shm += 1
@@ -1089,7 +1098,7 @@ fn so_set(mut w: World, s: u64, level: u64, name: u64, va: u64, n: u64) -> i64 n
     if level == 6 && name == 13 { let b: Vec<u8> = []; let rc = raw_in(mut w, va, std.num.min(n, 15), mut b); if rc < 0 { return rc }; let t = c_word(b); return if t == "cubic" || t == "reno" { opt_put(mut w, s, 6, 13, if t == "reno" { 1 } else { 0 }, 0); 0 } else { -2 } }
     if level == 6 && name == 31 && w.socks[s].typ == 1 { return ulp_set(mut w, s, va, n) }
     if level == 282 && w.socks[s].tls.len() > 0 { return tls_set(mut w, s, name, va, n) }
-    if n == 0 { return -22 }
+    if n == 0 && (level != 0 || name == 15) { return -22 } // without a word IP's options mean 0
     if level == 0 && name == 32 {
         if n < 4 { return -22 }
         let b: Vec<u8> = []
@@ -1104,7 +1113,7 @@ fn so_set(mut w: World, s: u64, level: u64, name: u64, va: u64, n: u64) -> i64 n
         return 0
     }
     let v: u32 = 0
-    if n >= 4 { let .Some(x) = get32(mut w, va) else { return -14 }; v = x } else if level == 0 { let h = user(mut w, va, false); if h == 0 { return -14 }; v = r8(h).to_u32() } else { return -22 }
+    if n >= 4 { let .Some(x) = get32(mut w, va) else { return -14 }; v = x } else if n == 0 { } else if level == 0 { let h = user(mut w, va, false); if h == 0 { return -14 }; v = r8(h).to_u32() } else { return -22 }
     if level == 41 && name == 1 && fam == 10 {
         // a socket whose other end speaks IPv4 becomes an IPv4 socket
         if w.socks[s].typ == 3 { return -92 }
@@ -1430,8 +1439,8 @@ fn so_call2(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u6
             if b > 2 { return -22 }
             if fam == NETLINK { return -95 }
             if fam != UNIX && w.socks[s].st == 1 { if b != 1 { w.socks[s].st = 0; let left = w.socks[s].came.clone(); w.socks[s].came = []; for x in left { so_close(mut w, x) } }; w.events += 1; return 0 }
-            if fam != UNIX && w.socks[s].st != 2 { if fam_ip(fam) && w.socks[s].typ != 1 { if b != 1 { w.socks[s].rd = true }; if b != 0 { w.socks[s].wr = true }; so_stir(mut w, s) }; return -107 } // it is an error, and is done
-            if fam != UNIX && w.socks[s].typ == 1 && w.socks[s].peer == 0 && w.socks[s].wr && w.socks[s].rd && w.socks[s].gone { return -107 }
+            if fam != UNIX && w.socks[s].st != 2 { if fam_ip(fam) { if b != 1 { w.socks[s].rd = true }; if b != 0 { w.socks[s].wr = true }; so_stir(mut w, s) }; return -107 } // it is an error, and is done
+            if fam != UNIX && w.socks[s].typ == 1 && w.socks[s].wr && w.socks[s].rd && w.socks[s].gone { return -107 }
             held_out(mut w, s)
             let o = w.socks[s].peer
             if b != 1 { w.socks[s].rd = true; if (fam == UNIX || fam == VSOCK) && o != 0 && w.socks[s].typ != 2 { w.socks[o - 1].wr = true } }

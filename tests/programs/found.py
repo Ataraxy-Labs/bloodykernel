@@ -387,3 +387,13 @@ def more_sockets():
     z = socket.socket(2, 2); e = sc(48, z.fileno(), 2), sc(42, z.fileno(), socket.inet_aton('127.0.0.1') and struct.pack('!BBH4s8x', 2, 0, 9, socket.inet_aton('127.0.0.1')), 16), sc(44, z.fileno(), st, 1, 0x4000, 0, 0)
     s, t = socket.socketpair(); s.setsockopt(1, 16, 1); s.shutdown(0); return a, b, d, e, s.recvmsg(9, 99)[:2], s.recvmsg(0, 99)[:2]
 T('more of sockets', more_sockets)
+def once_shut(): # a socket that was shut before it had another end, or whose other end was shut both ways
+    def say(f):
+        try: return f()
+        except OSError as e: return errno.errorcode[e.errno]
+    def polled(s): p = select.poll(); p.register(s, 0x2fff); return sum(x[1] for x in p.poll(0))
+    o = []
+    for t in (1, 2):
+        for how in (0, 1, 2): s = socket.socket(2, t); s.setblocking(False); o.append((say(lambda: s.shutdown(how)), polled(s), say(lambda: s.recv(5)), say(lambda: s.send(b'a')), say(lambda: s.sendto(b'a', ('127.0.0.1', 9)))))
+    l = socket.socket(); l.bind(('127.0.0.1', 0)); l.listen(); a = socket.create_connection(l.getsockname()); b = l.accept()[0]; b.shutdown(2); time.sleep(.1); return o, say(lambda: a.send(b'q')), time.sleep(.1), say(lambda: a.send(b'q')), say(lambda: a.shutdown(2))
+T('once shut', once_shut)
