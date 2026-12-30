@@ -352,7 +352,12 @@ fn table_text(mut w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
     if name == "oom_score" { let v = (1000 + oom_adj_of(w, pid)) * 2 / 3; s = "$v\n" }
     if name == "oom_adj" { let a = oom_adj_of(w, pid); s = if a == 1000 { "15\n" } else { "${a * 17 / 1000}\n" } }
     if name == "personality" { s = "${hx(w.procs[i].persona.to_u64(), 8, false)}\n" }
-    if name == "schedstat" { s = "${uptime(mut w)} 0 1\n" }
+    // a thread's own processor time, how long it was ready without having one, which nobody counts here, and its turns; for a program, those of its first thread
+    if name == "schedstat" {
+        charge_all(mut w)
+        let t = thread_of(w, pr_pid(ino)) ?? (task_named(w, w.procs[i].pid.to_u64()) ?? w.tasks.len())
+        s = if t < w.tasks.len() { "${w.tasks[t].cpu} 0 ${std.num.max(w.tasks[t].waits + w.tasks[t].sent, 1)}\n" } else { "0 0 0\n" }
+    }
     if name == "syscall" {
         let tid = if thread_of(w, pid) is .Some(t) { w.tasks[t].tid } else { w.procs[i].pid }
         for t in 0..w.tasks.len() {

@@ -1,0 +1,6 @@
+program True by its own way True
+first thread 0 by itself 0
+second thread 1 under its own number True
+schedstat of the first True True of the second 1
+name and number True (python3) the same file twice True
+from its folder 0 True

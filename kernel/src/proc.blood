@@ -154,7 +154,7 @@ fn proc_lookup(mut w: World, dir: u32, name: [u8]) -> u32 needs { K, std.Unsafe 
     }
     let in_ = if k == P_TASK { P_PID } else { k }
     for i in 0..FOLDERS.len() { if FOLDERS[i].0 == in_ && FOLDERS[i].1 == text { return pr(P_DIRS + i.to_u32(), 0, 0) } }
-    for i in 0..TEXTS.len() { if TEXTS[i].0 == in_ && TEXTS[i].1 == text { return pr(P_TEXT + i.to_u32(), pid, 0) } }
+    for i in 0..TEXTS.len() { if TEXTS[i].0 == in_ && TEXTS[i].1 == text { return pr(P_TEXT + i.to_u32(), pid, if k == P_TASK && text == "stat" { 1 } else { 0 }) } } // the first thread has its process's number, but times of its own
     let more = table_find(w, dir, text)
     if more != 0 { return more }
     0
@@ -429,9 +429,10 @@ fn proc_text(mut w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
         }
         let rank: u32 = 0; let urgent: u32 = 0
         let seat: u32 = 0
+        let own = if one.is_none() && pr_fd(ino) == 1 { task_named(w, w.procs[i].pid.to_u64()) } else { one }
         if name == "stat" { if task_named(w, if one is .Some(t) { w.tasks[t].tid.to_u64() } else { w.procs[i].pid.to_u64() }) is .Some(k) { seat = w.tasks[k].seat; rank = rank_of(w, k); urgent = w.tasks[k].plan } }
         let spots = if name == "stat" && !dead && may_watch(w, i, false) { (w.procs[i].own.arg_at, w.procs[i].own.env_at, w.procs[i].own.env_end) } else { (0u64, 0u64, 0u64) }
-        if name == "stat" { return std.bytes.of_str("$tid ($comm) $state $q ${pid_in(w, view, w.procs[i].pgid)} ${pid_in(w, view, w.procs[i].sid)} $term 4194304 ${if one is .Some(t) { w.tasks[t].faults } else { w.procs[i].had[0] }} ${w.procs[i].had_kids[0]} 0 0 ${ticks_row(mut w, one, i)} ${if urgent == 6 { -101 } else if rank != 0 { -1 - rank.to_i64() } else { 20 + w.procs[i].nice.to_i64() }} ${w.procs[i].nice} $threads 0 ${w.procs[i].since.saturating_sub(w.boot) / 10000000} ${size * PG} $rss 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 $seat $rank $urgent 0 0 0 0 0 0 ${spots.0} ${spots.1} ${spots.1} ${spots.2} 0\n") }
+        if name == "stat" { return std.bytes.of_str("$tid ($comm) $state $q ${pid_in(w, view, w.procs[i].pgid)} ${pid_in(w, view, w.procs[i].sid)} $term 4194304 ${if own is .Some(t) { w.tasks[t].faults } else { w.procs[i].had[0] }} ${w.procs[i].had_kids[0]} 0 0 ${ticks_row(mut w, own, i)} ${if urgent == 6 { -101 } else if rank != 0 { -1 - rank.to_i64() } else { 20 + w.procs[i].nice.to_i64() }} ${w.procs[i].nice} $threads 0 ${w.procs[i].since.saturating_sub(w.boot) / 10000000} ${size * PG} $rss 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 $seat $rank $urgent 0 0 0 0 0 0 ${spots.0} ${spots.1} ${spots.1} ${spots.2} 0\n") }
         let long = if state == "R" { "R (running)" } else if state == "T" { "T (stopped)" } else if state == "t" { "t (tracing stop)" } else if state == "Z" { "Z (zombie)" } else { "S (sleeping)" }
         let who = mine_seen(w, i, one)
         return std.bytes.of_str("Name:\t$comm\nUmask:\t0022\nState:\t$long\nTgid:\t$p\nNgid:\t0\nPid:\t$tid\nPPid:\t$q\nTracerPid:\t$watched\nUid:\t${uid_seen(w, who.uid)}\t${uid_seen(w, who.euid)}\t${uid_seen(w, who.suid)}\t${uid_seen(w, if who.fsu == 0xffffffff { who.euid } else { who.fsu })}\nGid:\t${gid_seen(w, who.gid)}\t${gid_seen(w, who.egid)}\t${gid_seen(w, who.sgid)}\t${gid_seen(w, if who.fsg == 0xffffffff { who.egid } else { who.fsg })}\nFDSize:\t${fd_room(w.procs[i].fds.len())}\nGroups:\t${groups_row(w, who.groups)} \nVmPeak:\t${size * 4} kB\nVmSize:\t${size * 4} kB\nVmLck:\t${if dead { 0 } else { locked(w, m) / 1024 }} kB\nVmHWM:\t${if dead { 0 } else { std.num.max(rss, w.mms[m].most) } * 4} kB\nVmRSS:\t${rss * 4} kB\n${more_status(w, i, one, rss, threads)}${rights_text(w, i, who)}${cpus_text(w, i)}${turns_text(w, i, one)}")
