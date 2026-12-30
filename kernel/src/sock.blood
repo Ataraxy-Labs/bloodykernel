@@ -1055,19 +1055,18 @@ fn so_set(mut w: World, s: u64, level: u64, name: u64, va: u64, n: u64) -> i64 n
             return 0
         }
         if name == 25 {
-            if fam == UNIX { return 0 }
-            // the first device can be named by anybody, another one, or none, takes the right to raw packets
-            if opt_on(w, s, 1, 25) && !right_in(w, w.sp.nets[w.socks[s].ns.to_u64()].owner, 13) { return -1 }
             let b: Vec<u8> = []
             let rc = raw_in(mut w, va, std.num.min(n, 15), mut b)
             if rc < 0 { return rc }
-            opt_put(mut w, s, 1, 25, if b.len() == 0 || b[0] == 0 { 0 } else { 1 }, 0)
-            return 0
+            let name_ = c_word(b)
+            let n_ = w.socks[s].ns.to_u64()
+            return so_tie(mut w, s, if name_ == "" { 0 } else if name_ == "lo" { 1 } else if link_named(w, n_, name_) is .Some(i) { w.sp.nets[n_].links[i].ix } else { return -19 })
         }
         if name == 26 || name == 27 || name == 50 { return sieve_set(mut w, s, name, va, n) }
         if name == 44 && n >= 4 && opt_on(w, s, 1, 44) { let .Some(v) = get32(mut w, va) else { return -14 }; if v == 0 { return -1 } }
         if n < 4 { return -22 }
         let .Some(v) = get32(mut w, va) else { return -14 }
+        if name == 62 { return so_tie(mut w, s, v) }
         let of_net = w.sp.nets[w.socks[s].ns.to_u64()].owner
         if name == 1 && v != 0 && !right_in(w, 0, 12) { return -13 }
         if (name == 32 || name == 33) && !right_in(w, 0, 12) { return -1 }
@@ -1143,6 +1142,13 @@ fn so_set(mut w: World, s: u64, level: u64, name: u64, va: u64, n: u64) -> i64 n
     if level == 17 && name == 1 && v == 0 && w.socks[s].held_on { for f in 0..w.files.len() { if w.files[f].kind == F_SO && w.files[f].a == s && w.files[f].refs > 0 { let _ = datagram_out(mut w, f, s); break } } }
     0
 }
+/// SO_BINDTODEVICE and SO_BINDTOIFINDEX say the same, by name and by number. The first device can be named by anybody; another one, or none, takes the right to raw packets.
+fn so_tie(mut w: World, s: u64, ix: u32) -> i64 {
+    if opt_on(w, s, 1, 62) && !right_in(w, w.sp.nets[w.socks[s].ns.to_u64()].owner, 13) { return -1 }
+    if ix >= 0x80000000 { return -22 }
+    opt_put(mut w, s, 1, 62, ix.to_u64(), 0)
+    0
+}
 fn c_word(b: [u8]) -> str { let o: Vec<u8> = []; for x in b { if x == 0 { break }; o.push(x) }; std.text.from_utf8_lossy(o) }
 fn so_get(mut w: World, s: u64, level: u64, name: u64, va: u64, len_at: u64) -> i64 needs { K, std.Unsafe } {
     let .Some(room) = len_get(mut w, len_at) else { return -14 }
@@ -1177,7 +1183,15 @@ fn so_get(mut w: World, s: u64, level: u64, name: u64, va: u64, len_at: u64) -> 
         else if name == 28 { if w.socks[s].st != 2 { return -107 }; o = own_name(w, s, true); if o.len() > room.to_u64() { return -22 } }
         else if name == 57 { put_le(mut o, s + 1, 8) }
         else if name == 77 { if fam != UNIX { return -95 }; if w.socks[s].other.pid == 0 { return -61 }; let r = pidfd_new(mut w, w.socks[s].other.pid, 0); if r < 0 { return r }; put_le(mut o, r.to_u64(), 4) }
-        else if name == 25 { return if opt_on(w, s, 1, 25) { 0 } else if len_put(mut w, len_at, 0) { 0 } else { -14 } }
+        else if name == 25 {
+            let ix = (opt_get(w, s, 1, 62) ?? (0u64, 0u64)).0.to_u32()
+            if ix != 0 {
+                if room < 16 { return -22 }
+                let n_ = w.socks[s].ns.to_u64()
+                o = std.bytes.of_str(if ix == 1 { "lo" } else if link_at(w, n_, ix) is .Some(i) { w.sp.nets[n_].links[i].name.clone() } else { return -19 })
+                o.push(0)
+            }
+        }
         else if name == 34 && fam != UNIX && fam != NETLINK { return -95 }
         else { let .Some(k) = opt_known(w, s, 1, name) else { return -92 }; put_le(mut o, if opt_get(w, s, 1, name) is .Some(x) { x.0 } else { k.0 }, 4) }
     } else if fam == UNIX { return -95 }
