@@ -84,6 +84,8 @@ fn World.set_node(mut w: World, ino: u32, n: Node) needs { K, std.Unsafe } {
         if o.known && (o.mode != n.mode || o.uid != n.uid || o.gid != n.gid || o.nlink != n.nlink || o.size != n.size || o.mtime != n.mtime || o.atime != n.atime || o.ctime != n.ctime) { before_change(mut w, ino) }
     }
     if n.disk != 0 && ino & PROC == 0 { disk_note(mut w, ino, n) }
+    // a folder lends no pages, and no card speaks of it
+    if n.kind == N_DIR && n.ov == 0 && ino & PROC == 0 && w.nodes.get(ino.to_u64()).kind == N_DIR { gen_up(w, gen_node(ino)); w.nodes.put(mut w.heap, ino.to_u64(), n); return }
     if ino & PROC == 0 { loan_look(mut w, ino, n); gen_up(w, gen_node(ino)); if w.cards != 0 { node_moves(w, ino, n) }; w.nodes.put(mut w.heap, ino.to_u64(), n) }
     if n.ov != 0 { ov_mirror(mut w, n) } }
 /// The same when nothing but `opens` is new: no answer about the file or its bytes stands on that.
@@ -143,6 +145,12 @@ fn raw_bytes(p: u64, n: u64) -> Vec<u8> needs { K } { let v: Vec<u8> = Vec.fille
     for c in name { h = (h ^ c.to_u64()) * 0x100000001b3 }
     (h ^ h >> 29) & (chains - 1)
 }
+/// The same for the `n` bytes at `at_`.
+@overflow(wrap) fn name_hash_at(chains: u64, dir: u32, at_: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let h: u64 = 0xcbf29ce484222325 ^ dir.to_u64() * 0x9e3779b97f4a7c15
+    for i in 0..n { h = (h ^ r8(at_ + i).to_u64()) * 0x100000001b3 }
+    (h ^ h >> 29) & (chains - 1)
+}
 fn head(w: World, h: u64) -> u32 needs { std.Unsafe } { if h / PER >= w.heads.pages.len() || w.heads.pages[h / PER] == 0 { 0 } else { w.heads.get(h) } }
 
 fn same_name(d: Dent, name: [u8]) -> bool needs { std.Unsafe } {
@@ -171,8 +179,11 @@ fn lookup(mut w: World, dir: u32, name: [u8]) -> u32 needs { K, std.Unsafe } {
 }
 
 /// Puts `ino` into folder `dir` under `name`, which must not exist there.
-fn enter(mut w: World, dir: u32, name: [u8], ino: u32) needs { K, std.Unsafe } {
-    if w.overs.len() > 0 && !w.ov_fill && dir & PROC == 0 && w.nodes.get(dir.to_u64()).ov != 0 { return ov_enter(mut w, dir, name, ino) }
+fn enter(mut w: World, dir: u32, name: [u8], ino: u32) needs { K, std.Unsafe } { enter_at(mut w, dir, name, ino, 0) }
+/// The same as `enter` and then `touch` of the folder, at time `t`. 0: its times stay.
+fn enter_at(mut w: World, dir: u32, name: [u8], ino: u32, t: u64) needs { K, std.Unsafe } {
+    if w.overs.len() > 0 && !w.ov_fill && dir & PROC == 0 && w.nodes.get(dir.to_u64()).ov != 0 { ov_enter(mut w, dir, name, ino); if t != 0 { touch(mut w, dir) }; return }
+    if t != 0 && w.saves.len() > 0 { save_mark(mut w, dir, 0, 0) }
     if w.rec_on && !w.loading { before_change(mut w, dir) }
     let h = name_hash(w.heads_n, dir, name)
     let i = std.num.max(w.dents.len, 1)
@@ -186,6 +197,7 @@ fn enter(mut w: World, dir: u32, name: [u8], ino: u32) needs { K, std.Unsafe } {
     w.heads.put(mut w.heap, h, i.to_u32())
     if n.last != 0 { let l = w.dents.get(n.last.to_u64()); l.sib = i.to_u32(); w.dents.put(mut w.heap, n.last.to_u64(), l) } else { n.first = i.to_u32() }
     n.last = i.to_u32()
+    if t != 0 { n.mtime = t; n.ctime = t }
     w.set_node(dir, n)
     if n.disk != 0 { disk_kid(mut w, n.disk, ino, true) }
     if ino & PROC == 0 {
@@ -197,13 +209,15 @@ fn enter(mut w: World, dir: u32, name: [u8], ino: u32) needs { K, std.Unsafe } {
         w.set_node(ino, k)
     }
 }
-fn leave(mut w: World, dir: u32, name: [u8]) needs { K, std.Unsafe } {
-    if w.overs.len() > 0 && !w.ov_fill && dir & PROC == 0 && w.nodes.get(dir.to_u64()).ov != 0 { return ov_leave(mut w, dir, name) }
+fn leave(mut w: World, dir: u32, name: [u8]) needs { K, std.Unsafe } { leave_at(mut w, dir, name, 0) }
+fn leave_at(mut w: World, dir: u32, name: [u8], t: u64) needs { K, std.Unsafe } {
+    if w.overs.len() > 0 && !w.ov_fill && dir & PROC == 0 && w.nodes.get(dir.to_u64()).ov != 0 { ov_leave(mut w, dir, name); if t != 0 { touch(mut w, dir) }; return }
+    if t != 0 && w.saves.len() > 0 { save_mark(mut w, dir, 0, 0) }
     let d = dent_of(mut w, dir, name)
     if d == 0 { return }
     if w.rec_on { before_change(mut w, dir) }
     let e = w.dents.get(d.to_u64())
-    let h = name_hash(w.heads_n, dir, raw_bytes(e.name, e.len.to_u64())) // vfat finds a name in other letters
+    let h = name_hash_at(w.heads_n, dir, e.name, e.len.to_u64()) // not of `name`: vfat finds a name in other letters
     if head(w, h) == d { w.heads.put(mut w.heap, h, e.next) } else {
         let p = head(w, h)
         while true { let q = w.dents.get(p.to_u64()); if q.next == d { q.next = e.next; w.dents.put(mut w.heap, p.to_u64(), q); break }; p = q.next }
@@ -211,6 +225,7 @@ fn leave(mut w: World, dir: u32, name: [u8]) needs { K, std.Unsafe } {
     let n = w.node(dir)
     if e.prev == 0 { n.first = e.sib } else { let q = w.dents.get(e.prev.to_u64()); q.sib = e.sib; w.dents.put(mut w.heap, e.prev.to_u64(), q) }
     if e.sib == 0 { n.last = e.prev } else { let q = w.dents.get(e.sib.to_u64()); q.prev = e.prev; w.dents.put(mut w.heap, e.sib.to_u64(), q) }
+    if t != 0 { n.mtime = t; n.ctime = t }
     w.set_node(dir, n)
     if n.disk != 0 { disk_kid(mut w, n.disk, e.ino, false) }
 }
@@ -718,8 +733,7 @@ fn make_node(mut w: World, dir: u32, name: [u8], kind: u8, mode0: u32) -> u32 ne
     let mode = mode0
     let acl: u32 = if up.dacl != 0 && kind != N_LINK { acl_born(mut w, up.dacl, mut mode) } else { 0 }
     let i = node_new(mut w, Node { kind, acl, dacl: if kind == N_DIR { up.dacl } else { 0 }, mode: mode | (if up.mode & 0x400 != 0 && kind == N_DIR { 0x400 } else { 0 }), uid, gid, mtime: t, atime: t, ctime: t, size: if kind == N_DIR { dir_room(w, up) } else { 0 }, marks: if kind == N_FILE || kind == N_DIR { up.marks & 0xc8 } else { 0 } })
-    enter(mut w, dir, name, i)
-    touch(mut w, dir)
+    enter_at(mut w, dir, name, i, t)
     if w.listen { tell_in(mut w, dir, name, if kind == N_DIR { 0x40000100 } else { 0x100 }, 0) }
     i
 }

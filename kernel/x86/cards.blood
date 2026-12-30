@@ -137,7 +137,7 @@ fn pages_shut(w: World, table: u64) needs { K, std.Unsafe } {
 fn pages_out(w: World, c: u64) needs { K, std.Unsafe } { readers_out(w, c); w64(c + P_KEY, 0); w64(c + P_FACTS, 0); w64(c + P_WRITE, 0) }
 fn readers_out(w: World, c: u64) needs { K, std.Unsafe } {
     while true { let v = r32(c); if K.swap32(v, v | GOING, c) { break } }
-    if w.calls_tease != 5 { let no = (c - w.cards) / CARD_BYTES + 1; for k in 0..w.seats.len() { while K.add(0, w.seats[k].page + S_READS).to_u64() == no {} } } else { w32(c, GOING) }
+    if w.calls_tease != 5 { let no = (c - w.cards) / CARD_BYTES + 1; for k in 0..w.seats.len() { let p = w.seats[k].page + S_READS; if r64(p) == no { while K.add(0, p).to_u64() == no {} } } } else { w32(c, GOING) }
 }
 /// Only what a stat says of the file changes: its bytes may be read on, from the same table and as far as before. Whether they may be written has to be asked again.
 fn facts_off(w: World, table: u64) needs { K, std.Unsafe } {

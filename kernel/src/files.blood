@@ -224,9 +224,13 @@ fn find(mut w: World, fd: u64, va: u64, follow: bool, mut out: Walked) -> i64 ne
     let path: Vec<u8> = []
     let rc = get_text(mut w, va, 4096, mut path)
     if rc < 0 { return rc }
+    find_text(mut w, fd, path, follow, mut out)
+}
+/// The same for a path that was read already.
+fn find_text(mut w: World, fd: u64, move path: Vec<u8>, follow: bool, mut out: Walked) -> i64 needs { K, std.Unsafe } {
     if path.len() == 0 { return -2 }
     let start: u32 = 0
-    rc = start_of(mut w, fd, path, mut start)
+    let rc = start_of(mut w, fd, path, mut start)
     if rc < 0 { return rc }
     if w.trace { w.said = std.text.from_utf8_lossy(path) }
     if w.noting { w.noted = path.clone() }
@@ -1126,10 +1130,10 @@ fn sys_link(mut w: World, dir: u64, va: u64, dir2: u64, va2: u64, flags: u64) ->
     // in memory every name counts as a file, since it can only live there
     if n.sb != 0 && n.nlink > 0 { w.sbs[n.sb.to_u64()].files += 1 }
     n.nlink += 1
-    n.ctime = wall_clock(w)
+    let now = wall_clock(w)
+    n.ctime = now
     w.set_node(ino, n)
-    enter(mut w, t.dir, t.name, ino)
-    touch(mut w, t.dir)
+    enter_at(mut w, t.dir, t.name, ino, now)
     if w.listen { tell_in(mut w, ino, [], 4, 0); w.fan_kid = ino; tell_in(mut w, t.dir, t.name, 0x100, 0); w.fan_kid = 0 }
     0
 }
@@ -1144,7 +1148,7 @@ fn sys_unlink(mut w: World, dir: u64, va: u64, flags: u64) -> i64 needs { K, std
     let dotted = end > 0 && path[end - 1] == '.' && (end == 1 || path[end - 2] == '/')
     let dots = end > 1 && path[end - 1] == '.' && path[end - 2] == '.' && (end == 2 || path[end - 3] == '/')
     t.keep = true
-    rc = find(mut w, dir, va, false, mut t)
+    rc = find_text(mut w, dir, path, false, mut t)
     if rc < 0 { return rc }
     if read_only(w, t.dm) && !dotted && !dots { return -30 }
     if flags & 0x200 != 0 {
@@ -1166,12 +1170,12 @@ fn sys_unlink(mut w: World, dir: u64, va: u64, flags: u64) -> i64 needs { K, std
         if kept < 0 { return kept }
         if n.ov != 0 { ov_emptied(mut w, n.ov.to_u64() - 1) }
         folder_goes(mut w, t.ino)
-        leave(mut w, t.dir, t.name)
+        let now = wall_clock(w)
+        leave_at(mut w, t.dir, t.name, now)
         let m = w.node(t.ino)
         m.nlink = 0
         if m.sb != 0 { tm_gone(mut w, m.sb); m.sb = 0 }
         w.set_node(t.ino, m)
-        touch(mut w, t.dir)
         if w.listen { tell_gone(mut w, t.ino); w.fan_kid = t.ino; tell_in(mut w, t.dir, t.name, 0x40000200, 0); w.fan_kid = 0 }
         return 0
     }
@@ -1189,10 +1193,10 @@ fn unlink_at(mut w: World, t: Walked) -> i64 needs { K, std.Unsafe } {
     let kept = save_remove(mut w, t.dir, t.name, t.ino)
     if kept < 0 { return kept }
     let below = w.overs.len() > 0 && ov_lower(mut w, t.dir, t.name, t.ino)
-    leave(mut w, t.dir, t.name)
+    let now = wall_clock(w)
+    leave_at(mut w, t.dir, t.name, now)
     if w.listen { tell_in(mut w, t.ino, [], 4, 0); if w.node(t.ino).nlink == 1 { ghost(mut w, t.ino, t.dir, t.name); if !w.files.any({ f => f.refs > 0 && f.ino == t.ino }) { tell_gone(mut w, t.ino) } }; w.fan_kid = t.ino; tell_in(mut w, t.dir, t.name, 0x200, 0); w.fan_kid = 0 }
     if !below { unlink_ino(mut w, t.ino) }
-    touch(mut w, t.dir)
     0
 }
 /// Whether folder `x` is `d` or somewhere above it.
@@ -1262,13 +1266,12 @@ fn sys_rename(mut w: World, dir: u64, va: u64, dir2: u64, va2: u64, flags: u64) 
         if w.overs.len() > 0 { let rc = ov_whole(mut w, a.dm, a.ino); if rc < 0 { return rc }; rc = ov_whole(mut w, b.dm, b.ino); if rc < 0 { return rc }; rc = ov_both(mut w, mut a); if rc < 0 { return rc }; rc = ov_both(mut w, mut b); if rc < 0 { return rc } }
         let kept = save_rename(mut w, a, b, true)
         if kept < 0 { return kept }
+        let now = wall_clock(w)
         leave(mut w, a.dir, a.name)
         leave(mut w, b.dir, b.name)
-        enter(mut w, b.dir, b.name, a.ino)
-        enter(mut w, a.dir, a.name, b.ino)
-        for x in [a.ino, b.ino] { let m = w.node(x); m.ctime = wall_clock(w); w.set_node(x, m) }
-        touch(mut w, a.dir)
-        touch(mut w, b.dir)
+        enter_at(mut w, b.dir, b.name, a.ino, now)
+        enter_at(mut w, a.dir, a.name, b.ino, now)
+        for x in [a.ino, b.ino] { let m = w.node(x); m.ctime = now; w.set_node(x, m) }
         return 0
     }
     if b.slash && n.kind != N_DIR { return -20 }
@@ -1302,12 +1305,11 @@ fn sys_rename(mut w: World, dir: u64, va: u64, dir2: u64, va2: u64, flags: u64) 
         leave(mut w, b.dir, b.name)
         if old.kind == N_DIR { old = w.node(b.ino); old.nlink = 0; if old.sb != 0 { tm_gone(mut w, old.sb); old.sb = 0 }; w.set_node(b.ino, old) } else if !below { unlink_ino(mut w, b.ino) }
     }
-    leave(mut w, a.dir, a.name)
-    enter(mut w, b.dir, b.name, a.ino)
+    let now = wall_clock(w)
+    leave_at(mut w, a.dir, a.name, if a.dir != b.dir { now } else { 0 })
+    enter_at(mut w, b.dir, b.name, a.ino, now)
     if flags & 4 != 0 { let _ = make_node(mut w, a.dir, a.name, N_CHAR, 0) }
-    let m = w.node(a.ino); m.ctime = wall_clock(w); w.set_node(a.ino, m)
-    touch(mut w, a.dir)
-    touch(mut w, b.dir)
+    let m = w.node(a.ino); m.ctime = now; w.set_node(a.ino, m)
     if w.fans.len() > 0 { fan_renamed(mut w, a.dir, a.name, b.dir, b.name, a.ino); w.fan_kid = a.ino }
     if w.listen { w.ear_cookie += 1; let c = w.ear_cookie; let d: u32 = if n.kind == N_DIR { 0x40000000 } else { 0 }; tell_in(mut w, a.dir, a.name, 0x40 | d, c); tell_in(mut w, b.dir, b.name, 0x80 | d, c); w.fan_kid = 0; tell_in(mut w, a.ino, [], 0x800, 0); if a.dir == b.dir { ears_in(mut w, a.dir, a.name, 0x10000000, 0) } }
     0
