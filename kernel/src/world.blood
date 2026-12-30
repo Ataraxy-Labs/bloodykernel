@@ -483,6 +483,8 @@ pub struct World {
     /// `names_all`: only while a call lies down, whether all it listens to can tell by a bell. none=own: each processor finds out for itself that nobody is ready
     named_on: bool = true, else_n: u64 = 0, names_all: bool = false,
     none_on: bool = true, none_ev: u64 = 0, none_mask: u64 = 0, none_until: u64 = 0,
+    /// Then: which bells the sleepers that were looked at listen for, and which have rung since.
+    none_bells: u64 = 0, rang_bells: u64 = 0,
     /// born=off: who is born counts as having run on the first processor last, not on its parent's
     born_on: bool = true,
     lean_desk: bool = true, lean_bells: bool = true, lean_quiet: bool = true, desk_at: u64 = 0, loosed: u64 = 0

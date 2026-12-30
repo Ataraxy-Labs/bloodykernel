@@ -208,6 +208,8 @@ fn ring(mut w: World, k: u64) needs { K, std.Unsafe } {
     let _ = K.add(1, page + S_BELL)
     if K.add(0, page + S_ASLEEP) != 0 { let _ = K.write(w.seats[k].bell_out, page + S_BELL, 1) }
 }
+/// The bells this sleeper listens for; all, when anything may concern it.
+@inline fn bells_of(w: World, i: u64) -> u64 { let t = w.tasks[i]; if t.paged || t.away || t.narrow == 0 && t.futex_bits == 0 { NO_EARS } else if t.narrow == 1 { t.ears } else { 0 } }
 /// Gets as many sleeping seats up as there are programs that could go on. When there are more of those, a seat whose program was alone so far has to share:
 /// it has no alarm, and a program that only computes would never let go.
 /// Who is nudged while already on its way in does not feel it (its program is out): `fresh` makes its next turn a whole one, with a look at the alarm.
@@ -231,13 +233,14 @@ fn rouse(mut w: World) needs { K, std.Unsafe } {
         tick_take(mut w)
         if turn_clock(w) < w.seats[me_].calm_until { return }
     }
-    // or another processor found that out, when at least these were free
-    if keeps && w.none_on && w.none_ev == ev && (free | calm) & ~w.none_mask == 0 {
+    // or another processor found that out, when at least these were free. Bells may have rung since that nobody who sleeps listens for: a byte that went by does not wake who waits for others
+    if keeps && w.none_on && w.none_ev == ev - w.tight && w.rang_bells & w.none_bells == 0 && (free | calm) & ~w.none_mask == 0 {
         if w.none_until == 0 { return }
         tick_take(mut w)
         if turn_clock(w) < w.none_until { return }
     }
     let until: u64 = 0
+    let ears: u64 = 0; let began = w.events
     tick_take(mut w)
     let now = turn_clock(w)
     near_look(mut w, now)
@@ -247,8 +250,8 @@ fn rouse(mut w: World) needs { K, std.Unsafe } {
     for q in 0..w.near.len() {
         let i = if w.lean_rouse { w.near[q].to_u64() } else { copy[q].to_u64() }
         if w.tasks[i].state == 2 || w.tasks[i].on != 0 || w.tasks[i].frozen || w.tasks[i].cpus & (free | calm) == 0 { continue }
-        if w.tasks[i].state == 1 && !stirred(w, i, now) { until = first_of(until, w.tasks[i].deadline); continue }
-        if w.place_on && w.tasks[i].state == 1 && !sync_kept(w, i, now) && sleeps_on(mut w, i, now) { until = first_of(until, w.tasks[i].deadline); continue }
+        if w.tasks[i].state == 1 && !stirred(w, i, now) { until = first_of(until, w.tasks[i].deadline); ears = ears | bells_of(w, i); continue }
+        if w.place_on && w.tasks[i].state == 1 && !sync_kept(w, i, now) && sleeps_on(mut w, i, now) { until = first_of(until, w.tasks[i].deadline); ears = ears | bells_of(w, i); continue }
         keeps = false
         if sync_kept(w, i, now) { continue }
         if skip && may_run(w, i, w.who) { skip = false; sync_hold(mut w, i, now); continue }
@@ -263,7 +266,7 @@ fn rouse(mut w: World) needs { K, std.Unsafe } {
         if !found { for k in 0..w.seats.len() { if calm >> k & 1 != 0 && may_run(w, i, k) { w.seats[k].fresh = true; nudge(w, k); calm = calm & ~(1u64 << k); break } } }
         if free | calm == 0 { return }
     }
-    if keeps { w.seats[me_].calm_ev = ev; w.seats[me_].calm_mask = mask; w.seats[me_].calm_until = first_of(until, w.near_next); w.none_ev = ev; w.none_mask = free | calm; w.none_until = first_of(until, w.near_next) }
+    if keeps { w.seats[me_].calm_ev = ev; w.seats[me_].calm_mask = mask; w.seats[me_].calm_until = first_of(until, w.near_next); w.none_ev = ev - w.tight; w.none_bells = ears; w.rang_bells = if w.events == began { 0 } else { NO_EARS }; w.none_mask = free | calm; w.none_until = first_of(until, w.near_next) }
 }
 /// How long who wakes another may still compute before it lies down itself, for the other to wait for this processor, in nanoseconds of the program's own time: the interrupt for
 /// another processor and the wait at the gate say nothing about the program. And how long the others leave the woken one alone.

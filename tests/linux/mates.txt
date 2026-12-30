@@ -1,0 +1,9 @@
+one by one woken 600 too early 0 late 0 wrong 0
+backwards woken 600 too early 0 late 0 wrong 0
+beside another ring woken 600 too early 0 late 0 wrong 0
+four who give woken 600 too early 0 late 0 wrong 0
+by its number woken 600 too early 0 late 0 wrong 0
+a timer ends it 0 1 True the others 0
+one of two 0
+both 19
+own times {(-1, 62, True)}
