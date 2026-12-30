@@ -1006,7 +1006,7 @@ fn stat_open(mut w: World, fd: u64, out: u64) -> i64 needs { K, std.Unsafe } {
     let blocks = blocks_told(mut w, n) + aside_count(w, ino, n) * 8
     let to = user(mut w, out, true)
     if to == 0 { return -14 }
-    six_to(to, Six { a: dev, b: id, c: n.nlink.to_u64(), d: (n.mode | (if n.kind == N_FILE { 0x8000 } else if n.kind == N_DIR { 0x4000 } else { 0xa000 })).to_u64() | n.uid.to_u64() << 32, e: n.gid.to_u64(), g: n.rdev.to_u64() })
+    six_to(to, Six { a: dev, b: id, c: links_told(mut w, n, ino).to_u64(), d: (n.mode | (if n.kind == N_FILE { 0x8000 } else if n.kind == N_DIR { 0x4000 } else { 0xa000 })).to_u64() | n.uid.to_u64() << 32, e: n.gid.to_u64(), g: n.rdev.to_u64() })
     six_to(to + 48, Six { a: n.size, b: 4096, c: blocks, d: stamp_s(n.atime), e: stamp_n(n.atime), g: stamp_s(n.mtime) })
     six_to(to + 96, Six { a: stamp_n(n.mtime), b: stamp_s(n.ctime), c: stamp_n(n.ctime), d: 0, e: 0, g: 0 })
     0
@@ -1019,7 +1019,7 @@ fn put_stat(mut w: World, va: u64, n: Node, id: u64, ino: u32) -> i64 needs { K,
 /// The 144 bytes of a stat.
 fn stat_words(mut w: World, s: u64, n: Node, id: u64, ino: u32) needs { K, std.Unsafe } {
     let _ = K.fill(s, 0, 144)
-    w64(s, dev_number(w)); w64(s + 8, id); w64(s + 16, links_told(w, n).to_u64()); w32(s + 24, n.mode | kind_bits(n.kind)); w32(s + 28, uid_seen(w, n.uid)); w32(s + 32, gid_seen(w, n.gid))
+    w64(s, dev_number(w)); w64(s + 8, id); w64(s + 16, links_told(mut w, n, ino).to_u64()); w32(s + 24, n.mode | kind_bits(n.kind)); w32(s + 28, uid_seen(w, n.uid)); w32(s + 32, gid_seen(w, n.gid))
     w64(s + 40, n.rdev.to_u64()); w64(s + 48, if n.kind == N_BLOCK { 0 } else { size_told(w, n) }); w64(s + 56, read_size(ino).to_u64()); w64(s + 64, if n.sb != 0 { blocks_of(w, n, ino) } else { blocks_told(mut w, n) + aside_count(w, ino, n) * 8 })
     w64(s + 72, stamp_s(n.atime)); w64(s + 80, stamp_n(n.atime))
     w64(s + 88, stamp_s(n.mtime)); w64(s + 96, stamp_n(n.mtime))

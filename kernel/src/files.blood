@@ -911,7 +911,7 @@ fn put_statx(mut w: World, va: u64, n: Node, id: u64, ino: u32) -> i64 needs { K
     let s = w.small + 512
     let _ = K.fill(s, 0, 256)
     let real = ino != 0 && ino & PROC == 0
-    w32(s, if real { 0x1fff } else { 0x17ff }); w32(s + 4, read_size(ino)); w32(s + 16, links_told(w, n)); w32(s + 20, uid_seen(w, n.uid)); w32(s + 24, gid_seen(w, n.gid)); w16(s + 28, (n.mode | kind_bits(n.kind)).to_u16())
+    w32(s, if real { 0x1fff } else { 0x17ff }); w32(s + 4, read_size(ino)); w32(s + 16, links_told(mut w, n, ino)); w32(s + 20, uid_seen(w, n.uid)); w32(s + 24, gid_seen(w, n.gid)); w16(s + 28, (n.mode | kind_bits(n.kind)).to_u16())
     w64(s + 32, id); w64(s + 40, if n.kind == N_BLOCK { 0 } else { size_told(w, n) }); w64(s + 48, if n.sb != 0 { blocks_of(w, n, ino) } else { blocks_told(mut w, n) + aside_count(w, ino, n) * 8 })
     // what chattr set and whether something is mounted here; behind it which of these can be told at all
     w64(s + 8, (n.marks & 0x70).to_u64() | (if mount_root(w, ino) { 0x2000 } else { 0 })); w64(s + 56, if real { 0x203070 } else { 0x203000 })

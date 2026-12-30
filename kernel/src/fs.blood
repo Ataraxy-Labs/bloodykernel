@@ -19,6 +19,7 @@ const N_SOCK: u8 = 6
     mode: u32 = 0
     uid: u32 = 0
     gid: u32 = 0
+    /// how many names it has; for a folder 1, and 0 once it is removed. What a stat says of a folder is `links_told`
     nlink: u32 = 1
     size: u64 = 0
     mtime: u64 = 0
@@ -27,6 +28,7 @@ const N_SOCK: u8 = 6
     /// frame numbers, one u32 per page, 0 for "not here yet"
     pages: u64 = 0
     room: u64 = 0
+    /// which world made the table of pages. A folder has none: there, how many folders lie in it, as far as its names are known. A field more would cost in every copy of a node
     by: u32 = 0
     host: u64 = 0
     /// how much of the start of the file still comes from the host
@@ -178,6 +180,8 @@ fn lookup(mut w: World, dir: u32, name: [u8]) -> u32 needs { K, std.Unsafe } {
     ino
 }
 
+/// Whether a name stands for a folder. Of a file on the host nothing more is asked than what its folder said.
+@inline fn folder_is(w: World, ino: u32) -> bool needs { std.Unsafe } { ino & PROC != 0 || w.nodes.get(ino.to_u64()).kind == N_DIR }
 /// Puts `ino` into folder `dir` under `name`, which must not exist there.
 fn enter(mut w: World, dir: u32, name: [u8], ino: u32) needs { K, std.Unsafe } { enter_at(mut w, dir, name, ino, 0) }
 /// The same as `enter` and then `touch` of the folder, at time `t`. 0: its times stay.
@@ -198,10 +202,12 @@ fn enter_at(mut w: World, dir: u32, name: [u8], ino: u32, t: u64) needs { K, std
     if n.last != 0 { let l = w.dents.get(n.last.to_u64()); l.sib = i.to_u32(); w.dents.put(mut w.heap, n.last.to_u64(), l) } else { n.first = i.to_u32() }
     n.last = i.to_u32()
     if t != 0 { n.mtime = t; n.ctime = t }
+    let real = ino & PROC == 0
+    let k = w.nodes.get(if real { ino.to_u64() } else { dir.to_u64() }) // what /proc makes up counts as a folder, as `dir` is one
+    if k.kind == N_DIR { n.by += 1 }
     w.set_node(dir, n)
     if n.disk != 0 { disk_kid(mut w, n.disk, ino, true) }
-    if ino & PROC == 0 {
-        let k = w.nodes.get(ino.to_u64())
+    if real {
         if !w.ov_fill || k.dent == 0 || k.kind == N_DIR { k.dent = i.to_u32() }
         if k.kind == N_DIR { k.parent = dir }
         if n.disk != 0 && k.disk == 0 { k.disk = disk_new(mut w, n.disk, ino) }
@@ -226,6 +232,7 @@ fn leave_at(mut w: World, dir: u32, name: [u8], t: u64) needs { K, std.Unsafe } 
     if e.prev == 0 { n.first = e.sib } else { let q = w.dents.get(e.prev.to_u64()); q.sib = e.sib; w.dents.put(mut w.heap, e.prev.to_u64(), q) }
     if e.sib == 0 { n.last = e.prev } else { let q = w.dents.get(e.sib.to_u64()); q.prev = e.prev; w.dents.put(mut w.heap, e.sib.to_u64(), q) }
     if t != 0 { n.mtime = t; n.ctime = t }
+    if n.by > 0 && folder_is(w, e.ino) { n.by -= 1 }
     w.set_node(dir, n)
     if n.disk != 0 { disk_kid(mut w, n.disk, e.ino, false) }
 }

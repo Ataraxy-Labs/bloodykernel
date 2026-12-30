@@ -1302,7 +1302,6 @@ fn disk_kid(mut w: World, up: u32, ino: u32, here: bool) needs { std.Unsafe } {
     if !here { if had > 2 { w.disks.kept[s].links = had - 1 }; return }
     w.disks.kept[s].links = if had.to_u64() + 1 > MOST_LINKS { 1 } else { had + 1 }
 }
-/// How many links a node says it has.
 /// A folder of a disk is as long as its blocks, which grow behind the back of its node (dir_out).
 fn size_told(w: World, n: Node) -> u64 {
     if n.kind != N_DIR || n.disk == 0 { return n.size }
@@ -1311,7 +1310,23 @@ fn size_told(w: World, n: Node) -> u64 {
     if w.disks.all[d].fat != 0 || w.disks.all[d].sq != 0 || w.disks.all[d].raw || w.disks.all[d].us != 0 { return n.size }
     std.num.max(n.size, blocks_in(w.disks.kept[k].exts) * w.disks.all[d].bs)
 }
-fn links_told(w: World, n: Node) -> u32 { if n.kind == N_DIR && n.disk != 0 && n.nlink > 0 { let k = w.disks.kept[n.disk.to_u64() - 1].links; if k > 0 { return k } }; n.nlink }
+/// How many links a node says it has.
+/// A folder in memory has its name, its `.` and the `..` of each folder in it. One put together from others has 1 when there are several, and else what the only one says.
+fn links_told(mut w: World, n: Node, ino: u32) -> u32 needs { K, std.Unsafe } {
+    if n.kind != N_DIR || n.nlink == 0 || ino & PROC != 0 { return n.nlink }
+    if n.disk != 0 { let k = w.disks.kept[n.disk.to_u64() - 1].links; return if k > 0 { k } else { n.nlink } }
+    if n.ov != 0 {
+        let k = n.ov.to_u64() - 1
+        let up = w.folds[k].up
+        if w.folds[k].lows.len() + (if up != 0 { 1u64 } else { 0 }) != 1 { return 1 }
+        let one = if up != 0 { up } else { w.folds[k].lows[0] }
+        let o = w.node(one)
+        return links_told(mut w, o, one)
+    }
+    if n.loaded { return 2 + n.by }
+    load_dir(mut w, ino)
+    2 + w.nodes.get(ino.to_u64()).by
+}
 /// Whether a folder can take no further folder.
 fn dir_most(w: World, dir: u32) -> bool needs { std.Unsafe } {
     if dir & PROC != 0 { return false }
