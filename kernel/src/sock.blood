@@ -1388,8 +1388,7 @@ fn so_call2(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u6
         return put_pair(mut w, d, p, q)
     }
     let f = open_of(w, a)
-    if f == 0 { return -9 }
-    if w.files[f].kind != F_SO { return NOT_MINE }
+    if f == 0 || w.files[f].kind != F_SO { return if (nr == 206 || nr == 207) && !could_be(w, b, std.num.min(c, 0x7ffff000)) { -14 } else if f == 0 { -9 } else { NOT_MINE } }
     let s = w.files[f].a
     let fam = w.socks[s].fam
     if fam == VSOCK { if vs_call(mut w, nr, f, s, b, c, d, e) is .Some(r) { return r } }

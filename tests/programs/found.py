@@ -357,3 +357,7 @@ def beyond(): # without a wait: nothing to come is no reason to refuse
     for h in (r, s.fileno(), q.fileno()): magic.append((sc(138, h, st), hex(struct.unpack('Q', st.raw[:8])[0])))
     return [sc(327, h, V, 1, L(-1), 0, 8) for h in (x, z, r)], magic, sc(5, -100, st), sc(262, -100, b'', st, 0x1000)
 T('without a wait', beyond)
+def said_first():
+    r, w = os.pipe(); f = os.open('g4', 0x42, 0o600); k = struct.pack('4Q', 0, 1 << 40, 0, 0); s = socket.socket()
+    return sc(286, 99, 0, k, 0), sc(232, 99, st, 0, 0), sc(232, 99, st, 1, 0), sc(254, 99, b'.', 0), sc(109, -5, 0), sc(247, 3, -1, st, 4, 0), sc(76, b'none', -1), sc(45, 99, -1, 9, 0, 0, 0), [sc(16, a, 0x40049409, b) for a, b in ((f, 99), (f, r), (r, w), (s.fileno(), r), (f, os.open('.', 0)), (f, f))], sc(16, f, 0x4020940d, -1)
+T('what is said first', said_first)

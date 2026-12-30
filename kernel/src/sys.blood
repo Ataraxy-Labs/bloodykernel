@@ -460,7 +460,14 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             let f = file_new(mut w, F_TIMER, 0, b.to_u32() & O_NONBLOCK | 2); w.pos_to(f, a); fd_new(mut w, f, b & 0x80000 != 0, 0)
         }
         86 | 87 => {
-            if nr == 86 && b & 0xfffffffc != 0 { return -22 }
+            let every: u64 = 0; let first: u64 = 0
+            if nr == 86 {
+                if b & 0xfffffffc != 0 { return -22 }
+                let rc = get_time(mut w, c, mut every)
+                if rc < 0 { return rc }
+                rc = get_time(mut w, c.wrapping_add(16), mut first)
+                if rc < 0 { return rc }
+            }
             let f = open_of(w, a)
             if f == 0 { return -9 }
             if w.files[f].kind != F_TIMER { return -22 }
@@ -468,11 +475,6 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             let now = quiet_clock(w)
             if old != 0 { let q = w.files[f].b; let at_ = w.files[f].a; if put_time(mut w, old, q) < 0 || put_time(mut w, old + 16, if at_ == 0 { 0 } else if at_ > now { at_ - now } else if q == 0 { 0 } else { q - (now - at_) % q }) < 0 { return -14 } }
             if nr == 86 {
-                let every: u64 = 0; let first: u64 = 0
-                let rc = get_time(mut w, c, mut every)
-                if rc < 0 { return rc }
-                rc = get_time(mut w, c + 16, mut first)
-                if rc < 0 { return rc }
                 w.files[f].b = every
                 w.files[f].want = if b & 1 != 0 && w.pos_of(f) == 0 { 1 | (b & 2).to_u32() } else { 0 }
                 w.files[f].a = if first == 0 { 0 } else if b & 1 != 0 { if w.pos_of(f) == 0 { from_wall(w, first) } else { first + boot_of(w, w.pos_of(f)) } } else { now + first }
@@ -631,7 +633,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         150 => { let q = (w.procs[p].gid, w.procs[p].egid, w.procs[p].sgid); if put32(mut w, a, gid_seen(w, q.0)) && put32(mut w, b, gid_seen(w, q.1)) && put32(mut w, c, gid_seen(w, q.2)) { 0 } else { -14 } }
         153 => { split_time(mut w); let x = cpu_time(mut w); let y = w.procs[p].sys; let q = (w.procs[p].cpu_kids, w.procs[p].sys_kids); if a != 0 && (!put64(mut w, a, (x - y) / 10000000) || !put64(mut w, a + 8, y / 10000000) || !put64(mut w, a + 16, (q.0 - q.1) / 10000000) || !put64(mut w, a + 24, q.1 / 10000000)) { return -14 }; (uptime(mut w) / 10000000).to_i64() }
         154 => {
-            if b.to_i32() < 0 { return -22 }
+            if b.to_i32() < 0 || b & 0xffffffff == 0 && a.to_i32() < 0 { return -22 }
             let q = if a == 0 { p } else { proc_index(w, a.to_u32()) ?? { return -3 } }
             if q != p && w.procs[q].ppid != w.procs[p].pid { return -3 }
             if q != p && w.procs[q].execed { return -13 }

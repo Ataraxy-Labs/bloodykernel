@@ -97,7 +97,7 @@ fn sys_inotify(mut w: World, nr: u64, a: u64, b: u64, c: u64) -> i64 needs { K, 
         return fd_new(mut w, f, a & 0x80000 != 0, 0)
     }
     let f = open_of(w, a)
-    if f == 0 { return -9 }
+    if f == 0 { return if nr == 27 && c & 0xffffffff == 0 { -22 } else { -9 } }
     if w.files[f].kind != F_EARS { return -22 }
     if nr == 28 { for k in 0..w.ears.len() { if w.ears[k].file.to_u64() == f && w.ears[k].wd == b.to_u32() { ear_drop(mut w, k, true); return 0 } }; return -22 }
     let mask = c.to_u32()

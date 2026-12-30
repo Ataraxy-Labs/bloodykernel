@@ -2073,8 +2073,9 @@ fn sys_epoll_wait(mut w: World, ep: u64, va: u64, most: u64, wait: Option<u64>) 
 }
 fn epoll_wait_(mut w: World, ep: u64, va: u64, most: u64, wait: Option<u64>) -> i64 needs { K, std.Unsafe } {
     let e = open_of(w, ep)
-    if e == 0 { return -9 }
-    if w.files[e].kind != F_EPOLL || most == 0 || most > 0x7fffffff / 12 { return -22 }
+    if most == 0 || most > 0x7fffffff / 12 { return -22 }
+    if e == 0 { return if could_be(w, va, most * 12) { -9 } else { -14 } }
+    if w.files[e].kind != F_EPOLL { return -22 }
     let timer: u64 = 0
     let gone = false
     eyes_net(mut w, e) // before those left over from last time are told: what came meanwhile stands behind them, but before the next
@@ -2342,8 +2343,8 @@ fn sys_ioctl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsa
     if k == F_LOOP && c != 0x5421 && c != 0x5450 && c != 0x5451 && c != 0x5452 { return loop_ask(mut w, f, c, v, true) }
     if k == F_LOOPS { return loops_ask(mut w, c, v) }
     if c >> 8 == 0x54 || c & 0xff00 == 0x5400 { return -25 } // terminals: nothing here is one
-    if c == 0x40049409 { return if open_of(w, v) == 0 { -9 } else { -95 } }
-    if c == 0x4020940d { return -95 }
+    if c == 0x40049409 { return clone_ask(w, f, v) }
+    if c == 0x4020940d { let .Some(from_) = get64(mut w, v) else { return -14 }; return if get64(mut w, v.wrapping_add(24)).is_none() { -14 } else { clone_ask(w, f, from_) } }
     if c == 0x80086601 || c == 0x40086602 || c == 0x801c581f || c == 0x401c5820 { return marks_ask(mut w, f, c, v) }
     if c == 0xc020660b { return -95 }
     -25 // no Linux file knows it
