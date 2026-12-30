@@ -76,7 +76,8 @@ NOSSE int lazy_page(u at, u code) {
   if (at < LAZY || at >= lazy_next) return 0;
   // a program's top table was made before the kernel had this row
   u top_; __asm__ volatile("mov %%cr3, %0" : "=r"(top_)); u *mine = (u *)(0xffff888000000000ul + (top_ & 0xffffffffff000ul)) + (at >> 39 & 511), all = pml4[at >> 39 & 511]; if (!*mine && all) { *mine = all; return 1; }
-  if (!may_lazy()) return 0;
+  // who writes to it without the lock has asked whether that may be, so this processor only still remembers the empty page that was there before
+  if (!may_lazy()) { u *e = code & 2 ? lazy_at(at, 0) : 0; if (!e || !(*(volatile u *)e & 2)) return 0; __asm__ volatile("invlpg (%0)" :: "r"(at) : "memory"); return 1; }
   u *e = lazy_at(at, 1);
   if (!(code & 2)) { if (*e) return 0; *e = ((u)nothing - 0xffffffff80000000ul) | 0x101; return 1; }
   if (*e & 2) return 0;
@@ -86,7 +87,8 @@ NOSSE int lazy_page(u at, u code) {
 }
 // Whether the page of a long table that `at` lies in has come into being. Who has not got the lock has to ask before it reads there, for it can't make one (may_lazy). What is there stays
 // as long as the table does, so a yes holds while the table is held; a no only means that nobody has put anything on that page yet.
-int kern_there(u at) { if (at < LAZY || at >= LAZY_END) return 1; u *e = lazy_at(at, 0); return e && *(volatile u *)e & 1; }
+// 1: it may be read, 3: written too. Where so far somebody only looked lies the one empty page.
+int kern_there(u at) { if (at < LAZY || at >= LAZY_END) return 3; u *e = lazy_at(at, 0); return e ? *(volatile u *)e & 3 : 0; }
 // A long table copied into a new one: only the pages that are there.
 static int lazy_copy(b *d, const b *s, u n) {
   if ((u)s < LAZY || (u)s >= LAZY_END || (u)d < LAZY || (u)d >= LAZY_END || ((u)s | (u)d) & 4095) return 0;
