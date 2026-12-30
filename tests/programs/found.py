@@ -374,3 +374,9 @@ def packets():
     a, b = os.pipe2(D); os.write(w, b'abc'); os.write(w, b'de'); o.append((sc(276, r, b, 99, 2), rd(a, 99), rd(a, 99), rd(r, 2), rd(r, 99), rd(r, 99)))
     os.write(w, bytes(range(200)) * 25); os.write(w, b'end'); o.append((sc(275, r, 0, b, 0, 4500, 2), len(rd(a, 9999)), len(rd(a, 9999)), len(rd(r, 9999)), rd(r, 9), rd(a, 9))); os.close(w); os.close(a); o.append(sc(276, r, b, 9, 0)); return o
 T('packets and splice', packets)
+def last_places(): # places near the last one, and files in no mount
+    n = os.open('/dev/null', 2); f = os.open('g5', 0x42, 0o600); os.write(f, b'x' * 100); k = ctypes.c_uint64((1 << 63) - 4096); q = select.epoll(); m = sc(319, b'm', 0)
+    def user(): os.setresgid(9, 9, 9); os.setresuid(9, 9, 9); return sc(72, q.fileno(), 4, 0x40000), sc(72, os.pipe()[0], 4, 0x40000)
+    os.lseek(f, 17461, 0); sc(16, f, 0x541b, st); left = struct.unpack('i', st.raw[:4])[0]
+    return left, sc(17, n, st, 9, L((1 << 63) - 1)), sc(18, n, st, 9, L((1 << 63) - 1)), sc(40, f, f, ctypes.byref(k), 65536), sc(326, f, 0, m, 0, 9, 0), child(user), sc(20, n, struct.pack('QQ', A(st), (1 << 63) - 1), 1)
+T('the last places', last_places)

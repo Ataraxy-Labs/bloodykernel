@@ -542,7 +542,7 @@ fn read_file(mut w: World, f: u64, va: u64, want: u64, at_pos: Option<u64>) -> i
     if !could_be(w, va, want) { return -14 }
     let n = std.num.min(want, 0x7ffff000)
     let pos = at_pos ?? w.pos_of(f)
-    if kind == F_REG && pos.wrapping_add(want) >> 63 != 0 { return -22 }
+    if (kind == F_REG || at_pos.is_some()) && pos.wrapping_add(want) >> 63 != 0 { return -22 }
     let wait = flags & O_NONBLOCK != 0
     if kind == F_REG {
         if w.files[f].b == SECRET { return -22 }
@@ -686,6 +686,7 @@ fn write_file(mut w: World, f: u64, va: u64, want: u64, at_pos: Option<u64>) -> 
     if at_pos.is_some() && no_place(kind) { return -29 }
     if flags & 3 == 0 || flags & O_PATH != 0 { return -9 }
     if !could_be(w, va, want) { return -14 }
+    if at_pos is .Some(p) { if p.wrapping_add(want) >> 63 != 0 && flags & O_APPEND == 0 { return -22 } }
     let n = std.num.min(want, 0x7ffff000)
     let wait = flags & O_NONBLOCK != 0
     if kind == F_REG {
@@ -1521,6 +1522,7 @@ fn far_apart(mut w: World, a: u64, b: u64) -> bool needs { K, std.Unsafe } {
     let x = w.files[a].ino; let y = w.files[b].ino
     if save_apart(w, x, y) { return true }
     let m = w.files[a].m.to_u64(); let o = w.files[b].m.to_u64()
+    if w.mounted && (m == 0) != (o == 0) { return true } // a memfd lies in no mount
     if w.mounted && m != 0 && o != 0 && m < w.mnts.len() && o < w.mnts.len() { return w.mnts[m].sb != w.mnts[o].sb }
     w.node(x).sb != w.node(y).sb
 }
@@ -1577,7 +1579,7 @@ fn copy_piece(mut w: World, from_: u64, to: u64, off_in: u64, off_out: u64, most
         if pos.wrapping_add(want) < pos || to_.wrapping_add(want) < to_ { return -75 }
         if to_ >> 63 != 0 { return -22 }
     }
-    if pos >> 63 != 0 { return -22 }
+    if pos >> 63 != 0 || !range && pos.wrapping_add(want) >> 63 != 0 { return -22 }
     // the place is written back even when nothing was moved, so it must be ours to write
     if off_in != 0 && !range && !put64(mut w, off_in, pos) { return -14 }
     let t = w.cur
@@ -2252,7 +2254,7 @@ fn sys_fcntl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsa
         2 => { w.procs[p].fds[i].cloexec = v & 1 != 0; 0 }
         3 => w.files[f].flags.to_i64(),
         4 => {
-            if v & ~w.files[f].flags.to_u64() & 0x40000 != 0 { let ino = w.files[f].ino; if ino != 0 && ino & PROC == 0 { let n = seen(w, w.files[f].m, ino, w.node(ino)); if fs_user(w.procs[me(w)]) != n.uid && !power_of(w, n, 3) { return -1 } } } // as for open
+            if v & ~w.files[f].flags.to_u64() & 0x40000 != 0 { let ino = w.files[f].ino; if ino != 0 && ino & PROC == 0 { let n = seen(w, w.files[f].m, ino, w.node(ino)); if fs_user(w.procs[me(w)]) != n.uid && !power_of(w, n, 3) { return -1 } } else if ino == 0 && magic_odd(w.files[f].kind) == ANON && fs_user(w.procs[me(w)]) != 0 && !right_in(w, 0, 3) { return -1 } } // as for open
             if (v ^ w.files[f].flags.to_u64()) & 0x2000 != 0 && can_tell(w.files[f].kind) { async_set(mut w, f, fd, v & 0x2000 != 0) }
             file_shut(mut w, f)
             w.files[f].flags = w.files[f].flags & ~O_SET | v.to_u32() & O_SET
@@ -2324,7 +2326,7 @@ fn sys_ioctl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsa
     if k == F_NET && c == 0x541b { let r = K.recvfrom(w.files[f].a.to_i32(), w.bounce, 65536, 0x82, 0, 0); return if put32(mut w, v, if r > 0 { r.to_u32() } else { 0 }) { 0 } else { -14 } }
     if k == F_SO && (c == 0x541b || c == 0x5411 || c >> 8 == 0x89) { let s = w.files[f].a; return so_ioctl(mut w, s, c, v) }
     if c == 0x541b && k != F_PTM && k != F_TTY {
-        let n = if k == F_EARS { ears_left(w, f) } else if k == F_READ_END || k == F_WRITE_END || k == F_BOTH || k == F_PAIR { waiting(w, w.files[f].a) } else if k == F_REG { let s = w.node(w.files[f].ino).size; s - std.num.min(s, w.pos_of(f)) } else { return -25 }
+        let n = if k == F_EARS { ears_left(w, f) } else if k == F_READ_END || k == F_WRITE_END || k == F_BOTH || k == F_PAIR { waiting(w, w.files[f].a) } else if k == F_REG { w.node(w.files[f].ino).size.wrapping_sub(w.pos_of(f)) & 0xffffffff } else { return -25 } // behind the end: less than nothing
         return if put32(mut w, v, n.to_u32()) { 0 } else { -14 }
     }
     if c == 0x5421 { let .Some(on) = get32(mut w, v) else { return -14 }; w.files[f].flags = w.files[f].flags & ~O_NONBLOCK | (if on != 0 { O_NONBLOCK } else { 0 }); return 0 }
@@ -2363,7 +2365,8 @@ fn at_home(w: World, f: u64) -> u64 {
     if ino == 0 { return magic_odd(w.files[f].kind) }
     if w.mounted && m != 0 { w.mnts[m.to_u64()].sb.to_u64() } else { (ino & PROC).to_u64() }
 }
-fn magic_odd(k: u8) -> u64 { if k == F_READ_END || k == F_WRITE_END || k == F_BOTH { 0x50495045 } else if k == F_PAIR || k == F_SO || k == F_NET { 0x534f434b } else { 0x09041934 } }
+const ANON: u64 = 0x09041934 // what epoll, eventfd and such lie in; it is root's
+fn magic_odd(k: u8) -> u64 { if k == F_READ_END || k == F_WRITE_END || k == F_BOTH { 0x50495045 } else if k == F_PAIR || k == F_SO || k == F_NET { 0x534f434b } else { ANON } }
 fn odd_statfs(mut w: World, va: u64, k: u8) -> i64 needs { K, std.Unsafe } {
     let s = w.small + 512
     let _ = K.fill(s, 0, 120)

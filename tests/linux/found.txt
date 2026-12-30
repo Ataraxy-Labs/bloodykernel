@@ -60,3 +60,4 @@ names and ends of sockets ('', b'\x00fz-late', 'EINPROGRESS', ['ECONNREFUSED', 0
 without a wait ([0, 8, 'EAGAIN'], [(0, '0x50495045'), (0, '0x534f434b'), (0, '0x9041934')], 'EBADF', 0)
 what is said first ('EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EFAULT', ['EXDEV', 'EXDEV', 'EINVAL', 'EXDEV', 'EISDIR', 'ENOTSUP'], 'EFAULT')
 packets and splice [(2, b'ab', b'c', b'defgh', 'EAGAIN'), (6, b'abcdef'), (b'z', 'EAGAIN'), 5, [b'012', b'34ab', b'cd', 'EAGAIN'], (5, b'abc', b'de', b'ab', b'de', 'EAGAIN'), (4500, 4096, 404, 500, b'end', 'EAGAIN'), 'EPIPE']
+the last places (-17361, 'EINVAL', 'EINVAL', 'EINVAL', 'EXDEV', ("('EPERM', 0)", 0), 2147479552)
