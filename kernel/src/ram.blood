@@ -7,7 +7,7 @@ const CHUNK: u64 = 16
 pub struct Pool { next: u64, end: u64, back: Vec<u32>, wide: Vec<u32> = [] } // `wide`: used pieces of 2 MB in a row, by their first page
 
 /// Side tables for every frame: who owns its chunk, how many users it has, and whether its code is visible to the processor.
-@derive(Copy) pub struct Side { owner: u64, refs: u64, code: u64, grp: u64, twin: u64 = 0 } // `twin`: huge.blood
+@derive(Copy) pub struct Side { owner: u64, refs: u64, code: u64, grp: u64, twin: u64 = 0, whole: u64 = 0 } // `twin`, `whole`: huge.blood
 
 fn make_side() -> Side needs { K } {
     let n = RAM_BYTES / PG
@@ -76,7 +76,7 @@ fn drop_last(mut w: World, f: u64) needs { std.Unsafe } {
     let n = r32(p)
     if n <= 1 { w.given[if lasting(w, f) { 4 } else { w.giving }] += 1; if w.counting { unpay(mut w, f, true) }; w32(p, 0); if w.many { w.limbo.push(f.to_u32()) } else if lasting(w, f) { w.free2.push(f.to_u32()) } else { w.free.push(f.to_u32()) } } else { w32(p, n - 1) }
 }
-@inline fn users(w: World, f: u64) -> u32 needs { std.Unsafe } { r32(w.side.refs + f * 4) }
+@inline fn users(w: World, f: u64) -> u32 needs { std.Unsafe } { r32(w.side.refs + f * 4) + (if WIDE { r32(w.side.whole + f / 512 * 4) } else { 0 }) }
 
 /// Gives a world's program pages back to its worker; with `all`, its file pages too.
 fn give_back(mut w: World, all: bool) needs { K, std.Unsafe } {

@@ -12,7 +12,7 @@ fn pool_next(mut pool: Pool) -> u64 needs { std.Unsafe } {
 }
 /// All pages come from the same rows here, so that one a file gave back can be a program's next.
 @inline fn file_frame(mut w: World) -> u64 needs { K, std.Unsafe } { frame_dirty(mut w) }
-fn side_for(top: u64) -> Side needs { K } { let n = top / PG; Side { owner: fresh(n / CHUNK * 4 + 4), refs: fresh(n * 4), code: fresh(n), grp: fresh(n * 4), twin: fresh(n * 4) } }
+fn side_for(top: u64) -> Side needs { K } { let n = top / PG; Side { owner: fresh(n / CHUNK * 4 + 4), refs: fresh(n * 4), code: fresh(n), grp: fresh(n * 4), twin: fresh(n * 4), whole: fresh(n / 512 * 4 + 4) } }
 
 fn pages_left(w: World) -> u64 needs { std.Unsafe } {
     // pages other processors have yet to forget count: whoever needs them waits for that (frame_dirty)

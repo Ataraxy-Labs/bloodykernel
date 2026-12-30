@@ -6,6 +6,10 @@
 /// a single page comes through `own_table`, which puts the table back in its place first (`wide_split`). Never for memory that may be run.
 ///
 /// Where the table is while a wide entry stands in its place is written in a twin of the table above (`side.twin`, by that table's page).
+///
+/// Users of a wide page: `side.refs` counts them for each of the 512 pages, and those a fork added are one number for all of them (`side.whole`, by the piece of 2 MB). A page has as many users as
+/// both say together (`users`). Whoever lets go of a whole one takes from `whole` first, and before one of them becomes 512 small pages `whole` is added to all 512 (`whole_apart`). So while `whole` is
+/// not 0 one wide user more than that stands in `refs`, and `refs` alone says of a small page whether it is its last user's: it never comes to 0, or to 1 with a small user, before `whole` is 0.
 namespace kern
 
 const WIDE: bool = true
@@ -43,9 +47,14 @@ fn wide_at(w: World, m: u64, va: u64) -> u64 needs { std.Unsafe } {
     if a == 0 { 0 } else { at(w, frame_of(a)) + (va >> 21 & 511) * 8 }
 }
 
+@inline fn whole_at(w: World, f: u64) -> u64 { w.side.whole + f / 512 * 4 }
+/// From here on each of the 512 pages from `f` on counts for itself.
+fn whole_apart(w: World, f: u64) needs { K, std.Unsafe } { let q = whole_at(w, f); let n = r32(q); if n != 0 { w32(q, 0); K.all_more(w.side.refs + f * 4, n) } }
+
 /// The table takes the wide entry's place again. Returns its address.
 fn wide_split(mut w: World, p: u64, m: u64, va: u64) -> u64 needs { K, std.Unsafe } {
     let t = wide_table(w, p)
+    whole_apart(w, frame_of(r64(p)))
     w64(wide_seat(w, p), 0)
     w64(p, (RAM + t * PG) | E_TABLE)
     w.wides -= 1
@@ -111,11 +120,14 @@ fn pool_wide(mut pool: Pool) -> u64 needs { std.Unsafe } {
 fn wide_cut(mut pool: Pool) { if pool.wide.try_pop() is .Some(x) { for i in 0..512 / CHUNK { pool.back.push((x.to_u64() / CHUNK + i).to_u32()) } } }
 /// The 512 pages from `f` on lose a user each. Those that nobody else has come back as one.
 fn wide_drop(mut w: World, f: u64) needs { K, std.Unsafe } {
+    // after a fork nearly always: one of those that share all of it goes. With `drop_late` each page waits for itself until it is forgotten
+    let q = whole_at(w, f)
+    if r32(q) != 0 { if !w.drop_late { w32(q, r32(q) - 1); return }; whole_apart(w, f) }
     let r = w.side.refs + f * 4
     let alone = true
     for i in 0..256u64 { if r64(r + i * 8) != 0x100000001 { alone = false; break } }
     if !alone {
-        // after a fork nearly always: somebody else has all of them too
+        // small pages of somebody else are among them, but none is on its last user
         if own(w, f) && !w.drop_late && K.all_less(r) != 0 { return }
         for i in 0..512u64 { drop_frame(mut w, f + i) }
         return
@@ -160,6 +172,7 @@ fn wide_fault(mut w: World, m: u64, va: u64, access: u64, v: Range) -> bool need
             // after a fork, when the other side has gone: all of it is ours again
             if v.prot & W == 0 || v.start > va / BIG * BIG || v.end < va / BIG * BIG + BIG { return false }
             let r = w.side.refs + frame_of(e) * 4
+            if r32(whole_at(w, frame_of(e))) != 0 { return false }
             for i in 0..256u64 { if r64(r + i * 8) != 0x100000001 { return false } }
             let t = at(w, wide_table(w, p))
             for i in 0..512u64 { w64(t + i * 8, make_rw(r64(t + i * 8))) }
@@ -212,7 +225,7 @@ fn wide_fork(mut w: World, n: u64, p: u64, q: u64) needs { K, std.Unsafe } {
     w64(q, make_ro(e))
     let f = frame_of(e)
     // the 512 of a wide page all have one owner
-    if own(w, f) { K.all_more(w.side.refs + f * 4) }
+    if own(w, f) { let k = whole_at(w, f); w32(k, r32(k) + 1) }
     w.wides += 1
 }
 /// New rights for all of the 2 MB at `va`, if they are a wide page and stay one.
