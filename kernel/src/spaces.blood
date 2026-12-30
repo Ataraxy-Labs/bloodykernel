@@ -1008,6 +1008,7 @@ fn set_fs(mut w: World, id: u32, u: bool) -> u32 {
     let old = if u { fs_user(q) } else { fs_group(q) }
     let mine_ = if u { id == q.uid || id == q.euid || id == q.suid } else { id == q.gid || id == q.egid || id == q.sgid }
     if id == 0xffffffff || id == old || !(mine_ || has_right(w, if u { 7 } else { 6 })) { return old }
+    w.procs[p].dumpable = 0
     if !u { w.procs[p].own.fsg = id; return old }
     w.procs[p].own.fsu = id
     if holds(q) && pr_get(w, p, 27, 0) & 4 == 0 {

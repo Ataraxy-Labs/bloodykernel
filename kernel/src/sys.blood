@@ -293,7 +293,7 @@ fn sys_ids(mut w: World, nr: u64, a: u32, b0: u32, c0: u32) -> i64 {
     }
     if u { w.procs[p].uid = nr_; w.procs[p].euid = ne; w.procs[p].suid = ns_ } else { w.procs[p].gid = nr_; w.procs[p].egid = ne; w.procs[p].sgid = ns_ }
     if u { w.procs[p].own.fsu = 0xffffffff } else { w.procs[p].own.fsg = 0xffffffff }
-    if ne != e { w.procs[p].dumpable = 0 }
+    if ne != e || ne != (if u { fs_user(q) } else { fs_group(q) }) { w.procs[p].dumpable = 0 }
     // told to leave the rights alone whoever it becomes
     if u && pr_get(w, p, 27, 0) & 4 != 0 { w.procs[p].own.full = holds(q); return 0 }
     if u && holds(q) {

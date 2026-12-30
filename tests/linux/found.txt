@@ -54,3 +54,4 @@ the first fault (['EINVAL', 'EINVAL', 'EINVAL', 'EINVAL', 'EBADF', 'EINVAL'], ['
 memory moved (['EINVAL', 'EINVAL', 'EFAULT', b'A', b'A', b'A'], (True, b'B', b'A'), 'EFAULT', 'EINVAL', 'EINVAL', 'ENOMEM')
 mappings that must be sure (['ok', 'ENOTSUP', 'ok', 'ok'], 'ENOTSUP', 'EACCES', 'ENODEV', 'EACCES')
 a wake with a change [('EFAULT', 7), ('EFAULT', 7), ('EFAULT', 7), (0, 1)]
+dumpable ('(1, 0, 1, 0)', 0)

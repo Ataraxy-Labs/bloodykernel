@@ -337,3 +337,6 @@ T('mappings that must be sure', sure)
 def shared_word(): # FUTEX_WAKE_OP looks at both words before it changes the second
     v = ctypes.c_uint32(7); m = sc(9, 0, 4096, 0, 0x22, -1, 0); return [(sc(202, a, op, 1, 1, ctypes.byref(v), 0x01001001), v.value) for a, op in ((m, 5), (-4096, 5), (-4096, 0x85), (A(st), 5))]
 T('a wake with a change', shared_word)
+def turned_user(): # another user for files alone: nobody may look into it any more
+    a = sc(157, 3); sc(122, 1000); b = sc(157, 3); sc(157, 4, 1); sc(122, 1000); d = sc(157, 3); sc(123, 1000); return a, b, d, sc(157, 3)
+T('dumpable', lambda: child(turned_user))
