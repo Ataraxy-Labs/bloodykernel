@@ -1,0 +1,6 @@
+a private file           own    0 files  100 data  100 | all  100 files  100 data  100 | all 100 share 100 own 0
+40 pages written         own   40 files  -40 data    0 | all    0 files  -40 data    0 | all 100 share 100 own 40
+now read only            own    0 files    0 data -100 | all    0 files    0 data -100 | all 100 share 100 own 40
+a shared file            own    0 files  100 data    0 | all  100 files  100 data    0 | all 100 share 80 own 0
+written                  own    0 files    0 data    0 | all    0 files    0 data    0 | all 100 share 80 own 0
+shared with children     own    0 files  100 data    0 | all  100 files  100 data    0 | all 100 share 100 own 0

@@ -350,6 +350,8 @@ fn own_far(mut w: World, ino: u32, old: Node) -> Node needs { K, std.Unsafe } {
 }
 /// The frame of page `i`, which has to be below n.room; 0 for none.
 @inline fn pg(n: Node, i: u64) -> u32 needs { std.Unsafe } { if n.room <= FLAT { return r32(i * 4 + n.pages) }; let c = if n.room == FAR { far_table(n, i) } else { r64(n.pages + i / 1024 * 8) }; if c == 0 { 0 } else { r32(c + i % 1024 * 4) } }
+/// Where the entry of page `i` lies, 0 if there is no table for it. The entries after it follow up to the next multiple of 1024, in a flat table up to `room`.
+@inline fn pg_row(n: Node, i: u64) -> u64 needs { std.Unsafe } { if n.room <= FLAT { return i * 4 + n.pages }; let c = if n.room == FAR { far_table(n, i) } else { r64(n.pages + i / 1024 * 8) }; if c == 0 { 0 } else { c + i % 1024 * 4 } }
 /// Writes it, and keeps the word before the table right, which says how many pages there are.
 @inline fn pg_put(mut w: World, n: Node, i: u64, f: u32) needs { K, std.Unsafe } {
     let p: u64 = 0

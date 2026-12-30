@@ -319,19 +319,50 @@ const VERSION: str = "#1 SMP PREEMPT Blood"
 /// Memory a program has in use, in pages.
 fn in_use(w: World, m: u64) -> u64 needs { K, std.Unsafe } {
     let n: u64 = 0
+    for v in w.mms[m].maps { n += in_range(w, m, v) }
+    n
+}
+/// How much of that are pages of files, and how much pages of files that live in memory only. A private range has the file's page until it is written, and then one of its own.
+fn in_files(w: World, m: u64) -> (u64, u64) needs { K, std.Unsafe } {
+    let on_disk: u64 = 0; let in_ram: u64 = 0
     for v in w.mms[m].maps {
-        let va = v.start
-        // a table at a time: programs ask for this all the time (node before every large piece of work)
-        while va < v.end {
-            let stop = std.num.min(v.end, (va >> 21) + 1 << 21)
-            // a wide page is always there in full
-            if WIDE && w.wides > 0 { let p = wide_at(w, m, va); if p != 0 && is_wide(r64(p)) { n += (stop - va + PG - 1) / PG; va = stop; continue } }
-            let q = look(w, m, va)
-            if q == 0 { va = past_empty(w, m, va); continue }
-            if w.sums_on { n += here_in(q, (stop - va + PG - 1) / PG); va = stop; continue }
-            if q != 0 { let k = (stop - va + PG - 1) / PG; for i in 0..k { n += r64(q + i * 8) & 1 } }
-            va = stop
+        if v.ino == 0 || v.ino & PROC != 0 { continue }
+        let f = w.nodes.get(v.ino.to_u64())
+        let n: u64 = 0
+        if v.flags & SHARED != 0 { n = in_range(w, m, v) } else {
+            let va = v.start; let i = v.off / PG
+            while va < v.end && i < f.room && f.pages != 0 {
+                let q = look(w, m, va)
+                let to = std.num.min(v.end, if q == 0 { past_empty(w, m, va) } else { (va >> 21) + 1 << 21 })
+                let k = std.num.min((to - va) / PG, f.room - i)
+                if q != 0 && f.room > FLAT { k = std.num.min(k, 1024 - i % 1024) }
+                if q != 0 { let c = pg_row(f, i); if c != 0 { n += same_in(q, c, k) } }
+                va += k * PG; i += k
+            }
         }
+        if f.disk == 0 && f.host == 0 { in_ram += n } else { on_disk += n }
+    }
+    (on_disk, in_ram)
+}
+/// How many of the `n` entries at `q` show the frames that the file's table lists from `c` on. Programs ask for this while they work, so nothing is looked up twice.
+@overflow(wrap) fn same_in(q: u64, c: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let k: u64 = 0; let j: u64 = 0
+    while j < n { let e = r64(q + j * 8); if e & 1 != 0 && e & 0xfffffffff000 == RAM + r32(c + j * 4).to_u64() * PG { k += 1 }; j += 1 }
+    k
+}
+fn in_range(w: World, m: u64, v: Range) -> u64 needs { K, std.Unsafe } {
+    let n: u64 = 0
+    let va = v.start
+    // a table at a time: programs ask for this all the time (node before every large piece of work)
+    while va < v.end {
+        let stop = std.num.min(v.end, (va >> 21) + 1 << 21)
+        // a wide page is always there in full
+        if WIDE && w.wides > 0 { let p = wide_at(w, m, va); if p != 0 && is_wide(r64(p)) { n += (stop - va + PG - 1) / PG; va = stop; continue } }
+        let q = look(w, m, va)
+        if q == 0 { va = past_empty(w, m, va); continue }
+        if w.sums_on { n += here_in(q, (stop - va + PG - 1) / PG); va = stop; continue }
+        if q != 0 { let k = (stop - va + PG - 1) / PG; for i in 0..k { n += r64(q + i * 8) & 1 } }
+        va = stop
     }
     n
 }
@@ -382,7 +413,7 @@ fn proc_text(mut w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
                 let l = "${hex8(v.start)}-${hex8(v.end)} ${if v.prot & R != 0 { "r" } else { "-" }}${if v.prot & W != 0 { "w" } else { "-" }}${if v.prot & X != 0 { "x" } else { "-" }}${if v.flags & SHARED != 0 { "s" } else { "p" }} ${hex8(if file != 0 { v.off } else { 0 })} 00:00 $file "
                 let tail = map_name(mut w, m, v)
                 s.push(if tail.len() > 0 { "${pad(l, 73)}$tail\n" } else { "$l\n" })
-                if name == "smaps" { s.push(smap(w, m, v.start, v.end, v.ino, v.flags)) }
+                if name == "smaps" { s.push(smap(w, m, v)) }
             }
             return std.bytes.of_str(s)
         }
@@ -390,7 +421,11 @@ fn proc_text(mut w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
         if !dead { for v in w.mms[m].maps { size += (v.end - v.start) / PG } }
         let rss = if dead { 0 } else { in_use(w, m) }
         let q = pid_in(w, view, w.procs[i].ppid)
-        if name == "statm" { return std.bytes.of_str("$size $rss 0 0 0 $rss 0\n") }
+        if name == "statm" {
+            if dead { return std.bytes.of_str("0 0 0 0 0 0 0\n") }
+            let f = in_files(w, m); let z = kinds_of(w, m)
+            return std.bytes.of_str("$size $rss ${f.0 + f.1} ${z.2 / 4} 0 ${(z.0 + z.1) / 4} 0\n")
+        }
         let rank: u32 = 0; let urgent: u32 = 0
         let seat: u32 = 0
         if name == "stat" { if task_named(w, if one is .Some(t) { w.tasks[t].tid.to_u64() } else { w.procs[i].pid.to_u64() }) is .Some(k) { seat = w.tasks[k].seat; rank = rank_of(w, k); urgent = w.tasks[k].plan } }
@@ -457,24 +492,28 @@ fn turns_text(w: World, i: u64, one: Option<u64>) -> str {
     if t.is_none() { for x in 0..w.tasks.len() { if w.tasks[x].proc == i && w.tasks[x].tid == w.procs[i].pid { t = .Some(x); break } } }
     if t is .Some(x) { "voluntary_ctxt_switches:\t${w.tasks[x].waits}\nnonvoluntary_ctxt_switches:\t${w.tasks[x].sent}\n" } else { "voluntary_ctxt_switches:\t${w.procs[i].had[1]}\nnonvoluntary_ctxt_switches:\t${w.procs[i].had[2]}\n" }
 }
-/// What /proc/PID/status says of memory and signals beyond the sums.
-fn more_status(w: World, i: u64, one: Option<u64>, rss: u64, threads: u64) -> str needs { std.Unsafe } {
-    let m = w.procs[i].mm
-    let data: u64 = 0; let code: u64 = 0; let lib: u64 = 0; let stack: u64 = 0; let file: u64 = 0
-    if w.procs[i].state == 0 {
-        let first = true
-        for v in w.mms[m].maps {
-            let n = (v.end - v.start) / 1024
-            if v.ino == 0 { if v.prot & W != 0 { data += n }; stack = n } else { file += n; if v.prot & W == 0 { if first { code = n; first = false } else { lib += n } } }
-        }
-        data = data.saturating_sub(stack)
-        file = std.num.min(file, rss * 2)
+/// Kilobytes of its ranges: written by it alone, its stack, the program's code, and the code of libraries.
+fn kinds_of(w: World, m: u64) -> (u64, u64, u64, u64) {
+    let data: u64 = 0; let stack: u64 = 0; let code: u64 = 0; let lib: u64 = 0
+    let first = true
+    for v in w.mms[m].maps {
+        let n = (v.end - v.start) / 1024
+        if v.ino == 0 { stack = n }
+        if v.prot & W != 0 { if v.flags & SHARED == 0 { data += n } } else if v.prot & X != 0 && v.ino != 0 { if first { code = n; first = false } else { lib += n } }
     }
+    (data.saturating_sub(stack), stack, code, lib)
+}
+/// What /proc/PID/status says of memory and signals beyond the sums.
+fn more_status(w: World, i: u64, one: Option<u64>, rss: u64, threads: u64) -> str needs { K, std.Unsafe } {
+    let m = w.procs[i].mm
+    let dead = w.procs[i].state != 0
+    let (data, stack, code, lib) = if dead { (0u64, 0u64, 0u64, 0u64) } else { kinds_of(w, m) }
+    let (file, ram) = if dead { (0u64, 0u64) } else { in_files(w, m) }
     let t: Option<u64> = one
     if t.is_none() { for x in 0..w.tasks.len() { if w.tasks[x].proc == i && w.tasks[x].state != 2 { t = .Some(x); break } } }
     let pend: u64 = 0; let mask: u64 = w.procs[i].last_mask
     if t is .Some(x) { pend = w.tasks[x].pending; mask = w.tasks[x].mask }
     let ign: u64 = 0; let got: u64 = 0
     for k in 1..65u64 { if k < w.procs[i].acts.len() { let h = w.procs[i].acts[k].handler; if h == 1 { ign = ign | 1u64 << (k - 1) } else if h != 0 { got = got | 1u64 << (k - 1) } } }
-    "RssAnon:\t${rss * 4 - std.num.min(file, rss * 4)} kB\nRssFile:\t${std.num.min(file, rss * 4)} kB\nRssShmem:\t0 kB\nVmData:\t$data kB\nVmStk:\t$stack kB\nVmExe:\t$code kB\nVmLib:\t$lib kB\nVmPTE:\t${rss / 128 + 4} kB\nVmSwap:\t${if w.procs[i].state != 0 { 0 } else { swap_count(w, m, 0, LIMIT) * 4 }} kB\nCoreDumping:\t0\nTHP_enabled:\t1\nThreads:\t$threads\nSigQ:\t${sigs_queued(w, w.procs[i].uid)}/${limit_of(w, i, 11).0}\nSigPnd:\t${hex16(pend)}\nShdPnd:\t${hex16(if w.procs[i].state == 0 { w.procs[i].pending } else { 0 })}\nSigBlk:\t${hex16(mask)}\nSigIgn:\t${hex16(ign)}\nSigCgt:\t${hex16(got)}\n"
+    "RssAnon:\t${rss.saturating_sub(file + ram) * 4} kB\nRssFile:\t${file * 4} kB\nRssShmem:\t${ram * 4} kB\nVmData:\t$data kB\nVmStk:\t$stack kB\nVmExe:\t$code kB\nVmLib:\t$lib kB\nVmPTE:\t${if dead { 0 } else { w.mms[m].tables.len() * 4 }} kB\nVmSwap:\t${if w.procs[i].state != 0 { 0 } else { swap_count(w, m, 0, LIMIT) * 4 }} kB\nCoreDumping:\t0\nTHP_enabled:\t1\nThreads:\t$threads\nSigQ:\t${sigs_queued(w, w.procs[i].uid)}/${limit_of(w, i, 11).0}\nSigPnd:\t${hex16(pend)}\nShdPnd:\t${hex16(if w.procs[i].state == 0 { w.procs[i].pending } else { 0 })}\nSigBlk:\t${hex16(mask)}\nSigIgn:\t${hex16(ign)}\nSigCgt:\t${hex16(got)}\n"
 }

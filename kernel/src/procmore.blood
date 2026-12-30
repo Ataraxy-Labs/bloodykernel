@@ -338,7 +338,7 @@ fn table_text(mut w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
         let m = w.procs[i].mm
         if w.many { space_take(mut w, m) }
         let all = ""
-        for v in w.mms[m].maps { all.push(smap(w, m, v.start, v.end, v.ino, v.flags)) }
+        for v in w.mms[m].maps { all.push(smap(w, m, v)) }
         let n = w.mms[m].maps.len()
         if n == 0 { return [] }
         s = "${pad("${hex8(w.mms[m].maps[0].start)}-${hex8(w.mms[m].maps[n - 1].end)} ---p 00000000 00:00 0", 73)}[rollup]\n"

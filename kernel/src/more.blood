@@ -54,19 +54,29 @@ fn more_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 needs
     }
 }
 /// What /proc/PID/smaps says below one range.
-fn smap(w: World, m: u64, start: u64, end: u64, ino: u32, flags: u32) -> str needs { std.Unsafe } {
-    let mine: u64 = 0; let ours: u64 = 0
+fn smap(w: World, m: u64, v: Range) -> str needs { std.Unsafe } {
+    let mine: u64 = 0; let ours: u64 = 0; let clean: u64 = 0; let own_: u64 = 0; let part: u64 = 0
+    let (start, end, ino, flags) = (v.start, v.end, v.ino, v.flags)
     let va = start
     while va < end {
         let q = look(w, m, va)
         if q == 0 { va = past_empty(w, m, va); continue }
         let e = r64(q)
-        if e & 1 != 0 { if own(w, frame_of(e)) && users(w, frame_of(e)) == 1 { mine += 4 } else { ours += 4 } }
+        if e & 1 != 0 {
+            let f = frame_of(e)
+            // the file itself holds its page, too
+            let files = ino != 0 && ino & PROC == 0 && f == page_ready(w, ino, (v.off + va - start) / PG)
+            let n = if own(w, f) { std.num.max(users(w, f).to_u64().saturating_sub(if files { 1 } else { 0 }), 1) } else { 2 }
+            if n > 1 { ours += 4 } else if files && flags & SHARED == 0 { clean += 4 } else { mine += 4 }
+            if !files { own_ += 4 }
+            part += PG / n
+        }
         va += PG
     }
     let dirty = ino == 0 || flags & SHARED != 0
     let sd = if dirty { ours } else { 0 }
-    "Size: ${(end - start) / 1024} kB\nKernelPageSize: 4 kB\nMMUPageSize: 4 kB\nRss: ${mine + ours} kB\nPss: ${mine + ours / 2} kB\nShared_Clean: ${ours - sd} kB\nShared_Dirty: $sd kB\nPrivate_Clean: 0 kB\nPrivate_Dirty: $mine kB\nReferenced: ${mine + ours} kB\nAnonymous: ${if ino == 0 { mine + ours } else { 0 }} kB\nLazyFree: 0 kB\nAnonHugePages: ${if WIDE { wide_kb(w, m, start, end) } else { 0 }} kB\nSwap: ${swap_count(w, m, start, end) * 4} kB\nSwapPss: ${swap_count(w, m, start, end) * 4} kB\nLocked: ${if flags & LOCKED != 0 { mine + ours / 2 } else { 0 }} kB\n"
+    let all = mine + ours + clean
+    "Size: ${(end - start) / 1024} kB\nKernelPageSize: 4 kB\nMMUPageSize: 4 kB\nRss: $all kB\nPss: ${part / 1024} kB\nShared_Clean: ${ours - sd} kB\nShared_Dirty: $sd kB\nPrivate_Clean: $clean kB\nPrivate_Dirty: $mine kB\nReferenced: $all kB\nAnonymous: $own_ kB\nLazyFree: 0 kB\nAnonHugePages: ${if WIDE { wide_kb(w, m, start, end) } else { 0 }} kB\nSwap: ${swap_count(w, m, start, end) * 4} kB\nSwapPss: ${swap_count(w, m, start, end) * 4} kB\nLocked: ${if flags & LOCKED != 0 { part / 1024 } else { 0 }} kB\n"
 }
 /// The open files a message carries (SCM_RIGHTS), each held once more.
 fn gift_read(mut w: World, ctl: u64, n: u64, mut out: Vec<u32>) -> i64 needs { K, std.Unsafe } {
