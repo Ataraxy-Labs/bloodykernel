@@ -1,0 +1,309 @@
+read 9 the same
+write 9 the same
+open 3 the same
+open make (3, '0o100600') the same
+close (0, []) the same
+fstat 0 the same
+poll 1 the same
+poll nothing 0 the same
+lseek 5 the same
+lseek end 9995 the same
+mmap 536870912 the same
+mmap none 536870912 the same
+mprotect 0 the same
+munmap 0 the same
+rt_sigaction 0 the same
+rt_sigprocmask 0 the same
+rt_sigprocmask set (0, {<Signals.SIGUSR1: 10>}) the same
+ioctl 0 the same
+ioctl flag 0 the same
+pread64 9 the same
+pwrite64 9 the same
+readv 5 the same
+writev 5 the same
+access 0 the same
+access none 'ENOENT' the same
+select 0 the same
+mremap 'a place' the same
+msync 0 the same
+madvise 0 the same
+shmget 'an id' the same
+shmat 536870912 the same
+shmctl 0 the same
+shmctl away 0 the same
+dup 4 the same
+dup2 20 the same
+dup2 same 3 the same
+getitimer 0 the same
+alarm (20, True) the same
+setitimer 0 the same
+sendfile 50 the same
+socket 3 the same
+socket inet 3 the same
+connect 0 the same
+accept 5 the same
+sendto 3 the same
+sendto none 3 the same
+recvfrom 5 the same
+sendmsg 5 the same
+recvmsg 5 the same
+shutdown 0 the same
+bind 0 the same
+listen 0 the same
+listen -1 0 the same
+getsockname 0 the same
+getpeername 0 the same
+socketpair 0 the same
+setsockopt 0 the same
+setsockopt tcp 0 the same
+getsockopt 0 the same
+exit ended 1792 the same
+wait4 'a pid' the same
+wait4 any 'a pid' the same
+kill 0 the same
+kill group 0 the same
+kill 10 0 the same
+semget 'an id' the same
+semop 0 the same
+semctl 0 the same
+semctl value 0 the same
+msgget 'an id' the same
+msgsnd 0 the same
+msgrcv 4 the same
+msgctl 0 the same
+fcntl dup 30 the same
+fcntl get 32770 the same
+fcntl set 0 the same
+fcntl cloexec 0 the same
+fcntl owner 0 the same
+fcntl owner group 0 the same
+fcntl signal 0 the same
+fcntl dup cloexec 30 the same
+fcntl seals 0 the same
+fcntl lock 0 the same
+fcntl pipe 8192 the same
+flock 0 the same
+fsync 0 the same
+fdatasync 0 the same
+truncate 0 the same
+ftruncate (0, 10000) the same
+getdents 48 the same
+fchdir (0, '/w/d') the same
+mkdir (0, None) the same
+creat 3 the same
+readlink 1 the same
+chmod (0, '0o100644') the same
+fchmod (0, '0o100644') the same
+chown (0, (0, 0)) the same
+chown nobody (0, (0, 0)) the same
+fchown (0, (0, 0)) the same
+lchown (0, (0, 0)) the same
+umask (18, 23) the same
+getrlimit 0 the same
+getrusage 0 the same
+getrusage children 0 the same
+ptrace 0 the same
+syslog 131072 the same
+setuid (0, ((1000, 1000, 1000), (0, 0, 0))) the same
+setgid (0, ((0, 0, 0), (1000, 1000, 1000))) the same
+setpgid 0 the same
+setreuid (0, ((1000, 0, 0), (0, 0, 0))) the same
+setregid (0, ((0, 0, 0), (0, 1000, 1000))) the same
+getgroups (0, 0) the same
+setgroups (0, [1]) the same
+setresuid (0, ((0, 1000, 0), (0, 0, 0))) the same
+setresgid (0, ((0, 0, 0), (1000, 0, 1000))) the same
+getpgid 'a pid' the same
+getsid 'a pid' the same
+setfsuid (0, 1000) the same
+setfsgid (0, 1000) the same
+rt_sigqueueinfo 0 the same
+mknod (0, (259, None)) the same
+personality 0 the same
+personality set (0, 131072) the same
+fstatfs 0 the same
+getpriority 20 the same
+setpriority (0, 3) the same
+setpriority -3 (0, -3) the same
+sched_setparam 0 the same
+sched_getparam 0 the same
+sched_setscheduler (0, 3) the same
+sched_getscheduler 0 the same
+sched_get_priority_max 99 the same
+sched_get_priority_min 1 the same
+sched_rr_get_interval 0 the same
+mlockall 0 the same
+prctl name (0, 'name\n') the same
+prctl dumpable 0 the same
+prctl new rights 0 the same
+prctl signal 0 the same
+prctl reaper 0 the same
+prctl keep 0 the same
+prctl cap 1 the same
+prctl timer 0 the same
+arch_prctl 0 the same
+setrlimit 0 the same
+mount (0, 0) the same
+umount2 0 the same
+reboot 0 the same
+sethostname (0, 'abc') the same
+setdomainname 0 the same
+readahead 0 the same
+setxattr 0 the same
+fsetxattr 0 the same
+fgetxattr 2 the same
+flistxattr (7, 0) the same
+fremovexattr 'ENODATA' the same
+tkill 0 the same
+futex wake 0 the same
+futex wait 'EAGAIN' the same
+futex wait time 'ETIMEDOUT' the same
+futex bits 'ETIMEDOUT' the same
+futex requeue 0 the same
+sched_setaffinity (0, {0}) the same
+sched_getaffinity (8, 0) the same
+io_setup 0 the same
+epoll_create 3 the same
+getdents64 48 the same
+semtimedop 'EAGAIN' the same
+fadvise64 0 the same
+timer_create 0 the same
+timer_settime 0 the same
+timer_settime at 0 the same
+timer_gettime 0 the same
+timer_getoverrun 0 the same
+timer_delete 0 the same
+clock_settime 'EINVAL' the same
+clock_gettime 0 the same
+clock_gettime own 0 the same
+clock_getres 0 the same
+clock_nanosleep 0 the same
+clock_nanosleep at 0 the same
+exit_group ended 1792 the same
+epoll_wait 1 the same
+epoll_wait nothing 0 the same
+epoll_ctl 0 the same
+tgkill 0 the same
+mbind 0 the same
+set_mempolicy 0 the same
+get_mempolicy 0 the same
+mq_open (3, 0) the same
+mq_timedsend 0 the same
+mq_timedreceive 'EAGAIN' the same
+mq_notify 0 the same
+mq_getsetattr 0 the same
+waitid 0 the same
+waitid any 0 the same
+waitid pidfd 0 the same
+add_key 'an id' the same
+request_key 'ENOKEY' the same
+keyctl 'ENOTSUP' the same
+keyctl ring 'an id' the same
+ioprio_set 0 the same
+ioprio_get 0 the same
+inotify_add_watch 1 the same
+inotify_rm_watch 0 the same
+openat 3 the same
+openat dir 4 the same
+openat make (3, '0o100600') the same
+mkdirat (0, None) the same
+mknodat (0, (259, None)) the same
+fchownat (0, (0, 0)) the same
+futimesat 0 the same
+newfstatat 0 the same
+newfstatat link 0 the same
+newfstatat own 0 the same
+unlinkat 0 the same
+unlinkat dir 0 the same
+renameat 0 the same
+linkat (0, None) the same
+symlinkat (0, None) the same
+readlinkat 1 the same
+fchmodat (0, '0o100644') the same
+faccessat 0 the same
+pselect6 0 the same
+ppoll 1 the same
+unshare 0 the same
+get_robust_list 0 the same
+splice 6 the same
+tee 6 the same
+sync_file_range 0 the same
+vmsplice 5 the same
+move_pages 0 the same
+utimensat 0 the same
+epoll_pwait 1 the same
+signalfd 3 the same
+timerfd_create 3 the same
+eventfd 3 the same
+fallocate 0 the same
+timerfd_settime 0 the same
+timerfd_settime at 0 the same
+timerfd_gettime 0 the same
+accept4 5 the same
+signalfd4 3 the same
+eventfd2 3 the same
+epoll_create1 3 the same
+dup3 20 the same
+pipe2 0 the same
+inotify_init1 3 the same
+preadv 5 the same
+pwritev 5 the same
+rt_tgsigqueueinfo 0 the same
+recvmmsg 1 the same
+fanotify_init 3 the same
+fanotify_mark 0 the same
+prlimit64 0 the same
+name_to_handle_at 'EOVERFLOW' the same
+clock_adjtime 5 the same
+syncfs 0 the same
+sendmmsg 1 the same
+setns 0 the same
+process_vm_readv 5 the same
+kcmp 0 the same
+sched_setattr (0, 1) the same
+sched_getattr 0 the same
+renameat2 (0, None) the same
+seccomp 0 the same
+getrandom 9 the same
+memfd_create 3 the same
+execveat 'ENOENT' the same
+userfaultfd (3, 0) the same
+membarrier 'a mask' the same
+mlock2 0 the same
+copy_file_range 50 the same
+preadv2 5 the same
+preadv2 here 5 the same
+pwritev2 5 the same
+pkey_mprotect 0 the same
+pkey_free 'EINVAL' the same
+statx 0 the same
+pidfd_send_signal 0 the same
+io_uring_setup 3 the same
+io_uring_enter 0 the same
+io_uring_register 'ENXIO' the same
+open_tree 3 the same
+fsopen 3 the same
+fsconfig 0 the same
+fsmount 4 the same
+fspick 'EINVAL' the same
+move_mount 'EINVAL' the same
+pidfd_open 3 the same
+close_range (0, []) the same
+close_range all 0 the same
+openat2 3 the same
+pidfd_getfd 5 the same
+faccessat2 0 the same
+process_madvise 4096 the same
+epoll_pwait2 1 the same
+mount_setattr 0 the same
+landlock_create_ruleset 'a version' the same
+landlock_add_rule 0 the same
+landlock_restrict_self 0 the same
+process_mrelease 'EINVAL' the same
+futex_waitv 'EAGAIN' the same
+set_mempolicy_home_node 'ENOENT' the same
+cachestat 0 the same
+fchmodat2 0 the same
+futex_wake 0 the same
+futex_wait 'EAGAIN' the same
+futex_requeue 0 the same

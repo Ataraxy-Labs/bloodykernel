@@ -176,11 +176,16 @@ const HERE: u64 = 0xffffff9c
 @inline fn kept_flags(v: u32) -> u32 { v & ~0x803c3u32 }
 @inline fn shown_flags(v: u32) -> u32 { oflag(v.to_u64()).to_u32() }
 @inline fn oflag(v: u64) -> u64 { v & 0xffffffff & ~0x3c000u64 | (v & 0xc000) << 2 | (v & 0x30000) >> 2 }
+/// An argument that is an int is the lower half of its register: what a program left above it (libc's `syscall` leaves what lay on the stack) counts for nothing. Cut here, once for
+/// all calls: the frame itself stays as it is, for the program gets its registers back, and a filter or a debugger sees them whole.
+@overflow(wrap) @inline fn halved(s: Six, h: u64) -> Six {
+    Six { a: s.a & ((h & 1) - 1 | 0xffffffff), b: s.b & ((h >> 1 & 1) - 1 | 0xffffffff), c: s.c & ((h >> 2 & 1) - 1 | 0xffffffff), d: s.d & ((h >> 3 & 1) - 1 | 0xffffffff), e: s.e & ((h >> 4 & 1) - 1 | 0xffffffff), g: s.g & ((h >> 5 & 1) - 1 | 0xffffffff) }
+}
 /// x86's number and arguments, turned into the shared kernel's. Asked again for a waiting call, it says the same again.
 fn asked(mut w: World) -> u64 needs { std.Unsafe } {
     let f = w.c.frame
     let nr = r64(f + X_AX) & 0xffffffff
-    let six = six_at(f + X_DI) // di, si, dx, 10, 8, 9: in the order of the frame
+    let six = halved(six_at(f + X_DI), if nr < 470 { HALVES86[nr].to_u64() } else { 0 }) // di, si, dx, 10, 8, 9: in the order of the frame
     let a = six.a; let b = six.b; let c = six.c; let d = six.d; let e = six.e; let g = six.g
     let n: u64 = if nr < 470 { CALLS86[nr].to_u64() } else { 1999 }
     if n != 1999 && nr != 257 && nr != 293 && nr != 72 && nr != 9 && nr != 56 { return put(w, n, a, b, c, d, e, g) }
@@ -188,7 +193,8 @@ fn asked(mut w: World) -> u64 needs { std.Unsafe } {
         2 => put(w, 56, HERE, a, oflag(b), c, 0, 0),
         257 => put(w, 56, a, b, oflag(c), d, 0, 0),
         293 => put(w, 59, a, oflag(b), 0, 0, 0, 0),
-        72 => if b == 4 { put(w, 25, a, b, oflag(c), 0, 0, 0) } else { put(w, if b == 3 { 1072 } else { 25 }, a, b, c, 0, 0, 0) },
+        // fcntl's third is an address for locks, owners and hints, and an int for all others
+        72 => if b == 4 { put(w, 25, a, b, oflag(c), 0, 0, 0) } else { put(w, if b == 3 { 1072 } else { 25 }, a, b, if b >= 5 && b <= 7 || b >= 15 && b <= 17 || b >= 36 && b <= 38 || b >= 1035 && b <= 1038 { c } else { c & 0xffffffff }, 0, 0, 0) },
         9 => put(w, 222, a, b, c, d, e, g),
         56 => put(w, 220, a, b, c, e, d, 0),
         4 => put(w, 79, HERE, a, b, 0, 0, 0),
