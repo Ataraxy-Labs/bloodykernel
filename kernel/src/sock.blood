@@ -30,6 +30,8 @@ pub struct Sock {
     err: u32 = 0
     /// a connect that didn't wait has not been asked about yet
     fresh: bool = false
+    /// a connect that found the listener's queue full: the listener, and what the two ends are called there
+    knocks: Option<(u64, Ad, Ad)> = .None
     /// asked: what bind named itself, 1 the port and 2 the address; the rest is given up when the socket lets go of its other end
     /// bytes that wait for more (MSG_MORE, TCP_CORK, UDP_CORK): until when, and where a datagram is to go
     held: Vec<u8>, held_until: u64 = 0, held_on: bool = false, held_to: Vec<u8>
@@ -109,7 +111,10 @@ fn so_close(mut w: World, s: u64) needs { K, std.Unsafe } {
     w.socks[s].filter = []; w.socks[s].prog = 0; w.socks[s].pk = Pack {}
     if w.joined.len() > 0 { w.joined.retain({ x => x.sock != s }) }
     if ring != 0 { release_ino(mut w, ring) }
-    w.socks[s].live = false; w.socks[s].list = []; w.socks[s].have = 0; sock_pays(mut w, s); w.socks[s].came = []; w.socks[s].peer = 0; w.socks[s].name = []; w.socks[s].ino = 0; w.socks[s].st = 0
+    w.socks[s].live = false; w.socks[s].list = []; w.socks[s].have = 0; sock_pays(mut w, s); w.socks[s].came = []; w.socks[s].peer = 0; w.socks[s].name = []; w.socks[s].ino = 0
+    let ears = w.socks[s].st == 1
+    w.socks[s].st = 0
+    if ears { so_knocked(mut w, s) }
     aside(mut w)
     for c in waiting_ { let p = w.socks[c].peer; so_close(mut w, c); if p != 0 { w.socks[p - 1].err = 104; w.socks[p - 1].wr = true } }
     for x in all { file_drop(mut w, x.to_u64()) }
@@ -953,7 +958,7 @@ fn so_connect(mut w: World, f: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
         if w.socks[s].tls.len() > 0 { return -95 } // Linux has it so since a freed key was used after this
         let o = w.socks[s].peer
         if o != 0 { w.socks[o - 1].peer = 0; w.socks[o - 1].rd = true; w.socks[o - 1].wr = true; w.socks[o - 1].gone = true; w.socks[o - 1].err = 104; so_stir(mut w, o - 1) }
-        if w.socks[s].silent != 0 { w.socks[s].silent = 0; w.socks[s].err = 0; w.socks[s].fresh = false }; so_loose(mut w, s); w.socks[s].peer = 0; w.socks[s].rd = false; w.socks[s].wr = false; w.socks[s].list = []; w.socks[s].have = 0; sock_pays(mut w, s)
+        if w.socks[s].silent != 0 { w.socks[s].silent = 0; w.socks[s].knocks = .None; w.socks[s].err = 0; w.socks[s].fresh = false }; so_loose(mut w, s); w.socks[s].peer = 0; w.socks[s].rd = false; w.socks[s].wr = false; w.socks[s].list = []; w.socks[s].have = 0; sock_pays(mut w, s)
         return 0
     }
     if so_silent(w, s) { return -114 }
@@ -994,17 +999,44 @@ fn so_connect(mut w: World, f: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
     let l = if far { who_hears(w, k.to_u32(), 1, p.dst, p.src) } else { who_hears(w, k.to_u32(), 1, a, from_) }
     if l.is_none() && w.net && k == 0 && net != 0 { return OUTSIDE } // the first network's own sockets are the Mac's
     if l is .Some(q) {
+        let full = w.socks[q].came.len() > w.socks[q].backlog
+        if full && !nb {
+            // Linux does not answer who finds the queue full, and he asks again until there is room or his time is over
+            let most = w.socks[s].out_time
+            let r = so_wait(mut w, if most != 0 { most } else { KNOCKING }, false)
+            if r != -11 { return r }
+            if most == 0 { return -110 }
+        }
         w.socks[s].me = from_; w.socks[s].bound = true; w.socks[s].to = a; w.socks[s].began = true; w.socks[s].cmark = p.kept
+        let there = if far { p.dst } else { a }
+        let here = if far { p.src } else { from_ }
+        if full { let r = so_unheard(mut w, s, a, from_.port); w.socks[s].knocks = .Some((q, there, here)); return r }
         so_join(mut w, s, q)
-        if far { let x = w.socks[s].peer - 1; w.socks[x].me = p.dst; w.socks[x].to = p.src }
+        if far { let x = w.socks[s].peer - 1; w.socks[x].me = there; w.socks[x].to = here }
         if nb { w.socks[s].fresh = true; return -115 }
         return 0
     }
     if nb { w.socks[s].me = from_; w.socks[s].err = 111; w.socks[s].fresh = true; so_stir(mut w, s); return -115 } // it keeps the name it asked with
     -111
 }
+const KNOCKING: u64 = 134000000000
 /// Nobody answers: that is known now, but told only after as long as Linux tries.
-fn so_unheard(mut w: World, s: u64, a: Ad, port: u32) -> i64 needs { K } { w.socks[s].err = 110; w.socks[s].fresh = true; w.socks[s].silent = quiet_clock(w) + 134000000000; w.socks[s].to = a; w.socks[s].me.port = port; -115 }
+fn so_unheard(mut w: World, s: u64, a: Ad, port: u32) -> i64 needs { K } { w.socks[s].knocks = .None; w.socks[s].err = 110; w.socks[s].fresh = true; w.socks[s].silent = quiet_clock(w) + KNOCKING; w.socks[s].to = a; w.socks[s].me.port = port; -115 }
+/// There is room in a listener's queue, or it is no listener any more: who asked first comes in first, or all are refused.
+fn so_knocked(mut w: World, l: u64) needs { K } {
+    while w.socks[l].st != 1 || w.socks[l].came.len() <= w.socks[l].backlog {
+        let first: Option<u64> = .None
+        for i in 0..w.socks.len() { if w.socks[i].live && w.socks[i].silent != 0 && w.socks[i].knocks is .Some(k) { if k.0 == l && so_silent(w, i) && (if first is .Some(j) { w.socks[i].silent < w.socks[j].silent } else { true }) { first = .Some(i) } } }
+        let .Some(s) = first else { return }
+        let .Some(k) = w.socks[s].knocks else { return }
+        w.socks[s].knocks = .None; w.socks[s].silent = 0
+        if w.socks[l].st != 1 { w.socks[s].err = 111; so_stir(mut w, s); continue }
+        w.socks[s].err = 0
+        so_join(mut w, s, l)
+        let x = w.socks[s].peer - 1
+        w.socks[x].me = k.1; w.socks[x].to = k.2
+    }
+}
 fn so_accept(mut w: World, f: u64, va: u64, len_at: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
     if flags & ~0x80800u64 != 0 { return -22 }
     if fds_full(w) { return -24 } // and whoever waits there goes on waiting
@@ -1015,6 +1047,7 @@ fn so_accept(mut w: World, f: u64, va: u64, len_at: u64, flags: u64) -> i64 need
     let x = w.socks[s].came[0]
     if va != 0 { let b = own_name(w, x, true); let k = ad_out(mut w, b, va, len_at); if k < 0 { return k } }
     let _ = w.socks[s].came.try_remove(0)
+    if w.socks[s].came.len() == w.socks[s].backlog { so_knocked(mut w, s) } // it was full
     aside(mut w)
     let k = vx_accept(mut w, x, flags)
     if k != NOT_MINE { return k }
@@ -1458,6 +1491,7 @@ fn so_call2(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u6
             if !w.socks[s].bound { let any = any_of(fam); let p = any_port(mut w, s, any); w.socks[s].me = Ad { port: p, ..any }; w.socks[s].bound = true }
             else if fam != UNIX { for i in 0..w.socks.len() { if i != s && w.socks[i].live && w.socks[i].ns == w.socks[s].ns && w.socks[i].st == 1 && w.socks[i].fam != UNIX && w.socks[i].me.port == w.socks[s].me.port && clash(w, s, w.socks[s].me, i) && !(w.socks[s].reuse_port && w.socks[i].reuse_port) { return -98 } } }
             w.socks[s].st = 1; w.socks[s].backlog = std.num.min(b & 0xffffffff, 4096); w.socks[s].other = my_who(w)
+            so_knocked(mut w, s)
             0
         }
         202 => so_accept(mut w, f, b, c, 0),
@@ -1484,7 +1518,7 @@ fn so_call2(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u6
         210 => {
             if b > 2 { return -22 }
             if fam == NETLINK { return -95 }
-            if fam != UNIX && w.socks[s].st == 1 { if b != 1 { w.socks[s].st = 0; let left = w.socks[s].came.clone(); w.socks[s].came = []; for x in left { so_close(mut w, x) } }; w.events += 1; return 0 }
+            if fam != UNIX && w.socks[s].st == 1 { if b != 1 { w.socks[s].st = 0; let left = w.socks[s].came.clone(); w.socks[s].came = []; for x in left { so_close(mut w, x) }; so_knocked(mut w, s) }; w.events += 1; return 0 }
             if fam != UNIX && w.socks[s].st != 2 { if fam_ip(fam) { if b != 1 { w.socks[s].rd = true }; if b != 0 { w.socks[s].wr = true }; so_stir(mut w, s) }; return -107 } // it is an error, and is done
             if fam != UNIX && w.socks[s].typ == 1 && w.socks[s].wr && w.socks[s].rd && w.socks[s].gone { return -107 }
             held_out(mut w, s)

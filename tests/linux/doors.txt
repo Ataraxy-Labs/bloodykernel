@@ -1,0 +1,31 @@
+room for 0 answers {'EINPROGRESS'} inside [True, False, False, False]
+  outside: error 0 again EALREADY send EAGAIN name of the other end ENOTCONN state 2 port True
+  all came in 4 as many as were taken 4 error {0}
+room for 1 answers {'EINPROGRESS'} inside [True, True, False, False, False]
+  outside: error 0 again EALREADY send EAGAIN name of the other end ENOTCONN state 2 port True
+  all came in 5 as many as were taken 5 error {0}
+room for 3 answers {'EINPROGRESS'} inside [True, True, True, True, False, False, False]
+  outside: error 0 again EALREADY send EAGAIN name of the other end ENOTCONN state 2 port True
+  all came in 7 as many as were taken 7 error {0}
+room for 0 answers {'EINPROGRESS'} inside [True, False, False, False]
+  outside: error 0 again EALREADY send EAGAIN name of the other end ENOTCONN state 2 port True
+  all came in 4 as many as were taken 4 error {0}
+room for 1 answers {'EINPROGRESS'} inside [True, True, False, False, False]
+  outside: error 0 again EALREADY send EAGAIN name of the other end ENOTCONN state 2 port True
+  all came in 5 as many as were taken 5 error {0}
+room for 3 answers {'EINPROGRESS'} inside [True, True, True, True, False, False, False]
+  outside: error 0 again EALREADY send EAGAIN name of the other end ENOTCONN state 2 port True
+  all came in 7 as many as were taken 7 error {0}
+the listener goes
+  close who was outside hears ECONNREFUSED ECONNREFUSED
+  shutdown who was outside hears ECONNREFUSED ECONNREFUSED
+who is outside leaves
+  the one who stayed comes in True and nobody else TimeoutError
+a longer queue
+  lets them in [True, True, True, True]
+who can wait
+  come in at once 0
+  after room was made [0, 1, 2]
+with a limit of one second EINPROGRESS True then False
+  and later it is in True 0
+a signal ends the wait
