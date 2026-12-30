@@ -746,7 +746,7 @@ fn sys_lseek(mut w: World, fd: u64, off0: i64, how: u64) -> i64 needs { K, std.U
     let f = open_of(w, fd)
     if f == 0 { return -9 }
     let k = w.files[f].kind
-    if no_place(k) { return -29 }
+    if no_place(k) { return if how > 4 { -22 } else if k == F_COUNT || k == F_EPOLL || k == F_SIGNAL || k == F_TIMER || k == F_EARS || k == F_FAN || k == F_UFFD { 0 } else { -29 } } // with some of them Linux takes the call and does nothing
     if k == F_PATH { return -9 }
     if k == F_KMSG {
         if off != 0 { return -29 }

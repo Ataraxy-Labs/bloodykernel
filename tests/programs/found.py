@@ -98,3 +98,6 @@ T('long packets', lambda: (signal.alarm(20), big_packets(), signal.alarm(0))[1])
 def place():
     f = os.open('f', 0x200000); t = os.stat('f'); return [sc(*x) for x in ((91, f, 0o600), (93, f, 0, 0), (74, f), (75, f), (77, f, 0), (73, f, 2), (16, f, 0x541b, st), (306, f), (72, f, 4, 0), (72, f, 5, st), (280, f, 0, 0, 0))], [sc(*x) for x in ((5, f, st), (138, f, st), (72, f, 1, 0))], sc(72, f, 1030, 0) > 2, os.stat('f') == t
 T('O_PATH', place)
+
+def seeks(): m = ctypes.c_uint64(512); return [[sc(8, f, 5, h) for h in (0, 1, 2, 9)] for f in (sc(290, 0, 0), sc(291, 0), sc(289, -1, A(m), 8, 0), sc(283, 1, 0), sc(294, 0), os.pipe()[0])]
+T('places in what has none', seeks)

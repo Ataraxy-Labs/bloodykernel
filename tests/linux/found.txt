@@ -12,3 +12,4 @@ eventfd ('EINVAL', 'EINVAL', 8, 8)
 packets [b'ab', b'cd', 4096, 904, b'0123', b'z', b'xyz', 0, 'EAGAIN', 16, [], b'1', 1, 1, b'2', '0x4801', '0x800']
 long packets (25, 25, 0)
 O_PATH (['EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF'], [0, 0, 1], True, True)
+places in what has none [[0, 0, 0, 'EINVAL'], [0, 0, 0, 'EINVAL'], [0, 0, 0, 'EINVAL'], [0, 0, 0, 'EINVAL'], [0, 0, 0, 'EINVAL'], ['ESPIPE', 'ESPIPE', 'ESPIPE', 'EINVAL']]
