@@ -743,38 +743,43 @@ struct Elf { align: u64, pie: bool, entry: u64, segs: Vec<Seg>, phdr: u64, phnum
 fn read_elf(mut w: World, ino: u32) -> Option<Elf> needs { K, std.Unsafe } {
     let h = read_bytes(mut w, ino, 0, if w.rec_on { 4096 } else { 64 }) // what is written down stays the whole page
     if h.len() < 64 || h[0] != 127 || h[1] != 'E' || h[2] != 'L' || h[3] != 'F' || h[4] != 2 || h[5] != 1 || g16(h, 18) != MACHINE_ELF { return .None }
-    let kind = g16(h, 16)
-    let at_ = g64(h, 32)
-    let n = g16(h, 56)
-    if (kind != 2 && kind != 3) || g16(h, 54) != 56 || n == 0 || n > 64 || at_ > 1 << 40 { return .None }
+    // the words are read from a copy, where nobody changes them between two looks
+    let q = w.bounce
+    let _ = K.copy_in(q, h, 64)
+    let kind = r16(q + 16).to_u64()
+    let at_ = r64(q + 32)
+    let n = r16(q + 56).to_u64()
+    if (kind != 2 && kind != 3) || r16(q + 54) != 56 || n == 0 || n > 64 || at_ > 1 << 40 { return .None }
+    let e = Elf { align: PG, pie: kind == 3, entry: r64(q + 24), segs: [], phdr: 0, phnum: n, interp: [], exec_stack: false }
     let p = read_bytes(mut w, ino, at_, n * 56)
     if p.len() != n * 56 { return .None }
-    let e = Elf { align: PG, pie: kind == 3, entry: g64(h, 24), segs: [], phdr: 0, phnum: n, interp: [], exec_stack: false }
+    let _ = K.copy_in(q, p, n * 56)
     let last: u64 = 0
+    let name: (u64, u64) = (0, 0)
     for i in 0..n {
-        let b = p[i * 56..i * 56 + 56]
-        let t = g32(b, 0)
-        let off = g64(b, 8)
-        let va = g64(b, 16)
-        let file = g64(b, 32)
-        let mem = g64(b, 40)
+        let b = q + i * 56
+        let t = r32(b)
+        let off = r64(b + 8)
+        let va = r64(b + 16)
+        let file = r64(b + 32)
+        let mem = r64(b + 40)
         if t == 1 {
             if va >= LIMIT / 2 || mem >= LIMIT / 2 || file > mem || off >= 1 << 40 || off % PG != va % PG || va < last { return .None }
             last = va + mem
-            let al = g64(b, 48); if al > e.align && al & (al - 1) == 0 && al < 1 << 40 { e.align = al }
-            let f = g32(b, 4).to_u32()
+            let al = r64(b + 48); if al > e.align && al & (al - 1) == 0 && al < 1 << 40 { e.align = al }
+            let f = r32(b + 4)
             e.segs.push(Seg { va, off, file, mem, prot: f >> 2 & 1 | f & 2 | (f & 1) << 2 })
             if at_ >= off && at_ < off + file { e.phdr = va + (at_ - off) }
         }
-        if t == 3 {
-            if file < 2 || file > 4096 || off >= 1 << 40 { return .None }
-            e.interp = read_bytes(mut w, ino, off, file)
-            if e.interp.len() != file || e.interp[file - 1] != 0 { return .None }
-            let k: u64 = 0
-            while e.interp[k] != 0 { k += 1 }
-            // no name at all is a name nobody has
-            e.interp.truncate(std.num.max(k, 1))
-        }
+        if t == 3 { if file < 2 || file > 4096 || off >= 1 << 40 { return .None }; name = (off, file) }
+    }
+    if name.1 != 0 {
+        e.interp = read_bytes(mut w, ino, name.0, name.1)
+        if e.interp.len() != name.1 || e.interp[name.1 - 1] != 0 { return .None }
+        let k: u64 = 0
+        while e.interp[k] != 0 { k += 1 }
+        // no name at all is a name nobody has
+        e.interp.truncate(std.num.max(k, 1))
     }
     if e.segs.len() == 0 { .None } else { .Some(move e) }
 }
@@ -807,24 +812,28 @@ fn sys_exec(mut w: World, dir: u64, va: u64, argv: u64, envp: u64, flags: u64) -
     let rc = get_text(mut w, va, 4096, mut path)
     if rc < 0 { return rc }
     if flags & ~0x1100u64 != 0 { return -22 } // AT_EXECVE_CHECK (6.14) too: it asks, and must not start anything
-    let lists: Vec<Vec<Vec<u8>>> = []
+    let args: Vec<Vec<u8>> = []
     let total: u64 = 0
-    for v in [argv, envp] {
-        let out: Vec<Vec<u8>> = []
-        let i: u64 = 0
-        while v != 0 {
-            let .Some(p) = get64(mut w, v + i * 8) else { return -14 }
-            if p == 0 { break }
-            let s: Vec<u8> = []
-            let r = get_text(mut w, p, 131072, mut s)
-            if r == -36 { return -7 }
-            if r < 0 { return r }
-            total += s.len() + 9
-            if total > 2 << 20 { return -7 }
-            out.push(move s)
-            i += 1
-        }
-        lists.push(move out)
+    let i: u64 = 0
+    while argv != 0 {
+        let .Some(p) = get64(mut w, argv + i * 8) else { return -14 }
+        if p == 0 { break }
+        let s: Vec<u8> = []
+        let r = get_text(mut w, p, 131072, mut s)
+        if r == -36 { return -7 }
+        if r < 0 { return r }
+        total += s.len() + 9
+        if total > 2 << 20 { return -7 }
+        args.push(move s)
+        i += 1
+    }
+    let env = Texts { all: Vec.filled(4096, 0), n: 0, at: Vec.with_capacity(64) }
+    while envp != 0 {
+        let .Some(p) = get64(mut w, envp + env.at.len() * 8) else { return -14 }
+        if p == 0 { break }
+        let r = text_add(mut w, p, mut env)
+        if r < 0 { return r }
+        if total + env.n + env.at.len() * 8 > 2 << 20 { return -7 }
     }
     let ino: u32 = 0
     if path.len() == 0 && flags & 0x1000 != 0 { let f = open_of(w, dir); if f == 0 { return -9 }; w.at_m = w.files[f].m; ino = w.files[f].ino } else {
@@ -832,23 +841,40 @@ fn sys_exec(mut w: World, dir: u64, va: u64, argv: u64, envp: u64, flags: u64) -
         if rc < 0 { return rc }
         if flags & 0x100 != 0 && w.node(ino).kind == N_LINK { return -40 }
     }
-    let env = lists[1].clone()
-    let args = lists[0].clone()
     if args.len() == 0 { args.push([]) }
-    exec(mut w, ino, path, args, env)
+    exec(mut w, ino, path, move args, env)
+}
+/// The environment of a program that begins: its texts one behind the other, each with its zero byte, `n` bytes in all, and where each begins. Nobody looks at single ones, and there are often fifty.
+struct Texts { all: Vec<u8>, n: u64, at: Vec<u64> }
+fn text_room(mut x: Texts, n: u64) { while x.n + n > x.all.len() { let more: Vec<u8> = Vec.filled(x.all.len(), 0); x.all.push_bytes(more) } }
+fn text_add(mut w: World, va: u64, mut x: Texts) -> i64 needs { K, std.Unsafe } {
+    let from_ = x.n
+    let p = va
+    while true {
+        let h = user(mut w, p, false)
+        if h == 0 { return -14 }
+        let room = PG - p % PG
+        let n = text_len(h, room)
+        if x.n + n - from_ >= 131072 { return -7 }
+        text_room(mut x, n + 1)
+        let _ = K.copy_out(mut x.all[x.n..x.n + n], h, n)
+        x.n += n
+        if n < room { x.all[x.n] = 0; x.n += 1; x.at.push(from_); return 0 }
+        p += room
+    }
+    0
 }
 
 /// Replaces the current program. On an error before the point of no return the old one goes on.
-fn exec(mut w: World, first: u32, path: Vec<u8>, args0: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i64 needs { K, std.Unsafe } {
-    let args = args0.clone()
+fn exec(mut w: World, first: u32, path: Vec<u8>, move args0: Vec<Vec<u8>>, env: Texts) -> i64 needs { K, std.Unsafe } {
+    let args = args0
     let ino = first
     let depth: u64 = 0
     let set_ids = true
     let exe_m: u32 = 0
     let elf: Option<Elf> = .None
-    let name_from = path.clone()
     // what the last interpreter was asked for as; and from binfmt_misc: the file to hand over open, the one whose rights count, and that the first argument was kept
-    let now_ = path.clone(); let give: (u32, u32) = (0, 0); let whose: (u32, u32) = (0, 0); let kept0 = false
+    let now_: Vec<u8> = if w.runs_by.len() > 0 { path.clone() } else { [] }; let give: (u32, u32) = (0, 0); let whose: (u32, u32) = (0, 0); let kept0 = false
     while true {
         if ino == 0 || ino & PROC != 0 { return -13 }
         let n = w.node(ino)
@@ -1042,17 +1068,16 @@ fn exec(mut w: World, first: u32, path: Vec<u8>, args0: Vec<Vec<u8>>, env: Vec<V
     for i in 0..acts.len() { if w.procs[p].acts[i].handler == 1 { acts[i].handler = 1 } }
     w.procs[p].acts = acts
     let slash: u64 = 0
-    for i in 0..name_from.len() { if name_from[i] == '/' { slash = i + 1 } }
-    w.tasks[t].name = std.text.from_utf8_lossy(name_from[slash..std.num.min(name_from.len(), slash + 15)])
+    for i in 0..path.len() { if path[i] == '/' { slash = i + 1 } }
+    w.tasks[t].name = std.text.from_utf8_lossy(path[slash..std.num.min(path.len(), slash + 15)])
     w.tasks[t].alt = 0; w.tasks[t].alt_size = 0; w.tasks[t].alt_flags = 2; w.tasks[t].clear_tid = 0; w.tasks[t].robust = 0
     // the stack: texts at the top, then the tables that point at them
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    let argp: Vec<u64> = []
-    let envp: Vec<u64> = []
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(env.n + 1024)
+    let argp: Vec<u64> = Vec.with_capacity(args.len())
     for x in args { argp.push(b.len()); b.push_bytes(x); b.push_byte(0) }
     w.procs[p].line = b.view_of().to_vec()
     let mid = b.len()
-    for x in env { envp.push(b.len()); b.push_bytes(x); b.push_byte(0) }
+    b.push_bytes(env.all[..env.n])
     w.procs[p].env = b.view_range(mid, b.len()).to_vec()
     let fn_at = b.len(); b.push_bytes(path); b.push_byte(0)
     let plat = b.len(); b.push_str(MACHINE); b.push_byte(0)
@@ -1061,20 +1086,20 @@ fn exec(mut w: World, first: u32, path: Vec<u8>, args0: Vec<Vec<u8>>, env: Vec<V
     while b.len() % 16 != 0 { b.push_byte(0) }
     let rnd = b.len(); b.push_u64_le(r1); b.push_u64_le(r2)
     let texts = stack - 16 - (b.len() + 15) / 16 * 16 - (if chance == 0 { 0 } else { random_word(mut w) % PG / 16 * 16 })
-    let q = w.procs[p].clone()
+    let ids = (w.procs[p].uid, w.procs[p].euid, w.procs[p].gid, w.procs[p].egid)
     let me_t = w.cur
     if me_t < w.tasks.len() { w.tasks[me_t].rs = 0 }
-    let aux0: [(u64, u64); 23] = [(27, 28), (28, 32), (3, base + e.phdr), (4, 56), (5, e.phnum), (6, PG), (7, ld_base), (8, if kept0 { 1 } else { 0 }), (9, base.wrapping_add(e.entry)), (11, uid_seen(w, q.uid).to_u64()), (12, uid_seen(w, q.euid).to_u64()), (13, gid_seen(w, q.gid).to_u64()), (14, gid_seen(w, q.egid).to_u64()),
+    let aux0: [(u64, u64); 23] = [(27, 28), (28, 32), (3, base + e.phdr), (4, 56), (5, e.phnum), (6, PG), (7, ld_base), (8, if kept0 { 1 } else { 0 }), (9, base.wrapping_add(e.entry)), (11, uid_seen(w, ids.0).to_u64()), (12, uid_seen(w, ids.1).to_u64()), (13, gid_seen(w, ids.2).to_u64()), (14, gid_seen(w, ids.3).to_u64()),
         (16, hwcap(w)), (26, hwcap2(w)), (17, 100), (25, texts + rnd), (31, texts + fn_at), (23, if secure { 1 } else { 0 }), (15, texts + plat), (51, sig_room(w)), (if w.quick { 33 } else { 0 }, if w.quick { vdso } else { 0 }), (0, 0)]
     let aux: Vec<(u64, u64)> = if handed >= 0 { [(2, handed.to_u64())] } else { [] }
     for x in aux0 { aux.push(x) }
-    let words = 1 + args.len() + 1 + env.len() + 1 + aux.len() * 2
+    let words = 1 + args.len() + 1 + env.at.len() + 1 + aux.len() * 2
     let sp = (texts - words * 8) / 16 * 16
     let s: std.bytes.Bytes = std.bytes.Bytes.with_capacity(words * 8)
     s.push_u64_le(args.len())
     for x in argp { s.push_u64_le(texts + x) }
     s.push_u64_le(0)
-    for x in envp { s.push_u64_le(texts + x) }
+    for x in env.at { s.push_u64_le(texts + mid + x) }
     s.push_u64_le(0)
     let av: Vec<u8> = []
     for x in aux { s.push_u64_le(x.0); s.push_u64_le(x.1); av.push_u64_le(x.0); av.push_u64_le(x.1) }
@@ -1173,7 +1198,9 @@ fn launch(mut w: World, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>, cwd: [u8]) -> i64
         }
     }
     if ino == 0 { return -2 }
-    exec(mut w, ino, path, args, env)
+    let texts = Texts { all: Vec.filled(4096, 0), n: 0, at: [] }
+    for x in env { text_room(mut texts, x.len() + 1); texts.at.push(texts.n); for c in x { texts.all[texts.n] = c; texts.n += 1 }; texts.all[texts.n] = 0; texts.n += 1 }
+    exec(mut w, ino, path, args.clone(), texts)
 }
 /// What the whole program was sent and this task shuts out from now on is for another thread, which may sleep outside `near`.
 fn new_mask(mut w: World, t: u64, m: u64) { if w.procs[w.tasks[t].proc].pending & m & ~w.tasks[t].mask != 0 { w.stir += 1 }; w.tasks[t].mask = m }
