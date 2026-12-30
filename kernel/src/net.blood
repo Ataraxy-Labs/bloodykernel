@@ -268,15 +268,12 @@ fn net_connect(mut w: World, f: u64, va: u64, n: u64) -> i64 needs { K, std.Unsa
             for l in 1..w.files.len() { if w.files[l].refs > 0 && w.files[l].lis != 0 && w.files[l].kind == F_NET && w.files[l].port == port && w.files[l].netns == w.files[f].netns {
                 let six = w.files[l].b & 255 == 10
                 if six != !old && !(six && w.files[l].lis == 2 && w.files[l].b & 0x200 == 0) { continue }
-                let mine = (w.files[f].b & 255).to_u32()
-                w.files[f].fam = mine
-                w.files[l].fam = if six { 10 } else { 2 }
-                let r = inner_join(mut w, f, l)
-                if r == 0 { if old && mine == 10 { w.files[f].who = [1] }; if old && six { let x = w.files[l].came[w.files[l].came.len() - 1].to_u64(); w.files[x].who = [1] } }
-                if w.files[l].lis == 2 { w.files[l].fam = 0 }
+                let to = if r8(w.small + 1025) == 2 { Ad { lo: V4 | be(raw_bytes(w.small + 1028, 4), 0, 4), port } } else { let b = raw_bytes(w.small + 1032, 16); Ad { hi: be(b, 0, 8), lo: be(b, 8, 8), port } }
+                if is_any(to) { to = Ad { port, ..near(to) } }
+                inner_join(mut w, f, l, to)
                 // the other end is there at once, but a program that doesn't wait is told to look later, as in Linux
-                if r == 0 && w.files[f].flags & O_NONBLOCK != 0 { w.files[f].fresh = true; return -115 }
-                return r
+                if w.files[f].flags & O_NONBLOCK != 0 { let s = w.files[f].a; w.socks[s].fresh = true; return -115 }
+                return 0
             } }
             // a program that doesn't wait hears of it when it looks
             if w.files[f].flags & O_NONBLOCK != 0 { w.files[f].err = 111; w.events += 1; if net_logs() { let h = w.files[f].a; net_came(mut w, h, 3) }; net_dry(mut w, f, IN | OUT); return -115 }
@@ -353,9 +350,33 @@ fn net_set(mut w: World, f: u64, level: u64, name: u64, va: u64, n: u64) -> i64 
     if k < 0 { return -92 }
     if !from_user(mut w, s, va, n) { return -14 }
     if level == 41 && name == 26 { w.files[f].b = w.files[f].b & ~0x200u64 | (if r32(s) != 0 { 0x200 } else { 0 }) }
-    if k == 0 { return 0 }
-    if K.setsockopt(w.files[f].a.to_i32(), l, k, s, n.to_u32()) != 0 { return host_error() }
+    if k != 0 && K.setsockopt(w.files[f].a.to_i32(), l, k, s, n.to_u32()) != 0 { return host_error() }
+    if is_stream(w, f) && n >= 4 { opt_note(mut w, f, level << 32 | name, r32(s)); if level == 1 && name == 13 && n >= 8 { opt_note(mut w, f, LINGER_S, r32(s + 4)) } }
     0
+}
+/// Said about a TCP socket before it is known where its other end is: should that be inside, the network below forgets it (opts_move).
+fn opt_note(mut w: World, f: u64, key: u64, v: u32) { w.files[f].opts.retain({ x => x.0 != key }); w.files[f].opts.push((key, v)) }
+const LINGER_S: u64 = 1 << 32 | 1 << 31 | 13 // SO_LINGER's second word
+/// The end `s` of a connection keeps what was said about the socket it began as; what a listener gives out keeps what was said about the listener.
+fn opts_move(mut w: World, f: u64, s: u64) {
+    for x in w.files[f].opts.clone() {
+        let level = x.0 >> 32; let name = x.0 & 0xffffffff; let v = x.1.to_u64()
+        if x.0 == LINGER_S { continue }
+        if level == 1 {
+            let twice = std.num.min(v & 0x7fffffff, SOCK_ROOM) * 2
+            match name {
+                2 => { w.socks[s].reuse = v != 0; continue }
+                7 | 32 => { w.socks[s].snd = std.num.max(twice, 4608); continue }
+                8 | 33 => { w.socks[s].rcv = std.num.max(twice, 2304); continue }
+                13 => { let t: u64 = 0; for y in w.files[f].opts { if y.0 == LINGER_S { t = y.1.to_u64() } }; opt_put(mut w, s, 1, 13, v | t << 32, 0); continue }
+                15 => { w.socks[s].reuse_port = v != 0; continue }
+                38 => { w.socks[s].proto = MPTCP; continue }
+                _ => {}
+            }
+        }
+        if level == 41 && name == 26 { w.socks[s].v6only = v != 0 }
+        if opt_known(w, s, level, name) is .Some(k) { opt_put(mut w, s, level, name, if k.1 == 1 { if v != 0 { 1 } else { 0 } } else { v }, 0) }
+    }
 }
 fn net_get(mut w: World, f: u64, level: u64, name: u64, va: u64, len_at: u64) -> i64 needs { K, std.Unsafe } {
     if level == 1 && name == 28 { return if w.files[f].fam != 0 { inner_name(mut w, f, true, va, len_at) } else { let fd = OPFD; let was = w.op_file; w.op_file = f; let k = net_call(mut w, 205, fd, va, len_at, 0, 0, 0); w.op_file = was; k } }
@@ -429,26 +450,30 @@ fn port_taken(w: World, f: u64, port: u32, inside: bool) -> bool {
     }
     false
 }
-/// Two ends of one connection inside this Linux: `f` becomes one, the other waits in the listener's queue.
-fn inner_join(mut w: World, f: u64, l: u64) -> i64 needs { K, std.Unsafe } {
-    let net = w.files[f].kind == F_NET
-    if net { let _ = K.close(w.files[f].a.to_i32()) }
-    if net && w.files[f].port == 0 { w.next_port = if w.next_port >= 60999 { 32768 } else { w.next_port + 1 }; w.files[f].port = w.next_port }
-    let a = pipe_new(mut w); w.pipes[a].readers = 1; w.pipes[a].writers = 1; w.pipes[a].room = if net { 1048576 } else { 212992 }
-    let b = pipe_new(mut w); w.pipes[b].readers = 1; w.pipes[b].writers = 1; w.pipes[b].room = w.pipes[a].room
-    let p = w.procs[me(w)].clone()
-    let x = file_new(mut w, F_PAIR, 0, 2)
-    w.files[x].a = b; w.files[x].b = a; w.files[x].fam = w.files[l].fam; w.files[x].port = w.files[l].port; w.files[x].peer = w.files[f].port; w.files[x].who = w.files[l].who.clone(); w.files[x].from_ = w.files[f].who.clone(); w.files[x].o_pid = p.pid; w.files[x].o_uid = p.euid; w.files[x].o_gid = p.egid
-    w.files[f].kind = F_PAIR
-    w.files[f].a = a; w.files[f].b = b; w.files[f].peer = w.files[l].port; w.files[f].from_ = w.files[l].who.clone(); w.files[f].o_pid = w.files[l].o_pid; w.files[f].o_uid = w.files[l].o_uid; w.files[f].o_gid = w.files[l].o_gid
-    w.files[f].want = 0
-    if w.files[f].fam == 0 { w.files[f].fam = w.files[l].fam }
+/// Two ends of one connection inside this Linux: `f` becomes one, the other waits in the listener's queue. From here on both are sockets of sock.blood, as on a machine without a card.
+fn inner_join(mut w: World, f: u64, l: u64, called: Ad) needs { K, std.Unsafe } {
+    let _ = K.close(w.files[f].a.to_i32())
+    if w.files[f].port == 0 { w.next_port = if w.next_port >= 60999 { 32768 } else { w.next_port + 1 }; w.files[f].port = w.next_port }
+    let ns = w.files[f].netns
+    let to = called; let src = Ad {}
+    if to_here(w, ns, mut to, mut src) < 0 || is_any(src) { src = to }
+    let s = so_new(mut w, (w.files[f].b & 255).to_u32(), 1, 6)
+    let q = so_new(mut w, (w.files[l].b & 255).to_u32(), 1, 6)
+    let i = my_who(w)
+    w.socks[s].st = 2; w.socks[s].peer = q + 1; w.socks[s].bound = true; w.socks[s].me = Ad { port: w.files[f].port, ..src }; w.socks[s].to = to; w.socks[s].began = true; w.socks[s].ns = ns
+    w.socks[s].other = Cred { pid: w.files[l].o_pid, uid: w.files[l].o_uid, gid: w.files[l].o_gid }; w.socks[s].in_time = w.files[f].in_time; w.socks[s].out_time = w.files[f].out_time
+    w.socks[q].st = 2; w.socks[q].peer = s + 1; w.socks[q].bound = true; w.socks[q].me = to; w.socks[q].to = w.socks[s].me; w.socks[q].ns = ns; w.socks[q].other = i
+    w.socks[q].uid = w.files[l].o_uid; w.socks[q].gid = w.files[l].o_gid; w.socks[q].in_time = w.files[l].in_time; w.socks[q].out_time = w.files[l].out_time
+    opts_move(mut w, f, s); opts_move(mut w, l, q)
+    if w.socks[s].proto == MPTCP { w.socks[s].mp = if w.socks[q].proto == MPTCP { MP_FULL } else { MP_FELL }; w.socks[q].mp = if w.socks[q].proto == MPTCP { MP_FULL } else { 0 } } else if w.socks[q].proto == MPTCP { w.socks[q].proto = 6 }
+    let x = file_new(mut w, F_SO, 0, 2)
+    w.files[x].a = q
+    w.files[f].kind = F_SO; w.files[f].a = s; w.files[f].b = 0; w.files[f].netns = 0; w.files[f].want = 0; w.files[f].port = 0
     w.files[l].came.push(x.to_u32())
     net_dry(mut w, l, IN)
-    if net { w.eyes_gen += 1 }
-    if net_logs() && w.files[l].kind == F_NET { let h = w.files[l].a; net_came(mut w, h, 1) }
+    w.eyes_gen += 1
+    if net_logs() { let h = w.files[l].a; net_came(mut w, h, 1) }
     w.events += 1
-    0
 }
 fn inner_accept(mut w: World, f: u64, va: u64, len_at: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
     if flags & ~0x80800u64 != 0 { return -22 }
@@ -456,7 +481,7 @@ fn inner_accept(mut w: World, f: u64, va: u64, len_at: u64, flags: u64) -> i64 n
     let _ = w.files[f].came.try_remove(0)
     w.files[x].flags = 2 | (flags & 0x800).to_u32()
     w.events += 1 // room for the next one
-    if va != 0 { let k = inner_name(mut w, x, true, va, len_at); if k < 0 { file_drop(mut w, x); return k } }
+    if va != 0 { let n = own_name(w, w.files[x].a, true); let k = ad_out(mut w, n, va, len_at); if k < 0 { file_drop(mut w, x); return k } }
     fd_new(mut w, x, flags & 0x80000 != 0, 0)
 }
 /// An end's own address or the other's.
