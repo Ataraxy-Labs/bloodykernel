@@ -35,3 +35,8 @@ half of O_SYNC 0x109000
 O_NOATIME ("(0, 'EPERM', 'EPERM')", 0)
 a few edges (0, 'EINVAL', 'EINVAL', [0, 0, 'EINVAL', 'EINVAL'])
 letters over UDP ['EAGAIN', 'EINVAL']
+copies in the kernel ([1000003, True, 1000003, 900000, 900005], 700000, 700003, 700000, True, 3000000)
+a file to itself [(1000, 1000, 1100, 'f297d453'), (300000, 300000, 370000, '0e54c062'), (100, 100, 300, '3e35912a'), ('EINVAL', 0, 50, '85ea49ba'), (70000, 70000, 140001, '28472d8c')]
+a file to a socket [(1000003, True, 1000003), (1000003, True, 1000003)]
+a signal while the kernel sends [('(True, True, True)', 0), ('(True, True, True)', 0), ('(True, True, True)', 0), ('(True, True, True)', 0), ('(True, True, True)', 0), ('(True, True, True)', 0)]
+into a pipe ([65536, 'EAGAIN', 61440, 'EAGAIN', 4096, 'EAGAIN', 'EAGAIN', 'EAGAIN', 'EAGAIN', 'EAGAIN', 65536, 65536, 'EAGAIN', 65436, 'EAGAIN', 160, 0], [0, 0, 'EBADF'], 'ESPIPE')

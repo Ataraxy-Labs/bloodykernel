@@ -1511,14 +1511,47 @@ fn far_apart(mut w: World, a: u64, b: u64) -> bool needs { K, std.Unsafe } {
     if w.mounted && m != 0 && o != 0 && m < w.mnts.len() && o < w.mnts.len() { return w.mnts[m].sb != w.mnts[o].sb }
     w.node(x).sb != w.node(y).sb
 }
-/// Copies between two files inside the kernel: sendfile and copy_file_range.
+/// How many pieces of 64 KiB a copy between files moves before others get the lock.
+const COPY_TURN: u64 = 16
+/// Copies between two files inside the kernel: sendfile and copy_file_range. All that was asked for, a piece at a time: what a waiting piece moved stands in `done`, what the pieces before it moved in `copied`.
 fn sys_copy(mut w: World, from_: u64, to: u64, off_in: u64, off_out: u64, want: u64, range: bool) -> i64 needs { K, std.Unsafe } {
+    let t = w.cur
+    let b = open_of(w, to)
+    // nothing waits where these end, so they stop by themselves
+    let turns = !w.fixed && !w.rec_on && b != 0 && (w.files[b].kind == F_REG || w.files[b].kind == F_NULL || w.files[b].kind == F_LOOP)
+    let since: u64 = 0
+    if turns { since = quiet_clock(w); w.tasks[t].deadline = 0 }
+    if w.tasks[t].copied == 0 { w.tasks[t].copied_of = std.num.min(want, 0x7ffff000) }
+    let left = COPY_TURN
+    while true {
+        let sent = w.tasks[t].copied
+        let all = true
+        let k = copy_piece(mut w, from_, to, off_in, off_out, if range && sent == 0 { want } else { w.tasks[t].copied_of - sent }, range, sent == 0, mut all)
+        if k == BLOCK || k < 0 && w.disk_held { return k } // the next page is still on its way from the disk
+        if k < 0 { return if sent > 0 { sent.to_i64() } else { k } }
+        sent += k.to_u64()
+        if k == 0 || !all || sent >= w.tasks[t].copied_of { return sent.to_i64() }
+        w.tasks[t].copied = sent; w.tasks[t].done = 0
+        left -= 1
+        if turns && left == 0 {
+            let now = quiet_clock(w)
+            w.tasks[t].deadline = now + 1 + now.saturating_sub(since) * fill_share(w, t, now) / 8
+            return BLOCK // a signal ends it here, as in Linux between two pieces
+        }
+    }
+    0
+}
+/// One piece of a copy. `first`: how much there is in all is looked at now. `all`: whether the other side took the whole piece.
+fn copy_piece(mut w: World, from_: u64, to: u64, off_in: u64, off_out: u64, most: u64, range: bool, first: bool, mut all: bool) -> i64 needs { K, std.Unsafe } {
+    let want = most
     let a = open_of(w, from_)
     let b = open_of(w, to)
     if a == 0 || b == 0 { return -9 }
     if range && (w.files[a].kind == F_DIR || w.files[b].kind == F_DIR) { return -21 }
     if range && (w.files[a].kind != F_REG || w.files[b].kind != F_REG) { return -22 }
-    if w.files[a].flags & 3 == 1 || w.files[b].flags & 3 == 0 { return -9 }
+    if w.files[a].flags & 3 == 1 { return -9 }
+    if off_in != 0 && !range && no_place(w.files[a].kind) { return -29 }
+    if w.files[b].flags & 3 == 0 { return -9 }
     if !can_give(w, a) || (range && (w.files[a].kind != F_REG || w.files[b].kind != F_REG)) { return -22 }
     // writing to a file opened for appending: Linux says no, and cat then writes by itself
     if w.files[b].flags & O_APPEND != 0 { return if range { -9 } else { -22 } }
@@ -1526,16 +1559,33 @@ fn sys_copy(mut w: World, from_: u64, to: u64, off_in: u64, off_out: u64, want: 
     if w.files[a].kind == F_REG && w.node(src).kind != N_FILE && (range || w.node(src).kind != N_BLOCK) { return -22 }
     if range && far_apart(mut w, a, b) { return -18 }
     let pos = if off_in != 0 { get64(mut w, off_in) ?? { return -14 } } else { w.pos_of(a) }
+    if range && first {
+        let to_ = if off_out != 0 { get64(mut w, off_out) ?? { return -14 } } else { w.pos_of(b) }
+        if pos.wrapping_add(want) < pos || to_.wrapping_add(want) < to_ { return -75 }
+        if to_ >> 63 != 0 { return -22 }
+    }
     if pos >> 63 != 0 { return -22 }
     // the place is written back even when nothing was moved, so it must be ours to write
     if off_in != 0 && !range && !put64(mut w, off_in, pos) { return -14 }
     let t = w.cur
-    let n = std.num.min(want, 65536)
-    if range && w.files[b].ino == src {
-        // how much there is to copy counts, not how much was asked for; and that is known only for the whole, not for our piece of it
-        let to_ = if off_out != 0 { get64(mut w, off_out) ?? { return -14 } } else { w.pos_of(b) }
-        let long = std.num.min(want, w.node(src).size.saturating_sub(pos))
-        if to_ < pos.saturating_add(long) && pos < to_.saturating_add(long) { return -22 }
+    if range && first {
+        // how much there is to copy counts, not how much was asked for, and not what the copy itself adds
+        want = std.num.min(std.num.min(want, 0x7ffff000), w.node(src).size.saturating_sub(pos)); w.tasks[t].copied_of = want
+        if w.files[b].ino == src {
+            let to_ = if off_out != 0 { get64(mut w, off_out) ?? { return -14 } } else { w.pos_of(b) }
+            if to_ < pos.saturating_add(want) && pos < to_.saturating_add(want) { return -22 }
+        }
+    }
+    // up to the end of a page, sixteen of them at most: a file that is sent to itself shows it
+    let n = std.num.min(want, 65536 - pos % PG)
+    if pipe_writes(w.files[b].kind) {
+        // a page of the file takes a page's place in the pipe
+        let q = w.files[b].a
+        if w.pipes[q].readers == 0 { return nobody_reads(mut w) }
+        let room = pipe_free(w, q) / PG * PG
+        if room > 0 { room -= pos % PG }
+        if room == 0 { return if w.files[b].flags & O_NONBLOCK != 0 { -11 } else { BLOCK } }
+        n = std.num.min(n, room); all = false
     }
     let kind = w.files[b].kind
     // from one file to another the pages are copied as they lie, not into a row of bytes first: that took three to five times as long as Linux takes
@@ -1576,8 +1626,16 @@ fn sys_copy(mut w: World, from_: u64, to: u64, off_in: u64, off_out: u64, want: 
         k = so_give(mut w, b, move part, false)
         if k < 0 { return k }
     } else { return -22 }
+    if k.to_u64() < long && !w.disk_held { all = false } // less because the next page is still on its way from the disk: the next piece waits for it
     if off_in != 0 { if !put64(mut w, off_in, pos + k.to_u64()) { return -14 } } else { w.pos_to(a, pos + k.to_u64()) }
     k
+}
+/// A signal ends a waiting sendfile, copy_file_range or splice: what the other side has of the last piece is gone from here, too. How much went in all.
+fn copy_cut(mut w: World, nr: u64, part: u64) -> u64 needs { K, std.Unsafe } {
+    let a = open_of(w, arg(w, if nr == 71 { 1 } else { 0 })); let off = arg(w, 2)
+    if nr == 76 { if part > 0 && a != 0 && w.files[a].kind != F_SO && pipe_reads(w.files[a].kind) { let p = w.files[a].a; let _ = pipe_out(mut w, p, part) }; return part }
+    if nr == 71 && part > 0 && a != 0 { if off != 0 { if get64(mut w, off) is .Some(p) { let _ = put64(mut w, off, p + part) } } else { let p = w.pos_of(a); w.pos_to(a, p + part) } }
+    (if nr == 71 { part } else { 0 }) + w.tasks[w.cur].copied
 }
 
 /// What a new pipe holds: less when the most an ordinary user may ask for was set lower.

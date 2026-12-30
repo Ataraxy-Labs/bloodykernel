@@ -200,3 +200,46 @@ def letters_out(): # over UDP: there are no urgent ones, and a word beside a mes
         except OSError as e: o.append(errno.errorcode[e.errno])
     return o[:2]
 T('letters over UDP', letters_out)
+
+# bytes that the kernel moves by itself: all that was asked for, and both sides agree on how many when a signal came
+import socket, threading, fcntl, hashlib
+BIG = bytes(i * 7 % 251 for i in range(1000003))
+def big(): open('big', 'wb').write(BIG); return os.open('big', 0)
+def lo(): fcntl.ioctl(socket.socket(2, 2), 0x8914, struct.pack('16sh14s', b'lo', 0x49, b''))
+def copies():
+    f = big(); g = os.open('out', 0x242, 0o600); n = os.open('/dev/null', 1); p, q = ctypes.c_uint64(5), ctypes.c_uint64(0)
+    o = [sc(40, g, f, 0, 2000000), open('out', 'rb').read() == BIG, os.lseek(f, 0, 1), sc(40, n, f, ctypes.byref(p), 900000), p.value]; os.ftruncate(g, 0); p.value = 3
+    return o, sc(326, f, ctypes.byref(p), g, ctypes.byref(q), 700000, 0), p.value, q.value, open('out', 'rb').read() == BIG[3:700003], sc(40, n, os.open('/dev/zero', 0), 0, 3000000)
+T('copies in the kernel', copies)
+def itself(): # sendfile sees what it adds itself, copy_file_range does not
+    o = []
+    for n, size, at, want in ((40, 100, 100, 1000), (40, 70000, 70000, 300000), (326, 100, 200, 1000), (326, 100, 50, 1000), (326, 70000, 70001, 300000)):
+        open('s', 'wb').write(BIG[:size]); a = os.open('s', 2); b = os.open('s', 2); os.lseek(b, at, 0); r = sc(40, b, a, 0, want) if n == 40 else sc(326, a, 0, b, 0, want, 0); o.append((r, os.lseek(a, 0, 1), os.lseek(b, 0, 1), hashlib.md5(open('s', 'rb').read()).hexdigest()[:8])); os.close(a); os.close(b)
+    return o
+T('a file to itself', itself)
+def tcp(): lo(); l = socket.create_server(('127.0.0.1', 0)); a = socket.create_connection(l.getsockname()); return a, l.accept()[0]
+def through(mk):
+    a, b = mk(); f = big(); got = []
+    def rd():
+        while x := b.recv(50000): got.append(x)
+    t = threading.Thread(target=rd); t.start(); r = sc(40, a.fileno(), f, 0, 5000000); a.shutdown(1); t.join(); return r, b''.join(got) == BIG, os.lseek(f, 0, 1)
+T('a file to a socket', lambda: [through(m) for m in (socket.socketpair, tcp)])
+def there(b): # all that has come
+    b.setblocking(False); n = b''; time.sleep(.3)
+    while 1:
+        try: x = b.recv(1 << 20)
+        except BlockingIOError: return n
+        n += x; time.sleep(.05)
+def cut_short(mk, how):
+    a, b = mk(); a.setsockopt(1, 7, 9000); f = big(); p = ctypes.c_uint64(0); r, w = os.pipe(); sc(72, w, 1031, 1 << 20); os.write(w, BIG[:900000]); os.close(w); signal.signal(signal.SIGALRM, lambda *x: None); signal.setitimer(signal.ITIMER_REAL, .5)
+    k = sc(40, a.fileno(), f, ctypes.byref(p) if how == 1 else 0, 1000000) if how < 2 else sc(275, r, 0, a.fileno(), 0, 900000, 0)
+    at = p.value if how == 1 else os.lseek(f, 0, 1) if how == 0 else 900000 - sum(len(x) for x in iter(lambda: os.read(r, 99999), b'')); n = there(b); return type(k) == int and 0 < k < 900000, at == k, n == BIG[:k]
+T('a signal while the kernel sends', lambda: [child(lambda: cut_short(m, how)) for m in (socket.socketpair, tcp) for how in range(3)])
+def to_pipe(): # a page of a file, or a piece of a page, takes a page's place
+    o = []; f = big(); m = mmap.mmap(-1, 1 << 18); at = A(ctypes.c_char.from_buffer(m))
+    for had in (0, 100, 61440, 61441, 65536):
+        r, w = os.pipe2(2048); os.write(w, b'x' * had); os.lseek(f, 0, 0); o += [sc(40, w, f, 0, 200000), sc(275, f, 0, w, 0, 100, 0)]
+    r, w = os.pipe(); os.lseek(f, 0, 0); o += [sc(40, w, f, 0, 200000)]; V = lambda *v: struct.pack('QQ' * len(v), *[x for y in v for x in y])
+    for v in (V((at, 200000)), V((at + 100, 200000)), V(*[(at + i * 4096, 10) for i in range(20)])): r, w = os.pipe(); o += [sc(278, w, v, len(v) // 16, 2), sc(278, w, v, len(v) // 16, 2) if len(v) < 99 else 0]
+    return o, [sc(278, x, 0, 0, 0) for x in (f, r, 99)], sc(40, w, r, st, 5)
+T('into a pipe', to_pipe)

@@ -127,10 +127,12 @@ fn sys_splice(mut w: World, a: u64, off_a: u64, b: u64, off_b: u64, n: u64, flag
     if flags & 0xfffffff0 != 0 { return -22 }
     let x = open_of(w, a)
     let y = open_of(w, b)
-    if x == 0 || y == 0 || !can_read(w, x) || !can_write(w, y) { return -9 }
+    if x == 0 || y == 0 || (w.files[x].flags | w.files[y].flags) & O_PATH != 0 { return -9 }
+    // either end of a pipe has no place, which is asked before what it is open for
+    if off_a != 0 && (pipe_reads(w.files[x].kind) || pipe_writes(w.files[x].kind)) || off_b != 0 && (pipe_reads(w.files[y].kind) || pipe_writes(w.files[y].kind)) { return -29 }
+    if !can_read(w, x) || !can_write(w, y) { return -9 }
     let from_pipe = pipe_reads(w.files[x].kind)
     let to_pipe = pipe_writes(w.files[y].kind)
-    if (from_pipe && off_a != 0) || (to_pipe && off_b != 0) { return -29 }
     if !from_pipe && !to_pipe { return -22 }
     let nb = flags & 2 != 0
     if to_pipe {
@@ -146,6 +148,7 @@ fn sys_splice(mut w: World, a: u64, off_a: u64, b: u64, off_b: u64, n: u64, flag
         let room = pipe_free(w, q)
         if room < PG { return if nb_to { -11 } else { BLOCK } }
         let most = std.num.min(std.num.min(n, room), 65536)
+        if kind == F_REG { most = std.num.min(most, room / PG * PG - pos % PG) } // a page of the file takes a page's place
         let part: Vec<u8> = []
         if from_pipe || kind == F_PAIR {
             let p = w.files[x].a
@@ -237,15 +240,15 @@ fn sys_vmsplice(mut w: World, fd: u64, va: u64, count: u64, flags: u64) -> i64 n
     let f = open_of(w, fd)
     if f == 0 { return -9 }
     let out = w.files[f].flags & 3 != 0 || w.files[f].kind == F_WRITE_END
-    if !pipe_reads(w.files[f].kind) && !pipe_writes(w.files[f].kind) { return -9 }
-    let nb = flags & 2 != 0
-    let q = w.files[f].a
     let parts: Vec<(u64, u64)> = []
     let rc = parts_of(mut w, va, count, mut parts)
     if rc < 0 { return if rc == -90 { -22 } else { rc } }
     let sum: u64 = 0
     for x in parts { sum += x.1 }
     if sum == 0 { return 0 }
+    if !pipe_reads(w.files[f].kind) && !pipe_writes(w.files[f].kind) { return -9 }
+    let nb = flags & 2 != 0
+    let q = w.files[f].a
     if !out {
         let total: i64 = 0
         for x in parts {
@@ -257,15 +260,16 @@ fn sys_vmsplice(mut w: World, fd: u64, va: u64, count: u64, flags: u64) -> i64 n
         return total
     }
     if w.pipes[q].readers == 0 { return nobody_reads(mut w) }
-    let room = pipe_free(w, q)
+    let room = pipe_free(w, q) / PG // each piece of a page takes a page's place
     if room == 0 { return if nb || w.files[f].flags & O_NONBLOCK != 0 { -11 } else { BLOCK } }
     let all: Vec<u8> = []
     for x in parts {
         let i: u64 = 0
-        while i < x.1 && all.len() < room {
+        while i < x.1 && room > 0 {
+            room -= 1
             let h = user(mut w, x.0 + i, false)
             if h == 0 { if all.len() == 0 { return -14 }; pipe_put(mut w, q, all); return all.len().to_i64() }
-            let k = std.num.min(std.num.min(x.1 - i, PG - (x.0 + i) % PG), room - all.len())
+            let k = std.num.min(x.1 - i, PG - (x.0 + i) % PG)
             all.push_bytes(raw_bytes(h, k))
             i += k
         }

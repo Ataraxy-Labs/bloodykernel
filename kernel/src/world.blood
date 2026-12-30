@@ -707,6 +707,9 @@ pub struct Task {
     fill_how: u64 = 0
     fill_rc: i64 = 0
     fill_took: u64 = 0
+    /// sendfile and copy_file_range: what the pieces before this one moved, and how much it is in all
+    copied: u64 = 0
+    copied_of: u64 = 0
     /// where its restartable sequences are written down
     rs: u64 = 0
     rs_len: u64 = 0

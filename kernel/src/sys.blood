@@ -891,9 +891,10 @@ fn step_ends(mut w: World, t: u64, id: u32, nr: u64, was: u8, rc: i64) needs { K
         if w.uf_waits.len() > 0 { w.uf_waits.retain({ x => x.task != t }) }
         if w.fan_asks.len() > 0 { fan_done(mut w, t) }
         let part = w.tasks[t].done
+        if nr == 71 || nr == 76 || nr == 285 { part = copy_cut(mut w, nr, part) }
         if w.tasks[t].opening != 0 { let f = w.tasks[t].opening; w.tasks[t].opening = 0; file_drop(mut w, f) } // a pipe opened by name, whose other side never came
         calm(mut w, t)
-        if part > 0 && (nr == 64 || nr == 66 || nr == 71 || nr == 206 || nr == 211 || nr == 207 || nr == 212 || nr == 243 || nr == 269 || nr == 63 || nr == 65) { w64(f, part); return }
+        if part > 0 && (nr == 64 || nr == 66 || nr == 71 || nr == 76 || nr == 285 || nr == 206 || nr == 211 || nr == 207 || nr == 212 || nr == 243 || nr == 269 || nr == 63 || nr == 65) { w64(f, part); return }
         if nr == 426 && part > 1 { w64(f, part - 1); return }
         w.tasks[t].restart = w.tasks[t].asking != 0 || (!never_again(plain_nr(nr)) && !(nr == 98 && arg(w, 3) != 0)) // a call that only waited to be let through has not begun
         w.tasks[t].x0 = r64(f)
@@ -915,6 +916,7 @@ fn calm(mut w: World, t: u64) {
     w.tasks[t].limit = 0
     w.tasks[t].lock_on = false
     w.tasks[t].done = 0
+    w.tasks[t].copied = 0
     w.tasks[t].futex_bits = 0
     w.tasks[t].woken = false
     w.tasks[t].pi = 0
