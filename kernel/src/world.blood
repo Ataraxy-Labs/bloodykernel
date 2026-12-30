@@ -287,6 +287,8 @@ pub struct World {
     poke: bool = false
     /// some program may not run everywhere
     /// some task has files in `kept`
+    /// open files that wait to be let go of, while another one is (file_drop); how many each user has in messages nobody has read
+    drops: Vec<u32> = [], dropping: bool = false, flown: Vec<(u32, u64)> = []
     keeps: bool = false
     pinned: bool = false
     /// whose turn it is next
@@ -811,6 +813,7 @@ pub struct Proc {
 
 pub struct File { again: bool = false, watched: bool = false, turns: u32 = 0,
     refs: u32
+    flight: u32 = 0 // how many of these are messages nobody has read yet
     kind: u8
     /// what a landlock wall forbade when it was opened: 1 to cut it, 2 to ask a device
     barred: u8 = 0
@@ -902,7 +905,7 @@ pub struct Pipe { lent: Vec<Lent> = [], payer: u32 = 0, paid: u64 = 0, sleeper: 
 /// One message of the kernel's log: how urgent and from whom, when, and what.
 pub struct Said { pri: u32, us: u64, text: Vec<u8> }
 /// Open files on their way through a socket, at the byte they were sent with.
-pub struct Gift { at: u64, files: Vec<u32> }
+pub struct Gift { at: u64, files: Vec<u32>, by: u32 = 0 }
 
 /// The next number. Numbers only go up, until somebody chooses one or they are all used: then they are looked at first.
 fn new_pid(mut w: World) -> u32 {

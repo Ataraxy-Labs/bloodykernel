@@ -85,11 +85,38 @@ fn fd_new(mut w: World, file: u64, cloexec: bool, least: u64) -> i64 needs { K, 
     w.procs[p].fds[i] = Fd { file: file.to_u32(), cloexec }
     i.to_i64()
 }
+/// Open files leave with a message of user `by`, and arrive, or the message is thrown away.
+fn gifts_fly(mut w: World, l: [u32], by: u32) {
+    for x in l { w.files[x.to_u64()].flight += 1 }
+    for i in 0..w.flown.len() { if w.flown[i].0 == by { w.flown[i].1 += l.len(); return } }
+    if l.len() > 0 { w.flown.push((by, l.len())) }
+}
+fn gifts_land(mut w: World, l: [u32], by: u32) {
+    for x in l { w.files[x.to_u64()].flight -= 1 }
+    for i in 0..w.flown.len() { if w.flown[i].0 == by { w.flown[i].1 -= l.len(); if w.flown[i].1 == 0 { let _ = w.flown.try_remove(i) }; return } }
+}
+/// Whether this program's user has more of them on their way than one may have open, as on Linux.
+fn flown_most(w: World) -> bool {
+    let p = me(w)
+    for x in w.flown { if x.0 == w.procs[p].uid && x.1 > w.procs[p].nofile { return !right_in(w, 0, 24) && !right_in(w, 0, 21) } }
+    false
+}
 /// An end of pipe `p` is gone: that is for those who listen to this pipe, as its bytes are.
 @inline fn end_gone(mut w: World, p: u64) { if w.ends_on { rung(mut w, pipe_bell(p)) } else { aside(mut w) } }
 fn file_drop(mut w: World, f: u64) needs { K, std.Unsafe } {
-    w.files[f].refs -= 1
-    if w.files[f].refs > 0 { return }
+    if w.files[f].refs > 1 {
+        w.files[f].refs -= 1
+        return
+    }
+    // A file that goes lets go of others: of those in its messages, which have messages too. They come after it and not within it, for nobody knows how deep that is
+    if w.dropping { w.drops.push(f.to_u32()); return }
+    w.dropping = true
+    file_gone(mut w, f)
+    while w.drops.try_pop() is .Some(x) { file_gone(mut w, x.to_u64()) }
+    w.dropping = false
+}
+fn file_gone(mut w: World, f: u64) needs { K, std.Unsafe } {
+    w.files[f].refs = 0
     let kind = w.files[f].kind
     file_shut(mut w, f)
     if kind == F_READ_END || kind == F_WRITE_END || kind == F_BOTH { let p = w.files[f].a; pipe_shut(mut w, p) }
@@ -102,7 +129,7 @@ fn file_drop(mut w: World, f: u64) needs { K, std.Unsafe } {
     if w.odds.len() > 0 && kind != F_READ_END && kind != F_WRITE_END { let k = odd_key(w, f); odd_drop(mut w, k) }
     if kind == F_WRITE_END || kind == F_BOTH { w.pipes[a].writers -= 1; if w.pipes[a].writers == 0 { pipe_came(mut w, a) }; noted(mut w, pipe_key(a)); end_gone(mut w, a) }
     if kind == F_PAIR { w.pipes[a].readers -= 1; w.pipes[b].writers -= 1; pipe_came(mut w, b); noted(mut w, pipe_key(a)); noted(mut w, pipe_key(b)); end_gone(mut w, a); end_gone(mut w, b)
-        if w.pipes[a].readers == 0 && w.pipes[a].gifts.len() > 0 { let left = w.pipes[a].gifts.clone(); w.pipes[a].gifts = []; for g in left { for x in g.files { file_drop(mut w, x.to_u64()) } } } }
+        if w.pipes[a].readers == 0 && w.pipes[a].gifts.len() > 0 { let left = w.pipes[a].gifts.clone(); w.pipes[a].gifts = []; for g in left { gifts_land(mut w, g.files, g.by); for x in g.files { file_drop(mut w, x.to_u64()) } } } }
     if (kind == F_READ_END || kind == F_WRITE_END || kind == F_BOTH) && w.pipes[a].readers == 0 && w.pipes[a].writers == 0 { w.pipes[a].data = []; w.pipes[a].from_ = 0; if w.pipes[a].lent.len() > 0 { lent_back(mut w, a) }; pipe_pays(mut w, a); if w.odds.len() > 0 { odd_drop(mut w, 1 << 40 | a) } }
     if kind == F_PAIR { for q in [a, b] { if w.pipes[q].readers == 0 && w.pipes[q].writers == 0 { w.pipes[q].data = []; w.pipes[q].from_ = 0; if w.pipes[q].lent.len() > 0 { lent_back(mut w, q) }; pipe_pays(mut w, q) } } }
     if kind == F_SO { so_close(mut w, a) }

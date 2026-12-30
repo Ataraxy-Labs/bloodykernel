@@ -92,10 +92,12 @@ fn gift_read(mut w: World, ctl: u64, n: u64, mut out: Vec<u32>) -> i64 needs { K
                 if f == 0 { for x in out { file_drop(mut w, x.to_u64()) }; out = []; return -9 }
                 w.files[f].refs += 1
                 out.push(f.to_u32())
+                if w.files[f].kind == F_URING { for x in out { file_drop(mut w, x.to_u64()) }; out = []; return -22 }
             }
         } else if level == 1 && kind == 2 { } else { return -22 }
         at_ += (len + 7) / 8 * 8
     }
+    if out.len() > 0 && flown_most(w) { for x in out { file_drop(mut w, x.to_u64()) }; out = []; return -109 }
     0
 }
 /// Hands over what came with the bytes before `end`. How much of the caller's room was used.
@@ -103,7 +105,7 @@ fn gift_give(mut w: World, q: u64, end: u64, ctl: u64, room: u64, cloexec: bool)
     let got: Vec<u32> = []
     let keep: Vec<Gift> = []
     let all = w.pipes[q].gifts.clone()
-    for g in all { if g.at < end { for x in g.files { got.push(x) } } else { keep.push(g.clone()) } }
+    for g in all { if g.at < end { gifts_land(mut w, g.files, g.by); for x in g.files { got.push(x) } } else { keep.push(g.clone()) } }
     w.pipes[q].gifts = keep
     let most = if ctl == 0 || room < 20 { 0 } else { (room - 16) / 4 }
     let n: u64 = 0

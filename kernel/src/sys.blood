@@ -738,7 +738,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             if nr == 212 && c & 0x100 != 0 && c & 0x40 == 0 && w.files[f].flags & O_NONBLOCK == 0 && n <= 1024 { let sum: u64 = 0; for i in 0..n { sum = sum.saturating_add(get64(mut w, iov + i * 16 + 8) ?? 0) }; if waiting(w, q) < std.num.min(sum, w.pipes[q].room) && w.pipes[q].writers > 0 { return BLOCK } }
             if c & 0x2000 != 0 { return -11 }
             let k = sys_vec(mut w, a, iov, n, .None, nr == 211)
-            if gift.len() > 0 { if k > 0 || k == BLOCK && w.tasks[t].done > 0 { w.pipes[q].gifts.push(Gift { at: at_, files: move gift }) } else { for x in gift { file_drop(mut w, x.to_u64()) } } }
+            if gift.len() > 0 { if k > 0 || k == BLOCK && w.tasks[t].done > 0 { let by = w.procs[me(w)].uid; gifts_fly(mut w, gift, by); w.pipes[q].gifts.push(Gift { at: at_, files: move gift, by }) } else { for x in gift { file_drop(mut w, x.to_u64()) } } }
             let used: u64 = 0
             if k > 0 && nr == 212 && w.pipes[q].gifts.len() > 0 && c & 2 == 0 { used = gift_give(mut w, q, at_ + k.to_u64(), ctl, ctl_n, c & 0x40000000 != 0) }
             if k >= 0 && nr == 212 { if !put64(mut w, b + 40, used) || !put32(mut w, b + 48, 0) || !put32(mut w, b + 8, 0) { return -14 } }

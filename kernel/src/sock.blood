@@ -11,7 +11,7 @@ const V4: u64 = 0xffff00000000 // an IPv4 address is kept as IPv6 writes it
 @derive(Copy) pub struct Ad { hi: u64 = 0, lo: u64 = 0, port: u32 = 0 }
 @derive(Copy) pub struct Cred { pid: u32 = 0, uid: u32 = 65534, gid: u32 = 65534 }
 /// Bytes on their way, with what travels beside them.
-pub struct Msg { data: Vec<u8>, at: u64 = 0, ad: Ad = Ad {}, dst: Ad = Ad {}, name: Vec<u8>, gifts: Vec<u32>, who: Cred = Cred {}, time: u64 = 0, hops: u8 = 64, tos: u8 = 0 }
+pub struct Msg { data: Vec<u8>, at: u64 = 0, ad: Ad = Ad {}, dst: Ad = Ad {}, name: Vec<u8>, gifts: Vec<u32>, by: u32 = 0, who: Cred = Cred {}, time: u64 = 0, hops: u8 = 64, tos: u8 = 0 }
 pub struct Sock {
     live: bool = true, fam: u32, typ: u32, proto: u32 = 0
     /// the group it was made in, and which one pays for how many pages of what waits here
@@ -100,7 +100,7 @@ fn so_close(mut w: World, s: u64) needs { K, std.Unsafe } {
     // who only sends letters is not told on Linux that the other end was closed, unless he waited for room
     if w.socks[s].typ == 2 && fam == UNIX { for i in 0..w.socks.len() { if w.socks[i].live && w.socks[i].peer == s + 1 && i != s { w.socks[i].peer = 0; w.socks[i].gone = true; if w.socks[s].list.len() > 10 { so_stir(mut w, i) } else { w.events += 1 } } } }
     let all: Vec<u32> = []
-    for i in 0..w.socks[s].list.len() { for x in w.socks[s].list[i].gifts { all.push(x) } }
+    for i in 0..w.socks[s].list.len() { let l = w.socks[s].list[i].gifts.clone(); if l.len() > 0 { gifts_land(mut w, l, w.socks[s].list[i].by); for x in l { all.push(x) } } }
     let waiting_: Vec<u64> = w.socks[s].came.clone()
     let ino = w.socks[s].ino
     let ring = w.socks[s].pk.ino
@@ -233,6 +233,7 @@ fn so_push(mut w: World, o: u64, move m: Msg) {
         let l = w.socks[o].list[k - 1].who
         if l.pid == m.who.pid && l.uid == m.who.uid && l.gid == m.who.gid { w.socks[o].list[k - 1].data.push_bytes(m.data); so_stir(mut w, o); return }
     }
+    if m.gifts.len() > 0 { m.by = w.procs[me(w)].uid; gifts_fly(mut w, m.gifts, m.by) }
     w.socks[o].list.push(move m)
     so_stir(mut w, o)
 }
@@ -631,7 +632,7 @@ fn so_take(mut w: World, f: u64, parts: [(u64, u64)], most_own: u64, mut own: Ve
             }
             w.tasks[t].done = done + k
             let gave = w.socks[s].list[i].gifts.len() > 0
-            if gave { for x in w.socks[s].list[i].gifts.clone() { if peek { w.files[x.to_u64()].refs += 1 }; got.gifts.push(x) }; if !peek { w.socks[s].list[i].gifts = [] } }
+            if gave { for x in w.socks[s].list[i].gifts.clone() { if peek { w.files[x.to_u64()].refs += 1 }; got.gifts.push(x) }; if !peek { gifts_land(mut w, w.socks[s].list[i].gifts.clone(), w.socks[s].list[i].by); w.socks[s].list[i].gifts = [] } }
             if peek { if a + k == w.socks[s].list[i].data.len() { i += 1 } else { return so_done(mut w) } } else {
                 w.socks[s].have -= k; sock_pays(mut w, s)
                 if a + k == w.socks[s].list[i].data.len() { let _ = w.socks[s].list.try_remove(i) } else { w.socks[s].list[i].at = a + k }
@@ -658,6 +659,7 @@ fn so_take(mut w: World, f: u64, parts: [(u64, u64)], most_own: u64, mut own: Ve
     }
     for x in w.socks[s].list[0].gifts.clone() { if peek { w.files[x.to_u64()].refs += 1 }; got.gifts.push(x) }
     if !peek {
+        if got.gifts.len() > 0 { gifts_land(mut w, got.gifts, w.socks[s].list[0].by) }
         w.socks[s].have -= len; sock_pays(mut w, s)
         if fam == VSOCK { vs_ate(mut w, s) }
         let _ = w.socks[s].list.try_remove(0)
@@ -1223,7 +1225,7 @@ fn so_ctl(mut w: World, s: u64, ctl: u64, n: u64, mut gifts: Vec<u32>, mut cred:
         if level == 1 && fam == UNIX {
             if kind == 1 {
                 if (len - 16) / 4 > 253 { return -22 }
-                for i in 0..(len - 16) / 4 { let .Some(fd) = get32(mut w, ctl.wrapping_add(at_ + 16 + i * 4)) else { return -14 }; let f = open_of(w, fd.to_u64()); if f == 0 { return -9 }; w.files[f].refs += 1; gifts.push(f.to_u32()) }
+                for i in 0..(len - 16) / 4 { let .Some(fd) = get32(mut w, ctl.wrapping_add(at_ + 16 + i * 4)) else { return -14 }; let f = open_of(w, fd.to_u64()); if f == 0 { return -9 }; if w.files[f].kind == F_URING { return -22 }; w.files[f].refs += 1; gifts.push(f.to_u32()) }
             } else if kind == 2 {
                 if len != 28 { return -22 }
                 let .Some(pid0) = get32(mut w, ctl.wrapping_add(at_ + 16)) else { return -14 }
@@ -1241,6 +1243,7 @@ fn so_ctl(mut w: World, s: u64, ctl: u64, n: u64, mut gifts: Vec<u32>, mut cred:
         }
         at_ += (len + 7) / 8 * 8
     }
+    if gifts.len() > 0 && flown_most(w) { return -109 }
     0
 }
 

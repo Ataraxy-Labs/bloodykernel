@@ -73,3 +73,23 @@ def far():
 T('one byte far out', far)
 def sparse(): h = os.open('s', 66); t = time.time(); return os.pwrite(h, b'x', 1 << 61), os.fstat(h).st_blocks, os.lseek(h, 0, 3) == 1 << 61, time.time() - t < 5
 T('further out, in memory', sparse)
+
+# open files in messages: a chain of them that lie in each other, and how many there may be
+def give(s, *f): s.sendmsg([b'x'], [(1, 1, array.array('i', [x if isinstance(x, int) else x.fileno() for x in f]))])
+def nr(): [x.close() for x in socket.socketpair()]; return int(open('/proc/sys/fs/file-nr').read().split()[0])
+def chain(n):
+    a, last = socket.socketpair(); a.close()
+    for k in range(n):
+        a, b = socket.socketpair()
+        try: give(a, last)
+        except OSError as e: return k, errno.errorcode[e.errno]
+        a.close(); last.close(); last = b
+    x = last.recvmsg(9, 99)[1][0][2]; os.close(array.array('i', x)[0]); return len(x)
+import resource
+def deep(): resource.setrlimit(7, (1024, 1024)); return user(lambda: chain(1000)), user(lambda: chain(3000)), chain(3000)
+def back(f, more=int): # Linux looks for them when another one is closed
+    n = nr(); r = f(); return r, soon(lambda: (more(), nr() - n < 60)[1])
+T('deep', lambda: back(deep))
+def pairs(k=socket.SOCK_STREAM): a, b = socket.socketpair(type=k); return a, b
+def ring(): r = sc(425, 4, bytearray(120) and ctypes.create_string_buffer(120)); a, b = pairs(); return 'EINVAL' if isinstance(r, str) else e(lambda: give(a, r))
+T('a ring in a message', ring)
