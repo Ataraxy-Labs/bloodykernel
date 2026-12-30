@@ -8,7 +8,10 @@ fn sys_mmap(mut w: World, hint: u64, len0: u64, prot0: u64, flags: u64, fd: u64,
     // a file's part at a given place, with MAP_DENYWRITE, which nobody but the loader of programs still says: so it lays out a library
     if flags & 0x833 == 0x812 {
         let i = range_at(w, m, va.to_u64())
-        if i < w.mms[m].maps.len() { let v = w.mms[m].maps[i]; let a = va.to_u64(); show_early(mut w, m, Range { start: a, end: a + (len0 + PG - 1) / PG * PG, off: v.off + (a - v.start), ..v }, a) }
+        if i < w.mms[m].maps.len() { let v = w.mms[m].maps[i]; let a = va.to_u64(); show_early(mut w, m, Range { start: a, end: a + (len0 + PG - 1) / PG * PG, off: v.off + (a - v.start), ..v }, a)
+            // It has laid out the whole file for reading first. What is left of that in front of the first part is what it reads next, and that came the long way once for each library
+            if i > 0 { let h = w.mms[m].maps[i - 1]; if h.ino == v.ino && h.off == 0 && h.end == a { let q = look(w, m, h.start); if q == 0 || r64(q) == 0 { show_early(mut w, m, h, h.start) } } }
+        }
     }
     // MAP_POPULATE, unless MAP_NONBLOCK takes it back
     fill_new(mut w, m, va.to_u64(), va.to_u64() + (len0 + PG - 1) / PG * PG, flags & 0x18000 == 0x8000, va)
