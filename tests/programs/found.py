@@ -352,3 +352,8 @@ def peers():
     s, t = socket.socketpair(); a = t.getpeername(); s.bind('\0fz-late'); b = t.getpeername(); u = socket.socket(); u.setblocking(False); l = socket.socket(); l.bind(('127.0.0.1', 0)); q = l.getsockname(); l.close(); e = u.connect_ex(q); time.sleep(.2)
     return a, b, errno.errorcode[e], [sc(45, u.fileno(), st, 9, 0, 0, 0) for _ in range(3)], sc(44, u.fileno(), st, 1, 0x4000, 0, 0), socket.socket().getsockname()[1]
 T('names and ends of sockets', peers)
+def beyond(): # without a wait: nothing to come is no reason to refuse
+    r, w = os.pipe(); s = socket.socket(); q = select.epoll(); x = os.open('/dev/null', 2); z = os.open('/dev/zero', 0); V = struct.pack('QQ', A(st), 8); magic = []
+    for h in (r, s.fileno(), q.fileno()): magic.append((sc(138, h, st), hex(struct.unpack('Q', st.raw[:8])[0])))
+    return [sc(327, h, V, 1, L(-1), 0, 8) for h in (x, z, r)], magic, sc(5, -100, st), sc(262, -100, b'', st, 0x1000)
+T('without a wait', beyond)

@@ -2348,6 +2348,28 @@ fn sys_ioctl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsa
     if c == 0xc020660b { return -95 }
     -25 // no Linux file knows it
 }
+/// No file system here can let two files share their bytes; the answer still says what else is wrong.
+fn clone_ask(w: World, f: u64, from_: u64) -> i64 {
+    let g = open_of(w, from_)
+    if g == 0 || w.files[g].flags & O_PATH != 0 { return -9 }
+    if at_home(w, f) != at_home(w, g) { return -18 }
+    if w.files[f].kind == F_DIR || w.files[g].kind == F_DIR { return -21 }
+    if w.files[f].kind != F_REG || w.files[g].kind != F_REG { return -22 }
+    if w.files[g].flags & 3 == 1 || w.files[f].flags & 3 == 0 || w.files[f].flags & O_APPEND != 0 { -9 } else { -95 }
+}
+/// Which file system an open file lies in, as a number: a mount's, or one of those that nobody sees.
+fn at_home(w: World, f: u64) -> u64 {
+    let (ino, m) = (w.files[f].ino, w.files[f].m)
+    if ino == 0 { return magic_odd(w.files[f].kind) }
+    if w.mounted && m != 0 { w.mnts[m.to_u64()].sb.to_u64() } else { (ino & PROC).to_u64() }
+}
+fn magic_odd(k: u8) -> u64 { if k == F_READ_END || k == F_WRITE_END || k == F_BOTH { 0x50495045 } else if k == F_PAIR || k == F_SO || k == F_NET { 0x534f434b } else { 0x09041934 } }
+fn odd_statfs(mut w: World, va: u64, k: u8) -> i64 needs { K, std.Unsafe } {
+    let s = w.small + 512
+    let _ = K.fill(s, 0, 120)
+    w64(s, magic_odd(k)); w64(s + 8, 4096); w64(s + 64, 255); w64(s + 72, 4096); w64(s + 80, 0x20)
+    if to_user(mut w, va, s, 120) { 0 } else { -14 }
+}
 fn sys_statfs(mut w: World, va: u64, ino: u32) -> i64 needs { K, std.Unsafe } { let s = w.small + 512; fs_facts(mut w, s, ino); if to_user(mut w, va, s, 120) { 0 } else { -14 } }
 /// What statfs says of the file system the last path led into, put together at `s`.
 fn fs_facts(mut w: World, s: u64, ino: u32) needs { K, std.Unsafe } {

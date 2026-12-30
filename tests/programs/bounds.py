@@ -120,3 +120,10 @@ def nest(n, deep):
     for x, y in ((low, top), (select.epoll(), s), (low, select.epoll())): r += [e(lambda: x.register(y, 1))]
     return r, time.time() - t < 30
 T('epolls in epolls', lambda: (nest(20, 5), nest(3, 4)))
+
+# a read that may not wait gives what is in memory; a hole may be read or not
+def ready():
+    f = os.open('d/ready', os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600); d = bytes(i * 7 % 251 for i in range(10000)); os.write(f, d); b = ctypes.create_string_buffer(16384); v = (ctypes.c_uint64 * 4)(ctypes.addressof(b), 3000, ctypes.addressof(b) + 3000, 13000)
+    def at(o): b[:] = bytes(16384); return sc(327, f, v, 2, o, 0, 8)
+    r = at(0), b.raw[:10001] == d + b'\0', at(9000), b.raw[:1001] == d[9000:] + b'\0', at(10000), at(1 << 40); os.lseek(f, 5000, 0); r += at(-1), b.raw[:5000] == d[5000:], os.lseek(f, 0, 1), sc(328, f, v, 1, 0, 0, 8); os.close(f); os.unlink('d/ready'); return r
+T('ready already', ready)

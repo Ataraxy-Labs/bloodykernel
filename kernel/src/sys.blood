@@ -378,8 +378,8 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         38 => sys_rename(mut w, a, b, c, d, 0),
         276 => sys_rename(mut w, a, b, c, d, e),
         43 => { let ino: u32 = 0; let rc = find_node(mut w, here, a, true, mut ino); if rc < 0 { return rc }; sys_statfs(mut w, b, ino) }
-        44 => { let f = open_of(w, a); if f == 0 { return -9 }; w.at_m = w.files[f].m; let ino = w.files[f].ino; sys_statfs(mut w, b, ino) }
-        45 => { let ino: u32 = 0; let rc = find_node(mut w, here, a, true, mut ino); if rc < 0 { return rc }; if w.node(ino).kind != N_DIR && (!may(w, seen(w, w.at_m, ino, w.node(ino)), 2) || (walled_in(w) && !wall_ok(w, ino, w.at_m, LL_TRUNC))) { return -13 }; resize(mut w, ino, b.to_i64(), true) }
+        44 => { let f = open_of(w, a); if f == 0 { return -9 }; if w.files[f].ino == 0 { return odd_statfs(mut w, b, w.files[f].kind) }; w.at_m = w.files[f].m; let ino = w.files[f].ino; sys_statfs(mut w, b, ino) }
+        45 => { if b.to_i64() < 0 { return -22 }; let ino: u32 = 0; let rc = find_node(mut w, here, a, true, mut ino); if rc < 0 { return rc }; if w.node(ino).kind != N_DIR && (!may(w, seen(w, w.at_m, ino, w.node(ino)), 2) || (walled_in(w) && !wall_ok(w, ino, w.at_m, LL_TRUNC))) { return -13 }; resize(mut w, ino, b.to_i64(), true) }
         46 => { if b >> 63 != 0 { return -22 }; let f = open_true(w, a); if f == 0 { return -9 }; w.at_m = w.files[f].m; if w.files[f].flags & 3 == 0 { return -22 }; if w.files[f].barred & 1 != 0 { return -13 }; let ino = w.files[f].ino; if w.files[f].kind != F_REG || (w.files[f].b == SECRET && w.node(ino).size != 0) { return -22 }; resize(mut w, ino, b.to_i64(), false) }
         224 => sys_swapon(mut w, a, b),
         225 => sys_swapoff(mut w, a),
@@ -450,7 +450,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         73 => { let wait: Option<u64> = .None; let rc = wait_of(mut w, c, mut wait); if rc < 0 { return rc }; rc = lend_mask(mut w, d, e); if rc < 0 { return rc }; sys_poll(mut w, a, b & 0xffffffff, wait) }
         78 => sys_readlink(mut w, a, b, c, d),
         79 => stat_told(mut w, a, b, d, c),
-        80 => sys_stat(mut w, a, 0, 0x1000, b, false),
+        80 => if a & 0xffffffff == 0xffffff9c { -9 } else { sys_stat(mut w, a, 0, 0x1000, b, false) }, // the current folder is no open file
         291 => statx_told(mut w, a, b, c, e),
         81 => save_sync(mut w, 0),
         82 | 83 => { let f = open_true(w, a); if f == 0 { return -9 }; if w.files[f].kind == F_REG || w.files[f].kind == F_DIR { let i = w.files[f].ino; if i & PROC != 0 { 0 } else { save_sync(mut w, i) } } else if w.files[f].kind == F_LOOP { 0 } else { -22 } }

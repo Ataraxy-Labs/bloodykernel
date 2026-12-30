@@ -191,8 +191,9 @@ fn rest_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u
                 if g & ~0x3fu64 != 0 { return -95 }
                 if g & 0x30 == 0x30 { return -22 }
                 if g & 8 != 0 {
+                    if nr == 286 && k == F_REG && disk_of(w, w.files[f].ino) != 0 { return read_ready(mut w, f, parts, if d.to_i64() == -1 { .None } else { .Some(d) }) }
                     // files in memory and through an overlay can't say beforehand whether they would wait
-                    if !(pipe_reads(k) || pipe_writes(k) || k == F_PAIR || k == F_SO || k == F_NET || k == F_COUNT) { return -95 }
+                    if !(k == F_NULL || k == F_ZERO || k == F_RANDOM || pipe_reads(k) || pipe_writes(k) || k == F_PAIR || k == F_SO || k == F_NET || k == F_COUNT) { return -95 }
                     let was = w.files[f].flags
                     w.files[f].flags = was | O_NONBLOCK
                     let r = sys_vec(mut w, a, b, c, .None, nr == 287)
@@ -272,4 +273,29 @@ fn kcmp(mut w: World, a: u64, b: u64, c0: u64, d: u64, e: u64) -> i64 needs { K,
         }
     } else if c > 7 { return -22 } else { u = table_of(w, s, c); v = table_of(w, t, c) }
     if u == v { 0 } else if u < v { 1 } else { 2 }
+}
+/// What of a file on a disk is in memory already, up to the first page that is not: without a wait.
+fn read_ready(mut w: World, f: u64, parts: Vec<(u64, u64)>, at_: Option<u64>) -> i64 needs { K, std.Unsafe } {
+    let ino = w.files[f].ino
+    let pos = at_ ?? w.pos_of(f)
+    let size = w.node(ino).size
+    if pos >= size { return 0 }
+    let sum: u64 = 0
+    for x in parts { sum = sum.saturating_add(x.1) }
+    let end = std.num.min(size, pos.saturating_add(sum))
+    let have = pos
+    while have < end && page_ready(w, ino, have / PG) != 0 { have = (have / PG + 1) * PG }
+    have = std.num.min(have, end)
+    if have == pos { return if sum == 0 { 0 } else { -11 } }
+    let done: u64 = 0
+    for x in parts {
+        let k = std.num.min(x.1, have - pos - done)
+        if k == 0 { continue }
+        let r = read_file(mut w, f, x.0, k, .Some(pos + done))
+        if r <= 0 { if done == 0 { return r }; break }
+        done += r.to_u64()
+        if r.to_u64() < k { break }
+    }
+    if at_.is_none() { w.pos_to(f, pos + done) }
+    done.to_i64()
 }
