@@ -12,7 +12,7 @@ pub struct Who { id: u32, uid: u32, euid: u32, suid: u32, gid: u32, egid: u32, s
 fn who_now(w: World, id: u32) -> Who { let p = w.procs[me(w)]; Who { id, uid: p.uid, euid: p.euid, suid: p.suid, gid: p.gid, egid: p.egid, sgid: p.sgid, groups: p.groups.clone(), permitted: p.permitted, caps: p.caps } }
 fn who_set(mut w: World, x: Who) { let p = me(w); w.procs[p].uid = x.uid; w.procs[p].euid = x.euid; w.procs[p].suid = x.suid; w.procs[p].gid = x.gid; w.procs[p].egid = x.egid; w.procs[p].sgid = x.sgid; w.procs[p].groups = x.groups.clone(); w.procs[p].permitted = x.permitted; w.procs[p].caps = x.caps }
 pub struct Op { id: u64, ring: u64, t: u64, s: Vec<u64>, chain: Vec<Vec<u64>>, file: u32 = 0, begun: bool = false, asked: bool = false, done: u64 = 0, limit: u64 = 0, deadline: u64 = 0, futex: u64 = 0,
-    kill: i64 = 0, lt: u64 = 0, lt_data: u64 = 0, lt_flags: u64 = 0, has_lt: bool = false, target: u64 = 0, at: u64 = 0, every: u64 = 0, last: u32 = 0, tries: u64 = 0, keys: Vec<(u64, u64)>, bits: u32 = 0, hit: i64 = -1, tags: Vec<u64>, dead: bool = false, pipe: u64 = 0xffffffffffffffff }
+    kill: i64 = 0, lt: u64 = 0, lt_data: u64 = 0, lt_flags: u64 = 0, has_lt: bool = false, target: u64 = 0, at: u64 = 0, every: u64 = 0, last: u32 = 0, tries: u64 = 0, keys: Vec<(u64, u64)>, bits: u32 = 0, hit: i64 = -1, tags: Vec<u64>, dead: bool = false, k1: u32 = 0, k2: u32 = 0 }
 
 /// Stands for "the file of the entry that is running" where a call takes a descriptor.
 const OPFD: u64 = 0x4f504644ffffffff
@@ -270,7 +270,7 @@ fn op_push(mut w: World, r: u64, t: u64, move chain: Vec<Vec<u64>>) -> u64 {
     if chain.len() > 0 && op_code(chain[0]) == 15 { o.has_lt = true; o.lt_data = chain[0][4]; o.lt = chain[0][2]; o.lt_flags = op_how(chain[0]) | op_bits(chain[0]) << 32; chain.drop_front(1) }
     o.chain = move chain
     w.ops.push(move o)
-    w.ops_plain = false
+    w.ops_odd.push(id)
     id
 }
 /// A multishot entry's answer, as long as there is room; without room the entry ends with this one.
@@ -537,7 +537,8 @@ fn op_run(mut w: World, k: u64) -> i64 needs { K, std.Unsafe } {
         }
         7 => {
             for i in 0..w.ops.len() { if w.ops[i].ring == r && w.ops[i].id != id && w.ops[i].kill == 0 && op_code(w.ops[i].s) == 6 && w.ops[i].s[4] == s[2] {
-                if len & 6 == 0 { w.ops[i].kill = -125; return 0 }
+                if len & 6 == 0 { w.ops[i].kill = -125; w.ops_known = false; return 0 }
+                w.ops_known = false
                 if len & 2 != 0 { w.ops[i].s[3] = w.ops[i].s[3] & 0xffffffff | how << 32; w.ops[i].s[3] = w.ops[i].s[3] & ~1u64 | len & 1; w.ops[i].last = 0 }
                 if len & 4 != 0 { w.ops[i].s[4] = s[1] }
                 return 0
@@ -571,8 +572,9 @@ fn op_run(mut w: World, k: u64) -> i64 needs { K, std.Unsafe } {
         }
         12 => {
             for i in 0..w.ops.len() { if w.ops[i].ring == r && w.ops[i].id != id && w.ops[i].kill == 0 {
-                if how & 16 != 0 { if w.ops[i].has_lt && w.ops[i].lt_data == s[2] { let u: u64 = 0; let rc = time_at(mut w, s[1], how, mut u); if rc < 0 { return rc }; w.ops[i].lt = u; return 0 }; continue }
+                if how & 16 != 0 { if w.ops[i].has_lt && w.ops[i].lt_data == s[2] { let u: u64 = 0; let rc = time_at(mut w, s[1], how, mut u); if rc < 0 { return rc }; w.ops[i].lt = u; w.ops_known = false; return 0 }; continue }
                 if op_code(w.ops[i].s) != 11 || w.ops[i].s[4] != s[2] { continue }
+                w.ops_known = false
                 if how & 2 == 0 { w.ops[i].kill = -125; return 0 }
                 let u: u64 = 0
                 let rc = time_at(mut w, s[1], how, mut u)
@@ -842,7 +844,7 @@ fn op_cancel(mut w: World, r: u64, mine: u64, data: u64, fd: u64, how: u64, code
             if how & 32 != 0 && op_code(w.ops[i].s) != code { continue }
             if (how & 34 == 0 || how & 16 != 0) && w.ops[i].s[4] != data { continue }
         }
-        w.ops[i].kill = -125
+        w.ops[i].kill = -125; w.ops_known = false
         n += 1
         // Linux answers with a count for these three
         let c = op_code(w.ops[i].s)
@@ -943,7 +945,6 @@ fn op_try(mut w: World, id: u64, mut next: u64) -> bool needs { K, std.Unsafe } 
             if f == 0 { w.cur = back; next = op_end(mut w, id, -9, 0, -125); return true }
             w.files[f].refs += 1
             w.ops[k].file = f.to_u32()
-            if w.files[f].kind == F_READ_END || w.files[f].kind == F_PAIR { w.ops[k].pipe = w.files[f].a }
         }
         w.cur = back
     }
@@ -984,29 +985,49 @@ fn op_try(mut w: World, id: u64, mut next: u64) -> bool needs { K, std.Unsafe } 
     next = op_end(mut w, id, rc, flags, -125)
     true
 }
-/// Asks every waiting entry again. Answers may let others go on, so until nothing changes.
-fn ops_move(mut w: World) needs { K, std.Unsafe } {
-    if w.moving { return }
-    w.moving = true
-    if w.ops_plain && w.touch_at == w.events && w.events == w.ops_seen + 1 {
-        // one pipe got bytes and everything here waits for a pipe: only those on that pipe are asked
-        let q = w.touch
-        let ids: Vec<u64> = []
-        for k in 0..w.ops.len() { if w.ops[k].pipe == q && !w.ops[k].dead { ids.push(w.ops[k].id) } }
-        for id in ids { let _ = op_go(mut w, id) }
-        if w.ops_plain {
-            w.ops_seen = w.events
-            if w.ops_dead > w.ops.len() / 2 { w.ops.retain({ x => !x.dead }); w.ops_dead = 0 }
-            w.moving = false
-            return
-        }
-    }
+/// The names of the pipe, socket or counter that a waiting entry's answer has to come from (eyes.blood); 0: it has to be asked every time.
+fn op_names(w: World, k: u64, mut a: u32, mut b: u32) {
+    a = 0; b = 0
+    let c = op_code(w.ops[k].s)
+    if !w.ops[k].asked || w.ops[k].kill != 0 || !(c == 1 || c == 4 || c == 6 || c == 10 || c == 13 || c == 22 || c == 27 || c == 49) { return }
+    if c == 6 && op_len(w.ops[k].s) & 8 != 0 { return } // told again and again for as long as it is ready
+    let f = w.ops[k].file.to_u64()
+    if f == 0 || w.files[f].kind == F_NET { return }
+    let x = Watch { fd: 0, file: f.to_u32(), events: if c == 6 { op_how(w.ops[k].s).to_u32() | 24 } else { 0x19 }, last: 0, data: 0 }
+    if !eyes_stay(w, x) { eyes_names(w, x, mut a, mut b) }
+}
+@inline fn ops_wide(w: World) -> u64 { w.events - w.tight - w.apart }
+const OP_LISTS: u64 = 512
+/// An entry was asked and waits on: puts it down under its names. One that has none stays in `ops_odd`, where all begin.
+fn op_place(mut w: World, k: u64) {
+    let a: u32 = 0; let b: u32 = 0
+    op_names(w, k, mut a, mut b)
+    let id = w.ops[k].id
+    for d in [w.ops[k].deadline, if w.ops[k].begun && w.ops[k].has_lt { w.ops[k].lt } else { 0 }] { if d != 0 && (w.ops_soon == 0 || d < w.ops_soon) { w.ops_soon = d } }
+    if a == w.ops[k].k1 && b == w.ops[k].k2 { return }
+    if a == 0 { w.ops_odd.push(id) }
+    if a != 0 && a != w.ops[k].k1 { w.ops_by[eyes_chain(a, OP_LISTS)].push(id) }
+    if b != 0 && b != w.ops[k].k2 { w.ops_by[eyes_chain(b, OP_LISTS)].push(id) }
+    w.ops[k].k1 = a; w.ops[k].k2 = b
+}
+/// Whoever already waits to be told that a file has something comes before those who take it away: both get their answer.
+fn ops_order(w: World, mut ids: Vec<u64>) {
+    if ids.len() < 2 { return }
+    let told: Vec<u64> = []; let rest: Vec<u64> = []
+    for id in ids { let first = if op_at(w, id) is .Some(k) { w.ops[k].asked && op_code(w.ops[k].s) == 6 } else { false }; if first { told.push(id) } else { rest.push(id) } }
+    if told.len() == 0 || rest.len() == 0 { return }
+    for id in rest { told.push(id) }
+    ids = move told
+}
+/// Everything is asked, and put down anew.
+fn ops_all(mut w: World) needs { K, std.Unsafe } {
     rings_sweep(mut w)
     let round: u64 = 0
     while round < 4096 {
         w.ops_seen = w.events
         let ids: Vec<u64> = []
         for k in 0..w.ops.len() { if !w.ops[k].dead && !op_idle(mut w, k) { ids.push(w.ops[k].id) } }
+        ops_order(w, mut ids)
         let again = false
         let top_ = w.next_op
         for id in ids { if op_go(mut w, id) { again = true } }
@@ -1015,9 +1036,61 @@ fn ops_move(mut w: World) needs { K, std.Unsafe } {
     }
     w.ops_seen = w.events
     if w.ops_dead > 0 { w.ops.retain({ x => !x.dead }); w.ops_dead = 0 }
-    w.ops_soon = 0
-    w.ops_plain = w.ops.len() > 64 && w.ops.all({ x => x.asked && x.pipe != 0xffffffffffffffff && x.deadline == 0 && !x.has_lt })
-    for x in w.ops { for d in [x.deadline, if x.begun && x.has_lt { x.lt } else { 0 }] { if d != 0 && (w.ops_soon == 0 || d < w.ops_soon) { w.ops_soon = d } } }
+    if w.ops.len() == 0 && !w.has_epoll { w.ops_odd.clear(); w.ops_soon = 0; w.ops_known = false; return }
+    w.has_epoll = true // from here on names are written down
+    if w.ops_by.len() == 0 { for _ in 0..OP_LISTS { w.ops_by.push([]) } } else { for i in 0..OP_LISTS { if w.ops_by[i].len() > 0 { w.ops_by[i].clear() } } }
+    w.ops_odd.clear(); w.ops_soon = 0
+    w.ops_at = w.rang_n; w.ops_wide = ops_wide(w); w.ops_known = true
+    for k in 0..w.ops.len() { let id = w.ops[k].id; w.ops[k].k1 = 0; w.ops[k].k2 = 0; op_place(mut w, k); if w.ops[k].k1 == 0 { w.ops_odd.push(id) } }
+}
+/// Whether it is known which entries can have an answer: nothing happened but what has a name, and nobody's time has come.
+@inline fn ops_told(w: World) -> bool needs { K } { w.ops_known && w.ops_wide == ops_wide(w) && w.rang_n - w.ops_at <= RANG && (w.ops_soon == 0 || quiet_clock(w) < w.ops_soon) }
+/// Asks only those: who waits for a pipe, a socket or a counter that changed, and who has no name. False: all have to be asked.
+fn ops_some(mut w: World) -> bool needs { K, std.Unsafe } {
+    let round: u64 = 0
+    while round < 4096 {
+        if !ops_told(w) { return false }
+        w.ops_seen = w.events
+        let ids: Vec<u64> = []
+        let kept: u64 = 0
+        for j in 0..w.ops_odd.len() { let id = w.ops_odd[j]; if op_at(w, id) is .Some(k) { if w.ops[k].k1 != 0 { continue }; if !op_idle(mut w, k) { ids.push(id) } else { op_place(mut w, k); if w.ops[k].k1 != 0 { continue } }; w.ops_odd[kept] = id; kept += 1 } }
+        w.ops_odd.truncate(kept)
+        let from_ = w.ops_at; let to = w.rang_n
+        w.ops_at = to
+        for t in from_..to {
+            let n = w.rang[t & (RANG - 1)]; let l = eyes_chain(n, OP_LISTS)
+            if w.ops_by[l].len() == 0 { continue }
+            let stay: u64 = 0
+            for j in 0..w.ops_by[l].len() {
+                let id = w.ops_by[l][j]
+                let .Some(k) = op_at(w, id) else { continue }
+                let a = w.ops[k].k1; let b = w.ops[k].k2
+                if (a == 0 || eyes_chain(a, OP_LISTS) != l) && (b == 0 || eyes_chain(b, OP_LISTS) != l) { continue }
+                w.ops_by[l][stay] = id; stay += 1
+                if (a == n || b == n) && !op_idle(mut w, k) { ids.push(id) }
+            }
+            w.ops_by[l].truncate(stay)
+        }
+        if ids.len() > 1 { ids.sort(); ops_order(w, mut ids) }
+        let again = false; let last_: u64 = 0
+        let top_ = w.next_op
+        for id in ids {
+            if id == last_ { continue }
+            last_ = id
+            if op_go(mut w, id) { again = true } else if op_at(w, id) is .Some(k) { op_place(mut w, k) }
+        }
+        if !again && w.next_op == top_ && w.ops_at == w.rang_n && w.ops_seen == w.events { break }
+        round += 1
+    }
+    w.ops_seen = w.events
+    if w.ops_dead > 32 && w.ops_dead > w.ops.len() / 2 { w.ops.retain({ x => !x.dead }); w.ops_dead = 0 }
+    true
+}
+/// Asks the waiting entries again. Answers may let others go on, so until nothing changes.
+fn ops_move(mut w: World) needs { K, std.Unsafe } {
+    if w.moving { return }
+    w.moving = true
+    if !ops_some(mut w) { ops_all(mut w) }
     w.moving = false
 }
 fn ops_due(w: World) -> bool needs { K } { w.ops_seen != w.events || (w.ops_soon != 0 && quiet_clock(w) >= w.ops_soon) }

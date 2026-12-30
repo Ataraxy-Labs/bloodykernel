@@ -12,7 +12,7 @@ namespace kern
 @inline fn count_rung(mut w: World, f: u64) { if w.count_bells { rung(mut w, count_bell(f)) } else { aside(mut w) } }
 /// An event that only matters to those who wait for this bell.
 @inline fn rung(mut w: World, k: u64) { w.events += 1; w.tight += 1; w.bells[k] = w.events }
-@inline fn touched(mut w: World, p: u64) { noted(mut w, pipe_key(p)); let k = pipe_bell(p); rung(mut w, k); w.touch = p; w.touch_at = w.events }
+@inline fn touched(mut w: World, p: u64) { noted(mut w, pipe_key(p)); let k = pipe_bell(p); rung(mut w, k) }
 /// Inotify's and a ring's: the same eight as the counters', for the same reason.
 @inline fn word_bell(f: u64) -> u64 { 56 | f & 7 }
 @inline fn ring_bell(r: u64) -> u64 { 56 | r & 7 }

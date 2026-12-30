@@ -198,10 +198,12 @@ pub struct World {
     ops_seen: u64 = 0
     ops_soon: u64 = 0
     ops_dead: u64 = 0
-    /// every entry waits for a pipe and nothing else; the last pipe that got bytes, and when
-    ops_plain: bool = false
-    touch: u64 = 0
-    touch_at: u64 = 0
+    /// the waiting entries by the names they wait for, and those without one; how many names and wide events there were then, and whether that holds
+    ops_by: Vec<Vec<u64>> = []
+    ops_odd: Vec<u64> = []
+    ops_at: u64 = 0
+    ops_wide: u64 = 0
+    ops_known: bool = false
     op_len: u32 = 0
     moving: bool = false
     ring_slots: Vec<(u32, u32, u32)>
