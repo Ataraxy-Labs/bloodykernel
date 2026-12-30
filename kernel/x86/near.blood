@@ -1,4 +1,4 @@
-/// Page faults of a program's own memory without the one lock: a page that is new, and a page it has shared with somebody since a fork and now writes to.
+/// Page faults of a program's own memory without the one lock: a page that is new, a page it has shared with somebody since a fork and now writes to, and the first write to its own copy of a file.
 ///
 /// Locks, in the order they may be taken: 1. the one lock (kern_cpu). 2. the lock of an address space (word 0 of its card).
 /// - Whoever has the one lock takes a space's lock before changing its tables or its ranges (`space_take`: in slot, zap, cut, add, fault, unshow, fork and at a space's
@@ -10,7 +10,7 @@
 /// What a fault may touch without the one lock: its space's card and tables; pages this seat was given beforehand (`near_open`); the seat's own notes. Nothing of World,
 /// whose lists move. A page it takes the program away from is only written down, and counted off by the seat's next turn (`near_back`), so that the count is never too low.
 /// What stops it: the seat's S_SPACE is 0 while anything counts, watches or limits pages, and any change to a space's ranges empties the ranges on its card.
-/// Broken rules for tests (near_tease=N): 1 without the space's lock, 2 ranges stay on the card, 3 pages of several threads are moved too, 4 the lock is kept, 5 the time is not noted, 6 a page is copied and other threads are not told; 9 breaks nothing and counts.
+/// Broken rules for tests (near_tease=N): 1 without the space's lock, 2 ranges stay on the card, 3 pages of several threads are moved too, 4 the lock is kept, 5 the time is not noted, 6 a page is copied and other threads are not told, 7 a file's page is copied without looking whether its card is still there; 9 breaks nothing and counts.
 /// With several threads (`copy=off`: not here) a page that has to be copied is taken out of the table first; then every processor in this space forgets it, and only then the new one goes in,
 /// so nobody ever sees both. The space's lock is held meanwhile, and nobody else's: a processor in the kernel is not waited for, one in a program answers its interrupt, and who waits for
 /// this lock with the one lock in hand answers while it waits (space_take). So there is no circle here either.
@@ -81,6 +81,8 @@ const C_HIGH: u64 = 40
 /// For an area of shared memory: what has to be added to the number of a page in the program to get its number in the file, and which file.
 const C_BASE: u64 = 64
 const C_INO: u64 = 1088
+/// For an area with a program's own copy of a file: C_BASE and C_INO as well, and which card tells where the file's pages lie (cards.blood: P_KEY), 0 when none may. That card is right or gone, so this may be old.
+const C_KEY: u64 = 1600
 const C_RANGES: u64 = 4096 // the card's second page
 const AREAS: u64 = 128 // so many have room on a card
 const C_USED: u64 = 7168 // for each of them: somebody came to it since a full card was last looked through
@@ -135,7 +137,7 @@ fn near_add(mut w: World, m: u64, v: Range) needs { K, std.Unsafe } {
         if r64(p + 8) == 0 { if at_ == AREAS { at_ = i } } else if r64(p) < v.end && v.start < r64(p + 8) { if at_ < AREAS { w64(w.mms[m].card + C_RANGES + at_ * 24 + 8, 0) }; at_ = i; w64(p + 8, 0) }
     }
     if at_ == AREAS { at_ = near_more(w, w.mms[m].card) }
-    if at_ < AREAS { near_range(w.mms[m].card, at_, v) }
+    if at_ < AREAS { near_range(w, w.mms[m].card, at_, v) }
 }
 /// A fork's child has the areas of its parent, with the same rights, so it gets the parent's card too and does not come the long way once for each. mm_fork holds the parent's lock, and nobody runs in the
 /// child yet. What the child does not get (MADV_DONTFORK) is cut out of its ranges right after, and with that from its card (near_cut). Its top table and C_SOLO are set before it runs, as ever (near_open).
@@ -150,6 +152,7 @@ fn near_child(mut w: World, m: u64, n: u64) needs { K, std.Unsafe } {
     let _ = K.copy(to + C_USED, from_ + C_USED, high * 8)
     let _ = K.copy(to + C_BASE, from_ + C_BASE, high * 8)
     let _ = K.copy(to + C_INO, from_ + C_INO, (high * 4 + 7) / 8 * 8)
+    let _ = K.copy(to + C_KEY, from_ + C_KEY, high * 8)
 }
 /// The place on a full card for one more: the first, from where we stopped last, that nobody came to since we passed it. Whoever comes to an area marks it (near_page).
 fn near_idle(mut w: World, c: u64) -> u64 needs { std.Unsafe } {
@@ -161,11 +164,17 @@ fn near_idle(mut w: World, c: u64) -> u64 needs { std.Unsafe } {
 }
 /// Memory without a file that may also run: on x86 a processor sees by itself that code was changed, so its pages are given and copied like any others. Only to run in it goes the long way.
 fn near_fit(w: World, v: Range) -> bool { if v.flags & SHARED != 0 { return loan_fit(w, v) }; v.flags & (SHARED | GUARDED) == 0 && (v.prot & X == 0 || (w.made_on && v.ino == 0)) && v.prot & (R | W) != 0 && v.pol == 0 }
+/// Which card tells of the file's pages in area `v`, 0: none.
+fn near_key(w: World, v: Range) -> u64 needs { std.Unsafe } {
+    if w.cards == 0 || !w.copies_on || v.ino == 0 || v.ino & PROC != 0 || v.flags & SHARED != 0 || v.off % PG != 0 { return 0 }
+    let n = w.nodes.get(v.ino.to_u64())
+    if !n.known || n.kind != N_FILE || n.pages == 0 || n.by != w.id || n.pipe != 0 { 0 } else { n.pages }
+}
 /// Writes area `v` down at place `i` of card `c`. A cut moves its start or its end; C_BASE stays true.
-@overflow(wrap) fn near_range(c: u64, i: u64, v: Range) needs { std.Unsafe } {
+@overflow(wrap) fn near_range(w: World, c: u64, i: u64, v: Range) needs { std.Unsafe } {
     let p = c + C_RANGES + i * 24
     let shared = v.flags & SHARED != 0
-    if shared { w64(c + C_BASE + i * 8, v.off / PG - v.start / PG); w32(c + C_INO + i * 4, v.ino) }
+    if v.ino != 0 { w64(c + C_BASE + i * 8, v.off / PG - v.start / PG); w32(c + C_INO + i * 4, v.ino); w64(c + C_KEY + i * 8, near_key(w, v)) }
     w64(p, v.start); w64(p + 8, v.end); w64(p + 16, v.prot.to_u64() | (if shared { 1u64 << 33 } else if v.ino == 0 { 1u64 << 32 } else { 0 }))
 }
 /// One more place than were ever used, AREAS when there is none.
@@ -241,8 +250,10 @@ fn near_open(mut w: World, k: u64) needs { K, std.Unsafe } {
                 if at_ == AREAS { at_ = near_more(w, c) }
                 if at_ == AREAS { at_ = near_idle(mut w, c); w.put_out += 1 }
                 w64(c + C_USED + at_ * 8, 1)
-                near_range(c, at_, v)
+                near_range(w, c, at_, v)
                 if v.flags & SHARED != 0 { loan(mut w, v.ino) }
+                let key = near_key(w, v)
+                if key != 0 && r64(card_pages(w.cards, key) + P_KEY) != key { let n = w.nodes.get(v.ino.to_u64()); bytes_tell(mut w, v.ino, n, key) }
                 w64(c + C_NEXT, at_ + 1)
             }
         }
@@ -365,7 +376,7 @@ fn near_fault(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
     let at_ = va / PG * PG
     if e == 0 {
         // the last pages of a piece of 2 MB go the long way, where such a piece may be made one page
-        if how >> 32 & 1 == 0 { return long_way(q, 7) }
+        if how >> 32 & 1 == 0 { return near_first(q, c, v, va, s, write) }
         // What was here may just have been taken away by another thread, and a third may still see it. Nobody may have the new page before that is over; the long way waits for it (DO_OTHERS)
         if r64(c + C_SOLO) == 0 { let owed: u64 = 0; let _ = K.get_sys(0xfff8, 7, mut owed); if owed != 0 { return long_way(q, 13) } }
         if n < 4 { return long_way(q, 8) }
@@ -426,6 +437,33 @@ fn near_fault(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
         w64(s, entry(new, prot, true, false))
         w64(q + K_COWS, r64(q + K_COWS) + 1)
     }
+    w64(q + K_FAULTS, r64(q + K_FAULTS) + 1)
+    true
+}
+/// The first write to a page of a program's own copy of a file: it gets a page of its own with what the file has there now. That is a read of the file, with the card of its pages in hand (cards.blood): nobody
+/// takes a page from the file, or makes it shorter, before the copy is whole. The file's page is never shown here, so nobody has to count it. near_page has looked at the rights and the tables.
+@overflow(wrap) fn near_first(q: u64, c: u64, v: u64, va: u64, s: u64, write: bool) -> bool needs { K, std.Unsafe } {
+    let page = q - S_KEEP
+    let a = r64(page + S_CARDS)
+    let key = r64(c + C_KEY + v * 8)
+    if !write || a == 0 || key == 0 { return long_way(q, 7) }
+    // as for new pages: a third thread may still see what was here before
+    if r64(c + C_SOLO) == 0 { let owed: u64 = 0; let _ = K.get_sys(0xfff8, 7, mut owed); if owed != 0 { return long_way(q, 13) } }
+    let n = r64(q)
+    if n < 1 { return long_way(q, 8) }
+    let d = card_pages(a, key)
+    if !pages_in_use(page, a, d, key, r32(c + C_INO + v * 4).to_u64()) && r64(q + K_TEASE) != 7 { return long_way(q, 7) }
+    let k = va / PG + r64(c + C_BASE + v * 8)
+    let host = r64(q + K_HOST)
+    // a part of the list where nothing was ever entered may not exist itself (file_copy)
+    let f = if k * PG < r64(d + P_SIZE) && k < r64(d + P_ROOM) && r64(d + P_ROOM) <= FLAT && K.there(key + k * 4) != 0 { (r32(key + k * 4) & ~K_EMPTY).to_u64() } else { 0 }
+    let new = (r32(q + K_PAGES + (n - 1) * 4) & ~K_EMPTY).to_u64()
+    if f != 0 { let _ = K.copy(host + new * PG, host + f * PG, PG) }
+    pages_left_be(page)
+    if f == 0 { return long_way(q, 7) }
+    w64(q, n - 1)
+    std.sync.fence(.Release)
+    w64(s, entry(new, r64(c + C_RANGES + v * 24 + 16).to_u32(), true, false))
     w64(q + K_FAULTS, r64(q + K_FAULTS) + 1)
     true
 }
