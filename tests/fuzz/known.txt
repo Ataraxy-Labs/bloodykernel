@@ -1,7 +1,4 @@
 # kinds of differences that run.py does not cut down again, with the reason. A line is a regular expression for what stands behind the ==
-# Two different error numbers are already left alone (see run.py's `mild`); here are a few more kinds judged not faults, or still open.
-# POLLRDHUP (0x2000) is shown by Linux 6.12 and not here on a half-closed loopback socket: a reference line, not a fault.
-poll linux ok here ok other data
-ppoll linux ok here ok other data
-# getpriority of another user: 6.12 answers 40 (20 - nice) where this one answers the nice itself; being looked at.
+# Two different error numbers are left alone anyway (see run.py's `mild`).
+# getpriority(PRIO_USER) names the best of all processes of a user. Linux's own threads belong to root and some run at nice -20, which reads 40; here there are none.
 getpriority linux ok here ok other data
