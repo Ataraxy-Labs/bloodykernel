@@ -1,0 +1,11 @@
+folders turns 300 failed 0 we saw old 0 the other saw old 0
+sizes turns 300 failed 0 we saw old 0 the other saw old 0
+names turns 300 failed 0 we saw old 0 the other saw old 0
+gone turns 300 failed 0 we saw old 0 the other saw old 0
+later turns 300 failed 0 we saw old 0 the other saw old 0
+descriptors 0 0
+memory and ends 0
+root by name turns 300 failed 0 we saw old 0 the other saw old 0
+root by name, later turns 300 failed 0 we saw old 0 the other saw old 0
+with and without the name 0
+ended 0

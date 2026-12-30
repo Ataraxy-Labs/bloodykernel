@@ -820,6 +820,7 @@ fn never_again(nr: u64) -> bool { nr == 101 || nr == 115 || nr == 73 || nr == 72
 
 /// Runs the call the current task is in, and stores the answer or leaves the task waiting.
 /// Calls that make another program ready only through `events` or a wake that says so itself, a bit each: getcwd, epoll, dup, fcntl, statfs, access, open, close, pipe, lseek to sendfile, select, poll, readlink, stat, futex, the clock, yield, sigaction and sigprocmask, times, uname, getrlimit, getpid to sysinfo - 1, sockets, brk, munmap, mmap, mprotect, madvise, accept4, getrandom, statx, the two sleeps.
+/// A ring's call (426) is none of these: each of its entries says for itself whether it is (op_still in uring.blood).
 const STILL: [u64; 5] = [0xeb01180003c20000, 0x100e00240001c3ff, 0x7f209020000c0, 0x4020440dffcc0, 0x800400000]
 /// More such calls. They change files and names, or only what the program itself keeps: mkdir, unlink, symlink, link, rename, truncate, chmod, chown, utimensat, set_tid_address,
 /// set_robust_list, sched_getaffinity, sigaltstack, getrusage, renameat2, rseq, faccessat2; and what only x86 has: dup by fcntl (1072), poll, select, time, getdents. Whom they concern
@@ -846,7 +847,7 @@ fn step(mut w: World) needs { K, std.Unsafe } {
     if w.keeps { kept_over(mut w) }
     if w.strays { strays_out(mut w) }
     w.tasks[t].timed = false
-    if (nr >= 320 || STILL[nr / 64] >> nr % 64 & 1 == 0) && !(w.lean_still && still_too(nr)) && !(w.null_kill && nr == 129 && arg(w, 1) & 0xffffffff == 0) { w.stir += 1; if !w.lean_timers { w.timed_on = true } }
+    if (nr >= 320 || STILL[nr / 64] >> nr % 64 & 1 == 0) && !(w.lean_still && still_too(nr)) && !(w.null_kill && nr == 129 && arg(w, 1) & 0xffffffff == 0) && nr != 426 { w.stir += 1; if !w.lean_timers { w.timed_on = true } }
     if w.heap.wait.len() > 0 { w.heap.settle() }
     if w.made > w.sweep_at { tidy_files(mut w, false, false) } else if w.dead_n > DEAD_MANY && w.dead_n * 4 > w.sweep_at { names_dead(mut w) }
     if w.mounted { w.start_m = 0; w.at_m = 0 } // nothing is left of a call that failed halfway

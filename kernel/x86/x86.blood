@@ -378,9 +378,9 @@ fn seat_waits(mut w: World, k: u64, t: u64, f: u64) -> u64 needs { K, std.Unsafe
     ears_open(mut w, t, nr)
     seat_hands(mut w, k, t, f)
 }
-/// Calls by which programs talk to each other, beside read and write: poll, sendto, recvfrom, sendmsg, recvmsg, futex, epoll_wait, epoll_pwait.
-const TALKS: [u64; 8] = [7, 44, 45, 46, 47, 202, 232, 281]
-/// Whether the call in the frame is one of them. Reads and writes of files are not: a disk that is asked has to be told so at the end of a turn.
+/// Calls by which programs talk to each other, beside read and write: poll, sendto, recvfrom, sendmsg, recvmsg, futex, epoll_wait, epoll_pwait, io_uring_enter.
+const TALKS: [u64; 9] = [7, 44, 45, 46, 47, 202, 232, 281, 426]
+/// Whether the call in the frame is one of them. Reads and writes of files are not: a disk that is asked has to be told so at the end of a turn; what a ring asks of a disk is seen by `seat_odd`.
 fn talks(w: World, t: u64, f: u64) -> bool needs { std.Unsafe } {
     let x = r64(f + X_AX) & 0xffffffff
     if x > 1 { return TALKS.any({ y => y == x }) }

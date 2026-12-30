@@ -922,6 +922,18 @@ fn op_idle(mut w: World, k: u64) -> bool needs { K, std.Unsafe } {
     w.ops[k].last = 0
     true
 }
+/// Whether an entry is of a kind that STILL (sys.blood) has as a call, too: it talks, waits, or ends what waits, and changes nothing rare about any program. What may ask a disk is not:
+/// that has to be told so at the end of a whole turn.
+fn op_still(w: World, k: u64) -> bool {
+    let c = op_code(w.ops[k].s)
+    if w.ops[k].s[5] >> 16 & 0xffff != 0 { return false } // it goes by another name
+    if c == 0 || c == 6 || c == 7 || c == 11 || c == 12 || c == 14 || c == ZC_WAIT { return true }
+    let f = w.ops[k].file.to_u64()
+    if f == 0 { return false }
+    let kind = w.files[f].kind
+    if c == 9 || c == 10 || c == 13 || c == 26 || c == 27 { return kind == F_SO || kind == F_PAIR }
+    (c == 1 || c == 2 || c == 22 || c == 23 || c == 49) && (kind == F_READ_END || kind == F_WRITE_END || kind == F_PAIR || kind == F_COUNT || kind == F_SO)
+}
 /// One try. True if it is over; `next` is what follows it.
 fn op_try(mut w: World, id: u64, mut next: u64) -> bool needs { K, std.Unsafe } {
     let .Some(k) = op_at(w, id) else { return true }
@@ -969,8 +981,11 @@ fn op_try(mut w: World, id: u64, mut next: u64) -> bool needs { K, std.Unsafe } 
     let own_ = w.ops[k].s[5] >> 16 & 0xffff
     let mine_: Option<Who> = .None
     if own_ != 0 { mine_ = .Some(who_now(w, 0)); for x in w.urings[r].who.clone() { if x.id.to_u64() == own_ { who_set(mut w, x) } } }
+    let still = op_still(w, k); let first_ = !w.ops[k].asked; let asks = w.disks.asked
+    if !still && first_ { w.stir += 1 }
     w.by_ring = true
     let rc = op_run(mut w, k)
+    if !still && !first_ && (rc != BLOCK || w.disks.asked != asks) { w.stir += 1 }
     w.by_ring = false
     if mine_ is .Some(x) { who_set(mut w, x) }
     if f != 0 { w.files[f].flags = if nb { w.files[f].flags | O_NONBLOCK } else { w.files[f].flags & ~O_NONBLOCK } }
