@@ -1435,8 +1435,9 @@ fn times_put(mut w: World, dir: u64, va: u64, given: bool, v: [u64; 4], flags: u
     let ino: u32 = 0
     let f: u64 = 0
     if va == 0 && dir & 0xffffffff != 0xffffff9c { if flags != 0 { return -22 }; f = open_true(w, dir); if f == 0 { return -9 }; w.at_m = w.files[f].m; ino = w.files[f].ino } else {
-        if flags & ~0x1100u64 != 0 { return -22 }
-        let rc = find_node(mut w, dir, va, flags & 0x100 == 0, mut ino)
+        if flags & 0xffffffff & ~0x1100u64 != 0 { return -22 }
+        let rc = named_or_fd(mut w, dir, va, flags, mut ino)
+        if rc == -22 && flags & 0x1000 != 0 && open_of(w, dir) != 0 { f = open_of(w, dir); rc = if w.files[f].ino == 0 { 0 } else { rc } } // a pipe has times too, and no name
         if rc < 0 { return rc }
     }
     if ino & PROC != 0 { return -1 }
