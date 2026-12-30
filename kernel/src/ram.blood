@@ -68,7 +68,7 @@ fn take(mut free: Vec<u32>, mut next: u64, mut end: u64, side: Side, id: u32, mu
 const SHARE_GONE: u32 = 0x40000000
 @overflow(wrap) fn drop_frame(mut w: World, f: u64) needs { K, std.Unsafe } {
     let q = w.side.refs + f * 4
-    if own(w, f) { let n = r32(q); if n > 1 { if w.drop_late { w.limbo.push(f.to_u32() | SHARE_GONE); return }; if w.outs != 0 { let _ = K.count(q, -1) } else { w32(q, n - 1) }; return } }
+    if own(w, f) { let n = r32(q); if n > 1 { if w.drop_late { w.limbo.push(f.to_u32() | SHARE_GONE); return }; if w.outs == 0 { w32(q, n - 1); return }; if K.count(q, -1) != 0 { return }; w32(q, 1) } } // 0: somebody let go of it at the same time out there, and we are the last after all
     drop_last(mut w, f)
 }
 fn drop_last(mut w: World, f: u64) needs { std.Unsafe } {

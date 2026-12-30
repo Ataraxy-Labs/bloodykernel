@@ -470,10 +470,10 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         93 => {
             let live: u64 = 0
             for x in w.tasks { if x.proc == p && x.state != 2 { live += 1 } }
-            if live <= 1 { exit_proc(mut w, p, (a & 255).to_u32() << 8) } else { w.bye = (a & 255).to_u32() << 8; exit_task(mut w, t) }
+            if live <= 1 { if end_first(mut w) { return BLOCK }; exit_proc(mut w, p, (a & 255).to_u32() << 8) } else { w.bye = (a & 255).to_u32() << 8; exit_task(mut w, t) }
             0
         }
-        94 => { exit_proc(mut w, p, (a & 255).to_u32() << 8); 0 }
+        94 => { if end_first(mut w) { return BLOCK }; exit_proc(mut w, p, (a & 255).to_u32() << 8); 0 }
         95 => { let rc = sys_waitid(mut w, a, b & 0xffffffff, c, d); if rc == 0 && e != 0 { let _ = K.fill(w.small, 0, 144); if !to_user(mut w, e, w.small, 144) { return -14 } }; rc }
         96 => { w.tasks[t].clear_tid = a; w.tasks[t].tid.to_i64() }
         98 => sys_futex(mut w, a, b, c.to_u32(), d, e, g.to_u32()),

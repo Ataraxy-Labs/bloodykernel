@@ -865,7 +865,8 @@ fn ahead_gone(mut w: World, e: u64) needs { std.Unsafe } { if E_USED != 0 && e &
         if e & 1 != 0 && r32(owner + f / CHUNK * 4) & 0x7fffffff == id {
             let u = refs + f * 4
             let n = r32(u)
-            if n > 1 { if apart { let _ = K.count(u, -1) } else { w32(u, n - 1) }; w64(l3 + k * 8, 0) }
+            if n > 1 && apart && K.count(u, -1) == 0 { w32(u, 1); n = 1 } else if n > 1 && !apart { w32(u, n - 1) }
+            if n > 1 { w64(l3 + k * 8, 0) }
         }
         k += 1
         if k < to && r64(l3 + k * 8) == 0 { k = next_used(l3, k, to) }
