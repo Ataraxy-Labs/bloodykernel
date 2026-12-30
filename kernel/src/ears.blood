@@ -252,7 +252,7 @@ fn sleeps_on(mut w: World, i: u64, now: u64) -> bool needs { K, std.Unsafe } {
             else if k != F_COUNT && k != F_READ_END && k != F_WRITE_END && k != F_BOTH && k != F_PAIR && k != F_EARS { return false }
             // who only wants to hear of changes sleeps on over what he was told: the loop of Node never empties its counter, so that one is ready for ever
             if w.edge_on { let m: u32 = 0; if watch_now(mut w, e, j, x, mut m) != 0 { return false } }
-            else if ready_for(mut w, f, x.events & 4 != 0) & x.events & 0xffff != 0 { return false }
+            else if asked_of(w, f, ready_for(mut w, f, x.events & 0x304 != 0), x.events) != 0 { return false }
             if ears_of(w, f, x.events) is .Some(m) { ears = ears | m } else { wide = true }
         }
         w.looked = w.arrived

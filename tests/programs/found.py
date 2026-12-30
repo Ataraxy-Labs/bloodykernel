@@ -279,3 +279,17 @@ def small_things():
     for back in (0, 1): i, j = socket.socketpair(1, 2); i.send(b'one'); j.send(b'two') if back else 0; l += [sc(42, i.fileno(), b'\0\0', 2), sc(45, j.fileno(), st, 9, 0x40, 0, 0), sc(45, j.fileno(), st, 9, 0x40, 0, 0)]
     return o, a, l, sc(45, x.fileno(), st, 9, 0x2040, 0, 0), sc(45, u.fileno(), st, 9, 0x2040, 0, 0), hex(sc(72, f, 3)), hex(p.poll(0)[0][1])
 T('small things', small_things)
+def twins(): # who else says that there is something, or room
+    lo(); a, b = socket.socketpair(); b.send(b'x'); t, u = tcp(); u.send(b'x'); d = socket.socket(2, 2); r, w = os.pipe(); r2, w2 = os.pipe(); os.write(w2, b'x'); e1 = sc(290, 3, 0); tm = sc(283, 1, 0); sc(286, tm, 0, struct.pack('4Q', 0, 0, 0, 1), 0)
+    i = sc(294, 0); sc(254, i, b'.', 0x100); open('told', 'w').close(); k = os.fork()
+    if k == 0: os._exit(0)
+    time.sleep(.3); q = sc(434, k, 0); ep = select.epoll(); ep.register(r2, 1); o = {}
+    for n, f in dict(near=a.fileno(), tcp=t.fileno(), udp=d.fileno(), r=r2, w=w, count=e1, timer=tm, ears=i, pid=q, epoll=ep.fileno(), null=os.open('/dev/null', 2), file=os.open('f', 2)).items():
+        p = select.poll(); p.register(f, 0x7fff); v = [hex(x[1]) for x in p.poll(0)]
+        for ev in (0x40, 0x100, 0x200, 0x80, 0x47df):
+            g = select.epoll()
+            try: g.register(f, ev); v += [hex(x[1]) for x in g.poll(.05)] or ['-']
+            except OSError as x: v += [errno.errorcode[x.errno]]
+        o[n] = ' '.join(v)
+    return o
+T('the twins of ready', twins)

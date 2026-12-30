@@ -1754,7 +1754,7 @@ fn epoll_any(mut w: World, f: u64) -> u32 needs { K, std.Unsafe } {
         let i = eyes_at(w, n, j)
         let x = w.files[f].list[i]; let q = x.file.to_u64()
         if w.files[q].refs == 0 { continue }
-        let have = ready(mut w, q) & x.events & 0xffff
+        let have = asked_of(w, q, ready(mut w, q), x.events)
         // a change that was told already is none
         if have != 0 && x.events & 0x80000000 != 0 { if by_change(w.files[q].kind) { if have & ~x.last == 0 { continue } } else { let mark = ready_mark(w, q, have); if mark == x.last || no_news(w.files[q].kind, have, mark, x.last) { continue } } }
         if have != 0 { return 1 }
@@ -1800,8 +1800,13 @@ fn hold_on(mut w: World, wait: Option<u64>, timer: u64) -> i64 needs { K } {
 }
 fn time_up(w: World) -> bool needs { K } { let d = w.tasks[w.cur].limit; d != 0 && quiet_clock(w) >= d }
 
-/// What else poll says of a file with room to write: local sockets and those for letters say it a third time.
-fn also_out(w: World, f: u64) -> u32 { if w.files[f].kind == F_SO && (w.socks[w.files[f].a].fam == UNIX || w.socks[w.files[f].a].typ != 1) { 0x300 } else { 0x100 } }
+/// What is ready of what was asked for. Most files say a second time that there is something or that there is room, local sockets and those for letters a third time that there is room.
+@inline fn asked_of(w: World, f: u64, have: u32, asks: u32) -> u32 { if asks & 0x340 == 0 { have & asks & 0xffff } else { (have | twins(w, f, have)) & asks & 0xffff } }
+fn twins(w: World, f: u64, have: u32) -> u32 {
+    let k = w.files[f].kind
+    if k == F_COUNT || k == F_TIMER || k == F_SIGNAL { return 0 }
+    (if have & 1 != 0 { 0x40 } else { 0 }) | (if have & 4 == 0 { 0 } else if k == F_SO && (w.socks[w.files[f].a].fam == UNIX || w.socks[w.files[f].a].typ != 1) { 0x300 } else { 0x100 })
+}
 fn sys_poll(mut w: World, va: u64, n: u64, wait: Option<u64>) -> i64 needs { K, std.Unsafe } {
     if n > 65536 { return -22 }
     let hits: i64 = 0
@@ -1813,10 +1818,8 @@ fn sys_poll(mut w: World, va: u64, n: u64, wait: Option<u64>) -> i64 needs { K, 
         if fd < 0x80000000 {
             let f = open_of(w, fd.to_u64())
             if f == 0 { got = 32 } else {
-                got = ready(mut w, f) & (e & 0xffff | 24)
-                // the usual twins of "readable" and "writable"
-                if got & 1 != 0 { got = got | e & 0x40 }
-                if ready(mut w, f) & 4 != 0 { got = got | e & also_out(w, f) }
+                let have = ready(mut w, f)
+                got = asked_of(w, f, have, e | 24)
                 // the number was closed meanwhile: that is only seen once the old file has something to say
                 if got != 0 && w.keeps && w.op_file == 0 { let now_ = slot_of(w, me(w), fd.to_u64()); if now_ != f { got = if now_ == 0 { 32 } else { ready(mut w, now_) & (e & 0xffff | 24) } } }
                 if got & 10 != 0 && w.files[f].kind == F_TEXT { told_mounts(mut w, f) }
@@ -1941,7 +1944,7 @@ fn sys_epoll_ctl(mut w: World, ep: u64, op: u64, fd: u64, va: u64) -> i64 needs 
     let x = Watch { file: f.to_u32(), fd: fd.to_u32(), events: events & ~0x08000000u32 | 24 | (if w.files[f].kind == F_TEXT { 0x08000000 } else { 0 }), last: 0, data, told: w.arrived }
     aside(mut w)
     // who is ready already stands in line from now on
-    let now_ = if op == 1 && there { 0 } else { ready_for(mut w, f, events & 4 != 0) & x.events & 0xffff }
+    let now_ = if op == 1 && there { 0 } else { asked_of(w, f, ready_for(mut w, f, events & 0x304 != 0), x.events) }
     if now_ != 0 { x.seat = w.arrived } else if op == 1 && !there { came_forget(mut w, f) } // what came before does not count
     if op == 1 { if there { return -17 }; if w.files[f].watched && w.files[e].list.any({ y => y.file == x.file }) { let q = w.files[e].a - 1; w.eyes[q].twins = true }; w.files[e].list.push(x); eyes_set(mut w, e, at_, true); w.files[f].watched = true; if w.files[f].kind == F_READ_END || w.files[f].kind == F_WRITE_END || w.files[f].kind == F_BOTH { let p = w.files[f].a; pipe_shut(mut w, p); w.pipes[p].heard = true }; return 0 }
     if op == 3 { if !there { return -2 }; if w.files[e].list[at_].events & 0x10000000 != 0 { return -22 }; let had = place_now(w, w.files[e].list[at_]); if had != 0 { x.seat = had }; w.files[e].list[at_] = x; eyes_set(mut w, e, at_, false); return 0 }
@@ -1994,7 +1997,7 @@ fn place_now(w: World, x: Watch) -> u64 {
 /// `mark`: how it stands now, for one that hears of changes.
 @inline fn watch_now(mut w: World, e: u64, i: u64, x: Watch, mut mark: u32) -> u32 needs { K, std.Unsafe } {
     let f = x.file.to_u64()
-    let have = ready_for(mut w, f, x.events & 4 != 0) & x.events & 0xffff
+    let have = asked_of(w, f, ready_for(mut w, f, x.events & 0x304 != 0), x.events)
     if x.events & 0x90000000 != 0 { return watch_change(mut w, e, i, x, have, mut mark) }
     have
 }
@@ -2021,7 +2024,7 @@ fn watch_told(mut w: World, e: u64, i: u64, mark: u32) needs { K, std.Unsafe } {
     if x.events & 0x10000000 != 0 && takes_turns(k) { taken_by(mut w, e, f, mark) }
     // told once: nothing more, not even that the other end is gone, until it is set anew
     if x.events & 0x40000000 != 0 { w.files[e].list[i].events = x.events & 0xf0000000 }
-    if k == F_TEXT { told_mounts(mut w, f); if edge { let now_ = ready(mut w, f) & x.events & 0xffff; w.files[e].list[i].last = ready_mark(w, f, now_) } }
+    if k == F_TEXT { told_mounts(mut w, f); if edge { let now_ = asked_of(w, f, ready(mut w, f), x.events); w.files[e].list[i].last = ready_mark(w, f, now_) } }
 }
 /// One that is ready: its row, what is ready, and the upper bits of what was asked for.
 @inline fn hit_of(i: u64, have: u32, events: u32) -> u64 { i | have.to_u64() << 32 | (events >> 27).to_u64() << 48 }

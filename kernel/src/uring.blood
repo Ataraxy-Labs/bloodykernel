@@ -507,9 +507,7 @@ fn op_run(mut w: World, k: u64) -> i64 needs { K, std.Unsafe } {
         6 => {
             let want = (how & 0xffff).to_u32()
             let have = ready(mut w, f)
-            let got = have & (want | 24)
-            if have & 1 != 0 { got = got | want & 0x40 }
-            if have & 4 != 0 { got = got | want & also_out(w, f) }
+            let got = asked_of(w, f, have, want | 24)
             let d: u64 = 0
             timer_deadline(w, f, mut d)
             if len & 1 == 0 {
@@ -865,7 +863,8 @@ fn op_idle(mut w: World, k: u64) -> bool needs { K, std.Unsafe } {
     let f = w.ops[k].file.to_u64()
     let kind = w.files[f].kind
     if kind != F_READ_END && kind != F_PAIR && kind != F_COUNT { return false }
-    if ready(mut w, f) & (if c == 6 { op_how(w.ops[k].s).to_u32() & 0xffff | 24 } else { 0x2019 }) != 0 { return false }
+    let have = ready(mut w, f)
+    if (if c == 6 { asked_of(w, f, have, op_how(w.ops[k].s).to_u32() | 24) } else { have & 0x2019 }) != 0 { return false }
     w.ops[k].last = 0
     true
 }
