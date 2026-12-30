@@ -54,10 +54,13 @@ static void fresh_key(void) { copied(); if (!ready || key_old()) rekey(); }
 // First whether this is still the same machine, then the turn: `copied` moves the turn before it writes down what it saw, so whoever sees the one sees the other.
 static int own_good(struct own *o) { u now[4] = { 0 }; return __atomic_load_n(&ready, __ATOMIC_ACQUIRE) && unmoved(now) && o->turn == __atomic_load_n(&key_turn, __ATOMIC_ACQUIRE) && !key_old(); }
 static void own_draw(struct own *o, U s[16], b out[64]) { chacha_key(s, o->key); chacha_block(s, out); memcpy(o->key, out, 32); }
+// Where neither the generation nor the clock page is there, a copy cannot be told from its original, and a key that waited in memory would give both the same numbers. There each request first mixes
+// into the key what the processor's own source says at that moment, and nothing drawn before is handed out. Without such a source it is the counter's time, and that is no promise.
+static void own_mix(struct own *o) { if (generation || clock_page) return; u v[4]; hardware(v); for (int i = 0; i < 32; i++) o->key[i] ^= ((b *)v)[i]; wipe(v, 32); wipe(o->few, 32); o->left = 0; }
 void kern_stir(const b *p, u n) { rnd_in(); copied(); u t = k_ticks(); sum_add(&pool, p, n); sum_add(&pool, &t, 8); rnd_out(); }
 int getentropy(b *p, u n) { EXIT("random"); U s[16]; b o[64]; struct own *m = &own_[RND_ME]; int good = own_good(m);
   if (!good) { rnd_in(); fresh_key(); if (ready) { wipe(m->few, 32); m->left = 0; m->turn = key_turn; chacha_key(s, key); chacha_block(s, o); memcpy(key, o, 32); memcpy(m->key, o + 32, 32); wipe(o, 64); wipe(s, 64); good = 1; rnd_out(); } }
-  if (good) { if (n == 8) { if (!m->left) { own_draw(m, s, o); memcpy(m->few, o + 32, 32); m->left = 32; wipe(o, 64); wipe(s, 64); } m->left -= 8; memcpy(p, m->few + m->left, 8); wipe(m->few + m->left, 8); return 0; } own_draw(m, s, o); goto rest; }
+  if (good) { own_mix(m); if (n == 8) { if (!m->left) { own_draw(m, s, o); memcpy(m->few, o + 32, 32); m->left = 32; wipe(o, 64); wipe(s, 64); } m->left -= 8; memcpy(p, m->few + m->left, 8); wipe(m->few + m->left, 8); return 0; } own_draw(m, s, o); goto rest; }
   // from here on only before there is enough that nobody can know: with the gate, and a new key for every request
   if (n == 8) { if (!few_left) { chacha_key(s, key); chacha_block(s, o); memcpy(key, o, 32); memcpy(few_, o + 32, 32); few_left = 32; wipe(o, 64); wipe(s, 64); } few_left -= 8; memcpy(p, few_ + few_left, 8); wipe(few_ + few_left, 8); rnd_out(); return 0; }
   chacha_key(s, key); chacha_block(s, o); memcpy(key, o, 32); rnd_out();
@@ -68,7 +71,7 @@ static void rnd_event(void) { mark = (mark << 7 | mark >> 57) ^ k_ticks(); if (r
 // For a processor without a source of its own: how long the same few steps take, 64 times, and when the caller came back from its sleep. One bit for each visit, and none if the steps always took the same.
 static void shiver(void) { static u last; u t[65], other = 0; volatile u x = 0; t[0] = k_ticks(); for (int i = 1; i < 65; i++) { for (u k = 0; k < 16 + (t[i - 1] & 15); k++) x += k * x + 1; t[i] = k_ticks(); if (i > 1 && t[i] - t[i - 1] != t[i - 1] - t[i - 2]) other++; }
   u slept = t[0] - last; last = t[64]; static u slept_; sum_add(&pool, t, sizeof t); if (other > 8 && slept != slept_ && sure < 256) sure++; slept_ = slept; }
-// 0 is it ready; 1 the same, after a visit to shiver; 2 the bits sure; 3 so many bits came from outside; 4 a new key now; 5 can a copy be told from its original: 1 by the generation, 2 by the clock page, 0 not
-u kern_random(int what, u v) { if (what == 6) return __atomic_load_n(&ready, __ATOMIC_ACQUIRE); if (what == 5) return generation ? 1 : clock_page ? 2 : 0; rnd_in(); copied(); u r = 0;
+// 0 is it ready; 1 the same, after a visit to shiver; 2 the bits sure; 3 so many bits came from outside; 4 a new key now; 5 what keeps a copy from giving the numbers of its original: 1 the generation, 2 the clock page, 3 the processor's own source, asked each time, 0 nothing
+u kern_random(int what, u v) { if (what == 6) return __atomic_load_n(&ready, __ATOMIC_ACQUIRE); if (what == 5) { u v[4]; return generation ? 1 : clock_page ? 2 : hardware(v) ? 3 : 0; } rnd_in(); copied(); u r = 0;
   if (what == 1 && !ready) shiver(); if (what == 3) sure = v >= 256 - sure ? 256 : sure + v; if (what == 4 || (sure >= 256 && !ready)) rekey();
   r = what == 2 ? sure : ready; rnd_out(); return r; }

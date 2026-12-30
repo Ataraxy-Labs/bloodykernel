@@ -62,7 +62,7 @@ fn finish(code: i32) needs { K } { K.exit(code) }
         for o in c_text(Nic.line()).split(" ") { if o == "whos=off" { w.whos_on = false }; if o == "small=off" { w.small_on = false }; if o == "sync=off" { w.sync_on = false }; if o == "sync=say" { w.sync_say = true }; if o == "owed=on" { w.owe_on = true }; if o == "owedf=on" { w.owf_on = true }; if o == "fstat=off" { w.fstat_on = false }; if o == "fills=off" { w.fills_on = false }; if o == "look=off" { let _ = K.put_sys(0, 4, 0) }; if o == "keep=on" { let _ = K.put_sys(0, 5, 1) }; if o == "around=1" { w.touch_n = 1 }; if o == "around=2" { w.touch_n = 2 }; if o == "around=4" { w.touch_n = 4 } }
         log_line(mut w, 5, std.bytes.of_str("Bloody Kernel: ${K.blk_count(K.blk_line(), 0)} disks, ${w.disks.total * 4} kB of memory"))
         if K.random(0, 0) != 0 { log_line(mut w, 5, std.bytes.of_str("random: crng init done")) }
-        if K.random(5, 0) == 0 { log_line(mut w, 4, std.bytes.of_str("random: neither a VM generation counter nor KVM's clock page: copies of this machine cannot be told apart and may give the same random numbers")) }
+        if K.random(5, 0) == 0 { log_line(mut w, 4, std.bytes.of_str("random: no VM generation counter, no KVM clock page and no rdrand: copies of this machine cannot be told apart and may give the same random numbers")) }
         // on a machine of its own the first program is number 1, to whom everybody goes who has lost their parent
         if !disk_tree() { w.want_pid = 1 }
         let rc = launch(mut w, args, env, cwd)
