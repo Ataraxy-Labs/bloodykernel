@@ -101,11 +101,43 @@ fn flown_most(w: World) -> bool {
     for x in w.flown { if x.0 == w.procs[p].uid && x.1 > w.procs[p].nofile { return !right_in(w, 0, 24) && !right_in(w, 0, 21) } }
     false
 }
+/// What lies in the messages that whoever has file `f` can read; `take`: and it is taken out of them.
+fn gifts_of(mut w: World, f: u64, take: bool, mut out: Vec<u32>) {
+    let a = w.files[f].a
+    if w.files[f].kind == F_PAIR { for g in w.pipes[a].gifts.clone() { for x in g.files { out.push(x) }; if take { gifts_land(mut w, g.files, g.by) } }; if take { w.pipes[a].gifts = [] }; return }
+    // a connection nobody has taken yet belongs to whoever listens
+    let all: Vec<u64> = w.socks[a].came.clone()
+    all.push(a)
+    for s in all { for i in 0..w.socks[s].list.len() { if w.socks[s].list[i].gifts.len() > 0 { let l = w.socks[s].list[i].gifts.clone(); for x in l { out.push(x) }; if take { gifts_land(mut w, l, w.socks[s].list[i].by); w.socks[s].list[i].gifts = [] } } } }
+}
+/// Sockets that lie only in messages, of which nobody can ever read the last: in their own, or in each other's. They are let go of. Not more often than every 10 ms, as all open files are looked at.
+fn strays_out(mut w: World) needs { K, std.Unsafe } {
+    let now = quiet_clock(w)
+    if now < w.strays_at { return }
+    w.strays = false; w.strays_at = now + 10000000
+    let seen: Vec<bool> = []
+    let todo: Vec<u64> = []
+    let some = false
+    for f in 0..w.files.len() {
+        let k = w.files[f].kind
+        let lost = w.files[f].flight > 0 && w.files[f].refs == w.files[f].flight
+        let sock = w.files[f].refs > 0 && (k == F_SO || k == F_PAIR)
+        seen.push(!sock || !lost)
+        if sock && lost { some = true } else if sock { todo.push(f) }
+    }
+    if !some { return }
+    // whatever somebody can still receive, and what he could receive from that
+    while todo.try_pop() is .Some(f) { let l: Vec<u32> = []; gifts_of(mut w, f, false, mut l); for x in l { if !seen[x.to_u64()] { seen[x.to_u64()] = true; todo.push(x.to_u64()) } } }
+    let left: Vec<u32> = []
+    for f in 0..seen.len() { if !seen[f] { gifts_of(mut w, f, true, mut left) } }
+    for x in left { file_drop(mut w, x.to_u64()) }
+}
 /// An end of pipe `p` is gone: that is for those who listen to this pipe, as its bytes are.
 @inline fn end_gone(mut w: World, p: u64) { if w.ends_on { rung(mut w, pipe_bell(p)) } else { aside(mut w) } }
 fn file_drop(mut w: World, f: u64) needs { K, std.Unsafe } {
     if w.files[f].refs > 1 {
         w.files[f].refs -= 1
+        if w.files[f].refs == w.files[f].flight && (w.files[f].kind == F_SO || w.files[f].kind == F_PAIR) { w.strays = true }
         return
     }
     // A file that goes lets go of others: of those in its messages, which have messages too. They come after it and not within it, for nobody knows how deep that is

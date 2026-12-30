@@ -287,8 +287,8 @@ pub struct World {
     poke: bool = false
     /// some program may not run everywhere
     /// some task has files in `kept`
-    /// open files that wait to be let go of, while another one is (file_drop); how many each user has in messages nobody has read
-    drops: Vec<u32> = [], dropping: bool = false, flown: Vec<(u32, u64)> = []
+    /// open files that wait to be let go of, while another one is (file_drop); how many each user has in messages nobody has read; whether a socket may be left that only messages hold, and when to look for such again
+    drops: Vec<u32> = [], dropping: bool = false, flown: Vec<(u32, u64)> = [], strays: bool = false, strays_at: u64 = 0
     keeps: bool = false
     pinned: bool = false
     /// whose turn it is next

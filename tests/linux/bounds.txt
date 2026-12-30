@@ -6,4 +6,11 @@ touches past the end ({7}, True, 0)
 one byte far out (({1}, True, 8, True, 1, True, True, b'x', 0, True, 8), True, True)
 further out, in memory (1, 8, True, True)
 deep (('4', "(1025, 'ETOOMANYREFS')", 4), True)
+itself [(None, True), (None, True)]
+each [(None, True), (None, True)]
+two [(None, True), (None, True)]
+three [(None, True), (None, True)]
+waiting [(None, True), (None, True)]
+watched [(None, True), (None, True)]
+still in use (b'yes', 1)
 a ring in a message EINVAL

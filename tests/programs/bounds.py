@@ -74,7 +74,7 @@ T('one byte far out', far)
 def sparse(): h = os.open('s', 66); t = time.time(); return os.pwrite(h, b'x', 1 << 61), os.fstat(h).st_blocks, os.lseek(h, 0, 3) == 1 << 61, time.time() - t < 5
 T('further out, in memory', sparse)
 
-# open files in messages: a chain of them that lie in each other, and how many there may be
+# open files in messages: a chain of them, those that only lie in their own messages, and how many there may be
 def give(s, *f): s.sendmsg([b'x'], [(1, 1, array.array('i', [x if isinstance(x, int) else x.fileno() for x in f]))])
 def nr(): [x.close() for x in socket.socketpair()]; return int(open('/proc/sys/fs/file-nr').read().split()[0])
 def chain(n):
@@ -91,5 +91,17 @@ def back(f, more=int): # Linux looks for them when another one is closed
     n = nr(); r = f(); return r, soon(lambda: (more(), nr() - n < 60)[1])
 T('deep', lambda: back(deep))
 def pairs(k=socket.SOCK_STREAM): a, b = socket.socketpair(type=k); return a, b
+def itself(k): a, b = pairs(k); give(a, b); return a, b
+def each(k): a, b = pairs(k); give(a, a); give(b, b); return a, b
+def two(k): a, b = pairs(k); d, e = pairs(k); give(a, e); give(d, b); return a, b, d, e
+def three(k): a, b = pairs(k); d, e = pairs(k); f, g = pairs(k); give(a, e); give(d, g); give(f, b, b); return a, b, d, e, f, g
+def waiting(k): l = socket.socket(1); l.bind(b'\0bounds%d' % time.time_ns()); l.listen(5); d = socket.socket(1); d.connect(l.getsockname()); give(d, l, d); return l, d
+def watched(k): e = select.epoll(); f = select.epoll(); a, b = pairs(k); e.register(b, 1); give(a, e, f, b); return a, b, e, f
+def rounds(f, k, n=100):
+    for _ in range(n): [x.close() for x in f(k)]
+for f in (itself, each, two, three, waiting, watched): T(f.__name__, lambda: [back(lambda: rounds(f, k), lambda: rounds(f, k, 1)) for k in (1, 5)])
+def kept(): # one that can still be read is left alone, and what came with it
+    a, b = pairs(); d, e = pairs(); give(a, d); give(d, b); os.write(e.fileno(), b'yes'); d.close(); rounds(itself, 1); time.sleep(.3); nr(); x = socket.socket(fileno=array.array('i', b.recvmsg(9, 99)[1][0][2])[0]); a.close(); return x.recv(9), len(e.recvmsg(9, 99)[1])
+T('still in use', kept)
 def ring(): r = sc(425, 4, bytearray(120) and ctypes.create_string_buffer(120)); a, b = pairs(); return 'EINVAL' if isinstance(r, str) else e(lambda: give(a, r))
 T('a ring in a message', ring)
