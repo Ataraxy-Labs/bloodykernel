@@ -129,6 +129,7 @@ fn pipe_out(mut w: World, p: u64, k0: u64) -> Vec<u8> needs { K, std.Unsafe } {
     let k = std.num.min(k0, waiting(w, p))
     let part: Vec<u8> = pipe_part(w, p, k)
     pipe_opens(mut w, p)
+    if w.pipes[p].packet { let _ = packets_of(mut w, p, k, true) }
     w.pipes[p].from_ += k
     if w.pipes[p].from_ == w.pipes[p].data.len() { w.pipes[p].data.clear(); w.pipes[p].from_ = 0 }
     if w.pipes[p].lent.len() > 0 { lent_back(mut w, p) }

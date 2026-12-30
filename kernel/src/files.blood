@@ -458,7 +458,7 @@ fn pipe_read(mut w: World, p: u64, va: u64, n: u64, nonblock: bool, peek: bool) 
         if w.pipes[p].writers == 0 { return 0 }
         return if nonblock { -11 } else { BLOCK }
     }
-    let whole = if w.pipes[p].packet { w.pipes[p].packets[0] } else { have }
+    let whole = if w.pipes[p].packet { packets_to(w, p, n).0 } else { have }
     let k = std.num.min(n, whole)
     let a = w.pipes[p].from_
     if k > LIMIT || !in_reach(w, va) { return -14 }
@@ -475,8 +475,7 @@ fn pipe_read(mut w: World, p: u64, va: u64, n: u64, nonblock: bool, peek: bool) 
     if peek { return k.to_i64() }
     // the rest of a packet that didn't fit is lost, as in Linux
     pipe_opens(mut w, p)
-    w.pipes[p].from_ += if w.pipes[p].packet { whole } else { k }
-    if w.pipes[p].packet { let _ = w.pipes[p].packets.try_remove(0) }
+    w.pipes[p].from_ += if w.pipes[p].packet { packets_read(mut w, p, n) } else { k }
     if w.pipes[p].from_ == w.pipes[p].data.len() { w.pipes[p].data.clear(); w.pipes[p].from_ = 0 }
     else if w.pipes[p].from_ > 131072 { let c = w.pipes[p].from_; w.pipes[p].data.drop_front(c); w.pipes[p].from_ = 0 }
     if lent { lent_back(mut w, p) }
@@ -519,7 +518,7 @@ fn pipe_write(mut w: World, p: u64, va: u64, n: u64, nonblock: bool) -> i64 need
         got += c
     }
     pipe_pays(mut w, p)
-    if w.pipes[p].packet { packets_in(mut w, p, got) }
+    if w.pipes[p].packet { packets_in(mut w, p, got, 0) }
     owe_note(mut w, p)
     touched(mut w, p)
     if done + got < n && got == k {
@@ -814,7 +813,7 @@ fn pipe_give(mut w: World, p: u64, all: [u8], sum: u64, nonblock: bool) -> i64 n
     w.pipes[p].data.push_bytes(all[..k])
     pipe_pays(mut w, p)
     w.pipes[p].total += k
-    if w.pipes[p].packet { packets_in(mut w, p, k) }
+    if w.pipes[p].packet { packets_in(mut w, p, k, 0) }
     touched(mut w, p)
     if done + k < sum { if nonblock { return (done + k).to_i64() }; w.tasks[t].done = done + k; return BLOCK }
     sum.to_i64()

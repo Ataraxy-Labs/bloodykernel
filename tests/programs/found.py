@@ -361,3 +361,16 @@ def said_first():
     r, w = os.pipe(); f = os.open('g4', 0x42, 0o600); k = struct.pack('4Q', 0, 1 << 40, 0, 0); s = socket.socket()
     return sc(286, 99, 0, k, 0), sc(232, 99, st, 0, 0), sc(232, 99, st, 1, 0), sc(254, 99, b'.', 0), sc(109, -5, 0), sc(247, 3, -1, st, 4, 0), sc(76, b'none', -1), sc(45, 99, -1, 9, 0, 0, 0), [sc(16, a, 0x40049409, b) for a, b in ((f, 99), (f, r), (r, w), (s.fileno(), r), (f, os.open('.', 0)), (f, f))], sc(16, f, 0x4020940d, -1)
 T('what is said first', said_first)
+
+# a pipe of packets that splice and tee work on as well
+def packets():
+    D = 0x4800; f = os.open('pk', 0x42, 0o600); os.write(f, b'0123456789'); o = []
+    def rd(h, n):
+        try: return os.read(h, n)
+        except OSError as e: return errno.errorcode[e.errno]
+    r, w = os.pipe2(D); x, y = os.pipe2(0x800); os.write(w, b'abc'); os.write(w, b'defgh'); o.append((sc(275, r, 0, y, 0, 2, 2), rd(x, 99), rd(r, 99), rd(r, 99), rd(r, 99)))
+    os.write(w, b'abcdef'); o.append((sc(275, r, 0, y, 0, 99, 2), rd(x, 99))); os.write(w, b'z'); o.append((rd(r, 99), rd(r, 99)))
+    k = ctypes.c_uint64(0); o.append(sc(275, f, ctypes.byref(k), w, 0, 5, 2)); os.write(w, b'ab'); os.write(w, b'cd'); o.append([rd(r, 3), rd(r, 99), rd(r, 99), rd(r, 99)]) # what came by splice is no packet
+    a, b = os.pipe2(D); os.write(w, b'abc'); os.write(w, b'de'); o.append((sc(276, r, b, 99, 2), rd(a, 99), rd(a, 99), rd(r, 2), rd(r, 99), rd(r, 99)))
+    os.write(w, bytes(range(200)) * 25); os.write(w, b'end'); o.append((sc(275, r, 0, b, 0, 4500, 2), len(rd(a, 9999)), len(rd(a, 9999)), len(rd(r, 9999)), rd(r, 9), rd(a, 9))); os.close(w); os.close(a); o.append(sc(276, r, b, 9, 0)); return o
+T('packets and splice', packets)

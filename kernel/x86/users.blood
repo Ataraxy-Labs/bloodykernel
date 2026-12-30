@@ -177,6 +177,7 @@ fn us_splice(mut w: World, x: u64, y: u64, n: u64, flags: u64) -> i64 needs { K,
     w.disks.served[u].wishes[i].sent = true
     w.disks.served[u].wishes[i].bytes = []
     w.pipes[p].data.push_bytes(q)
+    if w.pipes[p].packet { packets_in(mut w, p, size, LOOSE) }
     pipe_pays(mut w, p)
     w.pipes[p].total += size
     w.events += 1
