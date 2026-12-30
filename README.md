@@ -102,8 +102,9 @@ kernel/build.sh                            # makes out/bloodykernel
 
 | | |
 |---|---|
-| **Works** | git, Python, Node, Rust, make, Postgres, Docker, ext4 disks, the network |
-| **Missing** | XFS, NFS version 4, IPsec, much of eBPF |
+| **Works** | git, Python, Node, Rust, make, Postgres, Docker, ext4 disks, disk partitions, the network, WireGuard |
+| **Missing** | XFS, NFS version 4, IPsec, `ip rule` (`wg-quick` needs it for `AllowedIPs = 0.0.0.0/0`), much of eBPF |
+| **Not audited** | nobody outside has reviewed the security of this kernel or the encryption WireGuard uses here |
 | **Not planned** | laptops, graphics cards, Wi-Fi, USB |
 
 ## Status
