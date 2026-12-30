@@ -906,6 +906,7 @@ fn rt_bind(mut w: World, s: u64, p: u32) -> i64 {
     w.socks[s].bound = true
     0
 }
+const PRIORITY: u64 = 1 << 32 | 12
 /// Makes the second end for a listener and lets the two find each other.
 fn so_join(mut w: World, s: u64, l: u64) {
     let x = so_new(mut w, w.socks[l].fam, w.socks[l].typ, w.socks[l].proto)
@@ -916,6 +917,8 @@ fn so_join(mut w: World, s: u64, l: u64) {
     w.socks[x].me = w.socks[s].to; w.socks[x].to = w.socks[s].me; w.socks[x].reuse = w.socks[l].reuse; w.socks[x].reuse_port = w.socks[l].reuse_port; w.socks[x].opts = w.socks[l].opts.clone(); w.socks[x].v6only = w.socks[l].v6only
     w.socks[x].pass = w.socks[l].pass; w.socks[x].snd = w.socks[l].snd; w.socks[x].rcv = w.socks[l].rcv; w.socks[x].uid = w.socks[l].uid; w.socks[x].ns = w.socks[l].ns; w.socks[x].by = w.socks[l].by
     w.socks[x].bound = w.socks[l].fam != UNIX
+    // TCP makes this end from the listener, so its limits of time come along, and its priority does not. A Unix socket's end is a new one
+    if w.socks[l].fam != UNIX { w.socks[x].in_time = w.socks[l].in_time; w.socks[x].out_time = w.socks[l].out_time; w.socks[x].opts.retain({ y => y.0 != PRIORITY }) }
     w.socks[s].st = 2; w.socks[s].peer = x + 1; w.socks[s].peer_name = w.socks[l].name.clone(); w.socks[s].other = w.socks[l].other
     w.socks[l].came.push(x)
     so_stir(mut w, l)

@@ -465,6 +465,7 @@ fn inner_join(mut w: World, f: u64, l: u64, called: Ad) needs { K, std.Unsafe } 
     w.socks[q].st = 2; w.socks[q].peer = s + 1; w.socks[q].bound = true; w.socks[q].me = to; w.socks[q].to = w.socks[s].me; w.socks[q].ns = ns; w.socks[q].other = i
     w.socks[q].uid = w.files[l].o_uid; w.socks[q].gid = w.files[l].o_gid; w.socks[q].in_time = w.files[l].in_time; w.socks[q].out_time = w.files[l].out_time
     opts_move(mut w, f, s); opts_move(mut w, l, q)
+    w.socks[q].opts.retain({ y => y.0 != PRIORITY })
     if w.socks[s].proto == MPTCP { w.socks[s].mp = if w.socks[q].proto == MPTCP { MP_FULL } else { MP_FELL }; w.socks[q].mp = if w.socks[q].proto == MPTCP { MP_FULL } else { 0 } } else if w.socks[q].proto == MPTCP { w.socks[q].proto = 6 }
     let x = file_new(mut w, F_SO, 0, 2)
     w.files[x].a = q
