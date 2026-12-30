@@ -696,9 +696,12 @@ fn sys_futex(mut w: World, va: u64, op: u64, val: u32, time: u64, va2: u64, val3
         return n + moved.to_i64()
     }
     if what == 5 {
-        let arg_ = val3 >> 12 & 0xfff
-        let cmp = val3 & 0xfff
+        if va2 & 3 != 0 { return -22 }
+        // both numbers have a sign: 0xfff is minus one
+        let arg_ = ((val3 << 8).to_i32() >> 20).to_u32()
+        let cmp = ((val3 << 20).to_i32() >> 20).to_u32()
         let o = val3 >> 28 & 7
+        if o > 4 { return -38 }
         if val3 >> 31 != 0 { arg_ = 1u32 << (arg_ & 31).to_u8() }
         let old: u32 = 0
         let tries: u64 = 0
@@ -713,6 +716,7 @@ fn sys_futex(mut w: World, va: u64, op: u64, val: u32, time: u64, va2: u64, val3
         }
         let n = futex_wake(mut w, va, val.to_u64(), 0xffffffff)
         let c = val3 >> 24 & 15
+        if c > 5 { return -38 }
         let yes = if c == 0 { old == cmp } else if c == 1 { old != cmp } else if c == 2 { old.to_i32() < cmp.to_i32() } else if c == 3 { old.to_i32() <= cmp.to_i32() } else if c == 4 { old.to_i32() > cmp.to_i32() } else { old.to_i32() >= cmp.to_i32() }
         return if yes { n + futex_wake(mut w, va2, time, 0xffffffff) } else { n }
     }

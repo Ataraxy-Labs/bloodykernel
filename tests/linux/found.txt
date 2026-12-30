@@ -21,3 +21,4 @@ descriptors with no bytes [(0, b''), (0, b'')]
 letters ("[0, 'EAGAIN', 'ECONNRESET', b'one', 1, b'x', 'ENOTCONN', 'EPERM', 'EPERM', None, 12, 'EAGAIN', 'ECONNRESET', 'EPERM', 'EPERM']", 0)
 the eldest child first (('[1, 2, 3]', 0), ('[1, 2, 3]', 0))
 waitid of nobody ['EINVAL', 'EINVAL', 'EINVAL', 'ECHILD', 'EINVAL', 'EINVAL']
+futex: wake and change ([(0, '0xffffffff'), (0, '0xfffffffe'), (0, '0xffffffff'), (0, '0x4'), (0, '0x0'), (0, '0x1'), (0, '0x10'), ('ENOSYS', '0x10'), ('ENOSYS', '0x1')], 'EINVAL')

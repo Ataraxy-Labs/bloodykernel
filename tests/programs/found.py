@@ -148,3 +148,8 @@ def eldest(end):
     return o
 T('the eldest child first', lambda: (child(lambda: eldest(True)), child(lambda: eldest(False))))
 T('waitid of nobody', lambda: [sc(247, k, i, st, 5, 0) for k in (1, 2) for i in (0, -1, -5)])
+def wake_ops():
+    m = (ctypes.c_uint * 2)(7, 7); p = A(m); o = []
+    for op, arg, cmp, with_ in ((0, -1, 0, 7), (1, -1, 2, 0), (1, 1, 0, -1), (1, 5, 5, 0), (3, -2, 4, 0), (4, 1, 1, 0), (8, 4, 0, 0), (5, 0, 0, 0), (0, 1, 6, 0)): o.append((sc(202, p, 0x85, 1, 1, p + 4, op << 28 | cmp << 24 | (arg & 0xfff) << 12 | with_ & 0xfff), hex(m[1])))
+    return o, sc(202, p, 0x85, 1, 1, p + 2, 0)
+T('futex: wake and change', wake_ops)
