@@ -856,14 +856,14 @@ fn step(mut w: World) needs { K, std.Unsafe } {
     if w.quick && w.calls & 1023 == 0 { day_turned(mut w); clock_follow(mut w) }
     w.tasks[t].away = false
     w.may_hold = may_hold(w, nr)
-    w.may_pour = w.pours && w.many && (nr == 206 || nr == 64 || nr == 66 || nr == 211) && !w.tasks[t].tr && !w.ranks && !w.fixed && !w.tf.any && !w.trace && w.saves.len() == 0
-    if was == 1 && w.may_pour { w.tasks[t].woken = false }
+    if w.many && (nr >= 63 && nr <= 66 || nr == 206 || nr == 207 || nr == 211 || nr == 212) && !w.tasks[t].tr && !w.ranks && !w.fixed && !w.tf.any && !w.trace && w.saves.len() == 0 { w.may_pour = w.pours && (nr == 206 || nr == 64 || nr == 66 || nr == 211); w.may_haul = w.hauls && !w.rec_on && !w.forked }
+    if was == 1 && (w.may_pour || w.may_haul) { w.tasks[t].woken = false } // that was for the seat's own turn: from here on it sleeps until something comes
     w.in_call = true
     let named = if w.tf.any { said_nr(w.c.frame) } else { nr } // the trace has the machine's own number
     if w.tf.any && was != 1 { tf_enter(mut w, t, named) }
     let rc = if w.tasks[t].fill_to != 0 { if room_short(mut w) { 0 } else { fill_more(mut w) } } else if w.sp.any && (w.procs[me(w)].own.pid | w.procs[me(w)].own.user) != 0 { boxed_front(mut w, nr) } else { front(mut w, nr) }
     w.in_call = false
-    w.may_pour = false
+    w.may_pour = false; w.may_haul = false
     if w.wgs.len() > 0 && K.wg_owed() != 0 { wg_turn(mut w) } // what it sent through WireGuard goes now
     // memory the call needs isn't there yet: it is asked again
     if w.uf_held { w.uf_held = false; rc = BLOCK }
@@ -887,7 +887,7 @@ fn step_ends(mut w: World, t: u64, id: u32, nr: u64, was: u8, rc: i64) needs { K
     if w.tasks[t].tr && trace_mid(mut w, t, nr, rc, was, id) { return }
     if rc == BLOCK {
         // no wait at all: its seat copies for it and asks again. Whoever finds it before that asks it, too
-        if w.pour_ { if due(w, t) == 0 && !w.tasks[t].trap { w.tasks[t].state = 1; w.tasks[t].woken = true; return }; pour_off(mut w) }
+        if w.pour_ { if due(w, t) == 0 && !w.tasks[t].trap { w.tasks[t].state = 1; w.tasks[t].woken = true; return }; pour_off(mut w, false) }
         if (due(w, t) == 0 && !w.tasks[t].trap) || w.tasks[t].vfork || w.tasks[t].fill_to != 0 || (w.tasks[t].asking != 0 && cage_keeps(w, t)) {
             w.tasks[t].state = 1
             if !w.tasks[t].napping { w.tasks[t].napping = true; w.tasks[t].naps += 1; w.tasks[t].waits += 1; let p_ = w.tasks[t].proc; w.procs[p_].had[1] += 1; if w.perfs.len() > 0 { perf_count(mut w, t, 3, 0) } } // however often it is looked at again

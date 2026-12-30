@@ -230,6 +230,8 @@ pub struct World {
     straight: bool = true, pours: bool = true, may_pour: bool = false, pour_: bool = false, pour_dry: bool = false
     /// lists of 64 KB for long pieces of a stream (sock.blood)
     tubs: Vec<Vec<u8>> = []
+    /// long pieces between two programs are copied with the lock open: whether at all, whether this call may (x86/hauls.blood)
+    hauls: bool = true, may_haul: bool = false, hauls_tease: u64 = 0
     /// how many seats go through a fork's pages without the lock; the memory one of them made, plus one, for the call it was made for (x86/forks.blood)
     outs: u64 = 0, kin: u64 = 0, forks_on: bool = true, forks_all: bool = false, forks_tease: u64 = 0
     in_uf: bool = false

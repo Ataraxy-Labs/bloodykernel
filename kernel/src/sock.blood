@@ -223,7 +223,7 @@ fn so_wait(mut w: World, most: u64, nb: bool) -> i64 needs { K } {
     if nb { return -11 }
     if most == 0 { return BLOCK }
     if time_up(w) { return -11 }
-    if w.tasks[w.cur].state == 1 { return BLOCK }
+    if w.tasks[w.cur].state == 1 && w.tasks[w.cur].limit != 0 { return BLOCK } // a call whose seat copied for it has not begun to wait
     hold_on(mut w, .Some(most), 0)
 }
 fn so_room(w: World, s: u64, o: u64) -> u64 {
@@ -238,7 +238,7 @@ fn so_push(mut w: World, o: u64, move m: Msg) {
     let k = w.socks[o].list.len()
     if w.socks[o].typ == 1 && k > 0 && n < LONG_LEAST && m.gifts.len() == 0 && w.socks[o].list[k - 1].gifts.len() == 0 && w.socks[o].list[k - 1].data.len() < 65536 {
         let l = w.socks[o].list[k - 1].who
-        if l.pid == m.who.pid && l.uid == m.who.uid && l.gid == m.who.gid { w.socks[o].list[k - 1].data.push_bytes(m.data); so_stir(mut w, o); return }
+        if l.pid == m.who.pid && l.uid == m.who.uid && l.gid == m.who.gid { w.socks[o].list[k - 1].data.push_bytes(m.data[m.at..]); so_stir(mut w, o); return }
     }
     if m.gifts.len() > 0 { m.by = w.procs[me(w)].uid; gifts_fly(mut w, m.gifts, m.by) }
     w.socks[o].list.push(move m)
@@ -314,6 +314,7 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
                 return if r == -11 && done > 0 { done.to_i64() } else { r }
             }
             if !sock_may(mut w, q, std.num.min(std.num.min(room, 65536), sum - done)) { return if done > 0 { done.to_i64() } else { -12 } }
+            if sum - done >= LONG_LEAST && room >= LONG_LEAST && own.is_none() && fam != VSOCK && flags & 1 == 0 && cred.is_none() && (done > 0 || gifts.len() == 0) && haul_in(mut w, f, parts, done, std.num.min(room, sum - done)) { return BLOCK }
             let from_: u64 = 0
             let .Some(d) = so_long(mut w, parts, own, done, std.num.min(std.num.min(room, TUB), sum - done), mut from_) else { return if done > 0 { done.to_i64() } else { -14 } }
             let n = d.len() - from_
@@ -670,6 +671,7 @@ fn so_take(mut w: World, f: u64, parts: [(u64, u64)], most_own: u64, mut own: Ve
             let who = w.socks[s].list[i].who
             if got.any && w.socks[s].pass && (who.pid != got.who.pid || who.uid != got.who.uid || who.gid != got.who.gid) { return so_done(mut w) }
             if !got.any { got_from(w, s, i, mut got) }
+            if w.socks[s].have >= LONG_LEAST && !peek && most_own == 0 && flags & 0x20 == 0 && fam != VSOCK && haul_out(mut w, f, parts, done) { return BLOCK }
             let a = w.socks[s].list[i].at
             let k = std.num.min(std.num.min(sum - done, w.socks[s].list[i].data.len() - a), 65536)
             if most_own > 0 { own.push_bytes(w.socks[s].list[i].data[a..a + k]) } else if flags & 0x20 == 0 || fam == UNIX {

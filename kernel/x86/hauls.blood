@@ -1,0 +1,176 @@
+/// Long pieces of a stream between two programs of this machine (a Unix socket, or TCP that never leaves it) are copied with the one lock open: from the one program into tubs (sock.blood), and from
+/// tubs to the other. With the lock shut, four pairs moved no more bytes than one.
+///
+/// It goes as in pour.blood: the turn of the call sets the piece aside on the seat's page and leaves the call unanswered, the seat copies (`haul`), and its next turn, at once, counts the bytes in and goes
+/// on with the call. The difference: what is copied into or out of belongs to this seat alone. So nobody has to end a haul before he may go on, and there is nothing to agree about with anybody.
+///
+/// - Order. A sender's tubs go into the other end's list in the turn after the copy, in one piece; until then nobody knows of them. A reader's tubs leave the list in the turn before the copy, so whoever reads
+///   next gets what comes behind them. Both are said with the lock in hand.
+/// - Room. What a sender will bring is not counted before it is there: each seat may go over the limit once by one haul. What a reader took is room at once.
+/// - The end. The open file is held meanwhile (`haul_f`), so the socket stays what it is although somebody closes the descriptor. A sender whose other end is gone when he comes back, or who may not send any more,
+///   has sent nothing of that piece. What a reader has taken he gets also when the other end is closed by then.
+/// - Where a page is missing or may not be touched, or the space's lock is taken, fewer bytes are copied. A sender then has sent fewer, a reader puts the rest back in front. What follows goes the short way with the
+///   lock shut, which knows the errors.
+/// - A program that is ended meanwhile takes along what it was reading, as on Linux a read that began ends before the program does.
+/// - The space's lock is held for one tub at a time: other threads of the program need it for their calls.
+///
+/// hauls=off: the lock stays shut. Broken rules for tests (hauls_tease=N): 1 a sender's tubs count although the other end is gone or closed, 2 what a reader could not be given is lost, 3 it goes back
+/// behind what came since, 4 the open file is not held, 5 bytes count that were not copied.
+namespace kern
+
+const S_HAUL: u64 = 81152 // up to HL_AT + HL_TUBS * 16 behind it: 192 bytes
+/// Words there: 0 nothing, 1 set aside, 2 copied; where in the program, how many bytes, how many were copied, whether they go to the program; from HL_AT on for each tub where its bytes lie and how many.
+const HL_VA: u64 = 8
+const HL_N: u64 = 16
+const HL_GOT: u64 = 24
+const HL_OUT: u64 = 32
+const HL_AT: u64 = 64
+const HL_TUBS: u64 = 8
+const HAUL_MOST: u64 = 262144
+
+// ---- with the one lock
+/// Of what is still to go, how much lies in one stretch of the program's memory; 0 when that is not worth it, or the call may not. The stretch is noted.
+fn haul_ask(mut w: World, parts: [(u64, u64)], done: u64, most: u64) -> u64 needs { K, std.Unsafe } {
+    // with a signal waiting there would be no copying, and the call would end without what lies there
+    if !w.may_haul || w.pour_dry || w.pour_ || due(w, w.cur) != 0 || w.tasks[w.cur].trap { return 0 }
+    let page = w.seats[w.who].page
+    if r64(page + S_HAUL) != 0 || r64(page + S_FORK) != 0 || r32(page + S_POUR) != 0 { return 0 }
+    let left = done
+    for x in parts {
+        if left >= x.1 { left -= x.1; continue }
+        let n = std.num.min(std.num.min(x.1 - left, most), HAUL_MOST)
+        let va = x.0.wrapping_add(left)
+        if n < LONG_LEAST || va >= LIMIT || n > LIMIT - va { return 0 }
+        w64(page + S_HAUL + HL_VA, va)
+        return n
+    }
+    0
+}
+fn haul_goes(mut w: World, f: u64, n: u64, out: bool) needs { K, std.Unsafe } {
+    let r = w.seats[w.who].page + S_HAUL
+    let k = w.who
+    for i in 0..w.seats[k].haul.len() {
+        let a = w.seats[k].haul[i].at; let to = bytes_at(mut w.seats[k].haul[i].data)
+        w64(r + HL_AT + i * 16, to + a); w64(r + HL_AT + i * 16 + 8, w.seats[k].haul[i].data.len() - a)
+    }
+    w64(r + HL_N, n); w64(r + HL_GOT, 0); w64(r + HL_OUT, if out { 1 } else { 0 })
+    if w.hauls_tease != 4 { w.files[f].refs += 1 }
+    w.seats[k].haul_f = f
+    w64(r, 1)
+    w.pour_ = true
+}
+/// A sender has at least LONG_LEAST bytes and there is room for them. True: the call waits while its seat copies.
+fn haul_in(mut w: World, f: u64, parts: [(u64, u64)], done: u64, most: u64) -> bool needs { K, std.Unsafe } {
+    let n = haul_ask(mut w, parts, done, most)
+    if n == 0 { return false }
+    // a small rest goes by itself
+    if n > TUB && n % TUB < LONG_LEAST { n -= n % TUB }
+    let k = w.who; let left = n
+    while left > 0 { let c = std.num.min(left, TUB); let v = tub(mut w); w.seats[k].haul.push(Msg { data: move v, at: TUB - c, name: [], gifts: [] }); left -= c }
+    haul_goes(mut w, f, n, false)
+    true
+}
+/// At least LONG_LEAST bytes wait for a reader. As above.
+fn haul_out(mut w: World, f: u64, parts: [(u64, u64)], done: u64) -> bool needs { K, std.Unsafe } {
+    let s = w.files[f].a
+    if w.socks[s].pass { return false }
+    // whoever asks who sent it is told on the short way
+    let nr = r64(w.c.frame + 64)
+    let named = nr == 212 || nr == 207 && arg(w, 4) != 0
+    let most = haul_ask(mut w, parts, done, HAUL_MOST)
+    if most == 0 { return false }
+    let n: u64 = 0; let m: u64 = 0; let rest: u64 = 0
+    while m < w.socks[s].list.len() && m < HL_TUBS && n < most {
+        if w.socks[s].list[m].gifts.len() > 0 || named && w.socks[s].list[m].name.len() > 0 { break }
+        let k = w.socks[s].list[m].data.len() - w.socks[s].list[m].at
+        // the end of a tub that does not fit any more stays, as a piece of its own
+        if k > most - n { if k - (most - n) > PG { break }; rest = k - (most - n); k = most - n }
+        n += k; m += 1
+    }
+    if n < LONG_LEAST { return false }
+    let k = w.who
+    for i in 0..m { if w.socks[s].list.try_remove(0) is .Some(x) { w.seats[k].haul.push(move x) } }
+    if rest > 0 {
+        let len = w.seats[k].haul[m - 1].data.len()
+        let tail: Vec<u8> = w.seats[k].haul[m - 1].data[len - rest..].to_vec()
+        w.seats[k].haul[m - 1].data.truncate(len - rest)
+        let x = Msg { data: move tail, name: w.seats[k].haul[m - 1].name.clone(), gifts: [], who: w.seats[k].haul[m - 1].who, time: w.seats[k].haul[m - 1].time }
+        front_put(mut w, s, move x)
+    }
+    w.socks[s].have -= n; sock_pays(mut w, s)
+    let o = w.socks[s].peer
+    if o != 0 { so_eased(mut w, o - 1) } else { w.events += 1 }
+    haul_goes(mut w, f, n, true)
+    true
+}
+fn front_put(mut w: World, s: u64, move x: Msg) { try { w.socks[s].list.insert(0, move x)? } catch { std.NotFound => {} } }
+/// The seat is back, or never went. How many bytes count; -1: it was not out for this. `lives`: the call goes on.
+fn haul_home(mut w: World, lives: bool) -> i64 needs { K, std.Unsafe } {
+    let r = w.seats[w.who].page + S_HAUL
+    let st = r64(r)
+    if st == 0 { return -1 }
+    w64(r, 0)
+    let k = w.who
+    let f = w.seats[k].haul_f; let s = w.files[f].a
+    let got = if w.hauls_tease == 5 { r64(r + HL_N) } else if st == 1 { 0 } else { r64(r + HL_GOT) }
+    let all: Vec<Msg> = std.mem.take(mut w.seats[k].haul)
+    if r64(r + HL_OUT) == 0 {
+        let o = w.socks[s].peer
+        let goes = lives && w.socks[s].st == 2 && o != 0 && (!w.socks[s].wr || w.hauls_tease == 1)
+        let left = got
+        for x in 0..all.len() {
+            let .Some(m) = all.try_remove(0) else { break }
+            let n = std.num.min(left, m.data.len() - m.at)
+            left -= n
+            if !goes || n == 0 { tub_back(mut w, move m.data); continue }
+            m.data.truncate(m.at + n)
+            m.name = w.socks[s].name.clone(); m.who = said_by(w, s, o - 1, .None)
+            so_push(mut w, o - 1, move m)
+        }
+        if !goes { got = 0 }
+    } else {
+        // from behind, so that what goes back in front lies there as it did
+        let left = r64(r + HL_N) - got
+        while all.try_pop() is .Some(m) {
+            let n = std.num.min(left, m.data.len() - m.at)
+            left -= n
+            if n == 0 || !lives && st != 1 || w.hauls_tease == 2 { tub_back(mut w, move m.data); continue }
+            m.at = m.data.len() - n
+            w.socks[s].have += n
+            if w.hauls_tease == 3 { w.socks[s].list.push(move m) } else { front_put(mut w, s, move m) }
+        }
+        if left != r64(r + HL_N) - got { sock_pays(mut w, s) }
+    }
+    if w.hauls_tease != 4 { file_drop(mut w, f) }
+    got.to_i64()
+}
+
+// ---- without it
+/// Copies what the last turn set aside. `clean`: nobody has to forget pages first.
+fn haul(page: u64, clean: bool) needs { K, std.Unsafe } {
+    let r = page + S_HAUL
+    let s = r64(page + S_SPACE)
+    w64(page + S_POUR + R_MINE, 0)
+    let n = r64(r + HL_N); let va = r64(r + HL_VA); let out = r64(r + HL_OUT) != 0
+    let done: u64 = 0; let i: u64 = 0
+    while clean && s != 0 && r64(page + S_KEEP + K_HOST) != 0 && done < n {
+        // another thread of the program, or whoever changes its memory, has it for a moment. Nobody waits for us but who wants this program out, and he has it no longer than that
+        let mine = false
+        for _ in 0..2000u64 { if K.swap32(0, 1, s) { mine = true; break }; let _ = K.add(0, s + 32) }
+        if !mine { break }
+        w64(page + S_NEAR, 1)
+        let at_ = r64(r + HL_AT + i * 16); let k = r64(r + HL_AT + i * 16 + 8)
+        let got: u64 = 0
+        while got < k {
+            let c = std.num.min(k - got, PG - (va + done + got) % PG)
+            if !user_near(page, s, va, done + got, at_ + got, c, out) { break }
+            got += c
+        }
+        w64(page + S_NEAR, 0)
+        let _ = K.swap32(1, 0, s)
+        done += got; i += 1
+        if got < k { break }
+    }
+    w64(r + HL_GOT, done)
+    w64(r, 2)
+}

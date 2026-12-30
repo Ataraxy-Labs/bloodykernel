@@ -18,6 +18,8 @@ pub struct Chair {
     one: bool = false
     /// the call of its program waits while the seat copies for it
     pouring: bool = false
+    /// what it copies meanwhile between two programs, and the open file that is held for that (x86/hauls.blood)
+    haul: Vec<Msg> = [], haul_f: u64 = 0
     fresh: bool = false, far: bool = false, calm_ev: u64 = 0, calm_mask: u64 = 0, calm_until: u64 = 0
     /// where its round among those that ran here last begins, how many of those it took in a row, when its program began this turn, whom it ran last (plus one), and that this turn was not cut short
     own_at: u64 = 0, own_n: u64 = 0, since_: u64 = 0, last_ran: u64 = 0, spared: bool = false
@@ -501,7 +503,7 @@ fn seat_turn(mut w: World, k: u64, back: u64, why: u64, heard: bool, c: Cpu, bel
         // the program is gone, and with it whatever it wanted
         w.seats[k].hit = false
         near_back(mut w, k)
-        if pours_ { pour_off(mut w) }
+        if pours_ { pour_off(mut w, true) }
         if why == 1 { timer_quiet(mut w) }
         back_at_start(w)
         forgotten(mut w, true)
@@ -533,7 +535,7 @@ fn seat_turn(mut w: World, k: u64, back: u64, why: u64, heard: bool, c: Cpu, bel
         let t = w.cur
         if w.pour_ {
             if w.loaded && w.tasks[t].state == 1 && !w.yielded && !w.tasks[t].frozen && !w.tasks[t].tr && may_run(w, t, k) && due(w, t) == 0 { pour_on(mut w, k); break }
-            pour_off(mut w)
+            pour_off(mut w, false)
         }
         if !w.loaded || w.tasks[t].state != 0 || w.yielded || w.tasks[t].frozen || !may_run(w, t, k) {
             w.yielded = false

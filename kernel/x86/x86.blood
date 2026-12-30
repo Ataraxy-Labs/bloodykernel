@@ -1257,7 +1257,7 @@ fn seats_here() -> u64 needs { K } { let n: u64 = 0; let _ = K.get_sys(0xfff1, 0
         let _ = K.mask_timer(0, false)
         let pours = r64(page + S_POUR + R_MINE) != 0 // not the state: another seat may have ended the pour by now, and the call is unanswered all the same
         match to {
-            .Run if pours => { let clean = r64(c.frame + F_DO) & 14 == 0; if !clean { let _ = K.put_sys(c.id, 0, 0) }; wash(page); if r64(page + S_SPLIT) != 0 { w64(page + S_STOP, K.ticks()) }; if r64(page + S_FORK) != 0 { fork_out(page) } else { pour(page, clean) }; let _ = K.add(-1, page + S_INSIDE); why = 0; back = 2 }
+            .Run if pours => { let clean = r64(c.frame + F_DO) & 14 == 0; if !clean { let _ = K.put_sys(c.id, 0, 0) }; wash(page); if r64(page + S_SPLIT) != 0 { w64(page + S_STOP, K.ticks()) }; if r64(page + S_HAUL) != 0 { haul(page, clean) } else if r64(page + S_FORK) != 0 { fork_out(page) } else { pour(page, clean) }; let _ = K.add(-1, page + S_INSIDE); why = 0; back = 2 }
             .Run => { if r64(c.frame + F_DO) & 14 != 0 && r64(page + S_WASH + W_TELL) != 0 { let _ = K.put_sys(c.id, 0, 0) }; wash(page); let went = K.ticks(); why = K.vcpu_run(c.id).to_u64(); while why == 0 && road_takes(page, c.frame) { why = K.vcpu_run(c.id).to_u64() }; w64(page + S_RAN, r64(page + S_RAN) + (K.ticks() - went)); let _ = K.add(-1, page + S_INSIDE); back = 2 }
             .Sleep { ns, polls } => { if r64(c.frame + F_DO) & 14 != 0 { let _ = K.put_sys(c.id, 0, 0) }; heard = K.select(0, page, ns, ears, 0) > 0; why = 0; back = 1 }
             .Over => break

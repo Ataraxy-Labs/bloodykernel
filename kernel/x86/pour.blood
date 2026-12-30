@@ -146,15 +146,20 @@ fn pour_ask(mut w: World, h: i32, parts: [(u64, u64)], done: u64, k: u64, to: u6
     false
 }
 fn pages_there(a: u64, n: u64) needs { K } { let p = a / PG * PG; while p < a + n { let _ = K.add(0, p); p += PG } }
-/// The seat does something else first: nothing is copied, and the call is asked again.
-fn pour_off(mut w: World) needs { K, std.Unsafe } { w.pour_ = false; if fork_home(mut w) { kin_off(mut w) } else { let _ = K.so_poured(w.seats[w.who].page + S_POUR) }; w.stir += 1 }
+/// The seat does something else first: nothing is copied, and the call is asked again. `gone`: its program was ended while it copied.
+fn pour_off(mut w: World, gone: bool) needs { K, std.Unsafe } { w.pour_ = false; if fork_home(mut w) { kin_off(mut w) } else if haul_home(mut w, !gone) < 0 { let _ = K.so_poured(w.seats[w.who].page + S_POUR) }; w.stir += 1 }
 @inline fn pour_on(mut w: World, k: u64) needs { std.Unsafe } { w.pour_ = false; w.seats[k].pouring = true; w64(w.seats[k].page + S_POUR + R_MINE, 1) }
 /// Back from copying: the bytes count, and the call goes on where it was.
 fn poured(mut w: World) needs { K, std.Unsafe } {
     let t = w.cur
-    let got = if fork_home(mut w) { 0 } else { K.so_poured(w.seats[w.who].page + S_POUR) }
-    if !w.loaded || w.tasks[t].state == 2 { kin_off(mut w); return }
+    let lives = w.loaded && w.tasks[t].state != 2
+    let f = w.seats[w.who].haul_f
+    let hauled = haul_home(mut w, lives)
+    let got = if hauled >= 0 { hauled.to_u64() } else if fork_home(mut w) { 0 } else { K.so_poured(w.seats[w.who].page + S_POUR) }
+    if !lives { kin_off(mut w); return }
     w.tasks[t].done += got
+    // another thread closed the descriptor meanwhile: the call has begun with the file, and ends with what it has done
+    if hauled > 0 && open_of(w, arg(w, 0)) != f { let n = w.tasks[t].done; calm(mut w, t); w64(w.c.frame, n); return }
     w.tick_ = 0
     w.calls += 1
     // what could not be copied that way is copied the short way, up to where the call waits or ends
