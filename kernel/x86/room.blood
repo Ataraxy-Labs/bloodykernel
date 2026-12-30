@@ -362,18 +362,18 @@ fn in_parts(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         if c == 0 || c > 1024 { return disk_call(mut w, nr) }
         let sum: u64 = 0
         let k: u64 = 0
-        for i in 0..c { let .Some(l) = get64(mut w, v.wrapping_add(i * 16 + 8)) else { return -14 }; if l >> 63 != 0 { return disk_call(mut w, nr) }; sum = sum.saturating_add(l); if sum <= part { k += 1 } }
+        for i in 0..c { let .Some(l) = get64(mut w, v.wrapping_add(i * 16 + 8)) else { return -14 }; let .Some(b) = get64(mut w, v.wrapping_add(i * 16)) else { return -14 }; if l >> 63 != 0 || c > 1 && !could_be(w, b, l) { return disk_call(mut w, nr) }; sum = sum.saturating_add(l); if sum <= part { k += 1 } }
         if sum <= part { return disk_call(mut w, nr) }
         if k > 0 { w64(frame_ + 16, k); let r = disk_call(mut w, nr); w64(frame_ + 16, c); return r }
         let .Some(b) = get64(mut w, v) else { return -14 }
         let .Some(l) = get64(mut w, v + 8) else { return -14 }
-        w64(frame_ + 8, b); w64(frame_ + 16, l)
+        w64(frame_ + 8, b); w64(frame_ + 16, std.num.min(l, 0x7ffff000)) // a single one is cut before it is looked at
         let r = in_parts(mut w, nr - 2)
         w64(frame_ + 8, v); w64(frame_ + 16, c)
         return r
     }
     let at_ = arg(w, 1); let n = arg(w, 2); let off = arg(w, 3)
-    if n <= part || n >> 63 != 0 { return disk_call(mut w, nr) }
+    if n <= part || !could_be(w, at_, n) { return disk_call(mut w, nr) }
     let whole = std.num.min(n, 0x7ffff000)
     let done: u64 = 0
     let r: i64 = 0

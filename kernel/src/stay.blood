@@ -157,8 +157,7 @@ fn fill_more(mut w: World) -> i64 needs { K, std.Unsafe } {
 /// Whole pages around [a, a + n), or none when that goes over the top.
 fn pages_around(a: u64, n: u64) -> Option<(u64, u64)> {
     let from_ = a / PG * PG
-    if n > 0xffffffffffff0000 - a % PG { return .None }
-    let len = (n + a % PG + PG - 1) / PG * PG
+    let len = n.wrapping_add(a % PG + PG - 1) / PG * PG // one that goes round is none at all, as in Linux
     if from_.wrapping_add(len) < from_ { return .None }
     .Some((from_, from_ + len))
 }
@@ -255,6 +254,7 @@ fn sys_madvise(mut w: World, a0: u64, len0: u64, how: u64) -> i64 needs { K, std
     // no page merging and no broken memory here, as on a Linux built without them
     if !(how <= 4 || how >= 8 && how <= 11 || how >= 14 && how <= 24 || how == 102 || how == 103) || a % PG != 0 { return -22 }
     let .Some(x) = pages_around(a, len0) else { return -22 }
+    if x.0 == x.1 && len0 != 0 { return -22 }
     if how == 22 || how == 23 { return fill(mut w, x.0, x.1, how - 21, 0) }
     let m = w.procs[me(w)].mm
     if how == 4 { pages_go(mut w, m, (x.1 - a) / PG) }

@@ -445,6 +445,8 @@ fn to_user(mut w: World, va: u64, from_: u64, n: u64) -> bool needs { K, std.Uns
     }
     true
 }
+/// How many of `n` bytes, a page at most, went to `va` when `to_user` said no: those before the end of its page, if that is there.
+fn to_user_part(mut w: World, va: u64, n: u64) -> u64 needs { K, std.Unsafe } { if in_reach(w, va) && user(mut w, va, true) != 0 { std.num.min(n, PG - va % PG) } else { 0 } }
 fn put_bytes(mut w: World, va: u64, b: [u8]) -> bool needs { K, std.Unsafe } {
     let done: u64 = 0
     if !in_reach(w, va) { return false }

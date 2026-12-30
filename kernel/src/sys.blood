@@ -460,7 +460,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             if w.files[f].kind != F_TIMER || (nr == 86 && b & 0xfffffffc != 0) { return -22 }
             let old = if nr == 86 { d } else { b }
             let now = quiet_clock(w)
-            if old != 0 { let q = w.files[f].b; let at_ = w.files[f].a; if put_time(mut w, old, q) < 0 || put_time(mut w, old + 16, if at_ == 0 { 0 } else if at_ > now { at_ - now } else { 1 }) < 0 { return -14 } }
+            if old != 0 { let q = w.files[f].b; let at_ = w.files[f].a; if put_time(mut w, old, q) < 0 || put_time(mut w, old + 16, if at_ == 0 { 0 } else if at_ > now { at_ - now } else if q == 0 { 0 } else { q - (now - at_) % q }) < 0 { return -14 } }
             if nr == 86 {
                 let every: u64 = 0; let first: u64 = 0
                 let rc = get_time(mut w, c, mut every)

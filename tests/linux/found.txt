@@ -46,3 +46,7 @@ names of sockets ([115, ('127.0.0.1', True), 111, ('127.0.0.1', True), 0, 0, 0, 
 shut both ways ([0, 3, 'ECONNRESET', 'EPIPE', 0, 0, 'EAGAIN', 'EPIPE', 0, 'EPIPE', 0, 'EPIPE'], [(0, 0, 0), (0, 1, 8), (0, 1, 8), (0, 1, 8), (0, 4, 8), (0, 0, 8), (0, 1, 64), (0, 1, 64), (0, 1, 64), (0, 4, 64)])
 small things (['EDESTADDRREQ', '0.0.0.0', True], [True, True, True], [0, 3, 'EAGAIN', 0, 'ECONNRESET', 3], 3, 'EAGAIN', '0x418002', '0x5')
 the twins of ready {'near': '0x345 0x40 0x100 0x200 - 0x345', 'tcp': '0x145 0x40 0x100 - - 0x145', 'udp': '0x304 - 0x100 0x200 - 0x304', 'r': '0x41 0x40 - - - 0x41', 'w': '0x104 - 0x100 - - 0x104', 'count': '0x5 - - - - 0x5', 'timer': '0x1 - - - - 0x1', 'ears': '0x41 0x40 - - - 0x41', 'pid': '0x41 0x40 - - - 0x41', 'epoll': '0x41 0x40 - - - 0x41', 'null': '0x145 EPERM EPERM EPERM EPERM EPERM', 'file': '0x145 EPERM EPERM EPERM EPERM EPERM'}
+edges ([16, 16, 16], ([0, 0, 0, 'EINVAL'], 'EFAULT', 0, 0, 'EINVAL'), (['EFAULT', 'EFAULT'], 'EFAULT', [0, 0], ['EINVAL', 'EINVAL']), ['EOVERFLOW', 'EOVERFLOW', 'EINVAL', 'EINVAL', 'EOVERFLOW', 'EINVAL'], 0)
+who can tell (([0, 0, 0, 0, 0, 0], [0, 8192, 8192, 0, 0, 0]), ['ENOTTY', 0, 0, 'ENOTTY', 'ENOTTY', 'ENOTTY'], 'EBADF')
+memory that may be locked (8388608, 8388608)
+a timer that has rung ([((0, 0), False, False), ((3600, 0), True, True)], ['0x8000', '0x18000', '0x8400'])

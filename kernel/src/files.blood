@@ -362,7 +362,7 @@ fn open_node(mut w: World, ino0: u32, flags: u32) -> i64 needs { K, std.Unsafe }
     if flags & 0x40000 != 0 && ino & PROC == 0 && fs_user(w.procs[me(w)]) != seen(w, w.at_m, ino, n).uid && !power_of(w, seen(w, w.at_m, ino, n), 3) { return -1 } // only its owner may read it unseen
     if walled_in(w) && !wall_ok(w, ino, w.at_m, if n.kind == N_DIR { LL_LIST } else { (if want & 4 != 0 { LL_READ } else { 0 }) | (if want & 2 != 0 { LL_WRITE } else { 0 }) | (if flags & O_TRUNC != 0 { LL_TRUNC } else { 0 }) }) { return -13 }
     if ino & PROC != 0 { let rc = proc_shut(w, ino); if rc < 0 { return rc } }
-    if n.kind == N_DIR { if acc != 0 || flags & O_TRUNC != 0 { return -21 }; if w.listen { if w.fans.len() > 0 { let r = fan_ask(mut w, ino, 0x10000); if r != 0 { return r } }; tell(mut w, ino, 0x20) }; let f = file_new(mut w, F_DIR, ino, keep | O_DIRECTORY); if ino & PROC != 0 && pr_what(ino) == P_PID { if proc_index(w, pid_whole(w, pr_pid(ino))) is .Some(i) { w.files[f].b = w.procs[i].serial } }; return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0) }
+    if n.kind == N_DIR { if acc != 0 || flags & O_TRUNC != 0 { return -21 }; if w.listen { if w.fans.len() > 0 { let r = fan_ask(mut w, ino, 0x10000); if r != 0 { return r } }; tell(mut w, ino, 0x20) }; let f = file_new(mut w, F_DIR, ino, keep | flags & O_DIRECTORY); if ino & PROC != 0 && pr_what(ino) == P_PID { if proc_index(w, pid_whole(w, pr_pid(ino))) is .Some(i) { w.files[f].b = w.procs[i].serial } }; return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0) }
     if n.kind == N_SOCK { return -6 }
     if (acc != 0 || flags & O_TRUNC != 0) && n.kind == N_FILE && runs(w, ino) { return -26 }
     let kind = F_REG
@@ -707,6 +707,7 @@ fn write_file(mut w: World, f: u64, va: u64, want: u64, at_pos: Option<u64>) -> 
     if kind == F_MEM { return mem_file(mut w, f, va, n, at_pos, true) }
     if kind == F_NLINK { return nl_call(mut w, f, 206, va, n, 0, 0, 0) }
     if kind == F_RANDOM { return random_told(mut w, va, n) }
+    if (kind == F_NULL || kind == F_ZERO || kind == F_FULL) && at_pos is .Some(p) { if p.wrapping_add(want) >> 63 != 0 { return -22 } }
     if kind == F_NULL || kind == F_ZERO { return n.to_i64() }
     if kind == F_FULL { return -28 }
     if kind == F_KMSG { return klog_write(mut w, [(va, n)], n) }
@@ -835,7 +836,7 @@ fn sys_lseek(mut w: World, fd: u64, off0: i64, how: u64) -> i64 needs { K, std.U
     let ino = w.files[f].ino
     let size = if k == F_TEXT { w.files[f].text.len() } else if k == F_REG || k == F_POST { w.node(ino).size } else if k == F_LOOP { loop_size(w, w.files[f].a) } else { 0 }
     if w.rec_on && k == F_REG && how >= 2 { note_stat(mut w, ino) }
-    if (how == 3 || how == 4) && (off < 0 || off.to_u64() >= size) { return -6 }
+    if (how == 3 || how == 4) && k != F_NULL && k != F_ZERO && k != F_FULL && k != F_RANDOM && (off < 0 || off.to_u64() >= size) { return -6 }
     let base = if how == 0 { 0 } else if how == 1 { w.pos_of(f) } else if how == 2 { size } else if how == 3 || how == 4 { 0 } else { return -22 }
     if k == F_VSDEV { return 0 }
     if k == F_NULL || k == F_ZERO || k == F_FULL || k == F_RANDOM || k == F_FORK || k == F_UFDEV { return 0 }
@@ -1809,6 +1810,7 @@ fn twins(w: World, f: u64, have: u32) -> u32 {
 }
 fn sys_poll(mut w: World, va: u64, n: u64, wait: Option<u64>) -> i64 needs { K, std.Unsafe } {
     if n > 65536 { return -22 }
+    if n == 0 && !could_be(w, va, 1) { return -14 }
     let hits: i64 = 0
     let timer: u64 = 0
     for i in 0..n {
@@ -2236,6 +2238,8 @@ fn lock_file(mut w: World, ino: u32, owner: u64, kind: u64, a: u64, b: u64, whol
     w.events += 1
     0
 }
+/// Open files that can send a signal when something came (O_ASYNC). For the others the wish is not even kept.
+fn can_tell(k: u8) -> bool { k != F_REG && k != F_DIR && k != F_NULL && k != F_ZERO && k != F_FULL && k != F_COUNT && k != F_TIMER && k != F_EPOLL && k != F_SIGNAL }
 fn sys_fcntl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsafe } {
     let f = if cmd < 4 || cmd == 1030 { open_of(w, fd) } else { open_true(w, fd) }
     if f == 0 { return -9 }
@@ -2248,7 +2252,7 @@ fn sys_fcntl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsa
         3 => w.files[f].flags.to_i64(),
         4 => {
             if v & ~w.files[f].flags.to_u64() & 0x40000 != 0 { let ino = w.files[f].ino; if ino != 0 && ino & PROC == 0 { let n = seen(w, w.files[f].m, ino, w.node(ino)); if fs_user(w.procs[me(w)]) != n.uid && !power_of(w, n, 3) { return -1 } } } // as for open
-            if (v ^ w.files[f].flags.to_u64()) & 0x2000 != 0 { async_set(mut w, f, fd, v & 0x2000 != 0) }
+            if (v ^ w.files[f].flags.to_u64()) & 0x2000 != 0 && can_tell(w.files[f].kind) { async_set(mut w, f, fd, v & 0x2000 != 0) }
             file_shut(mut w, f)
             w.files[f].flags = w.files[f].flags & ~O_SET | v.to_u32() & O_SET
             0
@@ -2324,7 +2328,7 @@ fn sys_ioctl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsa
     }
     if c == 0x5421 { let .Some(on) = get32(mut w, v) else { return -14 }; w.files[f].flags = w.files[f].flags & ~O_NONBLOCK | (if on != 0 { O_NONBLOCK } else { 0 }); return 0 }
     if c == 0x5451 || c == 0x5450 { let p = me(w); w.procs[p].fds[fd & 0xffffffff].cloexec = c == 0x5451; return 0 }
-    if c == 0x5452 { let .Some(on) = get32(mut w, v) else { return -14 }; if k == F_REG || k == F_DIR { return -25 }; async_set(mut w, f, fd, on != 0); return 0 }
+    if c == 0x5452 { let .Some(on) = get32(mut w, v) else { return -14 }; if !can_tell(k) { return -25 }; async_set(mut w, f, fd, on != 0); return 0 }
     if c == 0x5460 { return if k != F_REG && k != F_DIR { -25 } else if put64(mut w, v, w.node(w.files[f].ino).size) { 0 } else { -14 } }
     if c == 2 { return if put32(mut w, v, 4096) { 0 } else { -14 } }
     if c == 1 && k == F_REG { return if right_in(w, 0, 17) { -22 } else { -1 } }
@@ -2337,7 +2341,8 @@ fn sys_ioctl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsa
     if k == F_LOOP && c != 0x5421 && c != 0x5450 && c != 0x5451 && c != 0x5452 { return loop_ask(mut w, f, c, v, true) }
     if k == F_LOOPS { return loops_ask(mut w, c, v) }
     if c >> 8 == 0x54 || c & 0xff00 == 0x5400 { return -25 } // terminals: nothing here is one
-    if c == 0x40049409 || c == 0x4020940d { return -95 }
+    if c == 0x40049409 { return if open_of(w, v) == 0 { -9 } else { -95 } }
+    if c == 0x4020940d { return -95 }
     if c == 0x80086601 || c == 0x40086602 || c == 0x801c581f || c == 0x401c5820 { return marks_ask(mut w, f, c, v) }
     if c == 0xc020660b { return -95 }
     -25 // no Linux file knows it

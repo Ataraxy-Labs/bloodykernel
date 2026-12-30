@@ -559,10 +559,10 @@ fn file_read(mut w: World, ino: u32, pos: u64, va: u64, want: u64) -> i64 needs 
         let k = std.num.min(n - done, PG - (pos + done) % PG)
         if far_ && !room_on(mut w, (pos + done) / PG, done) { break }
         // a hole is only read, so nothing has to be there
-        if holes && is_hole(w, ino, (pos + done) / PG) { let _ = K.fill(w.bounce, 0, k); if !to_user(mut w, va + done, w.bounce, k) { if done == 0 { return -14 }; break }; done += k; continue }
+        if holes && is_hole(w, ino, (pos + done) / PG) { let _ = K.fill(w.bounce, 0, k); if !to_user(mut w, va + done, w.bounce, k) { done += to_user_part(mut w, va + done, k); if done == 0 { return -14 }; break }; done += k; continue }
         let f = page_of(mut w, ino, (pos + done) / PG)
         if f == 0 { if done == 0 { return -5 }; break } // what was read before it counts, and the next call says what is wrong
-        if !to_user(mut w, va + done, at(w, f) + (pos + done) % PG, k) { if done == 0 { return -14 }; break }
+        if !to_user(mut w, va + done, at(w, f) + (pos + done) % PG, k) { done += to_user_part(mut w, va + done, k); if done == 0 { return -14 }; break }
         done += k
     }
     if w.rec_on { note_read(mut w, ino, pos, done, want) }

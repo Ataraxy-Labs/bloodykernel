@@ -203,7 +203,7 @@ fn dir_told(mut w: World, f: u64) needs { K, std.Unsafe } {
 fn limit_of(w: World, p: u64, what: u64) -> (u64, u64) {
     let inf: u64 = 0xffffffffffffffff
     for x in w.procs[p].limits { if x.0 == what { return (x.1, x.2) } }
-    match what { 3 => (8388608, inf), 4 => (0, inf), 7 => (w.procs[p].nofile, 1048576), 6 | 11 => (31500, 31500), 8 => (65536, 65536), 12 => (819200, 819200), 13 | 14 => (0, 0), _ => (inf, inf) }
+    match what { 3 => (8388608, inf), 4 => (0, inf), 7 => (w.procs[p].nofile, 1048576), 6 | 11 => (31500, 31500), 8 => (8388608, 8388608), 12 => (819200, 819200), 13 | 14 => (0, 0), _ => (inf, inf) }
 }
 fn sys_prlimit(mut w: World, pid: u64, what: u64, new: u64, old: u64) -> i64 needs { K, std.Unsafe } {
     let m = me(w)
@@ -514,7 +514,7 @@ fn sys_fallocate(mut w: World, fd: u64, mode: u64, off: u64, len: u64) -> i64 ne
     let small = n.sb != 0 || n.seals != 0
     if what == 0 && keep && small && off + len > n.size && off + len > w.procs[me(w)].fsize { return past_limit(mut w) }
     // a file system in memory can only give pages and take them away
-    if small && what != 0 && what != 2 { return -95 }
+    if small && what != 0 && what != 2 || what == 0x40 { return -95 } // and ext4 shares nothing that could be parted
     if n.seals & 24 != 0 && what != 0 { return -1 }
     if n.marks & 0x10 != 0 || (n.marks & 0x20 != 0 && mode & ~1u64 != 0) { return -1 }
     if n.seals & 4 != 0 && (!keep || what == 0) && off + len > n.size { return -1 }

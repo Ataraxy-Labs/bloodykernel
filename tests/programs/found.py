@@ -293,3 +293,24 @@ def twins(): # who else says that there is something, or room
         o[n] = ' '.join(v)
     return o
 T('the twins of ready', twins)
+
+# lengths and places at the edge
+def edges():
+    m = sc(9, 0, 0x2000, 3, 0x22, -1, 0); sc(11, m + 0x1000, 0x1000); f = big(); n = os.open('/dev/null', 2); z = os.open('/dev/zero', 2); g = os.open('g2', 0x42, 0o600); H = 0x7fffffffffffffff
+    a = [sc(17, f, m + 0xff0, k, p) for k, p in ((100, 0), (10000, 5), (64, 0xfff))]
+    b = [sc(k, 0x10000, L(-1), 4) for k in (149, 150, 26, 28)], sc(7, L(-1), 0, 0), sc(7, 1, 0, 0), sc(10, 0x10000, 0, 0x10), sc(28, 0x10000, L(-4096), 4)
+    V = lambda *v: struct.pack('QQ' * len(v), *[x for y in v for x in y]); v = V((A(st), H), (A(st), 5))
+    d = [sc(k, x, v, c_) for k, x, c_ in ((20, g, 2), (19, g, 2))], sc(1, g, st, L(H)), [sc(8, x, 5, 4) for x in (n, z)], [sc(18, x, st, 100, L(H)) for x in (n, z)]
+    q = ctypes.c_uint64(2**64 - 1); r = ctypes.byref(q); e = [sc(326, f, 0, g, r, 512, 0), sc(326, f, r, g, 0, 512, 0), sc(326, f, 0, g, r, 0, 0), sc(326, f, r, g, 0, 0, 0)]; q.value = 5; e += [sc(326, f, r, g, 0, L(-1), 0)]; q.value = 2**64 - 5000; e += [sc(326, f, r, g, 0, 10, 0)]
+    return a, b, d, e, os.path.getsize('g2')
+T('edges', edges)
+def telling(): # O_ASYNC, and what cannot tell
+    f = big(); r, w = os.pipe(); s = socket.socket(); x = (f, r, s.fileno(), os.open('/dev/null', 2), sc(290, 0, 0), sc(283, 1, 0)); on = ctypes.c_int(1); a = [sc(72, y, 4, 0x2000) for y in x], [sc(72, y, 3) & 0x2000 for y in x]
+    return a, [sc(16, y, 0x5452, ctypes.byref(on)) for y in x], sc(16, f, 0x40049409, 99)
+T('who can tell', telling)
+T('memory that may be locked', lambda: __import__('resource').getrlimit(8))
+def late_timer():
+    f = sc(283, 1, 0); o = []
+    for every in (0, 3600): sc(286, f, 0, struct.pack('4Q', every, 0, 0, 1000000), 0); time.sleep(.1); sc(287, f, st); v = struct.unpack('4Q', st.raw[:32]); o.append((v[:2], v[2] > 3590, v[3] > 1))
+    return o, [hex(sc(72, os.open('.', k), 3)) for k in (0, 0x10000, 0x400)]
+T('a timer that has rung', late_timer)
