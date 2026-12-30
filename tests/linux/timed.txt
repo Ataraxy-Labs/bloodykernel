@@ -1,0 +1,20 @@
+awake runs out [(1, -62, 0.4)]
+awake shortened [(2, 0, 0.0), (1, -62, 0.4)]
+awake put off [(2, 0, 0.0), (1, -62, 1.0)]
+awake ended [(1, -125), (2, 0)]
+awake cancelled [(1, -125), (2, 0)]
+awake counted down [(5, 0, 0.0), (6, 0, 0.0), (1, 0, 0.0)]
+awake three times [(1, -62, 0.4), (1, -62, 0.8), (1, -62, 1.2)]
+awake in order [(4, -62, 0.4), (8, -62, 0.8), (12, -62, 1.2)]
+awake a read with a time [(3, -125), (4, -62)]
+asleep runs out ([(1, -62)], 0.4)
+asleep shortened ([(2, 0), (1, -62)], 0.4)
+asleep put off ([(2, 0), (1, -62)], 1.0)
+asleep ended [(1, -125), (2, 0)]
+asleep cancelled [(1, -125), (2, 0)]
+asleep counted down ([(5, 0), (6, 0), (1, 0)], 0.0)
+asleep three times ([(1, -62)], 0.4)
+asleep in order ([(4, -62)], 0.4)
+asleep a read with a time [(3, -125), (4, -62)]
+shortened by another [(1, -62), (2, 0)] 0.8
+after one that ended [(1, -62, 0.4)]

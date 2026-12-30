@@ -996,6 +996,8 @@ fn op_names(w: World, k: u64, mut a: u32, mut b: u32) {
     let x = Watch { fd: 0, file: f.to_u32(), events: if c == 6 { op_how(w.ops[k].s).to_u32() | 24 } else { 0x19 }, last: 0, data: 0 }
     if !eyes_stay(w, x) { eyes_names(w, x, mut a, mut b) }
 }
+/// Whether an entry that was asked waits for its time and nothing else: `ops_soon` knows when, and whoever changes or ends it early clears `ops_known`.
+@inline fn op_timed(w: World, k: u64) -> bool { w.ops[k].asked && w.ops[k].kill == 0 && w.ops[k].target == 0 && op_code(w.ops[k].s) == 11 }
 @inline fn ops_wide(w: World) -> u64 { w.events - w.tight - w.apart }
 const OP_LISTS: u64 = 512
 /// An entry was asked and waits on: puts it down under its names. One that has none stays in `ops_odd`, where all begin.
@@ -1041,7 +1043,7 @@ fn ops_all(mut w: World) needs { K, std.Unsafe } {
     if w.ops_by.len() == 0 { for _ in 0..OP_LISTS { w.ops_by.push([]) } } else { for i in 0..OP_LISTS { if w.ops_by[i].len() > 0 { w.ops_by[i].clear() } } }
     w.ops_odd.clear(); w.ops_soon = 0
     w.ops_at = w.rang_n; w.ops_wide = ops_wide(w); w.ops_known = true
-    for k in 0..w.ops.len() { let id = w.ops[k].id; w.ops[k].k1 = 0; w.ops[k].k2 = 0; op_place(mut w, k); if w.ops[k].k1 == 0 { w.ops_odd.push(id) } }
+    for k in 0..w.ops.len() { let id = w.ops[k].id; w.ops[k].k1 = 0; w.ops[k].k2 = 0; op_place(mut w, k); if w.ops[k].k1 == 0 && !op_timed(w, k) { w.ops_odd.push(id) } }
 }
 /// Whether it is known which entries can have an answer: nothing happened but what has a name, and nobody's time has come.
 @inline fn ops_told(w: World) -> bool needs { K } { w.ops_known && w.ops_wide == ops_wide(w) && w.rang_n - w.ops_at <= RANG && (w.ops_soon == 0 || quiet_clock(w) < w.ops_soon) }
@@ -1053,7 +1055,7 @@ fn ops_some(mut w: World) -> bool needs { K, std.Unsafe } {
         w.ops_seen = w.events
         let ids: Vec<u64> = []
         let kept: u64 = 0
-        for j in 0..w.ops_odd.len() { let id = w.ops_odd[j]; if op_at(w, id) is .Some(k) { if w.ops[k].k1 != 0 { continue }; if !op_idle(mut w, k) { ids.push(id) } else { op_place(mut w, k); if w.ops[k].k1 != 0 { continue } }; w.ops_odd[kept] = id; kept += 1 } }
+        for j in 0..w.ops_odd.len() { let id = w.ops_odd[j]; if op_at(w, id) is .Some(k) { if w.ops[k].k1 != 0 { continue }; if !op_idle(mut w, k) { ids.push(id) } else { op_place(mut w, k); if w.ops[k].k1 != 0 || op_timed(w, k) { continue } }; w.ops_odd[kept] = id; kept += 1 } }
         w.ops_odd.truncate(kept)
         let from_ = w.ops_at; let to = w.rang_n
         w.ops_at = to
