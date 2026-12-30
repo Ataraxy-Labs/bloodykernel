@@ -57,6 +57,9 @@ static void hush(struct q *q) { if (q->ev) OURS(q) = q->seen - 1; else q->a->fla
 static void listen(struct q *q) { q->a->flags = 0; if (!q->ev) { NOW; return; } OURS(q) = q->seen; NOW; if (q->u->idx != q->seen) __atomic_fetch_add(&dev_count, 1, 5); }
 static int wanted(struct q *q) { NOW; if (!q->ev) return !(q->u->flags & 1); H now_ = q->asked, was = q->rung; q->rung = now_; return (H)(now_ - THEIRS(q) - 1) < (H)(now_ - was); }
 static void tell(struct q *q) { if (wanted(q)) { EXIT("bell"); if (q->bell) *q->bell = q->no; else q->r[0x50 / 4] = q->no; } }
+// Its line wakes us: trap 37, at the first processor. Opened before the device may begin (state 15): one that has something at once says so once, into a closed line that was lost,
+// and it says nothing more until we have looked, so whoever called over vsock while the machine started waited until a key was pressed.
+static void line_on(struct dev *d) { if (d->com) return; volatile U *io = (volatile U *)(PHYS + 0xfec00000); io[0] = 0x11 + d->irq * 2; io[4] = kern_first() << 24; io[0] = 0x10 + d->irq * 2; io[4] = 37; }
 
 // ---- the network card: a frame per buffer, 12 bytes of the standard's own before each
 #define N 256
@@ -77,9 +80,7 @@ int nic_start(const char *line, b *mac) {
     big_on = (d->feats & 1) && d->feats >> 11 & 1;
     if (d->feats >> 5 & 1) for (int k = 0; k < 6; k++) mac[k] = d->conf[k]; else { static const b own[6] = {2, 0xb1, 0, 0xd0, 0, 1}; memcpy(mac, own, 6); }
     for (U k = 0; k < rx.n; k++) { rx.d[k] = (struct desc){phys(rxb + k * rx_room), rx_room, 2, 0}; ask(&rx, k); } for (U k = 0; k < tx.n; k++) spare_[spares++] = k;
-    if (d->com && !pci_loud(d, 0)) { kern_said("a network card without messages is not used\n"); continue; } card = d; state(d, 15); tell(&rx); if (d->com) return 1;
-    volatile U *io = (volatile U *)(PHYS + 0xfec00000); io[0] = 0x11 + d->irq * 2; io[4] = kern_first() << 24; io[0] = 0x10 + d->irq * 2; io[4] = 37; // its line wakes us: trap 37, at the first processor
-    return 1; }
+    if (d->com && !pci_loud(d, 0)) { kern_said("a network card without messages is not used\n"); continue; } card = d; line_on(d); state(d, 15); tell(&rx); return 1; }
   return 0;
 }
 // Asking the card costs two ways out to the host, so only after an interrupt. The count is read first: one that comes in between is asked about again.
@@ -126,8 +127,7 @@ int vsk_start(const char *line, u *cid) {
     vrb = kern_pages(VI * 4096); vtb = kern_pages(VO * (VSLOT + 64)); vevb = kern_pages(4096); hush(&vtx); U k, n = vrx.n / 2, m = vtx.n / 2;
     for (k = 0; k < n; k++) { vrx.d[2 * k] = (struct desc){phys(vrb + k * 4096), 44, 3, 2 * k + 1}; vrx.d[2 * k + 1] = (struct desc){phys(vrb + k * 4096 + 64), 4032, 2, 0}; ask(&vrx, 2 * k); }
     for (k = 0; k < m; k++) vfree_[vfrees++] = 2 * k; for (k = 0; k < vev.n; k++) { vev.d[k] = (struct desc){phys(vevb + k), 4, 2, 0}; ask(&vev, k); }
-    vcard = d; d->r[0x70 / 4] = 15; tell(&vrx); vrtold = vrx.asked; tell(&vev); *cid = vsk_cid();
-    volatile U *io = (volatile U *)(PHYS + 0xfec00000); io[0] = 0x11 + d->irq * 2; io[4] = kern_first() << 24; io[0] = 0x10 + d->irq * 2; io[4] = 37;
+    vcard = d; line_on(d); d->r[0x70 / 4] = 15; tell(&vrx); vrtold = vrx.asked; tell(&vev); *cid = vsk_cid();
     return d->feats >> 1 & 1 ? 2 : 1; }
   return 0; }
 // 1: the host has begun anew and knows none of our connections
