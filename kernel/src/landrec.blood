@@ -1,0 +1,537 @@
+/// land's recorder, made by the kernel itself: the same records, byte for byte, that land's eBPF programs write
+/// (crates/sensor/bpf/rec.h and sensor.bpf.c there), so land's own reader turns them into the files a run read.
+///
+/// One opener of /dev/landrec (made by `--landrec`) turns it on and is its reader:
+///   write: a cookie (8 bytes), then 512 words, land's table of what to note for each call, by x86-64 number.
+///   read:  whole records, in the one order they were made. poll says when there are some.
+///   ioctl: LR_ADD and LR_REMOVE a run, LR_STAT its counters, LR_TASKS who is recorded in it, LR_DROP stops recording a task.
+/// A task joins a run by prctl(MARK, cookie, run), as with land's programs, and everything it makes joins with it.
+/// Calls are named by their x86-64 numbers and open flags on every machine: that is what the records mean by them.
+/// What can't be written down is counted as lost, and a run with losses is never taken for complete.
+namespace kern
+
+const F_LREC: u8 = 46
+const LR_DEV: u32 = 0xafe
+const LR_ADD: u64 = 0x4c01
+const LR_REMOVE: u64 = 0x4c02
+const LR_STAT: u64 = 0x4c03
+const LR_TASKS: u64 = 0x4c04
+const LR_DROP: u64 = 0x4c05
+const LR_ROOM: u64 = 64 << 20
+const LR_MARK: u64 = 0x4c414e44
+// what to note (rec.h)
+const LR_RETFD: u32 = 2
+const LR_HOW: u32 = 4
+const LR_CLONE3: u32 = 8
+const LR_ISMARK: u32 = 32
+const LR_ADDR: u32 = 64
+const LR_ADDR4: u32 = 128
+const LR_MSG: u32 = 1 << 24
+const LR_DUP: u32 = 1 << 25
+
+/// The name an open went by: a file may have several, and only this one was read.
+struct Via { ino: u32 = 0, dir: u32 = 0, m: u32 = 0, name: Vec<u8> = [] }
+struct Run { run: u32 = 0, lost: u64 = 0, full_: u64 = 0, compat: u64 = 0, skipped: u64 = 0 }
+struct Lr {
+    on: bool = false
+    cookie: u64 = 0
+    /// the space of process numbers the last marker was called in
+    ns: u32 = 0
+    sys: Vec<u32> = []
+    runs: Vec<Run> = []
+    buf: Vec<u8> = []
+    from_: u64 = 0
+    via: Vec<Via> = []
+    last: Via = Via {}
+    exec: Vec<u8> = []
+    sent: Vec<(u32, Vec<u8>)> = []
+    /// where sockets that send without connecting for real were pointed at: file, address
+    peers: Vec<(u64, Vec<u8>)> = []
+    /// what a task's rings did while the task itself was in the middle of a call: said when that call is over
+    held: Vec<(u32, u32, Vec<u8>)> = []
+    /// the run that opened each open file by name; 0 when none did
+    by: Vec<u32> = []
+}
+
+// ---- records
+fn lr_run(w: World, run: u32) -> u64 { for i in 0..w.lr.runs.len() { if w.lr.runs[i].run == run { return i } }; for i in 0..w.lr.runs.len() { if w.lr.runs[i].run == 0 { return i } }; 0xffffffff }
+fn lr_lost(mut w: World, run: u32) { let i = lr_run(w, run); if i < w.lr.runs.len() { w.lr.runs[i].lost += 1 } }
+fn lr_head(kind: u8, nr: u64, tid: u32, tgid: u32, ret: u64, run: u32) -> Vec<u8> {
+    let r: Vec<u8> = Vec.with_capacity(256)
+    put_le(mut r, 0, 4); r.push(kind); r.push(0); put_le(mut r, nr, 2); put_le(mut r, tid.to_u64(), 4); put_le(mut r, tgid.to_u64(), 4); put_le(mut r, ret, 8)
+    for _ in 0..9u64 { put_le(mut r, 0, 8) }
+    put_le(mut r, 0, 4); put_le(mut r, run.to_u64(), 4)
+    r
+}
+fn lr_word(mut r: Vec<u8>, at_: u64, v: u64, n: u64) { for k in 0..n { r[at_ + k] = (v >> (k * 8) & 255).to_u8() } }
+fn lr_slot(mut r: Vec<u8>, kind: u8, arg_: u64, status: u8, b: [u8]) { r[5] = r[5] + 1; r.push(kind); r.push(arg_.to_u8()); r.push(status); r.push(0); put_le(mut r, b.len(), 4); r.push_bytes(b) }
+fn lr_emit(mut w: World, mut r: Vec<u8>, run: u32) {
+    let n = r.len()
+    lr_word(mut r, 0, n, 4)
+    if w.lr.buf.len() - w.lr.from_ + n > LR_ROOM { lr_lost(mut w, run); return }
+    w.lr.buf.push_bytes(r)
+}
+/// The task `t` and its process, as records name them.
+fn lr_tgid(w: World, t: u64) -> u32 { w.procs[w.tasks[t].proc].pid }
+
+// ---- what a call was given
+/// A path in the program's memory. False when it can't be read.
+fn lr_text(mut w: World, mut r: Vec<u8>, i: u64, va: u64) -> bool needs { K, std.Unsafe } {
+    if va == 0 { lr_slot(mut r, 0, i, 7, []); return true }
+    let s: Vec<u8> = []
+    let rc = get_text(mut w, va, 4096, mut s)
+    if rc == -14 { lr_slot(mut r, 0, i, 1, []); return false }
+    let long = s.len() >= 4095
+    if long { s.truncate(4095) }
+    lr_slot(mut r, 0, i, if long { 2 } else { 0 }, s)
+    true
+}
+/// A socket's address in the program's memory.
+fn lr_addr(mut w: World, mut r: Vec<u8>, i: u64, va: u64, len: u64, mut out: Vec<u8>) -> bool needs { K, std.Unsafe } {
+    out = []
+    if va == 0 { lr_slot(mut r, 5, i, 7, []); return true }
+    let n = std.num.min(len, 128)
+    let q = w.small + 1536
+    if n > 0 && !from_user(mut w, q, va, n) { lr_slot(mut r, 5, i, 1, []); return false }
+    out = raw_bytes(q, n)
+    lr_slot(mut r, 5, i, 0, out)
+    true
+}
+/// The path of an open file as /proc/PID/fd says it, and how sure that is: 0 it is there, 3 its name is gone, 4 it never had one.
+fn lr_name(mut w: World, f: u64, mut out: Vec<u8>) -> u8 needs { K, std.Unsafe } {
+    let ino = w.files[f].ino
+    let m = w.files[f].m
+    out = []
+    if f < w.lr.via.len() && w.lr.via[f].ino != 0 && (ino == 0 || ino & PROC != 0) { ino = w.lr.via[f].ino } // a pipe with a name, or that opened again
+    if ino == 0 { return 4 }
+    if ino & PROC != 0 { if pr_what(ino) == P_NSFILE { return 4 }; out = path_m(w, m, ino); return 0 }
+    let n = w.node(ino)
+    if f < w.lr.via.len() && w.lr.via[f].ino == ino && n.kind != N_DIR {
+        let v = w.lr.via[f].clone()
+        if v.dir == 0 || lookup(mut w, v.dir, v.name) != ino { return 3 }
+        out = path_m(w, if v.m == 0 { m } else { v.m }, v.dir)
+        if w.node(v.dir).nlink == 0 { return 3 }
+        if out.len() != 1 { out.push('/') }
+        out.push_bytes(v.name)
+        return 0
+    }
+    if n.kind == N_DIR { if n.nlink == 0 { return 3 } } else if n.dent == 0 { return if n.seals != 0 || w.files[f].b == SECRET { 4 } else { 3 } } else if n.nlink == 0 { return 3 } else if n.nlink > 1 {
+        // opened before anybody noted by which of its names: not said, rather than said wrong
+        let run = w.tasks[w.cur].lrun
+        lr_lost(mut w, run)
+    }
+    out = path_m(w, m, ino)
+    0
+}
+fn lr_file(mut w: World, mut r: Vec<u8>, kind: u8, i: u64, fd: u64) needs { K, std.Unsafe } {
+    let f = open_of(w, fd)
+    if f == 0 { lr_slot(mut r, kind, i, 5, []); return }
+    let s: Vec<u8> = []
+    let st = lr_name(mut w, f, mut s)
+    if s.len() >= 4095 { lr_slot(mut r, kind, i, 6, []) } else { lr_slot(mut r, kind, i, st, s) }
+}
+/// The address a message (struct msghdr) names.
+fn lr_message(mut w: World, mut r: Vec<u8>, va: u64, mut out: Vec<u8>) -> bool needs { K, std.Unsafe } {
+    let p = get64(mut w, va)
+    let n = get32(mut w, va.wrapping_add(8))
+    if p.is_none() || n.is_none() { lr_slot(mut r, 5, 1, 1, []); return false }
+    lr_addr(mut w, mut r, 1, p ?? 0, (n ?? 0).to_u64(), mut out)
+}
+
+/// Whether `name` in `dir` is this very file, and so may be kept as the name it was opened by.
+fn lookup_is(mut w: World, dir: u32, name: Vec<u8>, ino: u32) -> bool needs { K, std.Unsafe } { ino != 0 && name.len() > 0 && dir & PROC == 0 && w.node(dir).kind == N_DIR && lookup(mut w, dir, name) == ino }
+/// What the open just looked up went by: a name in a folder, or an open file again (/proc/self/fd/N), which goes by its own.
+fn lr_by(mut w: World, t: Walked, make: bool) needs { K, std.Unsafe } {
+    w.lr.last = Via {}
+    if t.link && t.ino & PROC != 0 { return } // the link in /proc itself
+    if t.dir & PROC != 0 && pr_what(t.dir) == P_FDS {
+        let .Some(i) = proc_index(w, pid_whole(w, pr_pid(t.dir))) else { return }
+        let .Some(n) = number(t.name) else { return }
+        if n.to_u64() < fds_seen(w, i) { let f = fd_seen(w, i, n.to_u64()); if f != 0 && f < w.lr.via.len() { w.lr.last = w.lr.via[f].clone() } }
+    } else if make || lookup_is(mut w, t.dir, t.name, t.ino) { w.lr.last = Via { ino: t.ino, dir: t.dir, m: t.dm, name: t.name.clone() } }
+}
+/// The name an open file goes by from now on: the one it was just opened by.
+fn lr_opened(mut w: World, f: u64) needs { K, std.Unsafe } {
+    while w.lr.by.len() <= f { w.lr.by.push(0) }
+    if f != 0 { w.lr.by[f] = w.tasks[w.cur].lrun }
+    while w.lr.via.len() <= f { w.lr.via.push(Via {}) }
+    w.lr.via[f] = if f != 0 && w.lr.last.ino != 0 && (w.lr.last.ino == w.files[f].ino || ((w.files[f].ino == 0 || w.files[f].ino & PROC != 0) && w.lr.last.ino & PROC == 0 && w.node(w.lr.last.ino).kind == N_FIFO)) { w.lr.last.clone() } else { Via {} }
+}
+/// The place of a closed file is taken by another: what was known of the old one is forgotten.
+fn lr_slot_new(mut w: World, i: u64) { if i < w.lr.by.len() { w.lr.by[i] = 0 }; if i < w.lr.via.len() { w.lr.via[i] = Via {} }; if w.lr.peers.len() > 0 { w.lr.peers.retain({ x => x.0 != i }) } }
+/// What a call was asked, as a record: its numbers, its paths, the folders and files it names, its address.
+fn lr_asked(mut w: World, k: u64, a: [u64; 6], run: u32, mut to: Vec<u8>, mut bad: u32) -> Vec<u8> needs { K, std.Unsafe } {
+    let t = w.cur
+    let tid = w.tasks[t].tid
+    let m = w.lr.sys[k]
+    let r = lr_head(1, k, tid, lr_tgid(w, t), 0, run)
+    for i in 0..6u64 { lr_word(mut r, 24 + i * 8, a[i], 8) }
+    if k == 257 || k == 2 { let i = if k == 2 { 1u64 } else { 2 }; lr_word(mut r, 24 + i * 8, lr_flags(a[i]), 8) }
+    bad = 0
+    to = []
+    for i in 0..6u64 {
+        if m >> (16 + i).to_u32() & 1 != 0 && a[i] & 0xffffffff != 0xffffff9c { lr_file(mut w, mut r, 1, i, a[i] & 0xffffffff) }
+        if m >> (8 + i).to_u32() & 1 != 0 { if !lr_text(mut w, mut r, i, a[i]) { bad = bad | 1u32 << i.to_u32() } }
+    }
+    if m & LR_ADDR != 0 { if !lr_addr(mut w, mut r, 1, a[1], a[2] & 0xffffffff, mut to) { bad = bad | 2 } }
+    if m & LR_ADDR4 != 0 { if !lr_addr(mut w, mut r, 4, a[4], a[5] & 0xffffffff, mut to) { bad = bad | 16 } }
+    if m & LR_MSG != 0 { if !lr_message(mut w, mut r, a[1], mut to) { bad = bad | 2 } }
+    if m & LR_HOW != 0 || m & LR_CLONE3 != 0 {
+        let n: u64 = if m & LR_HOW != 0 { 3 } else { 1 }
+        let va = if m & LR_HOW != 0 { a[2] } else { a[0] }
+        let ok = true
+        for i in 0..n { if get64(mut w, va.wrapping_add(i * 8)) is .Some(v) { lr_word(mut r, 72 + i * 8, if i == 0 && n == 3 { lr_flags(v) } else { v }, 8) } else { ok = false } }
+        if !ok { lr_word(mut r, 96, 1, 4) }
+    }
+    r
+}
+// ---- the hooks
+/// A call begins, or is asked once more: only its first time is noted. Filters have let it through already.
+fn lr_enter(mut w: World, nr: u64) needs { K, std.Unsafe } {
+    let t = w.cur
+    if nr == 167 && lr_arg(w, 0) == LR_MARK && w.lr.cookie != 0 && lr_arg(w, 1) == w.lr.cookie { let to = lr_arg(w, 2); lr_mark(mut w, to); return }
+    let run = w.tasks[t].lrun
+    if run == 0 || w.tasks[t].lin != 0 { return }
+    let k = lr_number(w, nr)
+    if lr_strange(w, nr) { let i = lr_run(w, run); if i < w.lr.runs.len() { if nr & 0x80000000 != 0 { w.lr.runs[i].skipped += 1 } else { w.lr.runs[i].compat += 1 } }; return }
+    if k >= 512 { if k == 1000 { w.tasks[t].lin = 1001 }; return }
+    let m = w.lr.sys[k]
+    if m == 0 || m & LR_ISMARK != 0 { return }
+    let a: [u64; 6] = [0; 6]
+    for i in 0..6u64 { a[i] = lr_arg(w, i) }
+    if m & LR_DUP != 0 && a[1] != 0 && a[1] != 1030 { return }
+    let tid = w.tasks[t].tid
+    let to: Vec<u8> = []
+    let bad: u32 = 0
+    let r = lr_asked(mut w, k, a, run, mut to, mut bad)
+    w.tasks[t].lin = (k + 1).to_u32()
+    w.tasks[t].lbad = bad
+    lr_emit(mut w, mut r, run)
+    if k == 42 || k == 44 || k == 46 || k == 307 { let f_ = open_of(w, a[0] & 0xffffffff); lr_leaves(mut w, k, f_, to, tid, run); if k == 307 { let n = std.num.min(a[2] & 0xffffffff, 1024); for i in 1..n { let q = lr_head(1, 0, 0, 0, 0, 0); if lr_message(mut w, mut q, a[1].wrapping_add(i * 64), mut to) { lr_leaves(mut w, k, f_, to, tid, run) } } } }
+}
+/// Whether the recorder has anything to say of call `x` (x86-64's number): such a call takes the whole step, where it is noted before and after. accept has no line in the table.
+@inline fn lr_notes(w: World, x: u64) -> bool { x >= 512 || w.lr.sys[x] != 0 || x == 43 || x == 288 }
+/// The call is answered.
+fn lr_exit(mut w: World, t: u64, rc: i64) needs { K, std.Unsafe } {
+    let k = w.tasks[t].lin.to_u64() - 1
+    let run = w.tasks[t].lrun
+    w.tasks[t].lin = 0
+    if run == 0 { return }
+    let tid = w.tasks[t].tid
+    if k == 1000 { if rc >= 0 { lr_came(mut w, rc.to_u64(), tid, run) }; return }
+    let m = w.lr.sys[k]
+    let r = lr_head(2, k, tid, lr_tgid(w, t), rc.to_u64(), run)
+    let bad = w.tasks[t].lbad
+    w.tasks[t].lbad = 0
+    if m & LR_RETFD != 0 && rc >= 0 {
+        let f = open_of(w, rc.to_u64())
+        lr_opened(mut w, f)
+        lr_file(mut w, mut r, 2, 0, rc.to_u64())
+    }
+    if k == 307 && rc > 1 {
+        let va = lr_arg(w, 1)
+        for i in 1..rc.to_u64() {
+            let at_ = va.wrapping_add(i * 64)
+            let p = get64(mut w, at_)
+            let n = get32(mut w, at_.wrapping_add(8))
+            if p.is_none() || n.is_none() || ((p ?? 0) != 0 && (n ?? 0) != 0) { lr_word(mut r, 96, 8, 4); break }
+        }
+    }
+    if bad != 0 && !((k == 59 || k == 322) && rc == 0) {
+        let none: Vec<u8> = []
+        for i in 0..6u64 {
+            if bad >> i.to_u32() & 1 == 0 { continue }
+            let _ = if m & LR_ADDR != 0 && i == 1 { let va = lr_arg(w, 1); let n = lr_arg(w, 2) & 0xffffffff; lr_addr(mut w, mut r, 1, va, n, mut none) } else if m & LR_ADDR4 != 0 && i == 4 { let va = lr_arg(w, 4); let n = lr_arg(w, 5) & 0xffffffff; lr_addr(mut w, mut r, 4, va, n, mut none) } else if m & LR_MSG != 0 && i == 1 { let va = lr_arg(w, 1); lr_message(mut w, mut r, va, mut none) } else { let va = lr_arg(w, i); lr_text(mut w, mut r, i, va) }
+        }
+    }
+    lr_emit(mut w, mut r, run)
+    lr_let_go(mut w, tid)
+}
+/// A filter answered instead of the call: as on Linux, only that is noted.
+fn lr_denied(mut w: World, nr: u64, rc: i64) needs { K, std.Unsafe } {
+    let t = w.cur
+    if w.tasks[t].lrun == 0 || w.tasks[t].state == 2 || lr_strange(w, nr) { return }
+    let k = lr_number(w, nr)
+    if k >= 512 || w.lr.sys[k] == 0 || w.lr.sys[k] & LR_ISMARK != 0 { return }
+    if w.lr.sys[k] & LR_DUP != 0 && lr_arg(w, 1) != 0 && lr_arg(w, 1) != 1030 { return }
+    let run = w.tasks[t].lrun
+    let r = lr_head(2, k, w.tasks[t].tid, lr_tgid(w, t), rc.to_u64(), run)
+    lr_emit(mut w, mut r, run)
+}
+fn lr_mark(mut w: World, v: u64) {
+    let t = w.cur
+    let run = (v & ~0x80000000u64).to_u32()
+    let tid = w.tasks[t].tid
+    let r = lr_head(if v & 0x80000000 != 0 { 7 } else { 6 }, 0, tid, lr_tgid(w, t), 0, run)
+    if v & 0x80000000 == 0 {
+        w.lr.ns = w.procs[me(w)].own.pid
+        let ns = pid_in(w, w.lr.ns, lr_tgid(w, t))
+        w.tasks[t].lrun = run; w.tasks[t].lns = ns; w.tasks[t].lin = 0
+        lr_word(mut r, 16, ns.to_u64(), 8)
+        lr_word(mut r, 72, pid_in(w, w.lr.ns, tid).to_u64(), 8)
+    }
+    lr_emit(mut w, mut r, run)
+    w.events += 1; w.stir += 1 // from here on calls that name a file take no short way (roads_tell, lr_notes)
+}
+/// Task `t` made task `i`.
+fn lr_fork(mut w: World, t: u64, i: u64) {
+    let run = w.tasks[t].lrun
+    if run == 0 { return }
+    let tid = w.tasks[i].tid
+    let g = lr_tgid(w, i)
+    w.tasks[i].lrun = run; w.tasks[i].lns = pid_in(w, w.lr.ns, g)
+    let r = lr_head(3, 0, w.tasks[t].tid, g, tid.to_u64(), run)
+    lr_word(mut r, 72, pid_in(w, w.lr.ns, tid).to_u64(), 8)
+    lr_emit(mut w, mut r, run)
+}
+/// The kernel opens a file no call names: a script's interpreter, a program's loader.
+fn lr_opens(mut w: World, name: [u8]) {
+    let t = w.cur
+    let run = w.tasks[t].lrun
+    if run == 0 { return }
+    let r = lr_head(10, 0, w.tasks[t].tid, lr_tgid(w, t), 0, run)
+    if name.len() >= 4095 { lr_slot(mut r, 0, 0, 1, []) } else { lr_slot(mut r, 0, 0, 0, name) }
+    lr_emit(mut w, mut r, run)
+}
+/// The new program runs, with what it was handed.
+fn lr_exec(mut w: World, t: u64, old: u32, plain: bool, args: Vec<Vec<u8>>, env: Texts) {
+    let run = w.tasks[t].lrun
+    if run == 0 { return }
+    let tid = w.tasks[t].tid
+    let g = lr_tgid(w, t)
+    w.tasks[t].lns = pid_in(w, w.lr.ns, g)
+    let b: Vec<u8> = []
+    for x in args { b.push_bytes(x); b.push(0) }
+    let mid = b.len()
+    b.push_bytes(env.all[..env.n])
+    let whole = plain && b.len() <= 256 << 10
+    let r = lr_head(4, 0, tid, g, old.to_u64(), run)
+    if whole { lr_word(mut r, 72, mid, 8); lr_word(mut r, 80, b.len() - mid, 8) }
+    lr_word(mut r, 88, args.len() | env.at.len() << 32, 8)
+    lr_word(mut r, 96, if whole { 2 } else { 4 }, 4)
+    let name = w.lr.exec.clone()
+    if name.len() >= 4095 { lr_slot(mut r, 3, 0, 1, []) } else { lr_slot(mut r, 3, 0, 0, name) }
+    lr_emit(mut w, mut r, run)
+    let at_: u64 = 0
+    while whole && at_ < b.len() {
+        let n = std.num.min(b.len() - at_, 16384)
+        let h = lr_head(8, 0, tid, g, old.to_u64(), run)
+        lr_word(mut h, 24, at_, 8)
+        lr_slot(mut h, 4, 0, 0, b[at_..at_ + n])
+        lr_emit(mut w, mut h, run)
+        at_ += n
+    }
+}
+fn lr_over(mut w: World, t: u64) {
+    let run = w.tasks[t].lrun
+    if run == 0 { return }
+    let tid = w.tasks[t].tid
+    lr_let_go(mut w, tid)
+    let r = lr_head(5, 0, tid, lr_tgid(w, t), w.bye.to_u64(), run)
+    lr_emit(mut w, mut r, run)
+    w.tasks[t].lrun = 0; w.tasks[t].lin = 0
+}
+/// Files that were opened by a name keep it when it changes.
+fn lr_moved(mut w: World, dir: u32, name: [u8], dir2: u32, name2: [u8], trade: bool) {
+    for i in 0..w.lr.via.len() {
+        if w.lr.via[i].ino == 0 { continue }
+        if w.lr.via[i].dir == dir && w.lr.via[i].name == name { w.lr.via[i].dir = dir2; w.lr.via[i].name = name2.to_vec() }
+        else if trade && w.lr.via[i].dir == dir2 && w.lr.via[i].name == name2 { w.lr.via[i].dir = dir; w.lr.via[i].name = name.to_vec() }
+    }
+}
+
+// ---- what is done without a call of its own
+/// Our numbers of the calls a ring's entries stand for, as x86-64 has them. The rings are the same code on every machine, so this is not LR_NUMBERS.
+fn lr_ring_number(nr: u64) -> u64 { match nr { 5 => 188, 8 => 191, 34 => 258, 35 => 263, 36 => 266, 37 => 265, 56 => 257, 200 => 49, 203 => 42, 206 => 44, 211 => 46, 276 => 316, 291 => 332, 437 => 437, _ => 1001 } }
+/// A pair of records, asked and answered, may only stand between two calls of its task.
+fn lr_say(mut w: World, mut r: Vec<u8>, run: u32) {
+    let t = w.cur
+    if w.tasks[t].lin == 0 || w.tasks[t].lin > 512 { lr_emit(mut w, mut r, run); return }
+    let n = r.len()
+    lr_word(mut r, 0, n, 4)
+    let tid = w.tasks[t].tid
+    let all: u64 = 0
+    for x in w.lr.held { all += x.2.len() }
+    if all + n > 1 << 20 { lr_lost(mut w, run); return }
+    w.lr.held.push((tid, run, r.clone()))
+}
+fn lr_let_go(mut w: World, tid: u32) {
+    if w.lr.held.len() == 0 { return }
+    let all = std.mem.take(mut w.lr.held)
+    for x in all { if x.0 == tid { let r = x.2.clone(); lr_emit(mut w, mut r, x.1) } else { w.lr.held.push((x.0, x.1, x.2.clone())) } }
+}
+/// A ring's entry is about to be tried: what it asks, as the call it stands for would. Empty: not one to note.
+fn lr_ring_asks(mut w: World, nr: u64, a: [u64; 6]) -> Vec<u8> needs { K, std.Unsafe } {
+    let run = w.tasks[w.cur].lrun
+    let k = lr_ring_number(nr)
+    if run == 0 || k >= 512 || w.lr.sys[k] == 0 { return [] }
+    let to: Vec<u8> = []
+    let bad: u32 = 0
+    let r = lr_asked(mut w, k, a, run, mut to, mut bad)
+    if k == 42 || k == 44 || k == 46 { let tid = w.tasks[w.cur].tid; let f = w.op_file; lr_leaves(mut w, k, f, to, tid, run) }
+    r
+}
+/// It is over.
+fn lr_ring_done(mut w: World, nr: u64, move said: Vec<u8>, rc: i64) needs { K, std.Unsafe } {
+    let t = w.cur
+    let run = w.tasks[t].lrun
+    let k = lr_ring_number(nr)
+    lr_say(mut w, mut said, run)
+    let r = lr_head(2, k, w.tasks[t].tid, lr_tgid(w, t), rc.to_u64(), run)
+    if w.lr.sys[k] & LR_RETFD != 0 && rc >= 0 { let f = open_of(w, rc.to_u64()); lr_opened(mut w, f); lr_file(mut w, mut r, 2, 0, rc.to_u64()) }
+    lr_say(mut w, mut r, run)
+}
+/// The kernel gave a program an open file nobody here asked for by name (an event of fanotify, a file taken from another program): said as if it had been
+/// opened. Linux's own recorder says nothing of these.
+fn lr_handed(mut w: World, fd: i64) needs { K, std.Unsafe } {
+    let t = w.cur
+    let run = w.tasks[t].lrun
+    if run == 0 || fd < 0 { return }
+    let f = open_of(w, fd.to_u64())
+    if f == 0 || (f < w.lr.by.len() && w.lr.by[f] == run) { return } // the run knows it already
+    let s: Vec<u8> = []
+    let st = lr_name(mut w, f, mut s)
+    if st == 4 { return } // no name, no file
+    if st != 0 || s.len() >= 4095 { lr_lost(mut w, run); return }
+    let r = lr_head(1, 257, w.tasks[t].tid, lr_tgid(w, t), 0, run)
+    lr_word(mut r, 24, 0xffffff9c, 8)
+    lr_slot(mut r, 0, 1, 0, s)
+    lr_say(mut w, mut r, run)
+    let q = lr_head(2, 257, w.tasks[t].tid, lr_tgid(w, t), fd.to_u64(), run)
+    lr_slot(mut q, 2, 0, 0, s)
+    lr_say(mut w, mut q, run)
+}
+
+// ---- the network
+/// One of our own sockets sends to `to`. Over any device but the loopback that leaves the machine, as land's packet hook counts it: another network's
+/// address, a container's, one behind a TUN. It is the run's that made the socket, whoever sends. Said also where nothing gets through.
+fn lr_out(mut w: World, s: u64, to: Ad) {
+    let fam = w.socks[s].fam
+    if fam != 2 && fam != 10 { return }
+    let run = w.socks[s].lrun; let tid = w.socks[s].ltid
+    if run == 0 { run = w.tasks[w.cur].lrun; tid = w.tasks[w.cur].tid }
+    if run == 0 || is_here(w, w.socks[s].ns, to) { return }
+    let port = if w.socks[s].typ == 3 { 0u32 } else { to.port }
+    let b: Vec<u8> = [if is_v4(to) { 2 } else { 10 }, 0]
+    b.push_bytes(port_bytes(port))
+    if is_v4(to) { b.push_bytes(bytes_of(to)); for _ in 0..8u64 { b.push(0) } } else { for _ in 0..4u64 { b.push(0) }; b.push_bytes(bytes_of(to)); for _ in 0..4u64 { b.push(0) } }
+    lr_sent(mut w, b, tid, run)
+}
+fn lr_near(b: [u8]) -> bool {
+    if b.len() < 2 { return true }
+    let k = b[0].to_u32() | b[1].to_u32() << 8
+    if k == 2 || k == 0 { return b.len() < 8 || b[4] == 127 || (b[4] | b[5] | b[6] | b[7]) == 0 }
+    if k != 10 || b.len() < 24 { return true }
+    let front: u8 = 0
+    for i in 8..18u64 { front = front | b[i] }
+    if front != 0 { return false }
+    if b[18] == 255 && b[19] == 255 { return b[20] == 127 || (b[20] | b[21] | b[22] | b[23]) == 0 }
+    (b[18] | b[19] | b[20] | b[21] | b[22]) == 0 && b[23] <= 1
+}
+fn lr_v4(b: [u8]) -> bool { for i in 8..18u64 { if b[i] != 0 { return false } }; true }
+/// Something of a recorded task's goes to an address off this machine. Said once per run and address.
+fn lr_sent(mut w: World, to: [u8], tid: u32, run: u32) {
+    if lr_near(to) { return }
+    let six = to[0] == 10
+    if six && to[18] == 255 && to[19] == 255 && lr_v4(to) { let v: Vec<u8> = [2, 0, to[2], to[3]]; v.push_bytes(to[20..24]); lr_sent(mut w, v, tid, run); return } // it goes out as IPv4
+    let a: Vec<u8> = [if six { 10 } else { 2 }, 0, to[2], to[3]]
+    if six { for _ in 0..4u64 { a.push(0) }; a.push_bytes(to[8..24]); for _ in 0..4u64 { a.push(0) } } else { a.push_bytes(to[4..8]); for _ in 0..8u64 { a.push(0) } }
+    for x in w.lr.sent { if x.0 == run && x.1 == a { return } }
+    let r = lr_head(9, 0, tid, 0, 0, run)
+    lr_slot(mut r, 5, 0, 0, a)
+    w.lr.sent.push((run, move a))
+    lr_emit(mut w, mut r, run)
+}
+/// A call that may send through one of the Mac's sockets. Said when it is asked for, so that a run cut short in the middle isn't missed.
+fn lr_leaves(mut w: World, k: u64, f: u64, to: Vec<u8>, tid: u32, run: u32) needs { std.Unsafe } {
+    if f == 0 || w.files[f].kind != F_NET { return }
+    if k == 42 && !is_stream(w, f) { w.lr.peers.retain({ x => x.0 != f }); w.lr.peers.push((f, to.clone())); return }
+    if to.len() > 0 { lr_sent(mut w, to, tid, run); return }
+    lr_goes(mut w, f)
+}
+/// Bytes leave by the socket `f`, whichever call they came by: to where it was pointed at.
+fn lr_goes(mut w: World, f: u64) {
+    let t = w.cur
+    if w.tasks[t].lrun == 0 { return }
+    let tid = w.tasks[t].tid
+    let run = w.tasks[t].lrun
+    for i in 0..w.lr.peers.len() { if w.lr.peers[i].0 == f { let p = w.lr.peers[i].1.clone(); lr_sent(mut w, p, tid, run); return } }
+}
+/// A connection somebody else made was taken: answers go back to them.
+fn lr_came(mut w: World, fd: u64, tid: u32, run: u32) needs { K, std.Unsafe } {
+    let f = open_of(w, fd)
+    if f == 0 || w.files[f].kind != F_NET { return }
+    addr_room(w)
+    if K.getpeername(w.files[f].a.to_i32(), w.small + 1024, w.small + 1200) != 0 { return }
+    let b = raw_bytes(w.small + 1024, 28)
+    b[0] = if b[1] == 2 { 2 } else if b[1] == 30 { 10 } else { return }
+    b[1] = 0
+    lr_sent(mut w, b, tid, run)
+}
+
+// ---- the device
+fn lr_furnish(mut w: World) needs { K, std.Unsafe } {
+    let dev = lookup(mut w, w.root, b"dev")
+    let i = make_node(mut w, dev, b"landrec", N_CHAR, 0x180)
+    let n = w.node(i); n.rdev = LR_DEV; w.set_node(i, n)
+}
+fn lr_open(mut w: World, ino: u32, flags: u32) -> i64 needs { K, std.Unsafe } {
+    let p = w.procs[me(w)]
+    if p.euid != 0 || p.own.user != 0 { return -1 }
+    if w.lr.on { return -16 }
+    let f = file_new(mut w, F_LREC, ino, flags & 3 | flags & O_NONBLOCK)
+    w.lr = Lr { on: true, sys: Vec.filled(512, 0), runs: [Run {}] }
+    w.stir += 1
+    fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
+}
+fn lr_closed(mut w: World) { w.stir += 1; w.lr = Lr {}; for t in 0..w.tasks.len() { w.tasks[t].lrun = 0; w.tasks[t].lin = 0 } }
+fn lr_write(mut w: World, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    if n != 8 + 512 * 4 { return -22 }
+    if !from_user(mut w, w.bounce, va, n) { return -14 }
+    w.lr.cookie = r64(w.bounce)
+    for i in 0..512u64 { w.lr.sys[i] = r32(w.bounce + 8 + i * 4) }
+    n.to_i64()
+}
+fn lr_waiting(w: World) -> bool { w.lr.buf.len() > w.lr.from_ }
+fn lr_read(mut w: World, f: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    if !lr_waiting(w) { return if w.files[f].flags & O_NONBLOCK != 0 { -11 } else { BLOCK } }
+    let from_ = w.lr.from_
+    let k = from_
+    while k < w.lr.buf.len() {
+        let size = w.lr.buf[k].to_u64() | w.lr.buf[k + 1].to_u64() << 8 | w.lr.buf[k + 2].to_u64() << 16
+        if k + size - from_ > n { break }
+        k += size
+    }
+    if k == from_ { return -22 }
+    let part: Vec<u8> = w.lr.buf[from_..k].to_vec()
+    if !put_bytes(mut w, va, part) { return -14 }
+    w.lr.from_ = k
+    if k == w.lr.buf.len() { w.lr.buf.clear(); w.lr.from_ = 0 } else if k > 4 << 20 { w.lr.buf.drop_front(k); w.lr.from_ = 0 }
+    part.len().to_i64()
+}
+fn lr_ioctl(mut w: World, c: u64, v: u64) -> i64 needs { K, std.Unsafe } {
+    if c == LR_ADD { if v == 0 || v >= 0x80000000 { return -22 }; w.lr.runs.push(Run { run: v.to_u32() }); return 0 }
+    if c == LR_REMOVE { w.lr.runs.retain({ x => x.run == 0 || x.run.to_u64() != v }); w.lr.sent.retain({ x => x.0.to_u64() != v }); return 0 }
+    if c == LR_DROP { for t in 0..w.tasks.len() { if w.tasks[t].state != 2 && w.tasks[t].tid.to_u64() == v { w.tasks[t].lrun = 0; w.tasks[t].lin = 0 } }; return 0 }
+    if c == LR_STAT {
+        // the run in the first word; its lost records, tasks that found no room, calls of another kind and calls skipped come back
+        let .Some(run) = get64(mut w, v) else { return -14 }
+        for i in 0..w.lr.runs.len() { if w.lr.runs[i].run.to_u64() == run {
+            let x = w.lr.runs[i].clone()
+            return if put64(mut w, v, x.lost) && put64(mut w, v + 8, x.full_) && put64(mut w, v + 16, x.compat) && put64(mut w, v + 24, x.skipped) { 0 } else { -14 }
+        } }
+        return -2
+    }
+    if c == LR_TASKS {
+        // the run, then room for so many; each comes back as its number here and its process's where the run began. Answers how many there are
+        let .Some(run) = get32(mut w, v) else { return -14 }
+        let .Some(room) = get32(mut w, v + 4) else { return -14 }
+        let n: u64 = 0
+        for t in 0..w.tasks.len() { if w.tasks[t].state != 2 && w.tasks[t].lrun == run && run != 0 {
+            if n < room.to_u64() { if !put32(mut w, v + 8 + n * 8, w.tasks[t].tid) || !put32(mut w, v + 12 + n * 8, w.tasks[t].lns) { return -14 } }
+            n += 1
+        } }
+        return n.to_i64()
+    }
+    -25
+}

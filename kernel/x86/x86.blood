@@ -269,6 +269,7 @@ const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040
         let x = r64(f + X_AX) & 0xffffffff
         if w.stir != w.still_stir || w.events + w.wakes != w.still_at || w.calls & 63 == 63 || w.made > w.sweep_at || net_first(w) || (if w.disks.flight != 0 { K.blk_out() == 2 } else { w.disks.landing != 0 }) { return 1 }
         if w.tasks[t].short_at != w.stir { if w.tasks[t].short_not != w.stir { rare_things(mut w, t) }; if w.tasks[t].short_at != w.stir { return 1 } }
+        if w.tasks[t].lrun != 0 && lr_notes(w, x) { return 1 }
         // six that take no memory and leave nothing behind: a signal's rule, the mask of signals, waking a word, the way back from a handler, a signal to oneself, giving way
         if x == 13 || x == 14 || x == 202 || x == 15 || x == 62 || x == 24 {
             let six = six_at(f + X_DI)
@@ -630,7 +631,7 @@ fn front_go(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
     if own_ && w.tasks[t].state == 0 { if sent_back(mut w, t) { return first_word(w.c.frame).to_i64() } }
     let p = me(w)
     if w.filters_on && caged(w, p) {
-        if filtered(mut w, nr) is .Some(v) { return v }
+        if filtered(mut w, nr) is .Some(v) { if w.lr.on { lr_denied(mut w, nr, v) }; return v }
         w.filters_on = false; let r = front_rest(mut w, nr); w.filters_on = true; return r
     }
     front_rest(mut w, nr)
@@ -654,6 +655,9 @@ fn front_rest(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
     r
 }
 fn front_more(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
+    // land's recorder hears of every call here: what a served file system, a disk or the old numbers below answer never gets to `call`, which notes the
+    // others. Whoever was noted is not noted twice (`lin`); the marker, which leaves no such note, is left to `call`
+    if w.lr.on && nr != 167 && asked_nr(w, nr) < 512 { lr_enter(mut w, nr) }
     if nr == 142 { return machine_end(mut w) }
     if nr == 29 && w.walls_on { let f = open_of(w, arg(w, 0)); if f != 0 && w.files[f].barred & 2 != 0 && !asks_free(arg(w, 1) & 0xffffffff) { return -13 } }
     if w.disks.user { let r = user_call(mut w, nr); if r != NOT_MINE { return r } }
@@ -1324,3 +1328,9 @@ fn sample_reg(w: World, k: u64) -> u64 needs { std.Unsafe } {
     if k == 10 { 0x33 } else if k == 11 { 0x2b } else { r64(w.c.frame + at_[k]) }
 }
 fn sample_frame(w: World) -> u64 needs { std.Unsafe } { r64(w.c.frame + X_BP) }
+
+// what landrec.blood asks of the machine
+fn lr_number(w: World, nr: u64) -> u64 needs { std.Unsafe } { let k = asked_nr(w, nr); if k == 43 || k == 288 { 1000 } else if k < 512 { k } else { 1001 } }
+fn lr_strange(w: World, nr: u64) -> bool needs { std.Unsafe } { asked_nr(w, nr) >= 512 }
+@inline fn lr_arg(w: World, i: u64) -> u64 needs { std.Unsafe } { said_arg(w, i) }
+@inline fn lr_flags(v: u64) -> u64 { v }

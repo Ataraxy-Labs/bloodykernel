@@ -515,6 +515,7 @@ fn late_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u
             let f = w.procs[i].fds[b].file.to_u64()
             w.files[f].refs += 1
             let fd = fd_new(mut w, f, true, 0)
+            if w.lr.on { lr_handed(mut w, fd) }
             fd
         }
         127 => rr_time(mut w, a, b),

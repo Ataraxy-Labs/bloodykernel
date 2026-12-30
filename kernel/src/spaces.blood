@@ -186,7 +186,7 @@ fn boxed_call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
     let u = w.procs[p].own.user
     // a filter judges what the program itself wrote, and so does the handler of its trap: both come before any number is changed
     let on = w.filters_on
-    if on && caged(w, p) { if filtered(mut w, nr) is .Some(v) { return v } }
+    if on && caged(w, p) { if filtered(mut w, nr) is .Some(v) { if w.lr.on { lr_denied(mut w, nr, v) }; return v } }
     let old: [u64; 6] = [0, 0, 0, 0, 0, 0]
     for i in 0..6u64 { old[i] = r64(f + i * 8) }
     if s != 0 {

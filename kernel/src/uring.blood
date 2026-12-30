@@ -334,9 +334,12 @@ fn uring_sys(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u
     w.filters_on = false
     let inner = w.inner_call
     w.inner_call = true
+    let said: Vec<u8> = if w.lr.on { lr_ring_asks(mut w, nr, [a, b, c, d, e, g]) } else { [] }
     let rc = front(mut w, nr)
     w.filters_on = on
     w.inner_call = inner
+    if said.len() > 0 && rc != BLOCK { lr_ring_done(mut w, nr, move said, rc) }
+    if w.lr.on && nr == 242 && rc >= 0 { let tid = w.tasks[w.cur].tid; let run = w.tasks[w.cur].lrun; if run != 0 { lr_came(mut w, rc.to_u64(), tid, run) } }
     for i in 0..6u64 { w64(f + i * 8, keep[i]) }
     rc
 }

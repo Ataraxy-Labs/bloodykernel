@@ -325,6 +325,7 @@ fn sys_clone(mut w: World, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u6
     if rest & 0x100000 != 0 { let _ = put32(mut w, ptid, pid_seen(w, tid)) } // the child is made by now: whether its number can be written changes nothing, as on Linux
     let i = task_new(mut w, move task)
     if thread { keys_thread(mut w, i) }
+    if w.lr.on { lr_fork(mut w, t, i) }
     if w.thread_rules { apart_born(mut w, t, i) }
     if w.mine_n > 0 { mine_born(mut w, t, i) }
     if w.perfs.len() > 0 { perf_born(mut w, t, i) }
@@ -383,6 +384,7 @@ fn exit_task(mut w: World, t: u64) needs { K, std.Unsafe } {
     }
     if c != 0 && w.procs[p].state == 0 && w.mms[w.procs[p].mm].users > 0 { if put32(mut w, c, 0) { let _ = futex_wake(mut w, c, 1, 0xffffffff) } }
     w.cur = back
+    if w.lr.on { lr_over(mut w, t) }
     if w.perfs.len() > 0 { perf_died(mut w, t) }
     if w.tf.any { tf_ended(mut w, t) }
     pi_died(mut w, t)
@@ -842,6 +844,7 @@ fn sys_exec(mut w: World, dir: u64, va: u64, argv: u64, envp: u64, flags: u64) -
         if flags & 0x100 != 0 && w.node(ino).kind == N_LINK { return -40 }
     }
     if args.len() == 0 { args.push([]) }
+    if w.lr.on { w.lr.exec = if dir & 0xffffffff == 0xffffff9c || (path.len() > 0 && path[0] == '/') { path.clone() } else { let s = std.bytes.of_str("/dev/fd/${dir & 0xffffffff}"); if path.len() > 0 { s.push('/'); s.push_bytes(path) }; s } }
     exec(mut w, ino, path, move args, env)
 }
 /// The environment of a program that begins: its texts one behind the other, each with its zero byte, `n` bytes in all, and where each begins. Nobody looks at single ones, and there are often fifty.
@@ -935,6 +938,7 @@ fn exec(mut w: World, first: u32, path: Vec<u8>, move args0: Vec<Vec<u8>>, env: 
             for i in 1..args.len() { new.push(args[i].clone()) }
             args = new
             now_ = interp.clone()
+            if w.lr.on { lr_opens(mut w, interp) }
             let t = nowhere()
             let start = w.procs[me(w)].cwd
             let rc = walk(mut w, start, interp, true, mut t)
@@ -950,6 +954,7 @@ fn exec(mut w: World, first: u32, path: Vec<u8>, move args0: Vec<Vec<u8>>, env: 
     let ld: Option<Elf> = .None
     let ld_ino: u32 = 0
     if e.interp.len() > 0 {
+        if w.lr.on { lr_opens(mut w, e.interp) }
         let t = nowhere()
         let start = w.procs[me(w)].cwd
         let rc = walk(mut w, start, e.interp, true, mut t)
@@ -1106,6 +1111,7 @@ fn exec(mut w: World, first: u32, path: Vec<u8>, move args0: Vec<Vec<u8>>, env: 
     w.procs[p].aux = av
     w.procs[p].own.arg_at = texts; w.procs[p].own.env_at = texts + mid; w.procs[p].own.env_end = texts + fn_at
     if !put_bytes(mut w, texts, b.view_of()) || !put_bytes(mut w, sp, s.view_of()) { exit_proc(mut w, p, 9); return 0 }
+    if w.lr.on { lr_exec(mut w, t, old_tid, depth == 0, args, env) }
     if w.perfs.len() > 0 { perf_exec(mut w, t) }
     if w.tf.any { let id = w.tasks[t].tid; tf_hit(mut w, t, 2, "filename=${std.text.from_utf8_lossy(path)} pid=$id old_pid=$old_tid") }
     let f = w.c.frame

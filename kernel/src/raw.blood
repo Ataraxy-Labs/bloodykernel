@@ -91,6 +91,7 @@ fn raw_send(mut w: World, s: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
     let ttl: u64 = if head.len() > 0 { head[8].to_u64() } else { (opt_get(w, s, if fam == 2 { 0 } else { 41 }, if fam == 2 { 2 } else { 16 }) ?? (64u64, 0u64)).0 }
     let tos: u64 = (opt_get(w, s, 0, 1) ?? (0u64, 0u64)).0
     w.pk_left = 4096
+    if w.lr.on { lr_out(mut w, s, Ad { port: 0, ..to }) }
     let rc = ip_out(mut w, ns, src, to, proto, ttl, tos, true, head, d)
     if rc < 0 { rc } else { sum.to_i64() }
 }

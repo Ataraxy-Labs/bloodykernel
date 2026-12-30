@@ -242,6 +242,7 @@ pub struct World {
     tls_kind: u8 = 0, ctl_tls: bool = false
     /// what the sendmsg that runs says about its one datagram (sock.blood)
     say: Say = Say {}
+    lr: Lr = Lr {}
     fan_asks: Vec<FanAsk>
     next_ask: u32 = 0
     listen: bool = false
@@ -744,6 +745,10 @@ pub struct Task {
     /// threads with the same number here have such a table, or folder, in common
     fds_pal: u32 = 0
     fs_pal: u32 = 0
+    lrun: u32 = 0
+    lns: u32 = 0
+    lin: u32 = 0
+    lbad: u32 = 0
     fds: Vec<Fd> = []
     cwd: u32 = 0
     umask: u32 = 0

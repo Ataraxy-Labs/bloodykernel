@@ -69,7 +69,7 @@ fn ears_open(mut w: World, t: u64, nr: u64) needs { K, std.Unsafe } {
 }
 const NO_EARS: u64 = 0xffffffffffffffff
 fn ears_for(mut w: World, nr: u64) -> Option<u64> needs { K, std.Unsafe } {
-    if w.tracing || w.fans.len() > 0 || w.uf_ranges.len() > 0 || w.saves.len() > 0 { return .None }
+    if w.tracing || w.lr.on || w.fans.len() > 0 || w.uf_ranges.len() > 0 || w.saves.len() > 0 { return .None }
     let a = arg(w, 0)
     if nr == 101 || nr == 115 || nr == 133 { return .Some(NO_EARS) }
     if nr == 260 || nr == 95 { return .Some(0) }

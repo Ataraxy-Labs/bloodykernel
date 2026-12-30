@@ -262,6 +262,7 @@ fn sys_splice(mut w: World, a: u64, off_a: u64, b: u64, off_b: u64, n: u64, flag
     let c: i64 = 0
     if kind == F_SO { c = so_give(mut w, y, move part, nb) }
     else if kind == F_NET {
+        if w.lr.on { lr_goes(mut w, y) }
         c = K.sendto(w.files[y].a.to_i32(), K.copy_in(w.bounce, part, k), k, 0, 0, 0)
         if c < 0 { let e = host_error(); return if e == -11 { net_wait(mut w, y, OUT, nb_to) } else { e } }
     } else if w.keep { w.out.push_bytes(part); c = k.to_i64() }

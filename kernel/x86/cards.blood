@@ -233,7 +233,7 @@ fn calls_open(mut w: World, k: u64) needs { K, std.Unsafe } {
     let me_ = if w.loaded { w.tasks[w.cur].proc + 1 } else { 0 }
     // a number can be another process's by now
     if me_ != 0 { w64(w.seats[k].page + S_FSIZE, w.procs[me_ - 1].fsize) }
-    if w.calls_stir == w.stir && !disks_odd(w) && me_ != 0 && calls_plain(w, w.cur) && r64(w.seats[k].page + S_CALLS) == me_ { names_open(mut w, k, true); calls_tell(mut w); return }
+    if w.calls_stir == w.stir && !disks_odd(w) && me_ != 0 && calls_plain(w, w.cur) && r64(w.seats[k].page + S_CALLS) == me_ { if w.lr.on { roads_tell(w, k) }; names_open(mut w, k, true); calls_tell(mut w); return }
     w.calls_stir = w.stir
     if w.group_on && w.shares_fall && !shares_any(w) { w.group_on = false }
     if calls_odd(w) { for i in 0..w.seats.len() { w64(w.seats[i].page + S_CALLS, 0) }; return }
@@ -245,11 +245,20 @@ fn calls_open(mut w: World, k: u64) needs { K, std.Unsafe } {
     let page = w.seats[k].page
     if !w.loaded || !calls_plain(w, w.cur) { w64(page + S_CALLS, 0); return }
     w64(page + S_CARDS, w.cards); w64(page + S_CTEASE, w.calls_tease)
-    w64(page + S_ROADS, (if w.pread_on { 1 } else { 0 }) | (if w.nopipe_on { 2 } else { 0 }) | (if w.statx_on { 4 } else { 0 }) | (if w.longer_on { 8 } else { 0 }) | (if w.fstat_on { 16 } else { 0 }) | (if w.writes_on { 32 } else { 0 }))
+    roads_tell(w, k)
     w64(page + S_SIEVE, w.sieve); w64(page + S_SIEVEM, w.sieve_m)
     w64(page + S_CALLS, w.tasks[w.cur].proc + 1); w64(page + S_NAMES, w.names); w64(page + S_NOTES, w.notes_n); w64(page + S_PLATES, w.plates); w64(page + S_PLATEN, w.plates_n); w64(page + S_LISTS, w.lists)
     names_open(mut w, k, false)
     calls_tell(mut w)
+}
+/// In S_ROADS: the calls that name a file, and reading a folder. Not said by S_NAMES: whoever writes counts there too.
+const ROAD_NAMES: u64 = 64
+/// Which roads the program of this seat may take. Land's recorder notes every call that names a file: who is recorded asks for those with the lock, by `call`. What only
+/// has a number (read, write, close, lseek, fstat) is not noted and stays as short as for others. Said anew for each program while the recorder is on: another may have its place.
+fn roads_tell(w: World, k: u64) needs { std.Unsafe } {
+    let page = w.seats[k].page
+    let noted = w.tasks[w.cur].lrun != 0
+    w64(page + S_ROADS, (if w.pread_on { 1 } else { 0 }) | (if w.nopipe_on { 2 } else { 0 }) | (if w.statx_on && !noted { 4 } else { 0 }) | (if w.longer_on { 8 } else { 0 }) | (if w.fstat_on && !noted { 16 } else { 0 }) | (if w.writes_on { 32 } else { 0 }) | (if noted { 0 } else { ROAD_NAMES }))
 }
 /// A filter looks at every call of this task.
 @inline fn judged_too(w: World, t: u64) -> bool { w.filters_on && (w.tasks[t].cage.len() > 0 || w.procs[w.tasks[t].proc].filters.len() > 0 || w.procs[w.tasks[t].proc].strict) }
@@ -423,7 +432,7 @@ fn near_call(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
     }
     if x == N_STATAT || x == N_STAT4 || x == N_LSTAT || x == N_ACCESS || x == N_ACCESSAT || ((x == N_OPEN || x == N_OPENAT) && r64(page + S_OPENS) != 0) {
         let s = r64(page + S_SPACE)
-        if s == 0 || r64(page + S_NAMES) == 0 || !K.swap32(0, 1, s) { return false }
+        if s == 0 || r64(page + S_NAMES) == 0 || r64(page + S_ROADS) & ROAD_NAMES == 0 || !K.swap32(0, 1, s) { return false }
         w64(page + S_NEAR, 1)
         let rc = if x == N_OPEN || x == N_OPENAT { open_near(page, f, s, x) } else { names_near(page, f, s, x) }
         w64(page + S_NEAR, 0)
@@ -460,7 +469,7 @@ fn near_call(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
     if what == 5 && x != N_CLOSE && x != N_STAT && x != N_DENTS && x != N_FCNTL { return false }
     if x == N_DENTS {
         let s = r64(page + S_SPACE)
-        if s == 0 || what != 5 || !K.swap32(0, 1, s) { return false }
+        if s == 0 || what != 5 || more_ & ROAD_NAMES == 0 || !K.swap32(0, 1, s) { return false }
         w64(page + S_NEAR, 1)
         if K.swap32(0, 1, c) { if still(page, b, e, c) && r64(c + F_WHAT) == 5 { rc = list_near(page, c, s, r64(f + X_SI), n & 0xffffffff) }; let _ = K.swap32(1, 0, c) }
         w64(page + S_NEAR, 0)

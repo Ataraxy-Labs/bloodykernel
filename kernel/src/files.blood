@@ -66,8 +66,8 @@ fn file_new(mut w: World, kind: u8, ino: u32, flags: u32) -> u64 needs { K, std.
     // a pipe or a socket belongs to whoever made it
     if ino == 0 && w.tasks.len() > 0 { let p = w.procs[me(w)]; if fs_user(p) != 0 || fs_group(p) != 0 { f.by = opener_now(w) } }
     if w.files.len() == 0 { w.files.push(File { refs: 1, kind: F_NULL, text: [], list: [], who: [], from_: [], came: [], opts: [] }) }
-    if w.places_on { let i = place_low(mut w); if i != 0 { w.files[i] = move f; return i }; w.files.push(move f); return w.files.len() - 1 }
-    for i in std.num.max(w.file_low, 1)..w.files.len() { if w.files[i].refs == 0 && place_take(mut w, i) { w.files[i] = move f; w.file_low = i; return i } }
+    if w.places_on { let i = place_low(mut w); if i != 0 { w.files[i] = move f; if w.lr.on { lr_slot_new(mut w, i) }; return i }; w.files.push(move f); return w.files.len() - 1 }
+    for i in std.num.max(w.file_low, 1)..w.files.len() { if w.files[i].refs == 0 && place_take(mut w, i) { w.files[i] = move f; w.file_low = i; if w.lr.on { lr_slot_new(mut w, i) }; return i } }
     w.files.push(move f)
     w.file_low = w.files.len() - 1
     w.files.len() - 1
@@ -185,6 +185,7 @@ fn file_gone(mut w: World, f: u64) needs { K, std.Unsafe } {
     if kind == F_PERF { perf_closed(mut w, a) }
     if kind == F_TUN { tun_closed(mut w, f) }
     if kind == F_FAN { fan_closed(mut w, f) }
+    if kind == F_LREC { lr_closed(mut w) }
     if kind == F_LOOP { loop_closed(mut w, a) }
     if w.listen { if kind == F_EARS || kind == F_DIR { ears_closed(mut w, f) }; if b != QUIET && (kind == F_REG || kind == F_DIR) { let was = w.at_m; w.at_m = w.files[f].m; tell(mut w, ino, if w.files[f].flags & 3 != 0 { 8 } else { 0x10 }); w.at_m = was
         // the last one who had it open, and no name: now it is gone
@@ -278,6 +279,7 @@ fn openat_go(mut w: World, dir: u64, va: u64, flags0: u32, mode: u32) -> i64 nee
         let acl: u32 = if from_ != 0 { acl_born(mut w, from_, mut bits) } else { 0 }
         let i = node_new(mut w, Node { kind: N_FILE, mode: bits, acl, nlink: 0, uid: fs_user(w.procs[me(w)]), gid: if w.node(t.ino).mode & 0x400 != 0 { w.node(t.ino).gid } else { fs_group(w.procs[me(w)]) }, mtime: wall_clock(w), sb: w.node(t.ino).sb })
         if w.node(i).sb != 0 { let x = w.node(i); tm_adopt(mut w, x) }
+        if w.lr.on { w.lr.last = Via { ino: i } } // it never had a name, whatever it is given later
         let f = file_new(mut w, F_REG, i, flags & (0x3 | O_KEPT | O_TMPFILE) | 0x20000)
         if w.mounted { w.files[f].m = t.m }
         return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
@@ -288,6 +290,7 @@ fn openat_go(mut w: World, dir: u64, va: u64, flags0: u32, mode: u32) -> i64 nee
     if rc < 0 { return rc }
     if make && t.slash { return -21 }
     if t.link && flags & O_PATH == 0 && !(make && flags & O_EXCL != 0) { return if flags & O_DIRECTORY != 0 { -20 } else { -40 } }
+    if w.lr.on { lr_by(mut w, t, false) }
     if t.ino == 0 {
         if !make { return -2 }
         if t.dir & PROC != 0 { return if pr_what(t.dir) != P_SYS || place_of(w, t.dir).1.starts_with("/proc") { -2 } else if read_only(w, t.dm) { -30 } else { -13 } }
@@ -308,6 +311,7 @@ fn openat_go(mut w: World, dir: u64, va: u64, flags0: u32, mode: u32) -> i64 nee
         }
         t.ino = make_node(mut w, t.dir, t.name, N_FILE, new_mode(w, up, mode))
         if w.listen { tell(mut w, t.ino, 0x20) }
+        if w.lr.on { lr_by(mut w, t, true) }
         let f = file_new(mut w, F_REG, t.ino, flags & 0x3 | flags & O_KEPT | 0x20000)
         w.files[f].backlog = 1 // made by this open: fcntl can ask
         return fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
@@ -401,6 +405,7 @@ fn open_node(mut w: World, ino0: u32, flags: u32) -> i64 needs { K, std.Unsafe }
     }
     if n.kind == N_CHAR || n.kind == N_BLOCK {
         let r = n.rdev
+        if r == LR_DEV { return lr_open(mut w, ino, flags) }
         if !device_ok(w, n.kind, r, if acc == 0 { 2 } else if acc == 1 { 4 } else { 6 }) { return -1 }
         if n.kind == N_BLOCK || r == 0xaed { return loop_open(mut w, ino, n, flags, keep) }
         if tty_device(mut w, ino, r, flags, keep) is .Some(v) { return v }
@@ -619,6 +624,7 @@ fn read_file(mut w: World, f: u64, va: u64, want: u64, at_pos: Option<u64>) -> i
     if kind == F_PERF { return perf_read(mut w, f, va, n) }
     if kind == F_TUN { return tun_read(mut w, f, [(va, n)]) }
     if kind == F_FAN { return fan_read(mut w, f, va, n) }
+    if kind == F_LREC { return lr_read(mut w, f, va, n) }
     if kind == F_LOOP { let k = loop_read(mut w, f, va, n, pos); if k > 0 && at_pos.is_none() { w.pos_to(f, pos + k.to_u64()) }; return k }
     if kind == F_LOOPS { return -22 }
     if kind == F_PTM || kind == F_TTY { return if at_pos.is_some() { -29 } else { tty_read(mut w, f, va, n) } }
@@ -753,6 +759,7 @@ fn write_file(mut w: World, f: u64, va: u64, want: u64, at_pos: Option<u64>) -> 
     if kind == F_NET { return net_send(mut w, f, [(va, n)], 0, 0, 0) }
     if kind == F_FAN { return fan_answer(mut w, f, va, n) }
     if kind == F_TUN { return tun_write(mut w, f, [(va, n)]) }
+    if kind == F_LREC { return lr_write(mut w, va, n) }
     if kind == F_LOOP { let pos = at_pos ?? w.pos_of(f); let k = loop_write(mut w, f, va, n, pos); if k > 0 && at_pos.is_none() { w.pos_to(f, pos + k.to_u64()) }; return k }
     if kind == F_LOOPS { return -22 }
     if kind == F_PATH { -9 } else { -22 }
@@ -1298,6 +1305,7 @@ fn sys_rename(mut w: World, dir: u64, va: u64, dir2: u64, va2: u64, flags: u64) 
         leave(mut w, b.dir, b.name)
         enter_at(mut w, b.dir, b.name, a.ino, now)
         enter_at(mut w, a.dir, a.name, b.ino, now)
+        if w.lr.on { lr_moved(mut w, a.dir, a.name, b.dir, b.name, true) }
         for x in [a.ino, b.ino] { let m = w.node(x); m.ctime = now; w.set_node(x, m) }
         return 0
     }
@@ -1336,6 +1344,7 @@ fn sys_rename(mut w: World, dir: u64, va: u64, dir2: u64, va2: u64, flags: u64) 
     leave_at(mut w, a.dir, a.name, if a.dir != b.dir { now } else { 0 })
     enter_at(mut w, b.dir, b.name, a.ino, now)
     if flags & 4 != 0 { let _ = make_node(mut w, a.dir, a.name, N_CHAR, 0) }
+    if w.lr.on { lr_moved(mut w, a.dir, a.name, b.dir, b.name, false) }
     let m = w.node(a.ino); m.ctime = now; w.set_node(a.ino, m)
     if w.fans.len() > 0 { fan_renamed(mut w, a.dir, a.name, b.dir, b.name, a.ino); w.fan_kid = a.ino }
     if w.listen { w.ear_cookie += 1; let c = w.ear_cookie; let d: u32 = if n.kind == N_DIR { 0x40000000 } else { 0 }; tell_in(mut w, a.dir, a.name, 0x40 | d, c); tell_in(mut w, b.dir, b.name, 0x80 | d, c); w.fan_kid = 0; tell_in(mut w, a.ino, [], 0x800, 0); if a.dir == b.dir { ears_in(mut w, a.dir, a.name, 0x10000000, 0) } }
@@ -1641,6 +1650,7 @@ fn copy_piece(mut w: World, from_: u64, to: u64, off_in: u64, off_out: u64, most
         k = part.len().to_i64()
     } else if kind == F_NET {
         let c = K.copy_in(w.bounce, part, part.len())
+        if w.lr.on { lr_goes(mut w, b) }
         k = K.sendto(w.files[b].a.to_i32(), c, part.len(), 0, 0, 0)
         if k < 0 { let e = host_error(); return if e == -11 { net_wait(mut w, b, OUT, w.files[b].flags & O_NONBLOCK != 0) } else { e } }
     } else if kind == F_SO {
@@ -1729,6 +1739,7 @@ fn ready_rest(mut w: World, f: u64) -> u32 needs { K, std.Unsafe } {
     if k == F_CAGE { return cage_ready(w, f) }
     if k == F_PERF { return 16 } // without a ring of samples it always says so
     if k == F_TUN { return tun_ready(w, f) }
+    if k == F_LREC { return if lr_waiting(w) { 1 } else { 0 } }
     if k == F_FAN { return if w.fans[fan_of(w, f)].queue.len() > 0 { 1 } else { 0 } }
     if k == F_SIGNAL { return if sig_waiting(w, f) != 0 { 1 } else { 0 } }
     if k == F_TIMER { return if w.files[f].want & 4 != 0 || (a != 0 && quiet_clock(w) >= a) { 1 } else { 0 } }
@@ -2347,6 +2358,7 @@ fn sys_ioctl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsa
     if k == F_CAGE { return cage_ioctl(mut w, f, c, v) }
     if k == F_PERF { return perf_ioctl(mut w, f, c, v) }
     if k == F_PIDFD && c & 0xc000ffff == 0xc000ff0b { return pidfd_info(mut w, f, v, c >> 16 & 0x3fff) }
+    if k == F_LREC { return lr_ioctl(mut w, c, v) }
     if k == F_LOOP && c != 0x5421 && c != 0x5450 && c != 0x5451 && c != 0x5452 { return loop_ask(mut w, f, c, v, true) }
     if k == F_LOOPS { return loops_ask(mut w, c, v) }
     if c >> 8 == 0x54 || c & 0xff00 == 0x5400 { return -25 } // terminals: nothing here is one

@@ -324,8 +324,9 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
     let p = me(w)
     let here: u64 = 0xffffff9c
     if w.filters_on {
-        if caged(w, p) { if filtered(mut w, nr) is .Some(v) { return v } }
+        if caged(w, p) { if filtered(mut w, nr) is .Some(v) { if w.lr.on { lr_denied(mut w, nr, v) }; return v } }
     }
+    if w.lr.on { lr_enter(mut w, nr) }
     let first = nr >= 320 || PLAIN[nr / 64] >> nr % 64 & 1 == 0
     if first && (nr == 74 || nr == 84 || nr == 213 || nr == 267 || nr == 161 || (nr >= 194 && nr <= 197)) { return more_call(mut w, nr, a, b, c, d) }
     if first && ((nr >= 198 && nr <= 212) || nr == 242 || nr == 243 || nr == 269) { if w.nets_on && w.net && (nr == 203 || nr == 206) { let _ = net_inside(mut w, nr, a, b, c, e, g) }; let h = so_call(mut w, nr, a, b, c, d, e, g); if h == OUTSIDE { let r = so_outside(mut w, a); if r < 0 { return r }; h = NOT_MINE }; if h != NOT_MINE { return h }; let k = net_call(mut w, nr, a, b, c, d, e, g); if k != NOT_MINE { return k } }
@@ -830,7 +831,7 @@ const STILL_TOO: [u64; 5] = [0xf0607c00000000, 0x800000901000000, 0x2000000010, 
 /// Calls that look for everything they need along paths before they change anything, so that they may start again from there: mknod to rename, statfs, truncate, access, chdir,
 /// chmod, chown, open, getdents, readlink, stat, utimensat, exec, statx, openat2. Not exec while somebody is asked or told about what it opens.
 const HOLDS: [u64; 5] = [0x2163287e00000000, 0x100c000, 0, 0, 0]
-@inline fn may_hold(w: World, nr: u64) -> bool { w.many && w.fetching && w.tables_on && (nr < 256 && HOLDS[nr / 64] >> nr % 64 & 1 != 0 || nr == 276 || nr == 291 || nr == 437 || nr == 439 || nr == 452 || (nr == 221 || nr == 281) && w.fans.len() == 0) }
+@inline fn may_hold(w: World, nr: u64) -> bool { w.many && w.fetching && w.tables_on && (nr < 256 && HOLDS[nr / 64] >> nr % 64 & 1 != 0 || nr == 276 || nr == 291 || nr == 437 || nr == 439 || nr == 452 || (nr == 221 || nr == 281) && !w.lr.on && w.fans.len() == 0) }
 fn step(mut w: World) needs { K, std.Unsafe } {
     let t = w.cur
     let f = w.c.frame
@@ -884,6 +885,7 @@ fn step_ends(mut w: World, t: u64, id: u32, nr: u64, was: u8, rc: i64) needs { K
     let f = w.c.frame
     // exec and the end of a task leave nothing to answer
     if t >= w.tasks.len() || w.tasks[t].state == 2 { return }
+    if w.lr.on && rc != BLOCK && w.tasks[t].lin != 0 { lr_exit(mut w, t, rc) }
     if w.tasks[t].tr && trace_mid(mut w, t, nr, rc, was, id) { return }
     if rc == BLOCK {
         // no wait at all: its seat copies for it and asks again. Whoever finds it before that asks it, too
@@ -897,6 +899,7 @@ fn step_ends(mut w: World, t: u64, id: u32, nr: u64, was: u8, rc: i64) needs { K
             if w.asked_in { w.tasks[t].hears = true }
             return
         }
+        if w.tasks[t].lin != 0 { let part = w.tasks[t].done; lr_exit(mut w, t, if part > 0 && (nr == 206 || nr == 211 || nr == 269) { part.to_i64() } else if never_again(nr) { -4 } else { -512 }) }
         if w.tasks[t].tr { trace_cut(mut w, t, nr); return }
         if stop_waiting(mut w, t) { w.tasks[t].state = 1; w.tasks[t].seen = w.events; w.tasks[t].narrow = 0; return }
         if w.uf_waits.len() > 0 { w.uf_waits.retain({ x => x.task != t }) }

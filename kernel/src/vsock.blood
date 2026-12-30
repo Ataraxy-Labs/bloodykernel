@@ -89,6 +89,7 @@ fn vs_heard(mut w: World, h: [u8], data: [u8]) needs { K, std.Unsafe } {
                 if !w.socks[l].live || w.socks[l].fam != VSOCK || w.socks[l].st != 1 || w.socks[l].typ != kind || w.socks[l].me.port != to.port || (w.socks[l].me.lo != VS_ANY && w.socks[l].me.lo != to.lo) || w.socks[l].came.len() > w.socks[l].backlog { continue }
                 let x = so_new(mut w, VSOCK, kind, 0)
                 w.socks[x].me = to; w.socks[x].to = from_; w.socks[x].st = 2; w.socks[x].ns = w.socks[l].ns; w.socks[x].by = w.socks[l].by; w.socks[x].uid = w.socks[l].uid; w.socks[x].gid = w.socks[l].gid; w.socks[x].opts = w.socks[l].opts.clone()
+                w.socks[x].lrun = w.socks[l].lrun; w.socks[x].ltid = w.socks[l].ltid
                 w.vs.far.push(VsFar { sock: x, st: 1, room, freed, part: [] })
                 let k = w.vs.far.len() - 1
                 vs_say(mut w, k, 2, 0, [])

@@ -293,6 +293,7 @@ fn fan_read(mut w: World, f: u64, va: u64, room: u64) -> i64 needs { K, std.Unsa
             let g = file_new(mut w, if kind == N_DIR { F_DIR } else { F_REG }, q.ino, give & ~0x80000u32 | (if kind == N_DIR { O_DIRECTORY } else { 0 }))
             w.files[g].b = QUIET
             fd = fd_new(mut w, g, give & 0x80000 != 0, 0)
+            if w.lr.on { lr_handed(mut w, fd) }
             if fd < 0 && how & 0x2000 == 0 { return if done > 0 { done.to_i64() } else { fd } }
             }
         } else if how & 0x2000 != 0 && how & 0xe00 != 0 { fd = -9 }

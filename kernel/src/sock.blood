@@ -59,12 +59,15 @@ pub struct Sock {
     tls: Vec<Tls>
     /// MPTCP: 1 when the other end has only TCP, 2 when both have it (generic.blood)
     mp: u8 = 0
+    /// land's recorder: the run and the task that made it
+    lrun: u32 = 0, ltid: u32 = 0
 }
 pub struct Got { any: bool = false, ad: Ad = Ad {}, dst: Ad = Ad {}, name: Vec<u8>, gifts: Vec<u32>, who: Cred = Cred {}, time: u64 = 0, told: u32 = 0, whole: u64 = 0, kind: u8 = 0, control: bool = false, hops: u8 = 64, tos: u8 = 0 }
 fn got_none() -> Got { Got { name: [], gifts: [] } }
 
 fn so_new(mut w: World, fam: u32, typ: u32, proto: u32) -> u64 {
     let s = Sock { fam, typ, proto, list: [], held: [], held_to: [], name: [], peer_name: [], opts: [], came: [], outer: [], filter: [], tls: [], me: any_of(fam), uid: w.procs[me(w)].euid, gid: w.procs[me(w)].egid, ns: my_net(w), by: w.procs[me(w)].pid, home: w.procs[me(w)].own.group }
+    if w.lr.on { s.lrun = w.tasks[w.cur].lrun; s.ltid = w.tasks[w.cur].tid }
     for i in 0..w.socks.len() { if !w.socks[i].live { let t = w.socks[i].total; let had = w.socks[i].taken; w.socks[i] = move s; w.socks[i].total = t + 1; w.socks[i].taken = had + (1 << 32); return i } }
     w.socks.push(move s)
     w.socks.len() - 1
@@ -548,6 +551,7 @@ fn udp_far(mut w: World, s: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, sum:
     if !is_any(mine) && is_v4(mine) != is_v4(to) { return -101 }
     let there: i64 = 0
     let from_ = mine; let dst = to
+    if w.lr.on { lr_out(mut w, s, to) }
     if flow_back(w, net, mine, to) is .Some(x) { there = x.net.to_i64(); from_ = x.to; dst = x.from_ } else {
         let p = Pkt { proto: 17, src: mine, dst: to }
         p.dice = quiet_clock(w); p.sock = true; p.uid = w.socks[s].uid; p.gid = w.socks[s].gid
@@ -922,6 +926,7 @@ fn so_join(mut w: World, s: u64, l: u64) {
     w.socks[x].home = w.socks[l].home
     w.socks[x].ns = w.socks[l].ns
     if w.socks[s].proto == MPTCP { w.socks[s].mp = if w.socks[l].proto == MPTCP { MP_FULL } else { MP_FELL }; w.socks[x].mp = if w.socks[l].proto == MPTCP { MP_FULL } else { 0 } } else if w.socks[l].proto == MPTCP { w.socks[x].proto = 6 }
+    w.socks[x].lrun = w.socks[l].lrun; w.socks[x].ltid = w.socks[l].ltid
     w.socks[x].st = 2; w.socks[x].peer = s + 1; w.socks[x].name = w.socks[l].name.clone(); w.socks[x].peer_name = w.socks[s].name.clone(); w.socks[x].other = my_who(w)
     w.socks[x].me = w.socks[s].to; w.socks[x].to = w.socks[s].me; w.socks[x].reuse = w.socks[l].reuse; w.socks[x].reuse_port = w.socks[l].reuse_port; w.socks[x].opts = w.socks[l].opts.clone(); w.socks[x].v6only = w.socks[l].v6only
     w.socks[x].pass = w.socks[l].pass; w.socks[x].snd = w.socks[l].snd; w.socks[x].rcv = w.socks[l].rcv; w.socks[x].uid = w.socks[l].uid; w.socks[x].ns = w.socks[l].ns; w.socks[x].by = w.socks[l].by
@@ -1023,6 +1028,7 @@ fn so_connect(mut w: World, f: u64, b: [u8], nb: bool) -> i64 needs { K, std.Uns
     p.dice = quiet_clock(w); p.sock = true; p.uid = w.socks[s].uid; p.gid = w.socks[s].gid
     let k = if w.nets_on { net_pass(w, net, mut p) } else { to_here(w, net, mut a, mut src) }
     nth_keep(mut w, p)
+    if w.lr.on { lr_out(mut w, s, a); if w.nets_on && !same_ad(p.dst, a) { lr_out(mut w, s, p.dst) } }
     if k >= INTO {
         // through WireGuard as a connection of the stack's; into other devices TCP does not go yet
         if !same_ad(p.dst, a) { return -113 }
@@ -1060,6 +1066,7 @@ fn so_connect(mut w: World, f: u64, b: [u8], nb: bool) -> i64 needs { K, std.Uns
         let here = if far { p.src } else { from_ }
         if full { let r = so_unheard(mut w, s, a, from_.port); w.socks[s].knocks = .Some((q, there, here)); return r }
         so_join(mut w, s, q)
+        if w.lr.on && far { let x = w.socks[s].peer - 1; if w.socks[x].lrun != 0 { lr_out(mut w, x, here) } } // whoever listens there answers
         if far { let x = w.socks[s].peer - 1; w.socks[x].me = there; w.socks[x].to = here }
         if nb { w.socks[s].fresh = true; return -115 }
         return 0
@@ -1083,6 +1090,7 @@ fn so_knocked(mut w: World, l: u64) needs { K } {
         so_join(mut w, s, l)
         let x = w.socks[s].peer - 1
         w.socks[x].me = k.1; w.socks[x].to = k.2
+        if w.lr.on && w.socks[x].lrun != 0 { lr_out(mut w, x, k.2) } // as in so_connect
     }
 }
 fn so_accept(mut w: World, f: u64, va: u64, len_at: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
@@ -1408,6 +1416,7 @@ fn so_message(mut w: World, f: u64, m: u64, flags: u64, sending: bool) -> i64 ne
             if i >= most { told = told | 8; file_drop(mut w, g.gifts[i].to_u64()); continue }
             let fd = fd_new(mut w, g.gifts[i].to_u64(), flags & 0x40000000 != 0, 0)
             if fd < 0 { told = told | 8; continue }
+            if w.lr.on { lr_handed(mut w, fd) }
             put_le(mut b, fd.to_u64(), 4)
         }
         if b.len() > 0 { let _ = ctl_put(mut w, ctl, ctl_n, mut used, 1, 1, b) }
