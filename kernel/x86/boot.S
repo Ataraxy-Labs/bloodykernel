@@ -285,7 +285,9 @@ k_wrgs:                                     // rdi: this processor's own words
 k_out: mov %edi, %edx; mov %esi, %eax; out %al, %dx; ret
 k_in: mov %edi, %edx; xor %eax, %eax; in %dx, %al; ret
 k_ticks: lfence; rdtsc; shl $32, %rdx; or %rdx, %rax; ret
-k_halt: mov $0xfe, %al; out %al, $0x64; lidt none(%rip); int3; 1: hlt; jmp 1b
+// The monitor is asked to end the machine, and does so when its own thread gets to it. The fault that ends a machine whose monitor does not know this port comes only seconds later (2^32 to 2^33 ticks):
+// for Firecracker it is an error, and it was often faster than that thread.
+k_halt: mov $0xfe, %al; out %al, $0x64; rdtsc; lea 2(%rdx), %ecx; 1: pause; rdtsc; sub %ecx, %edx; js 1b; lidt none(%rip); int3; 2: hlt; jmp 2b
 k_cpuid: push %rbx; mov %edi, %eax; xor %ecx, %ecx; mov %rsi, %r8; cpuid; mov %eax, (%r8); mov %ebx, 4(%r8); mov %ecx, 8(%r8); mov %edx, 12(%r8); pop %rbx; ret
 k_rdmsr: mov %edi, %ecx                     // a register that this processor refuses, whatever it said of itself, does not end the start (Linux does the same): it reads as 0,
 at_rdmsr: rdmsr; shl $32, %rdx; or %rdx, %rax; ret
