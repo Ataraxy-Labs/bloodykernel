@@ -31,3 +31,10 @@ os.makedirs('/tmp/t', exist_ok=True); c.mount(b't', b'/tmp/t', b'tmpfs', 0, None
 def onto():
     b = sc(9, 0, 16 * P, 0, 0x22, -1, 0); sc(11, b, 16 * P); s = sc(9, b, P, 3, 0x31, -1, 0); r = sc(25, s, 0, P, 3, s); return r, sc(11, b, 16 * P)
 T('mremap onto itself', lambda: user(onto))
+
+# a folder that gets another parent is written to, and one must be allowed to; a file is not, nor a folder that stays
+def folders():
+    for d, m, u in (('all', 0o777, 0), ('mine', 0o777, 1000), ('all/his', 0o755, 0), ('all/his2', 0o755, 0), ('all/own', 0o755, 1000), ('mine/x', 0o777, 1000), ('mine/y', 0o777, 0)): os.mkdir(d, m); os.chown(d, u, u)
+    os.close(os.open('all/file', 64, 0o600)); os.close(os.open('mine/file2', 64, 0o600)); swap = lambda a, b: sc(316, -100, a, -100, b, 2); to = lambda a, b: sc(82, a, b)
+    return user(lambda: [to(b'all/his', b'all/hers'), to(b'all/hers', b'mine/hers'), to(b'all/hers', b'mine/file2'), to(b'all/hers', b'mine/x'), to(b'all/own', b'mine/own'), to(b'all/file', b'mine/file'), swap(b'all/his2', b'mine/x'), swap(b'mine/x', b'all/his2'), swap(b'mine/file', b'all/his2'), swap(b'all/hers', b'all/his2'), swap(b'mine/x', b'all'), to(b'mine/y', b'all/y')]), sorted(os.listdir('all')), sorted(os.listdir('mine'))
+T('folders that move', folders)

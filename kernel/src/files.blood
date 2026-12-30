@@ -978,6 +978,8 @@ fn may_take(mut w: World, m: u32, dir: u32, ino: u32) -> bool needs { K, std.Uns
     let e = fs_user(w.procs[me(w)])
     (d.marks | n.marks) & 0x30 == 0 && may(w, d, 3) && (d.mode & 0x200 == 0 || power_of(w, n, 3) || n.uid == e || d.uid == e)
 }
+/// Whether `ino` is a folder this program may not write to: it can't get another parent, which its `..` would have to say.
+fn pinned(mut w: World, m: u32, ino: u32) -> bool needs { K, std.Unsafe } { let n = w.node(ino); n.kind == N_DIR && !may(w, seen(w, m, ino, n), 2) }
 fn sys_mknod(mut w: World, dir: u64, va: u64, mode: u32, dev: u32) -> i64 needs { K, std.Unsafe } {
     let k = mode & 0xf000
     let kind = if k == 0 || k == 0x8000 { N_FILE } else if k == 0x1000 { N_FIFO } else if k == 0xc000 { N_SOCK } else if k == 0x2000 { N_CHAR } else if k == 0x6000 { N_BLOCK } else { return -22 }
@@ -1191,6 +1193,7 @@ fn sys_rename(mut w: World, dir: u64, va: u64, dir2: u64, va2: u64, flags: u64) 
         if a.ino == b.ino { return 0 }
         if !may_take(mut w, a.dm, a.dir, a.ino) { return no_take(mut w, a.dir) }
         if !may_take(mut w, b.dm, b.dir, b.ino) { return no_take(mut w, b.dir) }
+        if a.dir != b.dir && (pinned(mut w, a.dm, a.ino) || pinned(mut w, b.dm, b.ino)) { return -13 }
         let i = b.dir
         while true { if i == a.ino { return -22 }; if i == w.root { break }; i = parent_of(w, i) }
         i = a.dir
@@ -1213,6 +1216,7 @@ fn sys_rename(mut w: World, dir: u64, va: u64, dir2: u64, va2: u64, flags: u64) 
     if w.node(b.dir).marks & 0x10 != 0 { return -1 }
     if !may(w, w.node(b.dir), 3) { return -13 }
     if b.ino != 0 && !may_take(mut w, b.dm, b.dir, b.ino) { return no_take(mut w, b.dir) }
+    if a.dir != b.dir && (b.ino == 0 || w.node(b.ino).kind == N_DIR) && pinned(mut w, a.dm, a.ino) { return -13 }
     if n.kind == N_DIR {
         let i = b.dir
         while true { if i == a.ino { return -22 }; if i == w.root { break }; i = parent_of(w, i) }

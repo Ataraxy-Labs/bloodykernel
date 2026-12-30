@@ -802,7 +802,7 @@ fn us_path(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             let how = if nr == 276 { e.to_u32() } else { 0 }
             if how & 1 != 0 && s.ino != 0 { return -17 }
             if t.ino == s.ino { return 0 }
-            if w.disks.served[u - 1].checks && (!may_take(mut w, t.dm, t.dir, t.ino) || !may(w, w.node(s.dir), 3)) { return -13 }
+            if w.disks.served[u - 1].checks && (!may_take(mut w, t.dm, t.dir, t.ino) || !may(w, w.node(s.dir), 3) || t.dir != s.dir && (pinned(mut w, t.dm, t.ino) || how & 2 != 0 && s.ino != 0 && pinned(mut w, s.dm, s.ino))) { return -13 }
             let q: Vec<u8> = []; put_le(mut q, us_id(w, s.dir), 8)
             if how != 0 { q.push_bytes(le32(how)); q.push_bytes(le32(0)) }
             q.push_bytes(us_word(t.name)); q.push_bytes(us_word(s.name))

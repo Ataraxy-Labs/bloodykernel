@@ -1,1 +1,2 @@
 mremap onto itself ('EFAULT', 0)
+folders that move ("[0, 'EACCES', 'ENOTDIR', 'EACCES', 0, 0, 'EACCES', 'EACCES', 'EACCES', 0, 'EPERM', 0]", ['hers', 'his2', 'y'], ['file', 'file2', 'own', 'x'])
