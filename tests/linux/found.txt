@@ -26,3 +26,4 @@ mprotect far over a gap ("([('ENOMEM', ['rw-p', 'r--p']), ('ENOMEM', ['rw-p', '-
 process_vm by the maps ("[[256, 512], ['EFAULT', 512], ['EFAULT', 256], [512, 'EFAULT'], ['EFAULT', 'EFAULT']]", 0)
 places that are none ([['EFAULT', 'EFAULT', 'EFAULT', 0], ['EFAULT', 'EFAULT', 'EFAULT', 0], ['EFAULT', 'EFAULT', 'EFAULT', 0], ['EFAULT', 'EFAULT', 'EFAULT', 0], ['EFAULT', 'EFAULT', 'EFAULT', 0], ['EFAULT', 'EFAULT', 'EFAULT', 0], ['EFAULT', 'EFAULT', 'EFAULT', 'EINVAL', 0], ['EFAULT', 'EFAULT', 'EFAULT', 'EINVAL', 0], ['EFAULT', 'EFAULT', 'EFAULT', 'EINVAL', 0], ['EFAULT', 'EFAULT', 'EFAULT', 'EINVAL', 0], ['EFAULT', 'EFAULT', 'EFAULT', 'EINVAL', 0]], ['EINVAL', 'EINVAL', 0, 'EINVAL', 'EINVAL', 0], 'EINVAL')
 recv of nothing ['EAGAIN', 0, 0, 'EAGAIN', 0, 0]
+fallocate of a memfd ([0, 0, 0, 'ENOTSUP', 'ENOTSUP', 'ENOTSUP', 'ENOTSUP', 'ENOTSUP', 'ENOTSUP'], 9000)

@@ -173,3 +173,6 @@ def nothing_in():
         a, b = socket.socketpair(socket.AF_UNIX, typ); a.setblocking(False); o += [sc(45, a.fileno(), st, 0, 0, 0, 0), sc(0, a.fileno(), st, 0), sc(b.send(b'x') and 45, a.fileno(), st, 0, 0, 0, 0)]
     b.close(); return o
 T('recv of nothing', nothing_in)
+def memfd_more():
+    f = os.memfd_create('m', 2); os.write(f, b'x' * 9000); return [sc(285, f, m, 4096, 4096) for m in (0, 1, 3, 8, 0x10, 0x11, 0x20, 0x40, 0x41)], os.fstat(f).st_size
+T('fallocate of a memfd', memfd_more)

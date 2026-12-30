@@ -512,7 +512,7 @@ fn sys_fallocate(mut w: World, fd: u64, mode: u64, off: u64, len: u64) -> i64 ne
     let small = n.sb != 0 || n.seals != 0
     if what == 0 && keep && small && off + len > n.size && off + len > w.procs[me(w)].fsize { return past_limit(mut w) }
     // a file system in memory can only give pages and take them away
-    if n.sb != 0 && what != 0 && what != 2 { return -95 }
+    if small && what != 0 && what != 2 { return -95 }
     if n.seals & 24 != 0 && what != 0 { return -1 }
     if n.marks & 0x10 != 0 || (n.marks & 0x20 != 0 && mode & ~1u64 != 0) { return -1 }
     if n.seals & 4 != 0 && (!keep || what == 0) && off + len > n.size { return -1 }
