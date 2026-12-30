@@ -164,9 +164,9 @@ fn tidy_spaces(mut w: World) needs { K, std.Unsafe } {
 
 /// Records of files and names nobody leads to any more are used again. What is in use is found from everything that can hold a file: programs, open files,
 /// mounts, watches and so on; from there down every folder, and up to where a file lies. It runs between two calls, once as many were made as are in use.
-/// With `fold` the folders of disks go too in which nothing is in use (x86/fold.blood).
-fn tidy_files(mut w: World, fold: bool) needs { K, std.Unsafe } {
-    if fold { gens_up(w) }
+/// With `fold` the folders of disks go too in which nothing is in use, with `back` the rows in which nothing is left (x86/fold.blood).
+fn tidy_files(mut w: World, fold: bool, back: bool) needs { K, std.Unsafe } {
+    if back { gens_up(w) }
     opens_all(mut w)
     w.made = 0
     if w.saves.len() > 0 || w.rec_on || w.forked || w.base_ino != 0 { return }
@@ -229,10 +229,12 @@ fn tidy_files(mut w: World, fold: bool) needs { K, std.Unsafe } {
         w.spare_dents.push(i.to_u32())
     }
     w.spare_nodes.clear()
+    let dead: u64 = 0
     i = w.nodes.len
     while i > 1 {
         i -= 1
-        if on[i] { continue }
+        // one that is gone here and not yet on its disk
+        if on[i] { if back { let n = w.nodes.get(i); if n.nlink == 0 && n.opens == 0 && n.disk != 0 { dead += 1 } }; continue }
         let n = w.nodes.get(i)
         if n.seq != GONE {
             if n.pages != 0 { drop_node(mut w, i.to_u32()) }
@@ -244,8 +246,8 @@ fn tidy_files(mut w: World, fold: bool) needs { K, std.Unsafe } {
         w.spare_nodes.push(i.to_u32())
     }
     w.sweep_at = std.num.max(4096, live)
-    w.dead_n = 0
-    if fold { rows_back(mut w, on, on_d) }
+    w.dead_n = dead
+    if back { rows_back(mut w, on, on_d) }
     // folders of overlays that are gone, once no file says it is one of them
     if w.overs.len() > 0 {
         let has_: Vec<bool> = Vec.filled(w.folds.len(), false)

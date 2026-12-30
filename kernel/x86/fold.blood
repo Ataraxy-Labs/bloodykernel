@@ -6,7 +6,7 @@
 ///
 /// Why nobody is left with a number that means another file: `tidy_files` runs between two calls, so no call holds one. A road (opens.blood) may just be opening a file by an answer from
 /// before: so first all counters move, then the roads' cards are asked, and only then it is looked who has what. One of the two sees the other, as with a name that goes.
-/// Broken rules for tests: fold_tease=1 the counters do not move, 2 what waits for the disk goes too.
+/// Broken rules for tests: fold_tease=1 the counters do not move, 2 what waits for the disk goes too, 3 a row of files goes with one still in it.
 namespace kern
 
 /// So many files more than were left the last time have to be there before it is worth going through all of them again: 2 MB or so.
@@ -27,13 +27,26 @@ fn names_kb(w: World) -> u64 {
 fn names_fold(mut w: World) needs { K, std.Unsafe } {
     if w.disks.fold_off { return }
     w.heap.settle()
-    tidy_files(mut w, true)
+    tidy_files(mut w, true, true)
     w.disks.folded = less(w.nodes.len, w.spare_nodes.len())
     w.disks.folded_n = names_n(w)
     kept_close(mut w)
     w.heap.settle()
     w.heap.thin()
     w.disks.stayed = 0
+}
+/// After so many files were deleted what was known about them is given back, once it is a good part of all.
+const DEAD_MANY: u64 = 8192
+/// A file of a disk is only forgotten when the disk knows that it is gone, so what is left is looked for again after some seconds.
+fn names_dead(mut w: World) needs { K, std.Unsafe } {
+    if w.disks.fold_off || ns(K.ticks() - w.dead_at) < 6000000000 { return }
+    w.heap.settle()
+    tidy_files(mut w, false, true)
+    kept_close(mut w)
+    w.heap.settle()
+    w.heap.thin()
+    w.disks.stayed = 0
+    w.dead_at = K.ticks()
 }
 /// Every answer that is remembered about a path is void.
 fn gens_up(w: World) needs { std.Unsafe } { if w.names != 0 && w.disks.fold_tease != 1 { for g in 0..N_GENS { let p = w.names + g * 8; w64(p, r64(p) + 1) }; std.sync.fence(.SeqCst) } }
@@ -135,7 +148,7 @@ fn rows_back(mut w: World, on: Vec<bool>, on_d: Vec<bool>) needs { K, std.Unsafe
     // the first row has number 0, which is nobody's
     for k in 1..w.nodes.pages.len() {
         let p = w.nodes.pages[k]
-        if p & 1 == 0 || row_used(on, k) { continue }
+        if p & 1 == 0 || row_used(on, k, w.disks.fold_tease == 3) { continue }
         // a number that comes again is told from the one before by how often it was given out (`gen`)
         for i in 0..PER { if k * PER + i < w.nodes.len { w.gen_low = std.num.max(w.gen_low, w.nodes.get(k * PER + i).gen) } }
         w.heap.later(p - 1, PER * std.mem.size_of<Node>())
@@ -143,7 +156,7 @@ fn rows_back(mut w: World, on: Vec<bool>, on_d: Vec<bool>) needs { K, std.Unsafe
     }
     for k in 1..w.dents.pages.len() {
         let p = w.dents.pages[k]
-        if p & 1 == 0 || row_used(on_d, k) { continue }
+        if p & 1 == 0 || row_used(on_d, k, false) { continue }
         w.heap.later(p - 1, PER * std.mem.size_of<Dent>())
         w.dents.pages[k] = w.disks.no_dents
     }
@@ -158,7 +171,7 @@ fn rows_back(mut w: World, on: Vec<bool>, on_d: Vec<bool>) needs { K, std.Unsafe
     // names come and go with their folders now, and the sieve only ever fills up. Every door is shut (gens_up), so nobody believes it while it is made anew
     if w.sieve != 0 && w.disks.fold_tease != 1 { let _ = K.fill(w.sieve, 0, (w.sieve_m + 1) / 8); sieve_fill(w) }
 }
-fn row_used(on: Vec<bool>, k: u64) -> bool { for i in k * PER..std.num.min(k * PER + PER, on.len()) { if on[i] { return true } }; false }
+fn row_used(on: Vec<bool>, k: u64, but_one: bool) -> bool { let one = !but_one; for i in k * PER..std.num.min(k * PER + PER, on.len()) { if on[i] { if one { return true }; one = true } }; false }
 /// What is remembered about files of disks moves together, once most places are empty, and the row gets as short as it is. Everything that names a place is told; not while the disk
 /// works on something that does too (fetch.blood, lands.blood).
 fn kept_close(mut w: World) needs { K, std.Unsafe } {
