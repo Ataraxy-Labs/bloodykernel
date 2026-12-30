@@ -220,7 +220,8 @@ fn start_of(mut w: World, fd: u64, path: [u8], mut start: u32) -> i64 needs { K,
     0
 }
 /// Reads a path from the program and follows it. `out.ino` is 0 when only the last part is missing.
-fn find(mut w: World, fd: u64, va: u64, follow: bool, mut out: Walked) -> i64 needs { K, std.Unsafe } {
+fn find(mut w: World, fd: u64, va: u64, follow: bool, mut out: Walked) -> i64 needs { K, std.Unsafe } { if way_find(mut w, fd, va, follow, mut out) { 0 } else { find_far(mut w, fd, va, follow, mut out) } }
+fn find_far(mut w: World, fd: u64, va: u64, follow: bool, mut out: Walked) -> i64 needs { K, std.Unsafe } {
     let path: Vec<u8> = []
     let rc = get_text(mut w, va, 4096, mut path)
     if rc < 0 { return rc }
@@ -1140,16 +1141,19 @@ fn sys_link(mut w: World, dir: u64, va: u64, dir2: u64, va2: u64, flags: u64) ->
 fn sys_unlink(mut w: World, dir: u64, va: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
     let t = nowhere()
     if flags & ~0x200u64 != 0 { return -22 }
-    let path: Vec<u8> = []
-    let rc = get_text(mut w, va, 4096, mut path)
-    if rc < 0 { return rc }
-    let end = path.len()
-    while end > 0 && path[end - 1] == '/' { end -= 1 }
-    let dotted = end > 0 && path[end - 1] == '.' && (end == 1 || path[end - 2] == '/')
-    let dots = end > 1 && path[end - 1] == '.' && path[end - 2] == '.' && (end == 2 || path[end - 3] == '/')
+    let dotted = false; let dots = false
     t.keep = true
-    rc = find_text(mut w, dir, path, false, mut t)
-    if rc < 0 { return rc }
+    if !way_find(mut w, dir, va, false, mut t) {
+        let path: Vec<u8> = []
+        let rc = get_text(mut w, va, 4096, mut path)
+        if rc < 0 { return rc }
+        let end = path.len()
+        while end > 0 && path[end - 1] == '/' { end -= 1 }
+        dotted = end > 0 && path[end - 1] == '.' && (end == 1 || path[end - 2] == '/')
+        dots = end > 1 && path[end - 1] == '.' && path[end - 2] == '.' && (end == 2 || path[end - 3] == '/')
+        rc = find_text(mut w, dir, path, false, mut t)
+        if rc < 0 { return rc }
+    }
     if read_only(w, t.dm) && !dotted && !dots { return -30 }
     if flags & 0x200 != 0 {
         if dotted { return -22 }
