@@ -60,4 +60,4 @@ root there True
 stranger EPERM EPERM 5
 onto a descriptor ENOENT
 /tmp/b/ro ENOTSUP
-/bin/true ENOTSUP
+/bin/true 1

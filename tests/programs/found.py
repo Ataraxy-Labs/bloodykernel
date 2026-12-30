@@ -306,7 +306,7 @@ def edges():
 T('edges', edges)
 def telling(): # O_ASYNC, and what cannot tell
     f = big(); r, w = os.pipe(); s = socket.socket(); x = (f, r, s.fileno(), os.open('/dev/null', 2), sc(290, 0, 0), sc(283, 1, 0)); on = ctypes.c_int(1); a = [sc(72, y, 4, 0x2000) for y in x], [sc(72, y, 3) & 0x2000 for y in x]
-    return a, [sc(16, y, 0x5452, ctypes.byref(on)) for y in x], sc(16, f, 0x40049409, 99)
+    return a, [sc(16, y, 0x5452, ctypes.byref(on)) for y in x], sc(16, f, 0x40049409, 999)
 T('who can tell', telling)
 T('memory that may be locked', lambda: __import__('resource').getrlimit(8))
 def late_timer():
@@ -359,7 +359,7 @@ def beyond(): # without a wait: nothing to come is no reason to refuse
 T('without a wait', beyond)
 def said_first():
     r, w = os.pipe(); f = os.open('g4', 0x42, 0o600); k = struct.pack('4Q', 0, 1 << 40, 0, 0); s = socket.socket()
-    return sc(286, 99, 0, k, 0), sc(232, 99, st, 0, 0), sc(232, 99, st, 1, 0), sc(254, 99, b'.', 0), sc(109, -5, 0), sc(247, 3, -1, st, 4, 0), sc(76, b'none', -1), sc(45, 99, -1, 9, 0, 0, 0), [sc(16, a, 0x40049409, b) for a, b in ((f, 99), (f, r), (r, w), (s.fileno(), r), (f, os.open('.', 0)), (f, f))], sc(16, f, 0x4020940d, -1)
+    return sc(286, 999, 0, k, 0), sc(232, 999, st, 0, 0), sc(232, 999, st, 1, 0), sc(254, 999, b'.', 0), sc(109, -5, 0), sc(247, 3, -1, st, 4, 0), sc(76, b'none', -1), sc(45, 999, -1, 9, 0, 0, 0), [sc(16, a, 0x40049409, b) for a, b in ((f, 999), (f, r), (r, w), (s.fileno(), r), (f, os.open('.', 0)), (f, f))], sc(16, f, 0x4020940d, -1)
 T('what is said first', said_first)
 
 # a pipe of packets that splice and tee work on as well
