@@ -779,7 +779,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             let rc = get_text(mut w, a, 250, mut s)
             if rc < 0 { return if rc == -36 { -22 } else { rc } }
             let i = node_new(mut w, Node { kind: N_FILE, mode: if b & 8 != 0 { 0x1b6 } else { 0x1ff }, nlink: 0, uid: w.procs[p].euid, gid: w.procs[p].egid, mtime: wall_clock(w), seals: MEMFD | (if b & 8 != 0 { 32 } else if b & 2 != 0 { 0 } else { 1 }) })
-            let f = file_new(mut w, F_REG, i, 2)
+            let f = file_new(mut w, F_REG, i, 2 | 0x20000)
             w.files[f].uncounted = true
             fd_new(mut w, f, b & 1 != 0, 0)
         }

@@ -15,3 +15,4 @@ O_PATH (['EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF', 'EBADF',
 places in what has none [[0, 0, 0, 'EINVAL'], [0, 0, 0, 'EINVAL'], [0, 0, 0, 'EINVAL'], [0, 0, 0, 'EINVAL'], [0, 0, 0, 'EINVAL'], ['ESPIPE', 'ESPIPE', 'ESPIPE', 'EINVAL']]
 a time that is none ("('EINVAL', 10)", 0)
 utimensat ('EINVAL', 0)
+memfd 0x8002
