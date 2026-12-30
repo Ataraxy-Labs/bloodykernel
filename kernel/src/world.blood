@@ -356,6 +356,8 @@ pub struct World {
     vxs: Vec<Vx> = []
     fdbs: Vec<Fdb> = []
     vx_deep: u32 = 0
+    /// packets that came in pieces and are not whole yet (tun.blood)
+    pieces: Vec<Pieces> = []
     echo_file: u64 = 0
     echo_last: u32 = 0
     /// streams that keep bytes back for a moment

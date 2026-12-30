@@ -205,6 +205,22 @@ fn dev_out(mut w: World, there: i64, dst: Ad, move p: Vec<u8>) needs { K, std.Un
         }
         return
     }
+    if p.len() > most && p.len() > 40 && most >= 1280 {
+        // IPv6 is cut by who sends it: each piece has a head of 8 bytes more
+        let id = random_word(mut w) & 0xffffffff
+        let step_ = (most - 48) / 8 * 8
+        let at_: u64 = 40
+        while at_ < p.len() {
+            let e = std.num.min(at_ + step_, p.len())
+            let q: Vec<u8> = p[..40].to_vec()
+            q[4] = (e - at_ + 8 >> 8).to_u8(); q[5] = (e - at_ + 8 & 255).to_u8(); q[6] = 44
+            q.push(p[6]); q.push(0); put_be(mut q, at_ - 40 | (if e < p.len() { 1 } else { 0 }), 2); put_be(mut q, id, 4)
+            q.push_bytes(p[at_..e])
+            one_out(mut w, n, ix, i, dst, q)
+            at_ = e
+        }
+        return
+    }
     one_out(mut w, n, ix, i, dst, p)
 }
 fn one_out(mut w: World, n: u64, ix: u32, i: u64, dst: Ad, p: Vec<u8>) needs { K, std.Unsafe } {
@@ -275,7 +291,8 @@ fn packet_in(mut w: World, n: u64, ix: u32, p: Vec<u8>) needs { K, std.Unsafe } 
     let h: u64 = if four { (p[0] & 15).to_u64() * 4 } else { 40 }
     if p.len() < std.num.max(h, 20) || (four && (h < 20 || net_sum(p[..h], 0) != 0xffff)) { return }
     let whole = if four { be(p, 2, 2) } else { 40 + be(p, 4, 2) }
-    if whole > p.len() || whole < h || (four && be(p, 6, 2) & 0x3fff != 0) { return } // pieces are not put together here
+    if whole > p.len() || whole < h { return }
+    if four && be(p, 6, 2) & 0x3fff != 0 || !four && p[6] == 44 { if piece_in(mut w, n, ix, p[..whole].to_vec(), four, h) is .Some(all) { packet_in(mut w, n, ix, all) }; return }
     let src = if four { Ad { lo: V4 | be(p, 12, 4) } } else { Ad { hi: be(p, 8, 8), lo: be(p, 16, 8) } }
     let dst = if four { Ad { lo: V4 | be(p, 16, 4) } } else { Ad { hi: be(p, 24, 8), lo: be(p, 32, 8) } }
     let proto: u32 = (if four { p[9] } else { p[6] }).to_u32()
@@ -310,6 +327,39 @@ fn packet_in(mut w: World, n: u64, ix: u32, p: Vec<u8>) needs { K, std.Unsafe } 
     }
     if proto == 6 { return }
     ip_here(mut w, there.to_u32(), from_, to, proto, head, d)
+}
+/// A packet that comes in pieces (RFC 791, 8200): from whom to whom and by which number, what came so far (where it lies, and the bytes), and how long it is once the last piece said so.
+pub struct Pieces { net: u32, ix: u32, who: Vec<u8>, since: u64, parts: Vec<(u64, Vec<u8>)>, end: u64 = 0 }
+/// One piece came: the whole packet, when it was the last that was missing.
+fn piece_in(mut w: World, n: u64, ix: u32, p: Vec<u8>, four: bool, h: u64) -> Option<Vec<u8>> needs { K } {
+    let k = if four { h } else { h + 8 }
+    if p.len() <= k { return .None }
+    let said = if four { be(p, 6, 2) } else { be(p, 42, 2) }
+    let at_ = if four { (said & 0x1fff) * 8 } else { said & 0xfff8 }
+    let more = if four { said & 0x2000 != 0 } else { said & 1 != 0 }
+    let d: Vec<u8> = p[k..].to_vec()
+    if more && d.len() % 8 != 0 || at_ + d.len() > 65535 - h { return .None }
+    let who: Vec<u8> = if four { p[12..20].to_vec() } else { p[8..40].to_vec() }
+    if four { who.push(p[9]); who.push_bytes(p[4..6]) } else { who.push(p[40]); who.push_bytes(p[44..48]) }
+    let now = quiet_clock(w)
+    w.pieces.retain({ x => now < x.since + 30000000000 })
+    let i: u64 = 0
+    while i < w.pieces.len() && !(w.pieces[i].net.to_u64() == n && w.pieces[i].ix == ix && w.pieces[i].who == who) { i += 1 }
+    if i == w.pieces.len() { if i >= 16 { let _ = w.pieces.try_remove(0); i -= 1 }; w.pieces.push(Pieces { net: n.to_u32(), ix, who, since: now, parts: [] }) }
+    // what overlaps is a trick, and the whole of it goes; the same piece twice is not
+    let have_: u64 = d.len(); let last = if more { w.pieces[i].end } else { at_ + d.len() }
+    let bad = !more && w.pieces[i].end != 0 && w.pieces[i].end != last
+    for x in w.pieces[i].parts { have_ += x.1.len(); if x.0 == at_ && x.1.len() == d.len() { return .None }; if at_ < x.0 + x.1.len() && x.0 < at_ + d.len() || last != 0 && x.0 + x.1.len() > last { bad = true } }
+    if bad || last != 0 && at_ + d.len() > last { let _ = w.pieces.try_remove(i); return .None }
+    w.pieces[i].end = last
+    w.pieces[i].parts.push((at_, d))
+    if last == 0 || have_ < last { return .None }
+    let all: Vec<u8> = Vec.filled(h + last, 0)
+    for j in 0..h { all[j] = p[j] }
+    for x in w.pieces[i].parts { for j in 0..x.1.len() { all[h + x.0 + j] = x.1[j] } }
+    let _ = w.pieces.try_remove(i)
+    if four { all[2] = (h + last >> 8).to_u8(); all[3] = (h + last & 255).to_u8(); all[6] = 0; all[7] = 0; let top: Vec<u8> = all[..h].to_vec(); sum_in(mut top, 10, 0); all[10] = top[10]; all[11] = top[11] } else { all[4] = (last >> 8).to_u8(); all[5] = (last & 255).to_u8(); all[6] = p[40]; if p[40] == 44 { return .None } }
+    .Some(all)
 }
 /// A datagram of ours as a packet, for a device.
 fn udp_out(mut w: World, s: u64, there: i64, from_: Ad, to: Ad, d: Vec<u8>) needs { K, std.Unsafe } {
