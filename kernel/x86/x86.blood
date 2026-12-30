@@ -290,9 +290,10 @@ const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040
         if x >= 470 { return 1 }
         // three old calls that `asked` turns into others: stat, lstat, access
         let n = if x == 4 || x == 6 { 79u64 } else if x == 21 { 48u64 } else { CALLS86[x].to_u64() }
-        if n >= 320 || SHORT[n / 64] >> n % 64 & 1 == 0 { return 1 }
-        let g = if n >= 63 && n <= 68 { light_io(mut w, n) } else { 0 }
-        if g == 0 && n >= 63 && n <= 68 { return 1 }
+        let io = n >= 63 && n <= 68; let rights = n == 52 || n == 55 // fchmod, fchown
+        if !rights && (n >= 320 || SHORT[n / 64] >> n % 64 & 1 == 0) { return 1 }
+        let g = if io { light_io(mut w, n) } else if rights { light_rights(w) } else { 0 }
+        if g == 0 && (io || rights) { return 1 }
         // when memory is short the long road makes room. Not here: what that writes into F_DO (forget these pages) would be wiped out below, and by our caller
         if w.frames_made >= w.disks.look_at || K.kern_short() != 0 { return 1 }
         if w.heap.wait.len() > 0 { w.heap.settle() }
@@ -309,6 +310,8 @@ const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040
             63 => { calm_ = w.files[g].kind == F_REG || w.files[g].kind == F_NULL || w.files[g].kind == F_ZERO; let rc = read_file(mut w, g, b, c, .None); let p = w.tasks[t].proc; w.procs[p].syscr += 1; if rc > 0 { w.procs[p].rchar += rc.to_u64() }; rc }
             64 => { calm_ = w.files[g].kind == F_REG || w.files[g].kind == F_NULL || w.files[g].kind == F_ZERO; let rc = write_file(mut w, g, b, c, .None); let p = w.tasks[t].proc; w.procs[p].syscw += 1; if rc > 0 { w.procs[p].wchar += rc.to_u64() }; rc }
             80 => stat_open(mut w, a, b),
+            52 => { w.at_m = w.files[g].m; sys_chmod(mut w, w.files[g].ino, b.to_u32()) }
+            55 => { w.at_m = w.files[g].m; sys_chown(mut w, w.files[g].ino, b.to_u32(), c.to_u32()) }
             22 => {
                 let d = six.d & 0xffffffff
                 let rc = sys_epoll_wait(mut w, a, b, c & 0xffffffff, if d >> 31 != 0 { .None } else { .Some(d * 1000000) })
@@ -587,6 +590,13 @@ fn light_io(mut w: World, n: u64) -> u64 needs { K, std.Unsafe } {
     if must_land(w, f, 0) { return 0 }
     let e = k - 1
     if w.disks.all[e].dirties <= std.num.min(16384, w.disks.total / 16) && (w.disks.all[e].dirties * PG + len + 65536) / w.disks.all[e].bs + 64 <= w.disks.all[e].free { f } else { 0 }
+}
+/// The open file whose rights or owner change, when that is one in memory: on a disk `names_step` has to look first. 0: the long way.
+fn light_rights(w: World) -> u64 needs { std.Unsafe } {
+    let f = open_true(w, r64(w.c.frame + X_DI))
+    if f == 0 || w.overs.len() > 0 { return 0 }
+    let ino = w.files[f].ino
+    if ino == 0 || ino & PROC != 0 || w.nodes.get(ino.to_u64()).disk != 0 { 0 } else { f }
 }
 fn rare_things(mut w: World, t: u64) {
     let p = w.tasks[t].proc
