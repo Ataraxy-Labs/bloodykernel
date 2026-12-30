@@ -28,3 +28,6 @@ for n, k in KINDS.items():
     f = lambda s: struct.unpack('9I', s.getsockopt(1, 55, 64)); was = f(a), f(b); a.send(b'x' * 1000); now = f(a), f(b)
     print('', n, 'words of a packet', number(a, 48), t(a.setsockopt, 1, 48, 1), 'its queue', t(a.setsockopt, 1, 56, 1), 'memory', len(a.getsockopt(1, 55, 64)), len(a.getsockopt(1, 55, 7)), t(a.setsockopt, 1, 55, 1), 'limits', all((x[1], x[3]) == (number(s, 8), number(s, 7)) for s, x in zip((a, b), now)),
           'before', [(x[0], x[2], x[8]) for x in was], 'a letter waits: to be read', now[1][0] >= 1000, 'on its way', now[0][2] >= 1000, 'lost', now[1][8], flush=True)
+print('times'); s = S.socket(); r = lambda name, v: (v, t(s.setsockopt, 6, name, v), number(s, name, 6))
+print(' until the first bytes', *[r(9, v) for v in (0, 1, 2, 3, 4, 7, 8, 15, 16, 60, 64, 127, 128, 247, 248, 1000, 29887, 100000, 0x7fffffff, -1, 5, -5)])
+print(' after the end', number(s, 8, 6), *[r(8, v) for v in (0, 1, 60, 119, 120, 121, 65535, -1, -2, 5)], flush=True)

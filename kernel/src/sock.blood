@@ -1136,6 +1136,14 @@ fn so_set(mut w: World, s: u64, level: u64, name: u64, va: u64, n: u64) -> i64 n
     if level == 0 && name == 2 && v != 0xffffffff && (v == 0 || v > 255) { return -22 }
     if level == 6 && (name == 4 || name == 5) && (v == 0 || v > 32767) || level == 6 && (name == 6 || name == 7) && (v == 0 || v > 127) { return -22 }
     if level == 41 && name == 16 || level == 0 && name == 2 { if v == 0xffffffff { v = 64 } }
+    if level == 6 && name == 8 { v = if v == 0 { 60 } else if v >= 0x80000000 { 0xffffffff } else { std.num.min(v, 120) } }
+    if level == 6 && name == 9 {
+        // kept as a number of tries, each twice as long after the one before up to two minutes: what is read back is when the last one ends
+        let last: u32 = 0
+        let step: u32 = 1
+        for _ in 0..255 { if v >= 0x80000000 || last >= v { break }; last += step; step = std.num.min(step * 2, 120) }
+        v = last
+    }
     if level == 41 && name == 17 && v != 0 && group_link(w, s, v, 0) == 0 { return -19 }
     opt_put(mut w, s, level, name, if k.1 == 1 { if v != 0 { 1 } else { 0 } } else { v.to_u64() }, if level == 41 && name == 17 { v.to_u64() } else { 0 })
     if level == 6 && (name == 3 && v == 0 || name == 1 && v != 0) { held_out(mut w, s) }
