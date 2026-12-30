@@ -343,13 +343,13 @@ fn near_fault(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
     let mine = K.swap32(0, 1, c)
     if !mine && r64(page + S_KEEP + K_TEASE) != 1 { return long_way(page + S_KEEP, 2) }
     w64(page + S_NEAR, 1)
-    let fine = near_page(page + S_KEEP, c, va, esr & 0x40 != 0) || near_apart(page + S_KEEP, c, f, va)
+    let fine = near_page(page + S_KEEP, c, f, va, esr & 0x40 != 0) || near_apart(page + S_KEEP, c, f, va)
     if r64(page + S_KEEP + K_TEASE) != 4 { w64(page + S_NEAR, 0) }
     if mine { let _ = K.swap32(1, 0, c) }
     if fine { w64(f + F_DO, 0) }
     fine
 }
-@overflow(wrap) fn near_page(q: u64, c: u64, va: u64, write: bool) -> bool needs { K, std.Unsafe } {
+@overflow(wrap) fn near_page(q: u64, c: u64, f: u64, va: u64, write: bool) -> bool needs { K, std.Unsafe } {
     let most = r64(c + C_HIGH)
     let v = r64(q + K_LAST) // mostly the same as before
     if v >= most || !(va >= r64(c + C_RANGES + v * 24) && va < r64(c + C_RANGES + v * 24 + 8)) {
@@ -431,14 +431,17 @@ fn near_fault(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
     let old = frame_of(e)
     if near_own(q, e) && r32(r64(q + K_REFS) + old * 4) == 1 { w64(s, entry(old, prot, true, false)); if r64(q + K_ONE) == 0 { near_also(q, va, s, start, end) } } else {
         let g = r64(q + K_DROPS)
-        if n < 1 || g >= GONE_MOST { return long_way(q, 8) }
+        if f == 0 || n < 1 || g >= GONE_MOST { return long_way(q, 8) }
         n -= 1
         let new = (r32(q + K_PAGES + n * 4) & ~K_EMPTY).to_u64()
         let _ = K.copy(host + new * PG, host + old * PG, PG)
         w64(q, n)
-        w32(q + K_GONE + g * 4, old.to_u32()); w64(q + K_VAS + g * 8, at_); w64(q + K_DROPS, g + 1)
         std.sync.fence(.Release)
         w64(s, entry(new, prot, true, false))
+        w64(f + F_FORGET, va >> 12 & 0xfffffffff | r64(q + K_ASID) << 48)
+        w64(f + F_DO, DO_PAGE)
+        let _ = K.put_sys(f, 0, 0)
+        w32(q + K_GONE + g * 4, old.to_u32()); w64(q + K_VAS + g * 8, V_TOLD); w64(q + K_DROPS, g + 1)
         w64(q + K_COWS, r64(q + K_COWS) + 1)
     }
     w64(q + K_FAULTS, r64(q + K_FAULTS) + 1)
