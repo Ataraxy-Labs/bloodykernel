@@ -431,6 +431,15 @@ fn time_at(mut w: World, va: u64, how: u64, mut out: u64) -> i64 needs { K, std.
     if out == 0 { out = 1 }
     0
 }
+/// Whether a receive says that there is more. Only streams know (Unix sockets since 6.17), and to TCP the end counts as something to read.
+fn more_in(w: World, f: u64) -> bool needs { std.Unsafe } {
+    let a = w.files[f].a
+    if w.files[f].kind == F_PAIR { return waiting(w, a) > 0 || (w.files[f].port != 0 && w.pipes[a].writers == 0) }
+    if w.files[f].kind != F_SO || w.socks[a].typ != 1 || w.socks[a].tls.len() > 0 { return false }
+    if !fam_ip(w.socks[a].fam) { return w.socks[a].fam == UNIX && w.socks[a].list.len() > 0 }
+    let o = w.socks[a].peer
+    w.socks[a].list.len() > 0 || (w.socks[a].rd && w.socks[a].err == 0 && (w.socks[a].gone || (o != 0 && w.socks[o - 1].wr)))
+}
 fn op_wait(mut w: World, k: u64, until: u64) -> i64 { let t = w.cur; w.tasks[t].deadline = until; BLOCK }
 
 /// One try at an entry, with the eyes of the thread that asked. BLOCK: later.
@@ -486,7 +495,7 @@ fn op_run(mut w: World, k: u64) -> i64 needs { K, std.Unsafe } {
                 }
                 if rc == BLOCK || (rc == -11 && multi) { return BLOCK }
                 w.op_flags = 0
-                if (c == 27 || c == 10) && rc > 0 && ((w.files[f].kind == F_PAIR && waiting(w, w.files[f].a) > 0) || (w.files[f].kind == F_SO && w.socks[w.files[f].a].list.len() > 0)) { w.op_flags = 4 }
+                if (c == 27 || c == 10) && rc >= 0 && more_in(w, f) { w.op_flags = 4 }
                 if fl & 32 != 0 && (rc > 0 || (rc == 0 && c != 49 && !multi)) { let part = buf_used(mut w, r, group, rc.to_u64(), room); w.op_flags = w.op_flags | 1 | bid << 16 | (if part { 16 } else { 0 }) }
                 if !multi || rc <= 0 { return rc }
                 let was = w.op_flags
@@ -507,7 +516,7 @@ fn op_run(mut w: World, k: u64) -> i64 needs { K, std.Unsafe } {
         6 => {
             let want = (how & 0xffff).to_u32()
             let have = ready(mut w, f)
-            let got = asked_of(w, f, have, want | 24)
+            let got = asked_of(w, f, have, want | 24 | (if want & 0x41 != 0 { 0x2000 } else { 0 })) // who waits for data is told of an end as well
             let d: u64 = 0
             timer_deadline(w, f, mut d)
             if len & 1 == 0 {

@@ -1,0 +1,103 @@
+tcp all of it [(1, 10, 0)]
+tcp a part, the rest ([(1, 4, 4)], [(1, 6, 0)])
+tcp with the end behind it ([(1, 4, 4)], [(1, 6, 4)], [(1, 0, 4)], [(1, 0, 4)])
+tcp with a half end behind it ([(1, 10, 4)], [(1, 0, 4)])
+tcp after an own shutdown ([(1, 10, 0)], [(1, 0, 0)])
+tcp poll first ([(1, 10, 4)], [(1, 0, 4)], [(1, 0, 4)])
+tcp waits for the end ([(1, 0, 4)], [(1, 0, 4)])
+tcp polls for the end ([(1, 0, 4)], [(1, 0, 4)])
+tcp does not wait ([(1, 'EAGAIN', 0)], [(1, 0, 4)])
+tcp recvmsg [(1, 10, 4), (1, 0, 4)]
+tcp read [(1, 10, 0)]
+tcp polled for data, read, closed [[], [(7, 1, 2)], [(7, 8193, 2)], []]
+tcp polled for an end, closed [[], [], [(7, 8192, 2)], []]
+tcp polled for both [[], [(7, 1, 2)], [(7, 8193, 2)], []]
+tcp polled once [[], [(7, 1, 0)], [], []]
+tcp polled once for an end [[], [], [(7, 8192, 0)], []]
+tcp polled for 0, closed [[], []]
+tcp polled for 1, closed [[], [(7, 8193, 0)]]
+tcp polled for 2, closed [[], []]
+tcp polled for 64, closed [[], [(7, 8256, 0)]]
+tcp closed, polled for 0 []
+tcp closed, polled for 1 [(7, 8193, 0)]
+tcp closed, polled for 4 [(7, 4, 0)]
+tcp closed, polled for 5 [(7, 8197, 0)]
+tcp closed, polled for 40 [(7, 8256, 0)]
+tcp closed, polled for 100 [(7, 256, 0)]
+tcp reset ([(1, 10, 0)], [(1, 'ECONNRESET', 0)])
+tcp own shutdown, then closed ([(1, 10, 4)], [(1, 0, 4)])
+tcp polled, nothing read, closed [[(7, 1, 2)], [(7, 8193, 2)], []]
+tcp epoll 1, read [[1], [1], []]
+tcp epoll 1, not read [[1], [1], []]
+tcp epoll 2001, read [[1], [8193], []]
+tcp epoll 2001, not read [[1], [8193], []]
+tcp epoll 5, read [[5], [5], []]
+tcp epoll 5, not read [[5], [5], []]
+tcp6 all of it [(1, 10, 0)]
+tcp6 a part, the rest ([(1, 4, 4)], [(1, 6, 0)])
+tcp6 with the end behind it ([(1, 4, 4)], [(1, 6, 4)], [(1, 0, 4)], [(1, 0, 4)])
+tcp6 with a half end behind it ([(1, 10, 4)], [(1, 0, 4)])
+tcp6 after an own shutdown ([(1, 10, 0)], [(1, 0, 0)])
+tcp6 poll first ([(1, 10, 4)], [(1, 0, 4)], [(1, 0, 4)])
+tcp6 waits for the end ([(1, 0, 4)], [(1, 0, 4)])
+tcp6 polls for the end ([(1, 0, 4)], [(1, 0, 4)])
+tcp6 does not wait ([(1, 'EAGAIN', 0)], [(1, 0, 4)])
+tcp6 recvmsg [(1, 10, 4), (1, 0, 4)]
+tcp6 read [(1, 10, 0)]
+tcp6 polled for data, read, closed [[], [(7, 1, 2)], [(7, 8193, 2)], []]
+tcp6 polled for an end, closed [[], [], [(7, 8192, 2)], []]
+tcp6 polled for both [[], [(7, 1, 2)], [(7, 8193, 2)], []]
+tcp6 polled once [[], [(7, 1, 0)], [], []]
+tcp6 polled once for an end [[], [], [(7, 8192, 0)], []]
+tcp6 polled for 0, closed [[], []]
+tcp6 polled for 1, closed [[], [(7, 8193, 0)]]
+tcp6 polled for 2, closed [[], []]
+tcp6 polled for 64, closed [[], [(7, 8256, 0)]]
+tcp6 closed, polled for 0 []
+tcp6 closed, polled for 1 [(7, 8193, 0)]
+tcp6 closed, polled for 4 [(7, 4, 0)]
+tcp6 closed, polled for 5 [(7, 8197, 0)]
+tcp6 closed, polled for 40 [(7, 8256, 0)]
+tcp6 closed, polled for 100 [(7, 256, 0)]
+tcp6 reset ([(1, 10, 0)], [(1, 'ECONNRESET', 0)])
+tcp6 own shutdown, then closed ([(1, 10, 4)], [(1, 0, 4)])
+tcp6 polled, nothing read, closed [[(7, 1, 2)], [(7, 8193, 2)], []]
+tcp6 epoll 1, read [[1], [1], []]
+tcp6 epoll 1, not read [[1], [1], []]
+tcp6 epoll 2001, read [[1], [8193], []]
+tcp6 epoll 2001, not read [[1], [8193], []]
+tcp6 epoll 5, read [[5], [5], []]
+tcp6 epoll 5, not read [[5], [5], []]
+unix all of it [(1, 10, 0)]
+unix with a half end behind it ([(1, 10, 0)], [(1, 0, 0)])
+unix after an own shutdown ([(1, 10, 0)], [(1, 0, 0)])
+unix poll first ([(1, 10, 0)], [(1, 0, 0)], [(1, 0, 0)])
+unix waits for the end ([(1, 0, 0)], [(1, 0, 0)])
+unix polls for the end ([(1, 0, 0)], [(1, 0, 0)])
+unix does not wait ([(1, 'EAGAIN', 0)], [(1, 0, 0)])
+unix recvmsg [(1, 10, 0), (1, 0, 0)]
+unix read [(1, 10, 0)]
+unix polled for data, read, closed [[], [(7, 1, 2)], [(7, 8209, 2)], []]
+unix polled for an end, closed [[], [], [(7, 8208, 2)], []]
+unix polled for both [[], [(7, 1, 2)], [(7, 8209, 2)], []]
+unix polled once [[], [(7, 1, 0)], [], []]
+unix polled once for an end [[], [], [(7, 8208, 0)], []]
+unix polled for 0, closed [[], [(7, 16, 0)]]
+unix polled for 1, closed [[], [(7, 8209, 0)]]
+unix polled for 2, closed [[], [(7, 16, 0)]]
+unix polled for 64, closed [[], [(7, 8272, 0)]]
+unix closed, polled for 0 [(7, 16, 0)]
+unix closed, polled for 1 [(7, 8209, 0)]
+unix closed, polled for 4 [(7, 20, 0)]
+unix closed, polled for 5 [(7, 8213, 0)]
+unix closed, polled for 40 [(7, 8272, 0)]
+unix closed, polled for 100 [(7, 272, 0)]
+unix reset ([(1, 10, 0)], [(1, 0, 0)])
+unix own shutdown, then closed ([(1, 10, 0)], [(1, 0, 0)])
+unix polled, nothing read, closed [[(7, 1, 2)], [(7, 8209, 2)], []]
+unix epoll 1, read [[1], [17], []]
+unix epoll 1, not read [[1], [17], []]
+unix epoll 2001, read [[1], [8209], []]
+unix epoll 2001, not read [[1], [8209], []]
+unix epoll 5, read [[5], [21], []]
+unix epoll 5, not read [[5], [21], []]
