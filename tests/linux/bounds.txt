@@ -14,3 +14,4 @@ waiting [(None, True), (None, True)]
 watched [(None, True), (None, True)]
 still in use (b'yes', 1)
 a ring in a message EINVAL
+epolls in epolls (([], True), ([[], [], 0, 3, 1, 1, [], [], [], 1, 3, [], 1, [], 1, [], 'ELOOP', 'ELOOP', 'ELOOP'], True))

@@ -63,7 +63,13 @@ fn net_ready(w: World, f: u64) -> u32 needs { K, std.Unsafe } {
 fn net_want(mut w: World, f: u64, what: u32) {
     let k = w.files[f].kind
     if k == F_NET { w.files[f].want = w.files[f].want | what & 5; w.wants = true; w.net_one = true; w.stir += 1; w.asked = true }
-    if k == F_EPOLL { let n = eyes_old(w, f); if n != ALL && w.eyes[n].nets { w.wants = true; w.net_any = true; w.stir += 1; w.asked = true }; for j in 0..eyes_n(w, f, n) { let i = eyes_at(w, n, j); let x = w.files[f].list[i]; if n != ALL && net_logs() && w.files[x.file.to_u64()].kind == F_NET { continue }; net_want(mut w, x.file.to_u64(), if x.events & 0x80000000 != 0 { x.events & ~x.last } else { x.events }) } }
+    if k == F_EPOLL && net_below(mut w, f) { for e in epolls_in(w, f) { let _ = net_below(mut w, e.to_u64()) } }
+}
+/// The same for what an epoll watches. True: there are epolls among it, which are left out.
+fn net_below(mut w: World, f: u64) -> bool {
+    let more = false
+    let n = eyes_old(w, f); if n != ALL && w.eyes[n].nets { w.wants = true; w.net_any = true; w.stir += 1; w.asked = true }; for j in 0..eyes_n(w, f, n) { let i = eyes_at(w, n, j); let x = w.files[f].list[i]; if n != ALL && net_logs() && w.files[x.file.to_u64()].kind == F_NET { continue }; if w.files[x.file.to_u64()].kind == F_EPOLL { more = true; continue }; net_want(mut w, x.file.to_u64(), if x.events & 0x80000000 != 0 { x.events & ~x.last } else { x.events }) }
+    more
 }
 /// A socket ran dry or full: the next change counts as new for those who asked to hear only of changes.
 fn net_dry(mut w: World, f: u64, what: u32) {

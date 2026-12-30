@@ -105,3 +105,18 @@ def kept(): # one that can still be read is left alone, and what came with it
 T('still in use', kept)
 def ring(): r = sc(425, 4, bytearray(120) and ctypes.create_string_buffer(120)); a, b = pairs(); return 'EINVAL' if isinstance(r, str) else e(lambda: give(a, r))
 T('a ring in a message', ring)
+
+# epolls in epolls: there are far more ways through them than epolls
+def nest(n, deep):
+    a = [[select.epoll() for _ in range(n)] for _ in range(deep)]; t = time.time()
+    for x, y in zip(a, a[1:]):
+        for p in x:
+            for q in y: p.register(q, 1)
+    if deep > 4: return a[0][0].poll(0), time.time() - t < 30
+    top = a[0][0]; low = a[3][n - 1]; s = select.epoll(); s.register(top, 1); r = [top.poll(0), s.poll(0)]; k = sc(290, 0, 0x800); low.register(k, 1); r += [len(top.poll(0))]; os.write(k, bytes([1] + [0] * 7))
+    r += [len(top.poll(0)), len(top.poll(5, 1)), len(s.poll(0))]; os.read(k, 8); r += [top.poll(0), s.poll(0)]
+    m = sc(283, 1, 0); low.register(m, 1); sc(286, m, 0, struct.pack('4Q', 0, 0, 0, 300000000), 0); r += [top.poll(0), len(top.poll(20, 1)), len(top.poll(0))]; sc(286, m, 0, bytes(32), 0); r += [top.poll(0)]
+    top.modify(a[1][0], 1 | 1 << 31); [top.unregister(x) for x in a[1][1:]]; os.write(k, bytes([1] + [0] * 7)); r += [len(top.poll(0)), top.poll(0)]; os.write(k, bytes([1] + [0] * 7)); r += [len(top.poll(0)), top.poll(0)]
+    for x, y in ((low, top), (select.epoll(), s), (low, select.epoll())): r += [e(lambda: x.register(y, 1))]
+    return r, time.time() - t < 30
+T('epolls in epolls', lambda: (nest(20, 5), nest(3, 4)))

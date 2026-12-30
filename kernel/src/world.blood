@@ -289,6 +289,8 @@ pub struct World {
     /// some task has files in `kept`
     /// open files that wait to be let go of, while another one is (file_drop); how many each user has in messages nobody has read; whether a socket may be left that only messages hold, and when to look for such again
     drops: Vec<u32> = [], dropping: bool = false, flown: Vec<(u32, u64)> = [], strays: bool = false, strays_at: u64 = 0
+    /// epolls that watch epolls: how deep the question what is ready is just now, and its number (epoll_ready)
+    ask_deep: u32 = 0, ask_no: u64 = 0
     keeps: bool = false
     pinned: bool = false
     /// whose turn it is next
@@ -813,6 +815,7 @@ pub struct Proc {
 
 pub struct File { again: bool = false, watched: bool = false, turns: u32 = 0,
     refs: u32
+    idle: u64 = 0 // an epoll: the question (ask_no) for which nothing was ready in it
     flight: u32 = 0 // how many of these are messages nobody has read yet
     kind: u8
     /// what a landlock wall forbade when it was opened: 1 to cut it, 2 to ask a device
