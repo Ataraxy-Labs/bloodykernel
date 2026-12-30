@@ -435,9 +435,11 @@ fn seat_steps(mut w: World, k: u64, t: u64, f: u64, r: u64) -> u64 needs { K, st
     w.seats[k].turn_at = w.turn_at
     0
 }
+/// Without an alarm, news may be for somebody who needs one now. Mostly there is nobody, as when a program writes to itself: then what `seat_turn` would find is found here.
+fn news_odd(mut w: World) -> bool needs { K, std.Unsafe } { w.seats[w.who].spared || owe_may(w) || own_timer(w) != 0 || needs_alarm(mut w) }
 /// Whether the answered call of task `t` leaves anything that only the whole turn sees to. Whoever was woken may need an alarm; without one, that is set there.
 @inline fn seat_odd(mut w: World, t: u64, f: u64) -> bool needs { K, std.Unsafe } {
-    w.stir != w.still_stir || w.poke || w.repoll || w.yielded || (!w.timer_on && w.events + w.wakes != w.still_at) || r64(f + F_DO) & 14 != 0 || w.tasks[t].frozen || w.tasks[t].restart || w.tasks[t].trap || w.tasks[t].pending | w.procs[w.tasks[t].proc].pending != 0 || net_first(w) || w.disks.flight != 0 || w.disks.landing != 0
+    w.stir != w.still_stir || w.poke || w.repoll || w.yielded || r64(f + F_DO) & 14 != 0 || w.tasks[t].frozen || w.tasks[t].restart || w.tasks[t].trap || w.tasks[t].pending | w.procs[w.tasks[t].proc].pending != 0 || net_first(w) || w.disks.flight != 0 || w.disks.landing != 0 || (!w.timer_on && w.events + w.wakes != w.still_at && news_odd(mut w))
 }
 /// Task `t` lies down. The one it woke goes on in its place, but not more often in a row than `sync_first` would let him. 2: the round looks for somebody.
 fn seat_hands(mut w: World, k: u64, t: u64, f: u64) -> u64 needs { K, std.Unsafe } {
@@ -492,7 +494,7 @@ fn seat_short(mut w: World, k: u64) -> u64 needs { K, std.Unsafe } {
     user_done(mut w)
     let r = short_one(mut w, t, f)
     if r == 1 && w.timer_on && r64(f + X_AX) & 0xffffffff == 0 { r = seat_waits(mut w, k, t, f); if r != 1 { return r } }
-    if (r == 1 || r == 3) && (w.timer_on && talks(w, t, f) || names_nr(r64(f + X_AX) & 0xffffffff)) { return seat_steps(mut w, k, t, f, r) }
+    if (r == 1 || r == 3) && (talks(w, t, f) || names_nr(r64(f + X_AX) & 0xffffffff)) { return seat_steps(mut w, k, t, f, r) }
     if r == 2 && w.timer_on && w.tasks[t].state == 1 { let nr = r64(f + 64); watch_news(mut w, t, nr); return seat_hands(mut w, k, t, f) }
     if r == 4 { return if seat_passes(mut w, k, t, f) { 0 } else { 2 } }
     // all it did was wake somebody: he is called, and this program goes on. Its alarm is set, so whoever gets no processor now has his turn when that rings
