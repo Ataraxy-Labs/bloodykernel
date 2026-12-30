@@ -675,11 +675,12 @@ fn tables_back(mut w: World, m: u64, a: u64, b: u64) needs { K, std.Unsafe } {
 fn protect(mut w: World, m: u64, a: u64, b: u64, prot: u32) -> i64 needs { K, std.Unsafe } {
     let p = a
     let parts: Vec<Range> = []
+    let rc: i64 = 0 // what stands before a gap, or before a file that may not be written, is changed all the same
     while p < b {
         let i = range_at(w, m, p)
-        if i == w.mms[m].maps.len() { return -12 }
+        if i == w.mms[m].maps.len() { rc = -12; break }
         let v = w.mms[m].maps[i]
-        if v.flags & SHARED != 0 && prot & W != 0 && v.ino != 0 && v.flags & NO_WRITE != 0 { return -13 }
+        if v.flags & SHARED != 0 && prot & W != 0 && v.ino != 0 && v.flags & NO_WRITE != 0 { rc = -13; break }
         parts.push(Range { start: p, end: std.num.min(b, v.end), off: v.off + (p - v.start), prot: keyed(w, m, v.prot, prot), ..v })
         p = v.end
     }
@@ -705,7 +706,7 @@ fn protect(mut w: World, m: u64, a: u64, b: u64, prot: u32) -> i64 needs { K, st
             va += PG
         }
     }
-    0
+    rc
 }
 /// Set on a shared range of a file that was opened for reading only.
 const NO_WRITE: u32 = 4

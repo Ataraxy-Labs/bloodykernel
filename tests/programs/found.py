@@ -62,3 +62,9 @@ T('open', opens)
 
 def empty_path(): os.path.exists('h') and os.unlink('h'); return sc(265, -100, b'f', -100, b'h', 0x1000), os.path.exists('h'), sc(265, -100, b'', -100, b'i', 0x1000)
 T('linkat with a path', empty_path)
+
+# mprotect changes what stands before a gap, and says that there was one
+def gap():
+    P = 4096; a = sc(9, 0, 4 * P, 3, 0x22, -1, 0); sc(11, a + 2 * P, P); r = sc(10, a, 4 * P, 1), sc(10, a + 2 * P, P, 1)
+    return r, [l.split()[1] for l in open('/proc/self/maps') if a <= int(l.split('-')[0], 16) < a + 4 * P]
+T('mprotect over a gap', gap)
