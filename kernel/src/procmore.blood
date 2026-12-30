@@ -354,8 +354,9 @@ fn table_text(mut w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
     if name == "personality" { s = "${hx(w.procs[i].persona.to_u64(), 8, false)}\n" }
     if name == "schedstat" { s = "${uptime(mut w)} 0 1\n" }
     if name == "syscall" {
+        let tid = if thread_of(w, pid) is .Some(t) { w.tasks[t].tid } else { w.procs[i].pid }
         for t in 0..w.tasks.len() {
-            if w.tasks[t].proc != i || w.tasks[t].state == 2 || w.tasks[t].tid != w.procs[i].pid { continue }
+            if w.tasks[t].proc != i || w.tasks[t].state == 2 || w.tasks[t].tid != tid { continue }
             let r: Vec<u64> = []
             for k in CALL_WORDS { r.push(if t == w.cur { r64(w.c.frame + k * 8) } else if w.tasks[t].on != 0 { 0 } else { w.tasks[t].regs[k] }) }
             if t != w.cur && (w.tasks[t].state == 0 || w.tasks[t].on != 0) { s = "running\n" } else {
