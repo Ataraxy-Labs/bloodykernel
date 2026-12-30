@@ -224,7 +224,11 @@ start64:
     call k_wrgs
     mov $0xc0000081, %ecx           // which segments syscall and sysret use
     xor %eax, %eax
+#if BROKEN == 22
     mov $0x00100008, %edx
+#else
+    mov $0x00130008, %edx           // with the 3 of a program's segments: sysret adds it itself on Intel, but on AMD not to the stack's
+#endif
     wrmsr
     lea on_call(%rip), %rax
     mov %rax, %rdx
@@ -447,6 +451,7 @@ hv_vcpu_run:
     mov X_CX(%rbx), %rcx
     mov X_AX(%rbx), %rax
     mov X_BX(%rbx), %rbx
+at_out:
     iretq
 
 // Linux's loop: enough taken branches that none of the program's are remembered when the kernel guesses where to go
@@ -722,6 +727,7 @@ for_others:                                 // another processor wants something
     pop %rax
     add $16, %rsp
     swapgs
+at_back:
     iretq
 quiet:                                      // tells the timer's chip that we heard it
     btrl $0, %gs:C_EOI                      // one instruction, so the host sees it done or not done
@@ -804,7 +810,12 @@ own_trap:                                   // inside the kernel: the timer whil
     jne 1f
     movq $no_wrmsr, 16(%rsp)
     jmp 5b
-1:  mov %cr2, %rcx
+1:  cmpq $at_back, 16(%rsp)                 // the last step out to a program failed: gs is the program's already, and without ours the words below would trap without end
+    je 8f
+    cmpq $at_out, 16(%rsp)
+    jne 9f
+8:  swapgs
+9:  mov %cr2, %rcx
     mov (%rsp), %rdi
     mov 8(%rsp), %rsi
     mov 16(%rsp), %rdx
