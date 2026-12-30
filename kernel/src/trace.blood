@@ -207,7 +207,7 @@ fn trace_cut(mut w: World, t: u64, nr: u64) needs { K, std.Unsafe } {
     let kind: u64 = if nr == 101 || nr == 115 { if nr == 115 && r64(f + 8) & 1 != 0 { 514 } else { 516 } } else if nr == 98 { if limit != 0 { 516 } else { 512 } } else if nr == 72 || nr == 73 || nr == 133 { 514 } else if never_again(nr) || nr == 193 || nr == 192 { 4 } else { 512 }
     calm(mut w, t)
     w.tasks[t].cut = 0
-    if part > 0 && (nr == 64 || nr == 66 || nr == 206 || (w.net && (nr == 211 || nr == 207))) { w64(f, part); trace_done(mut w); return }
+    if part > 0 && (nr == 64 || nr == 66 || nr == 206 || ((w.net || w.wgs.len() > 0) && (nr == 211 || nr == 207))) { w64(f, part); trace_done(mut w); return }
     if w.tasks[t].nr == -1 { w.tasks[t].nr = own.to_i32() }
     w.tasks[t].x0 = first_word(f)
     w64(f, 0u64.wrapping_sub(kind))

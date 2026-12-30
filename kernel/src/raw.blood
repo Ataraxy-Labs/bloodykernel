@@ -115,7 +115,7 @@ fn ip_out(mut w: World, ns: u32, src: Ad, dst: Ad, proto: u32, ttl: u64, tos: u6
             sum_in(mut h, 10, 0)
         }
     }
-    if there >= INTO { let p = if is_v4(to) { h } else { six_head(from_, to, proto, ttl, d.len()) }; p.push_bytes(d); dev_out(mut w, there, to, p); return 0 }
+    if there >= INTO { let p = if is_v4(to) { h } else { six_head(from_, to, proto, ttl, d.len()) }; p.push_bytes(d); w.wg_no = 0; dev_out(mut w, there, to, p); return w.wg_no.to_i64() }
     ip_here(mut w, there.to_u32(), from_, to, proto, h, d)
     0
 }

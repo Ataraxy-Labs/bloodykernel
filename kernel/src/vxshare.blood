@@ -48,7 +48,7 @@ fn sx_new(mut w: World, n: u64, ix: u32, a: Vec<(u32, Vec<u8>)>, from_: u64, mtu
 fn sx_drop(mut w: World, t: u32) { w.vxs[t.to_u64()].live = false; w.fdbs.retain({ q => q.t != t }) }
 fn sx_moved(mut w: World, t: u32, n: u64, ix: u32) { w.vxs[t.to_u64()].net = n.to_u32(); w.vxs[t.to_u64()].ix = ix }
 /// A network ended: devices elsewhere that spoke through it can't any more.
-fn sx_ended(mut w: World, n: u64) { for t in 0..w.vxs.len() { let x = w.vxs[t]; if x.live && x.under.to_u64() == n && x.net.to_u64() != n { link_drop(mut w, x.net.to_u64(), x.ix) } } }
+fn sx_ended(mut w: World, n: u64) needs { K } { for t in 0..w.vxs.len() { let x = w.vxs[t]; if x.live && x.under.to_u64() == n && x.net.to_u64() != n { link_drop(mut w, x.net.to_u64(), x.ix) } } }
 fn sx_one(on: bool) -> Vec<u8> { [if on { 1 } else { 0 }] }
 fn sx_ip(v: u32) -> Vec<u8> { let b: Vec<u8> = []; put_be(mut b, v.to_u64(), 4); b }
 /// What `ip -d link` shows of it.

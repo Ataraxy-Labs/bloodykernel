@@ -429,7 +429,7 @@ fn choose_seat(mut w: World, mut next: u64) -> u64 needs { K, std.Unsafe } {
                 near_look(mut w, now_)
             }
         }
-        if !progress { if fill_hurry(mut w) { w.tick_ = 0; next = alarms(mut w) }; return 0 }
+        if !progress { if fill_hurry(mut w) { w.tick_ = 0; next = alarms(mut w) }; if wg_news(w) { next = quiet_clock(w) }; return 0 }
     }
     0
 }
@@ -653,7 +653,7 @@ fn own_rang(mut w: World, k: u64) -> bool needs { K, std.Unsafe } {
 /// alarm, that ends the program's turn. Whoever becomes ready later has the alarm of the seat that woke it; when that rings and somebody still waits, `rouse` calls such a seat, too.
 const FAR_MOST: u64 = 50000000
 fn far_off(mut w: World) -> u64 needs { K } {
-    if !w.lean_alarm || w.cpu_on || w.capped || w.sampling || w.ranks || w.weighs || w.pinned || w.wants || w.fixed || w.ops.len() > 0 || w.held != 0 || w.holding > 0 || w.blocks3 || timed(mut w) { return 0 }
+    if !w.lean_alarm || w.cpu_on || w.capped || w.sampling || w.ranks || w.weighs || w.pinned || w.wants || w.fixed || w.ops.len() > 0 || w.held != 0 || w.holding > 0 || w.wgs.len() > 0 || w.blocks3 || timed(mut w) { return 0 }
     let now = turn_clock(w)
     if !near_holds(w, now) { return 0 }
     let next = w.near_next

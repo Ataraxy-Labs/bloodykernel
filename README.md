@@ -103,7 +103,7 @@ kernel/build.sh                            # makes out/bloodykernel
 | | |
 |---|---|
 | **Works** | git, Python, Node, Rust, make, Postgres, Docker, ext4 disks, the network |
-| **Missing** | XFS, NFS version 4, encrypted network tunnels, much of eBPF |
+| **Missing** | XFS, NFS version 4, IPsec, much of eBPF |
 | **Not planned** | laptops, graphics cards, Wi-Fi, USB |
 
 ## Status

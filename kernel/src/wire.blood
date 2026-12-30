@@ -264,7 +264,7 @@ fn wg_forget_all(mut p: WgPeer) { wg_forget(mut p.cur); wg_forget(mut p.old); wg
 // ---- whose an address is
 
 /// `len` of the bits of an address, written as IPv6 writes them; for IPv4 only among themselves (`four`).
-@derive(Copy) pub struct WgIp { hi: u64, lo: u64, len: u32, four: bool, no: u32 }
+@derive(Copy) pub struct WgIp { hi: u64, lo: u64, len: u32, four: bool, no: u32, nth: u32 = 0 }
 fn wg_cut(mut hi: u64, mut lo: u64, len: u32) { let n = len.to_u64(); if n < 64 { hi = if n == 0 { 0 } else { hi >> (64 - n) << (64 - n) }; lo = 0 } else if n < 128 { lo = if n == 64 { 0 } else { lo >> (128 - n) << (128 - n) } } }
 /// The peer an address belongs to: whoever has the longest beginning of it. The list has the longest first. 0: nobody.
 fn wg_whose(ips: [WgIp], a: Ad) -> u32 {
@@ -275,7 +275,9 @@ fn wg_whose(ips: [WgIp], a: Ad) -> u32 {
 /// An address becomes peer `no`'s, and stops being whosever it was.
 fn wg_ip_put(mut ips: Vec<WgIp>, a: Ad, len: u32, no: u32) {
     let four = a.hi == 0 && a.lo >> 32 == 0xffff
-    let x = WgIp { hi: a.hi, lo: a.lo, len, four, no }
+    // `nth`: they are shown in the order they were given
+    let last: u32 = 0; for y in ips { last = std.num.max(last, y.nth) }
+    let x = WgIp { hi: a.hi, lo: a.lo, len, four, no, nth: last + 1 }
     wg_cut(mut x.hi, mut x.lo, if four { len + 96 } else { len })
     ips.retain({ y => !(y.hi == x.hi && y.lo == x.lo && y.len == x.len && y.four == x.four) })
     ips.push(x)

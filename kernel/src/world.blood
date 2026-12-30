@@ -356,6 +356,17 @@ pub struct World {
     vxs: Vec<Vx> = []
     fdbs: Vec<Fdb> = []
     vx_deep: u32 = 0
+    /// WireGuard (wgdev.blood): the devices; the addresses their rows stand for; when a clock of theirs rings next; whether the stack knows them as they are now; and what
+    /// changes when this machine is a copy. `wg_no`: why the last packet did not leave. `wg_row`: from which row the connection goes that is being made
+    wgs: Vec<Wg> = []
+    wg_ads: Vec<Ad> = []
+    wg_due: u64 = 0
+    wg_told: bool = true
+    wg_turning: bool = false
+    wg_more: bool = false // the last turn did not take all that came
+    wg_copy: u64 = 0
+    wg_no: i32 = 0
+    wg_row: u64 = 0
     /// packets that came in pieces and are not whole yet (tun.blood)
     pieces: Vec<Pieces> = []
     echo_file: u64 = 0

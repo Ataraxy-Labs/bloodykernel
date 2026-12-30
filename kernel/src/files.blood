@@ -1739,7 +1739,7 @@ fn sys_poll(mut w: World, va: u64, n: u64, wait: Option<u64>) -> i64 needs { K, 
                 if got != 0 && w.keeps && w.op_file == 0 { let now_ = slot_of(w, me(w), fd.to_u64()); if now_ != f { got = if now_ == 0 { 32 } else { ready(mut w, now_) & (e & 0xffff | 24) } } }
                 if got & 10 != 0 && w.files[f].kind == F_TEXT { told_mounts(mut w, f) }
                 timer_deadline(w, f, mut timer)
-                if w.net && got == 0 { net_want(mut w, f, e) }
+                if got == 0 { net_want(mut w, f, e) }
             }
         }
         if !put32(mut w, va + i * 8 + 4, e & 0xffff | got << 16) { return -14 }
@@ -1774,7 +1774,7 @@ fn sys_select(mut w: World, asked: u64, r: u64, wr: u64, ex: u64, wait: Option<u
                 let have = if w.files[f].kind == F_REG { 5u32 } else { timed_ = true; ready(mut w, f) }
                 if have != 0 && w.keeps && w.op_file == 0 { let now_ = slot_of(w, p, j); if now_ != f { have = if now_ == 0 { 31 } else { ready(mut w, now_) } } }
                 let on = if s == 0 { have & 25 != 0 } else if s == 1 { have & 12 != 0 } else { have & 2 != 0 }
-                if !on && w.net && s < 2 { net_want(mut w, f, if s == 0 { 1 } else { 4 }) }
+                if !on && s < 2 { net_want(mut w, f, if s == 0 { 1 } else { 4 }) }
                 if on { hits += 1; out[s * words + i] = out[s * words + i] | 1 << k }
             }
         }
@@ -2018,7 +2018,7 @@ fn epoll_wait_(mut w: World, ep: u64, va: u64, most: u64, wait: Option<u64>) -> 
     // a file that was closed everywhere leaves by itself
     if gone { let live: Vec<Watch> = []; for x in w.files[e].list { if w.files[x.file.to_u64()].refs > 0 { live.push(x) } }; w.files[e].list = live; eyes_lost(mut w, e) }
     if n > 0 || time_up(w) || wait == .Some(0) { return n }
-    if w.net { net_want(mut w, e, 0) }
+    net_want(mut w, e, 0)
     timer_deadline(w, e, mut timer)
     hold_on(mut w, wait, timer)
 }

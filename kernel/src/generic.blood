@@ -10,6 +10,7 @@ fn families(w: World) -> Vec<Family> {
     // flags of a call: 1 for the first user only, 2 does, 4 lists, 8 has rules, 16 for whoever rules this network
     let o: Vec<Family> = [Family { name: "nlctrl", id: GE_CTRL, version: 2, most: 10, ops: [(3, 14), (10, 12)], groups: [("notify", 16)] }]
     if setting(w, "/proc/sys/net/mptcp/enabled", 1) != 2 { o.push(Family { name: "mptcp_pm", id: GE_MPTCP, version: 1, most: 7, ops: [(1, 26), (2, 26), (3, 14), (4, 26), (5, 26), (6, 10), (7, 26)], groups: [("mptcp_pm_cmds", 17), ("mptcp_pm_events", 18)] }) }
+    o.push(Family { name: "wireguard", id: GE_WG, version: 1, most: 8, ops: [(0, 28), (1, 26)], groups: [] })
     o
 }
 fn family_msg(x: Family) -> Vec<u8> {
@@ -45,7 +46,7 @@ fn ge_take(mut w: World, f: u64, b: Vec<u8>) -> i64 needs { K, std.Unsafe } {
             if how & 16 != 0 && !(right_in(w, w.sp.nets[n].owner, 12) && opener_right(w, w.files[f].by, w.sp.nets[n].owner, 12)) { e = -1; break }
             let a = nl_attrs(m, 20)
             let said: Vec<Vec<u8>> = []
-            e = if kind == GE_CTRL { ge_who(w, a, all, call, dump, mut said) } else { mp_ask(mut w, n, a, call, dump, mut said) }
+            e = if kind == GE_CTRL { ge_who(w, a, all, call, dump, mut said) } else if kind == GE_WG { wg_asked(mut w, n, a, call, mut said) } else { mp_ask(mut w, n, a, call, dump, mut said) }
             for s in said { nl_put(mut w, f, kind, if dump { 2 } else { 0 }, seq, s) }
             if dump && e == 0 { nl_put(mut w, f, 3, 2, seq, le32(0)); e = 1 } else if e == 0 && said.len() > 0 && flags & 4 == 0 { e = 1 }
             break

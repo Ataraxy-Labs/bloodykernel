@@ -102,12 +102,14 @@ fn loop4(ip: u64) -> bool { ip >> 24 == 127 }
 /// Whether this address is this machine.
 fn own_ip(hi: u64, lo: u64) -> bool needs { Nic, std.Unsafe } {
     if is4(hi, lo) { let ip = lo & 0xffffffff; if lo >> 48 != 0 { return over_on() && u4_(ov_row(lo >> 48)) == ip }; if loop4(ip) || (ip != 0 && ip == nw(N_IP)) { return true }; for k in 0..nw(N_ALSO) { if nw(N_ALSO + 1 + k) == ip { return true } }; return false }
+    if is6(hi, lo) { return over_on() && row_name(lo >> 48) == lo }
     hi == 0 && lo == 1
 }
 fn everybody(ip: u64) -> bool needs { Nic, std.Unsafe } { ip == 0xffffffff || (nw(N_IP) != 0 && nw(N_MASK) != 0xffffffff && ip == (nw(N_IP) | ~nw(N_MASK) & 0xffffffff)) }
 /// The address we would send from, as the low half; the high half is always 0. An error of macOS's when there is no way there.
 fn way(hi: u64, lo: u64, mut bad: u64) -> u64 needs { Nic, std.Unsafe } {
     if own_ip(hi, lo) { return lo }
+    if by_wg(lo) && (is4(hi, lo) || is6(hi, lo)) { return row_name(lo >> 48) }
     if !is4(hi, lo) { bad = 51; return 0 }
     let ip = lo & 0xffffffff
     if lo >> 48 != 0 { return rv4(u4_(ov_row(lo >> 48)), lo >> 48) }
@@ -126,6 +128,7 @@ fn ip_room(to: u64, inside: bool, six: bool, most: u64) -> u64 needs { Nic, std.
         let p = Nic.get(16 + head + most)
         return p + 16 + head
     }
+    if by_wg(to) { if nw(N_WGN) > WG_MOST { return 0 }; return Nic.get(24 + head + most) + 24 + head }
     if 64 + head + most > 2036 { return 0 } // a buffer of the card is 2048 bytes, 12 of them before the frame
     let p = Nic.room()
     if p == 0 { return 0 }
@@ -138,7 +141,7 @@ fn ip_send(p: u64, inside: bool, sh: u64, sl: u64, dh: u64, dl: u64, proto: u64,
     let q = p - (if six { 40 } else { 20 })
     if six {
         p32(q, 0x60000000); p16(q + 4, n); w8(q + 6, proto.to_u8()); w8(q + 7, ttl.to_u8())
-        p64(q + 8, sh); p64(q + 16, sl); p64(q + 24, dh); p64(q + 32, dl)
+        p64(q + 8, true_hi(sh, sl)); p64(q + 16, true_lo(sh, sl)); p64(q + 24, true_hi(dh, dl)); p64(q + 32, true_lo(dh, dl))
     } else {
         p16(q, 0x4500); p16(q + 2, n + 20); p16(q + 4, id); p16(q + 6, frag)
         w8(q + 8, ttl.to_u8()); w8(q + 9, proto.to_u8()); w16(q + 10, 0); p32(q + 12, sl & 0xffffffff); p32(q + 16, dl & 0xffffffff)
@@ -153,6 +156,8 @@ fn ip_send(p: u64, inside: bool, sh: u64, sl: u64, dh: u64, dl: u64, proto: u64,
         nset(N_LOOPS, nw(N_LOOPS) + all + 64)
         return
     }
+    if by_wg(dl) { wg_wait(q, all, dl >> 48, sl); return }
+    if six { return } // its tunnel is gone, and the card is no way for it
     let ip = dl & 0xffffffff
     if !six && dl >> 48 != 0 { over_send(q, all, dl >> 48, ip); return }
     let f = q - 14
@@ -458,7 +463,7 @@ fn udp_find(dh: u64, dl: u64, dport: u64, sh: u64, sl: u64, sport: u64, exact: b
 fn fits(s: Plug, dh: u64, dl: u64) -> bool {
     let four = is4(dh, dl)
     if s.fam == 2 { if !four { return false } } else if four && s.only6 { return false }
-    if s.lh | s.ll == 0 || (s.lh == 0 && s.ll == MAP4) { return (s.lh | s.ll == 0 || four) && !(four && dl >> 55 != 0) }
+    if s.lh | s.ll == 0 || (s.lh == 0 && s.ll == MAP4) { return (s.lh | s.ll == 0 || four) && !(dh == 0 && dl >> 55 != 0) }
     s.lh == dh && s.ll == dl
 }
 fn udp_in(q: u64, p: u64, n: u64, sh: u64, sl: u64, dh: u64, dl: u64, inside: bool) needs { K, Nic, std.Unsafe } {
@@ -482,16 +487,18 @@ fn udp_in(q: u64, p: u64, n: u64, sh: u64, sl: u64, dh: u64, dl: u64, inside: bo
 /// Inside, over IPv6, the sender is told directly.
 fn udp_six_refused(h: u64, l: u64, port: u64, from_: u64) needs { K, Nic, std.Unsafe } { let i = udp_find(h, l, port, h, l, from_, true); if i != 0 { let s = so(i); s.err = 61; tc_put(i, s) } }
 /// The part of a checksum that stands for who sends to whom.
-fn ends_sum_of(sh: u64, sl: u64, dh: u64, dl: u64, proto: u64, n: u64) -> u64 {
+fn ends_sum_of(sh: u64, sl: u64, dh: u64, dl: u64, proto: u64, n: u64) -> u64 needs { Nic, std.Unsafe } {
     let t = swap16(proto) + swap16(n)
     if is4(dh, dl) { for v in [sl, dl] { t += swap16(v >> 16 & 0xffff) + swap16(v & 0xffff) }; return t }
-    for v in [sh, sl, dh, dl] { t += swap16(v >> 48) + swap16(v >> 32 & 0xffff) + swap16(v >> 16 & 0xffff) + swap16(v & 0xffff) }
+    for v in [true_hi(sh, sl), true_lo(sh, sl), true_hi(dh, dl), true_lo(dh, dl)] { t += swap16(v >> 48) + swap16(v >> 32 & 0xffff) + swap16(v >> 16 & 0xffff) + swap16(v & 0xffff) }
     t
 }
 /// Sends one message, in pieces when it is too big for the wire. 0, or an error of macOS's.
-fn udp_wire(s: Plug, dh: u64, dl0: u64, dport: u64, from_: u64, n: u64) -> u64 needs { K, Nic, std.Unsafe } {
+fn udp_wire(s: Plug, dh0: u64, dl0: u64, dport: u64, from_: u64, n: u64) -> u64 needs { K, Nic, std.Unsafe } {
     let bad: u64 = 0
-    let dl = ov_to(s.via, dh, dl0)
+    let dh = dh0; let dl = dl0
+    if s.row == 0 { dl = ov_to(s.via, dh, dl0) } else if dh != 0 || dl >> 48 == 0 { bad = row_to(s.row, mut dh, mut dl); if bad != 0 { return bad } }
+    if dh == 0 && dl >> 48 != 0 && over_on() && u4_(ov_row(dl >> 48) + 12) == 0 { return 51 } // the tunnel it was connected through is gone
     let sl = way(dh, dl, mut bad)
     if bad != 0 { return bad }
     if is4(dh, dl) && everybody(dl & 0xffffffff) && !s.wide { return 13 }
@@ -501,7 +508,8 @@ fn udp_wire(s: Plug, dh: u64, dl0: u64, dport: u64, from_: u64, n: u64) -> u64 n
     let six = !is4(dh, dl)
     let all = n + 8
     let mtu = if inside { 65535u64 } else { mtu_of(dl) }
-    let step = if six { mtu - 40 } else { (mtu - 20) / 8 * 8 }
+    let step = if six { less(mtu, 40) } else { (mtu - 20) / 8 * 8 }
+    if six && !inside { step = all; if all > 65535 { return 40 } } // cut where it leaves
     let whole = Nic.get(all + 8)
     p16(whole, s.lport); p16(whole + 2, dport); p16(whole + 4, all); w16(whole + 6, 0)
     let _ = K.copy(whole + 8, from_, n)

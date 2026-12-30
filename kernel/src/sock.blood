@@ -451,6 +451,8 @@ fn held_look(mut w: World, now: u64) -> u64 needs { K } {
     } }
     next
 }
+/// A bit in `b` of a socket of the stack's: it speaks through WireGuard, whatever its address looks like from the first network.
+const NET_ROW: u64 = 0x400
 fn net_near(w: World, net: u32, a: Ad) -> Ad { let src = Ad {}; let _ = net_reach(w, net, a, mut src); if is_any(src) { near(a) } else { src } }
 /// With --net: a socket of a container that turns to the world outside becomes one of the Mac's, as if its address had been translated on the way.
 fn so_outside(mut w: World, fd: u64) -> i64 needs { K, std.Unsafe } {
@@ -464,8 +466,10 @@ fn so_outside(mut w: World, fd: u64) -> i64 needs { K, std.Unsafe } {
     w32(w.small + 1500, 1)
     let _ = K.setsockopt(h, 0xffff, 0x1022, w.small + 1500, 4)
     vx_speaks(w, h, w.socks[s].ns, w.socks[s].me.port.to_u64())
+    let row = w.wg_row; w.wg_row = 0
+    if row != 0 { wg_speaks(w, h, row); w32(w.small + 1500, w.socks[s].me.port); let _ = K.setsockopt(h, 0xffff, 0x7002, w.small + 1500, 4) }
     so_close(mut w, s)
-    w.files[f].kind = F_NET; w.files[f].a = h.to_u64(); w.files[f].b = fam | (if typ == 1 { 0x100 } else { 0 }); w.files[f].netns = 0
+    w.files[f].kind = F_NET; w.files[f].a = h.to_u64(); w.files[f].b = fam | (if typ == 1 { 0x100 } else { 0 }) | (if row != 0 { NET_ROW } else { 0 }); w.files[f].netns = 0
     w.events += 1; w.eyes_gen += 1
     0
 }
@@ -480,7 +484,7 @@ fn net_inside(mut w: World, nr: u64, fd: u64, va0: u64, n0: u64, e: u64, g: u64)
     let a = if b[0] == 2 { Ad { lo: V4 | be(b, 4, 4), port: be(b, 2, 2).to_u32() } } else if b[0] == 10 && b.len() >= 24 { Ad { hi: be(b, 8, 8), lo: be(b, 16, 8), port: be(b, 2, 2).to_u32() } } else { return false }
     let src = Ad {}
     let k = net_reach(w, 0, a, mut src)
-    if k <= 0 || k == OUTSIDE { return false }
+    if k <= 0 || k == OUTSIDE || k >= INTO && wg_at(w, (k - INTO).to_u64() >> 24, ((k - INTO).to_u64() & 0xffffff).to_u32()).is_some() { return false }
     let s = so_new(mut w, (w.files[f].b & 255).to_u32(), if is_stream(w, f) { 1 } else { 2 }, 0)
     w.socks[s].ns = 0
     let _ = K.close(w.files[f].a.to_i32())
@@ -505,16 +509,16 @@ fn udp_far(mut w: World, s: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, sum:
         if there == -111 || there == -113 { if told { w.socks[s].err = (-there).to_u32(); so_stir(mut w, s) }; return sum.to_i64() }
         if there < 0 { return there }
         if there == OUTSIDE { if vx_out(mut w, s, parts, own, sum, p.dst) is .Some(r) { return r } }
-        if there == OUTSIDE || (there == 0 && net != 0 && w.net && who_hears(w, 0, 2, p.dst, p.src).is_none()) { return OUTSIDE }
+        if there == OUTSIDE || (there == 0 && net != 0 && w.net && !wg_has(w, 0, p.dst.port, NO_NET.to_u64()) && who_hears(w, 0, 2, p.dst, p.src).is_none()) { return OUTSIDE }
         from_ = p.src; dst = p.dst
         if there >= INTO {
             let src = Ad {}
             let _ = net_reach(w, net, to, mut src)
             if !is_any(mine) && !same_ad(from_, mine) || is_any(mine) && (from_.hi != src.hi || from_.lo != src.lo) { flow_note(mut w, Flow { net, from_: if is_any(mine) { Ad { port: mine.port, ..src } } else { mine }, to, far: ((there - INTO) >> 24).to_u32(), seen: from_, dst }) }
             let .Some(d) = so_bytes(mut w, parts, own, 0, sum) else { return -14 }
-            w.pk_left = 4096
+            w.pk_left = 4096; w.wg_no = 0
             udp_out(mut w, s, there, from_, dst, d)
-            return sum.to_i64()
+            return if w.wg_no != 0 { w.wg_no.to_i64() } else { sum.to_i64() }
         }
         if there != net.to_i64() || !same_ad(dst, to) || (!is_any(mine) && !same_ad(from_, mine)) {
             let src = Ad {}
@@ -523,7 +527,7 @@ fn udp_far(mut w: World, s: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, sum:
         }
     }
     let .Some(d) = so_bytes(mut w, parts, own, 0, sum) else { return -14 }
-    if w.vxs.len() > 0 { w.pk_left = 4096; if vx_take(mut w, there.to_u32(), from_, dst, d) { return sum.to_i64() } }
+    if w.vxs.len() + w.wgs.len() > 0 { w.pk_left = 4096; if vx_take(mut w, there.to_u32(), from_, dst, d) { return sum.to_i64() } }
     if who_hears(w, there.to_u32(), 2, dst, from_) is .Some(q) {
         let most: u64 = if w.socks[q].rcv != 0 { w.socks[q].rcv } else { SOCK_ROOM }
         if w.socks[q].rd || w.socks[q].have + w.socks[q].list.len() * 768 + sum > most { return sum.to_i64() }
@@ -804,7 +808,7 @@ fn so_bind(mut w: World, f: u64, s: u64, b: [u8], va: u64) -> i64 needs { K, std
     if a.port != 0 && !is_ping(w, s) && a.port.to_u64() < low_ports(w, net) && !right_in(w, w.sp.nets[net].owner, 10) { return -13 }
     if walled_in(w) && w.socks[s].typ == 1 && !wall_port(w, a.port.to_u64(), 1) { return -13 }
     let asked: u8 = (if a.port != 0 { 1 } else { 0 }) | (if is_any(a) { 0 } else { 2 })
-    if a.port == 0 { a.port = any_port(mut w, s, a) } else if !is_ping(w, s) && !port_free(w, s, a) { return -98 }
+    if a.port == 0 { a.port = any_port(mut w, s, a) } else if !is_ping(w, s) && (!port_free(w, s, a) || w.socks[s].typ == 2 && wg_has(w, w.socks[s].ns, a.port, NO_NET.to_u64())) { return -98 }
     w.socks[s].me = a
     w.socks[s].asked = asked
     w.socks[s].bound = true
@@ -887,7 +891,7 @@ fn so_connect(mut w: World, f: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
         let src = Ad {}
         let k = to_here(w, w.socks[s].ns, mut a, mut src)
         if is_ping(w, s) { if k < 0 && k != -113 && k != OUTSIDE && !(k == -101 && w.net && w.socks[s].ns == 0) { return k } } else if k < 0 && k != -113 || k == OUTSIDE { return k }
-        if k == 0 && !is_ping(w, s) && w.socks[s].ns != 0 && w.net && who_hears(w, 0, 2, a, src).is_none() { return OUTSIDE } // the first network's own sockets are in the network below
+        if k == 0 && !is_ping(w, s) && w.socks[s].ns != 0 && w.net && !wg_has(w, 0, a.port, NO_NET.to_u64()) && who_hears(w, 0, 2, a, src).is_none() { return OUTSIDE } // the first network's own sockets are in the network below
         if !w.socks[s].bound { let n = src; let p = any_port(mut w, s, n); w.socks[s].me = Ad { port: p, ..n }; w.socks[s].bound = true } else if is_any(w.socks[s].me) { w.socks[s].me = Ad { port: w.socks[s].me.port, ..src } }
         w.socks[s].to = a; w.socks[s].st = 2
         so_stir(mut w, s)
@@ -914,9 +918,18 @@ fn so_connect(mut w: World, f: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
     p.dice = quiet_clock(w); p.sock = true; p.uid = w.socks[s].uid; p.gid = w.socks[s].gid
     let k = if w.nets_on { net_pass(w, net, mut p) } else { to_here(w, net, mut a, mut src) }
     nth_keep(mut w, p)
-    if k >= INTO { return -113 } // TCP does not go into devices yet
+    if k >= INTO {
+        // through WireGuard as a connection of the stack's; into other devices TCP does not go yet
+        if !same_ad(p.dst, a) { return -113 }
+        let from_ = Ad {}
+        let _ = net_reach(w, net, a, mut from_)
+        let r = wg_way(w, net, k, w.socks[s].me, from_, a, 1)
+        if r < 0 { if nb && r == -113 { w.socks[s].err = 113; w.socks[s].fresh = true; so_stir(mut w, s); return -115 }; return r }
+        w.wg_row = r.to_u64()
+        return OUTSIDE
+    }
     if k == OUTSIDE { return k }
-    if k == -110 && nb { w.socks[s].err = 110; w.socks[s].fresh = true; w.socks[s].silent = quiet_clock(w) + 134000000000; w.socks[s].to = a; w.socks[s].me.port = p.src.port; return -115 }
+    if k == -110 && nb { return so_unheard(mut w, s, a, p.src.port) }
     if k == -110 || k == -111 || k == -113 { if nb { w.socks[s].err = (-k).to_u32(); w.socks[s].fresh = true; so_stir(mut w, s); return -115 }; return k }
     if k < 0 { return k }
     if w.nets_on { src = net_near(w, net, a) }
@@ -925,6 +938,7 @@ fn so_connect(mut w: World, f: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
     if !w.socks[s].bound { from_.port = any_port(mut w, s, from_) }
     let far = w.nets_on && (k != net.to_i64() || p.src_set || !same_ad(p.dst, a))
     if far { p.src = Ad { port: from_.port, ..p.src } }
+    if k != net.to_i64() && wg_behind(w, k.to_u32(), if far { p.src } else { from_ }) { return if nb { so_unheard(mut w, s, a, from_.port) } else { -110 } }
     let l = if far { who_hears(w, k.to_u32(), 1, p.dst, p.src) } else { who_hears(w, k.to_u32(), 1, a, from_) }
     if l.is_none() && w.net && k == 0 && net != 0 { return OUTSIDE } // the first network's own sockets are the Mac's
     if l is .Some(q) {
@@ -937,6 +951,8 @@ fn so_connect(mut w: World, f: u64, b: [u8]) -> i64 needs { K, std.Unsafe } {
     if nb { w.socks[s].err = 111; w.socks[s].fresh = true; so_stir(mut w, s); return -115 }
     -111
 }
+/// Nobody answers: that is known now, but told only after as long as Linux tries.
+fn so_unheard(mut w: World, s: u64, a: Ad, port: u32) -> i64 needs { K } { w.socks[s].err = 110; w.socks[s].fresh = true; w.socks[s].silent = quiet_clock(w) + 134000000000; w.socks[s].to = a; w.socks[s].me.port = port; -115 }
 fn so_accept(mut w: World, f: u64, va: u64, len_at: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
     if flags & ~0x80800u64 != 0 { return -22 }
     let s = w.files[f].a

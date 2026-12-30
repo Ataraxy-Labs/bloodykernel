@@ -93,8 +93,8 @@ fn tun_row(mut w: World, n: u32, t: u32, ip: u64, mut used: Vec<u64>) -> u64 {
     free
 }
 /// Devices, addresses or ways changed somewhere: all rows and ways again. A row keeps its number as long as its address is there, as connections have it in theirs.
-fn vx_told(mut w: World) needs { K } {
-    if w.disks.tuns.len() < 2 { return }
+fn vx_told(mut w: World) needs { K, std.Unsafe } {
+    if w.disks.tuns.len() < 2 && w.wgs.len() == 0 && w.wg_told { return }
     K.over_tell(0, 0, 0, 0, 0, 0, 0, 0)
     let used: Vec<u64> = []
     let near_: Vec<(u32, u32)> = [] // tunnel and device in the first network with a way through it
@@ -136,6 +136,7 @@ fn vx_told(mut w: World) needs { K } {
         }
         if mine || n == 0 { from_.push(n) }
     }
+    wg_rows(mut w, mut used); wg_ends_clear(mut w)
     for r in 0..w.disks.tun_rows.len() { if w.disks.tun_rows[r].1 != 0 && !used.contains(r) { w.disks.tun_rows[r] = (0, 0, 0) } }
     for n in from_ {
         for y in w.sp.nets[n].ways.clone() {
@@ -263,9 +264,10 @@ fn vx_outer(mut w: World, s: u64, r: u64) -> i32 needs { K, std.Unsafe } {
 fn vx_closed(mut w: World, s: u64) needs { K } { for x in w.socks[s].outer.clone() { if x.1 != 0 { let _ = K.close(x.1.to_i32()) } }; w.socks[s].outer = [] }
 /// Sockets of containers that hear through a tunnel: what came for them.
 fn vx_turn(mut w: World) needs { K, std.Unsafe } {
+    wg_turn(mut w); wg_accepts(mut w)
     if w.disks.tuns.len() < 2 { return }
     let any = false
-    for r in 128..w.disks.tun_rows.len() { if w.disks.tun_rows[r].1 != 0 { any = true } }
+    for r in 128..w.disks.tun_rows.len() { if w.disks.tun_rows[r].1 != 0 && w.disks.tun_rows[r].1 < WG_ROW { any = true } }
     for s in 0..w.socks.len() {
         if !w.socks[s].live || w.socks[s].ns == 0 || (w.socks[s].fam != 2 && w.socks[s].fam != 10) || !w.socks[s].bound { continue }
         let typ = w.socks[s].typ
@@ -275,7 +277,7 @@ fn vx_turn(mut w: World) needs { K, std.Unsafe } {
         if !is_any(me_) && !is_v4(me_) || (is_any(me_) && w.socks[s].v6only) { continue }
         for r in 128..w.disks.tun_rows.len() {
             let x = w.disks.tun_rows[r]
-            if x.1 == 0 || x.0 != w.socks[s].ns || (!is_any(me_) && me_.lo != V4 | x.2) { continue }
+            if x.1 == 0 || x.1 >= WG_ROW || x.0 != w.socks[s].ns || (!is_any(me_) && me_.lo != V4 | x.2) { continue }
             let h = vx_outer(mut w, s, r)
             if h <= 0 { continue }
             w.wants = true
@@ -289,6 +291,7 @@ fn vx_got(mut w: World, s: u64, r: u64, h: i32) needs { K, std.Unsafe } {
         w32(w.small + 1200, 28)
         let c = K.accept(h, w.small + 1024, w.small + 1200)
         if c < 0 { return }
+        if wg_behind(w, w.socks[s].ns, vx_ad(w.small + 1024)) { let _ = K.close(c); continue }
         let _ = K.fcntl(c, 4, 4)
         let n = so_new(mut w, w.socks[s].fam, 1, 0)
         w.socks[n].home = w.socks[s].home
@@ -339,7 +342,7 @@ fn vx_accept(mut w: World, x: u64, flags: u64) -> i64 needs { K, std.Unsafe } {
     k
 }
 fn vx_listen(w: World, n0: u64) -> u64 needs { K, std.Unsafe } {
-    let n = n0
+    let n = wg_ears(w, n0)
     if w.disks.tuns.len() < 2 { return n }
     for s in w.socks { if s.live { for x in s.outer { if x.1 != 0 && x.0 != 0 && n < 8000 { w32(w.polls + n * 8, x.1.to_u32()); w32(w.polls + n * 8 + 4, 1); n += 1 } } } }
     n
@@ -364,10 +367,10 @@ fn vx_new(mut w: World, n: u64, ix: u32, a: Vec<(u32, Vec<u8>)>, from_: u64, mtu
 fn vx_drop(mut w: World, t: u32) { if card_tun(t) { card_tun_drop(mut w, t - CARD_TUN) } else { sx_drop(mut w, t) } }
 fn vx_msg(w: World, x: Link, mut info: Vec<u8>) { if card_tun(x.peer) { card_tun_msg(w, x, mut info) } else { sx_msg(w, x, mut info) } }
 fn vx_moved(mut w: World, t: u32, n: u64, ix: u32) { if !card_tun(t) { sx_moved(mut w, t, n, ix) } }
-fn vx_ended(mut w: World, n: u64) { sx_ended(mut w, n) }
+fn vx_ended(mut w: World, n: u64) needs { K } { sx_ended(mut w, n) }
 fn vx_ends(w: World, n: u64, ix: u32) -> Vec<(u64, u32)> { let .Some(i) = link_at(w, n, ix) else { return [] }; if card_tun(w.sp.nets[n].links[i].peer) { [] } else { sx_ends(w, n, ix) } }
 fn vx_leave(mut w: World, n: u64, ix: u32, frame: Vec<u8>) needs { K, std.Unsafe } { let .Some(i) = link_at(w, n, ix) else { return }; if !card_tun(w.sp.nets[n].links[i].peer) { sx_leave(mut w, n, ix, frame) } }
-fn vx_take(mut w: World, n: u32, from_: Ad, to: Ad, d: [u8]) -> bool needs { K, std.Unsafe } { sx_take(mut w, n, from_, to, d) }
+fn vx_take(mut w: World, n: u32, from_: Ad, to: Ad, d: [u8]) -> bool needs { K, std.Unsafe } { (w.wgs.len() > 0 && wg_take(mut w, n, from_, to, d)) || sx_take(mut w, n, from_, to, d) }
 fn vx_who(mut w: World, f: u64, n: u64, m: Vec<u8>, kind: u32, flags: u32, seq: u32) -> i64 needs { K, std.Unsafe } {
     if m.len() < 28 { return sx_who(mut w, f, n, m, kind, flags, seq) }
     if kind == 30 && flags & 0x300 == 0x300 { if w.disks.tuns.len() > 1 { let _ = card_tun_who(mut w, f, n, m, kind, flags, seq) }; return sx_who(mut w, f, n, m, kind, flags, seq) }

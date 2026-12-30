@@ -1,0 +1,106 @@
+/// WireGuard, on the side of the stack: TCP that goes through a tunnel of src/wgdev.blood, and the UDP of the first network's programs. Such a tunnel's addresses are rows of over.blood's table (flag 8), and what is sent
+/// from one is not a frame: it waits in a chain, as a plain IP packet, until wg_turn takes it, encrypts it and sends it. What wg_turn has decrypted comes in by kern_wg_in.
+///
+/// The stack knows only IPv4 and ::1. An IPv6 address in a tunnel is known here by a number: the place it has in a table, written as an address that nobody can have,
+/// with the row above it as with IPv4 (r << 48 | 0xfffe << 32 | place). Only the packet's head, its sum and what a program is told have the true one.
+namespace kern
+
+const N_SIX: u64 = 242    // the table: first 1024 chains, then the places, 24 bytes each: address, next
+const N_SIXN: u64 = 243   // places below this were used
+const N_WGQ: u64 = 244    // packets that wait to be encrypted: first, last, and their bytes
+const N_WGQ2: u64 = 245
+const N_WGN: u64 = 246
+const SIXES: u64 = 4096
+const SIX_TOP: u64 = 4096
+const NAME6: u64 = 0xfffe00000000
+const WG_MOST: u64 = 16 << 20
+
+@inline fn is6(hi: u64, lo: u64) -> bool { hi == 0 && lo >> 32 & 0xffff == 0xfffe }
+@inline fn six_place(k: u64) -> u64 needs { Nic, std.Unsafe } { nw(N_SIX) + SIX_TOP + (k & 4095) * 24 }
+@inline fn true_hi(hi: u64, lo: u64) -> u64 needs { Nic, std.Unsafe } { if is6(hi, lo) { r64(six_place(lo & 0xffffffff)) } else { hi } }
+@inline fn true_lo(hi: u64, lo: u64) -> u64 needs { Nic, std.Unsafe } { if is6(hi, lo) { r64(six_place(lo & 0xffffffff) + 8) } else { lo } }
+/// Whether what goes to this address (its low half) goes through such a tunnel.
+@inline fn by_wg(lo: u64) -> bool needs { Nic, std.Unsafe } { lo >> 48 != 0 && over_on() && u4_(ov_row(lo >> 48) + 28) & 8 != 0 }
+@inline fn six_chain(hi: u64, lo: u64) -> u64 needs { Nic, std.Unsafe } { nw(N_SIX) + (ip_mix(hi ^ ip_mix(lo ^ nw(N_SEED))) & 1023) * 4 }
+/// The place of an address, found or made. 0: there is no room.
+fn six_name(hi: u64, lo: u64) -> u64 needs { K, Nic, std.Unsafe } {
+    if nw(N_SIX) == 0 { nset(N_SIX, fresh(SIX_TOP + SIXES * 24)); nset(N_SIXN, 1) }
+    for turn in 0..2u64 {
+        let c = six_chain(hi, lo)
+        let k = r32(c).to_u64()
+        while k != 0 { let e = six_place(k); if r64(e) == hi && r64(e + 8) == lo { return NAME6 | k }; k = r64(e + 16) }
+        k = nw(N_SIXN)
+        if k < SIXES { nset(N_SIXN, k + 1) } else { k = 1; while k < SIXES && r64(six_place(k)) | r64(six_place(k) + 8) != 0 { k += 1 } }
+        if k < SIXES { let e = six_place(k); w64(e, hi); w64(e + 8, lo); w64(e + 16, r32(c).to_u64()); w32(c, k.to_u32()); return NAME6 | k }
+        if turn == 0 { six_sweep() }
+    }
+    0
+}
+/// Forgets every address that no row and no socket has. Called before the packet that needs room has a name of its own.
+fn six_sweep() needs { K, Nic, std.Unsafe } {
+    let used = Nic.get(SIXES)
+    let _ = K.fill(used, 0, SIXES)
+    for r in 1..OV_ROWS { let e = ov_row(r); if over_on() && u4_(e + 28) & 16 != 0 { w8(used + (u4_(e) & 4095), 1) } }
+    for i in 1..nw(N_TOP) { if tc_there(i) { let s = so(i); if is6(s.lh, s.ll) { w8(used + (s.ll & 4095), 1) }; if is6(s.ph, s.pl) { w8(used + (s.pl & 4095), 1) } } }
+    let _ = K.fill(nw(N_SIX), 0, SIX_TOP)
+    for k in 1..SIXES {
+        let e = six_place(k)
+        if r8(used + k) == 0 { w64(e, 0); w64(e + 8, 0); continue }
+        let c = six_chain(r64(e), r64(e + 8))
+        w64(e + 16, r32(c).to_u64()); w32(c, k.to_u32())
+    }
+    Nic.give(used)
+}
+/// The machine's own IPv6 address in a tunnel, for a socket of the first network that names it.
+fn six_own(hi: u64, lo: u64) -> u64 needs { Nic, std.Unsafe } {
+    if over_on() { for r in 1..nw(N_OVHOST) { let e = ov_row(r); if u4_(e + 12) != 0 && u4_(e + 28) & 16 != 0 { let k = NAME6 | u4_(e); if true_hi(0, k) == hi && true_lo(0, k) == lo { return r << 48 | k } } } }
+    0
+}
+/// The address of row `r` as sockets have it.
+fn row_name(r: u64) -> u64 needs { Nic, std.Unsafe } { let e = ov_row(r); r << 48 | (if u4_(e + 28) & 16 != 0 { NAME6 } else { MAP4 }) | u4_(e) }
+/// Where a socket that was given its row calls. An error of macOS's when the tunnel is gone.
+fn row_to(r: u64, mut hi: u64, mut lo: u64) -> u64 needs { K, Nic, std.Unsafe } {
+    if !over_on() || u4_(ov_row(r) + 12) == 0 || (u4_(ov_row(r) + 28) & 16 == 0) != is4(hi, lo) { return 51 }
+    if !is4(hi, lo) { lo = six_name(hi, lo); if lo == 0 { return 55 }; hi = 0 }
+    lo = lo | r << 48
+    if own_ip(hi, lo) { 51 } else { 0 }
+}
+/// A whole packet at `q` for row `r`, in a piece of memory that begins 24 bytes before it. It must come from the address the row has now: the row may have been another's.
+fn wg_wait(q: u64, all: u64, r: u64, from_: u64) needs { Nic, std.Unsafe } {
+    let b = q - 24
+    let e = ov_row(r)
+    if u4_(e + 12) == 0 || u4_(e) != from_ & 0xffffffff || from_ >> 48 != r { Nic.give(b); return }
+    w64(b, 0); w64(b + 8, all); w64(b + 16, r)
+    if nw(N_WGQ2) == 0 { nset(N_WGQ, b) } else { w64(nw(N_WGQ2), b) }
+    nset(N_WGQ2, b)
+    nset(N_WGN, nw(N_WGN) + all + 64)
+}
+/// The next packet that waits goes to `to`: its length, and its row above bit 32. 0: none.
+@export("kern_wg_take") pub fn c_wg_take(to: u64, room: u64) -> u64 { provide { std.Unsafe } { provide { K } { provide { Nic } {
+    if r64(Nic.slots()) == 0 { return 0 }
+    let b = nw(N_WGQ)
+    if b == 0 { return 0 }
+    nset(N_WGQ, r64(b))
+    if r64(b) == 0 { nset(N_WGQ2, 0) }
+    let n = r64(b + 8); let r = r64(b + 16)
+    nset(N_WGN, less(nw(N_WGN), n + 64))
+    let k = std.num.min(n, room)
+    let _ = K.copy(to, b + 24, k)
+    Nic.give(b)
+    r << 32 | k
+} } } }
+@export("kern_wg_owed") pub fn c_wg_owed() -> i32 { provide { std.Unsafe } { provide { Nic } { if r64(Nic.slots()) != 0 && nw(N_WGQ) != 0 { 1 } else { 0 } } } }
+/// A packet of TCP, or of UDP for a socket of ours, that came through a tunnel for the address of row `r`.
+@export("kern_wg_in") pub fn c_wg_in(r: u64, q: u64, n: u64) { provide { std.Unsafe } { provide { K } { provide { Nic } {
+    if r64(Nic.slots()) == 0 || !over_on() || r == 0 || n < 20 { return }
+    let e = ov_row(r)
+    if u4_(e + 12) == 0 || u4_(e + 28) & 8 == 0 { return }
+    Nic.moved()
+    if r8(q) >> 4 == 4 { if u4_(e + 28) & 16 == 0 && (r8(q + 9) == 6 || r8(q + 9) == 17) { nset(N_REALM, r); ip_in(q, n, false); nset(N_REALM, 0) }; return }
+    if u4_(e + 28) & 16 == 0 || n < 40 || nb16(q + 4) + 40 > n { return }
+    let me_ = row_name(r)
+    if nb64(q + 24) != true_hi(0, me_) || nb64(q + 32) != true_lo(0, me_) { return }
+    let from_ = six_name(nb64(q + 8), nb64(q + 16))
+    if from_ == 0 || from_ & 0xffffffff == u4_(e) { return }
+    if r8(q + 6) == 6 { tcp_in(q + 40, nb16(q + 4), 0, from_ | r << 48, 0, me_) } else if r8(q + 6) == 17 { udp_in(q, q + 40, nb16(q + 4), 0, from_ | r << 48, 0, me_, false) }
+} } } }

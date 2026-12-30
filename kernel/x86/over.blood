@@ -25,13 +25,13 @@ const OV_ALL: u64 = 122880
 @inline fn mac_at(p: u64) -> u64 needs { std.Unsafe } { r32(p).to_u64() | r16(p + 4).to_u64() << 32 }
 @inline fn mac_to(p: u64, m: u64) needs { std.Unsafe } { w32(p, (m & 0xffffffff).to_u32()); w16(p + 4, (m >> 32 & 0xffff).to_u16()) }
 /// The longest packet to that address. A tunnel may be given a bigger one than a buffer of the card holds (ROOM in virtio.c): then we send smaller ones.
-fn mtu_of(lo: u64) -> u64 needs { Nic, std.Unsafe } { let r = lo >> 48; if r != 0 && over_on() && lo >> 32 & 0xffff == 0xffff { std.num.min(std.num.max(u4_(ov_row(r) + 24), 68), 1900) } else { nw(N_MTU) } }
+fn mtu_of(lo: u64) -> u64 needs { Nic, std.Unsafe } { let r = lo >> 48; if r != 0 && over_on() && lo >> 32 & 0xffff >= 0xfffe { std.num.min(std.num.max(u4_(ov_row(r) + 24), 68), 1900) } else { nw(N_MTU) } }
 /// An address of a packet that is being looked at: in the network it came through.
 fn said(ip: u64) -> u64 needs { Nic, std.Unsafe } { if nw(N_REALM) != 0 { rv4(ip, nw(N_REALM)) } else { ov_own(v4(ip)) } }
 /// The machine's own addresses in those networks get their number.
 fn ov_own(lo: u64) -> u64 needs { Nic, std.Unsafe } {
     if !over_on() || lo >> 32 != 0xffff { return lo }
-    for r in 1..nw(N_OVHOST) { let e = ov_row(r); if u4_(e + 12) != 0 && u4_(e + 28) & 4 == 0 && u4_(e) == lo & 0xffffffff { return lo | r << 48 } }
+    for r in 1..nw(N_OVHOST) { let e = ov_row(r); if u4_(e + 12) != 0 && u4_(e + 28) & 20 == 0 && u4_(e) == lo & 0xffffffff { return lo | r << 48 } }
     lo
 }
 /// The way network `net` has to that address, as its place in the table: the first of those that say most about it. 0: none.
@@ -47,7 +47,7 @@ fn ov_way(net: u64, ip: u64) -> u64 needs { Nic, std.Unsafe } {
 fn ov_mine(net: u64, t: u64, ip: u64) -> u64 needs { Nic, std.Unsafe } {
     let from_: u64 = if net == 0 { 1 } else { 128 }
     let to = if net == 0 { nw(N_OVHOST) } else { OV_ROWS }
-    for r in from_..to { let e = ov_row(r); if u4_(e + 12) != 0 && u4_(e + 8) == net && (t == 0 || u4_(e + 12) == t) && (if ip == 0 { u4_(e + 28) & 4 == 0 } else { u4_(e) == ip }) { return r } }
+    for r in from_..to { let e = ov_row(r); if u4_(e + 12) != 0 && u4_(e + 8) == net && (t == 0 || u4_(e + 12) == t) && (if ip == 0 { u4_(e + 28) & 4 == 0 } else { u4_(e) == ip && u4_(e + 28) & 16 == 0 }) { return r } }
     0
 }
 /// The same for any address a socket names, by the ways of the network the socket is in: its own first, then those of the machine behind it.
@@ -297,6 +297,8 @@ fn over_arp_in(t: u64, p: u64, n: u64) needs { K, Nic, std.Unsafe } {
             for k in 0..nw(N_OVNEI) { let n = nw(N_OVER) + OV_AT_NEI + k * 64; if u4_(n + 60) == a { arp_drop(n) } }
             let _ = K.fill(ov_tun(a), 0, 64)
         }
+        // row `a` of a WireGuard device (wired.blood): its address, network, device and longest packet
+        10 => { let six = !is4(b, c); let k = if six { six_name(b, c) } else { c }; if k != 0 { w32(x, (k & 0xffffffff).to_u32()); w32(x + 4, 0xffffffff); w32(x + 8, d.to_u32()); w32(x + 12, e.to_u32()); w64(x + 16, 0); w32(x + 24, f.to_u32()); w32(x + 28, if six { 24 } else { 8 }); if a < 128 && a >= nw(N_OVHOST) { nset(N_OVHOST, a + 1) } } }
         // a report that we listen to a group, for switches that ask for one (IGMP 2)
         9 => {
             let p = ip_room(v4(a), false, false, 8)

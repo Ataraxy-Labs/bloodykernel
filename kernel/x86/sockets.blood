@@ -16,13 +16,15 @@ fn addr_read(at_: u64, n: u32, fam: u8, mut hi: u64, mut lo: u64, mut port: u64)
     if n < (if f == 2 { 16u32 } else { 28 }) { return 22 }
     port = nb16(at_ + 2)
     if f == 2 { hi = 0; lo = v4(nb32(at_ + 4)) } else { hi = nb64(at_ + 8); lo = nb64(at_ + 16) }
+    // what is written above an address here, and the names of wired.blood, are not for programs to say
+    if hi == 0 && (lo >> 48 != 0 || lo >> 32 == 0xfffe) { return 51 }
     0
 }
-fn addr_write(at_: u64, room_at: u64, fam: u8, hi: u64, lo: u64, port: u64) needs { K, std.Unsafe } {
+fn addr_write(at_: u64, room_at: u64, fam: u8, hi: u64, lo: u64, port: u64) needs { K, Nic, std.Unsafe } {
     if at_ == 0 || room_at == 0 { return }
     let _ = K.fill(at_, 0, 28)
     w8(at_, if fam == 2 { 16 } else { 28 }); w8(at_ + 1, fam); p16(at_ + 2, port)
-    if fam == 2 { p32(at_ + 4, lo & 0xffffffff); w32(room_at, 16) } else { p64(at_ + 8, hi); p64(at_ + 16, if is4(hi, lo) { lo & 0xffffffffffff } else { lo }); w32(room_at, 28) }
+    if fam == 2 { p32(at_ + 4, lo & 0xffffffff); w32(room_at, 16) } else { p64(at_ + 8, true_hi(hi, lo)); p64(at_ + 16, if is4(hi, lo) { lo & 0xffffffffffff } else { true_lo(hi, lo) }); w32(room_at, 28) }
 }
 
 /// Whether two sockets of one kind on one port would both get what comes to some address.
@@ -36,6 +38,7 @@ fn port_clash(a: Plug, b: Plug) -> bool {
     if !(a4 && b4 || a6 && b6) { return false }
     // what a container has in a tunnel is none of the machine's
     if a.ll >> 55 != b.ll >> 55 && (a4 && b4) && (is4(a.lh, a.ll) && a.ll >> 55 != 0 || is4(b.lh, b.ll) && b.ll >> 55 != 0) { return false }
+    if a6 && b6 && (is6(a.lh, a.ll) && a.ll >> 55 != 0 && b.ll >> 55 == 0 || is6(b.lh, b.ll) && b.ll >> 55 != 0 && a.ll >> 55 == 0) { return false }
     any_a || any_b || (a.lh == b.lh && a.ll == b.ll)
 }
 fn port_used(i: u64, s: Plug, port: u64) -> bool needs { Nic, std.Unsafe } {
@@ -78,8 +81,9 @@ fn tc_bind(i: u64, at_: u64, n: u32) -> i32 needs { K, Nic, std.Unsafe } {
     if e != 0 { return no(e) }
     if s.lport != 0 || s.state != T_CLOSED { return no(22) }
     if s.fam == 2 && lo == MAP4 { lo = 0 }
+    if s.row != 0 { if !over_on() || u4_(ov_row(s.row) + 12) == 0 { return no(49) }; hi = 0; lo = row_name(s.row) } else if !is4(hi, lo) && hi | lo > 1 { let k = six_own(hi, lo); if k != 0 { hi = 0; lo = k } }
     let any = hi | lo == 0 || (hi == 0 && lo == MAP4)
-    if !any && is4(hi, lo) { lo = if s.via != 0 { lo | ov_mine(s.via, 0, lo & 0xffffffff) << 48 } else { ov_own(lo) } }
+    if !any && is4(hi, lo) && s.row == 0 { lo = if s.via != 0 { lo | ov_mine(s.via, 0, lo & 0xffffffff) << 48 } else { ov_own(lo) } }
     if !any && !own_ip(hi, lo) && !(s.kind == 2 && is4(hi, lo) && (everybody(lo & 0xffffffff) || lo >> 28 & 15 == 14)) { return no(49) }
     if s.only6 && is4(hi, lo) { return no(22) }
     s.lh = hi; s.ll = lo
@@ -140,12 +144,12 @@ fn tc_connect(i: u64, at_: u64, n: u32) -> i32 needs { K, Nic, std.Unsafe } {
     if s.only6 && is4(hi, lo) { return no(51) }
     if s.kind == 1 && (port == 0 || is4(hi, lo) && (everybody(lo & 0xffffffff) || lo >> 28 & 15 == 14)) { return no(if port == 0 { 61 } else { 51 }) }
     let bad: u64 = 0
-    lo = ov_to(s.via, hi, lo)
+    if s.row != 0 { let e = row_to(s.row, mut hi, mut lo); if e != 0 { return no(e) }; if s.bound && s.ll & 0xffffffff != 0 && s.ll != row_name(s.row) { return no(49) } } else { lo = ov_to(s.via, hi, lo) }
     let own_ = way(hi, lo, mut bad)
     if bad != 0 { return no(bad) }
     if s.lh | s.ll == 0 || (s.lh == 0 && s.ll == MAP4) || (s.kind == 2 && !s.bound) { s.lh = 0; s.ll = own_ }
     s.ph = hi; s.pl = lo; s.pport = port
-    if s.want != 0 && s.lport == 0 && lo >> 55 != 0 && is4(hi, lo) && (s.kind == 1 || !port_used(i, s, s.want)) { s.lport = s.want; tc_put(i, s); ports_in(i); s = so(i) }
+    if s.want != 0 && s.lport == 0 && (s.row != 0 || lo >> 55 != 0 && is4(hi, lo)) && (s.kind == 1 || !port_used(i, s, s.want)) { s.lport = s.want; tc_put(i, s); ports_in(i); s = so(i) }
     if s.kind == 2 {
         if s.lport == 0 { s.lport = port_pick(i, s, false); if s.lport == 0 { return no(35) }; tc_put(i, s); ports_in(i) } else { tc_put(i, s) }
         return 0
@@ -311,7 +315,9 @@ fn tc_set(i: u64, level: i32, name: i32, at_: u64, n: u32) -> i32 needs { K, Nic
         else if name == 0x1001 { s.slim = std.num.max(std.num.min(v, 212992) * 2, 4608); s.fixed_ = true }
         else if name == 0x1002 { s.rlim = std.num.max(std.num.min(v, 212992) * 2, 2304); s.fixed_ = true }
         else if name == 0x1080 { s.linger = if on && n >= 8 { r32(at_ + 4).to_i64() } else { -1 } }
-        else if name == 0x7001 { s.via = v } else if name == 0x7002 { s.want = v }
+        else if name == 0x7001 { s.via = v } else if name == 0x7003 { s.row = v }
+        // its way leads into a tunnel, and it does not go through one: it does not go on in the clear
+        else if name == 0x7004 { if s.kind == 1 && !by_wg(s.pl) { if s.state >= T_SYN_SENT { s.err = 65; tcp_end(i, mut s); tc_put(i, s) }; return no(65) } } else if name == 0x7002 { s.want = v }
         else if name == 0x1022 || name == 0x10 || name == 0x100 || name == 0x1004 { } else { return no(42) }
     } else if level == 6 {
         if s.kind != 1 { return no(42) }
@@ -417,7 +423,7 @@ fn ip_drain() needs { K, Nic, std.Unsafe } {
     let s = so(i)
     if s.kind > 2 { return 0 }
     if s.kind == 2 {
-        let v = [if s.pport != 0 { 65u64 } else { 71 }, (if s.fam == 2 { 2u64 } else { 10 }), s.lh, s.ll, s.lport, s.ph, s.pl, s.pport, 0, s.held]
+        let v = [if s.pport != 0 { 65u64 } else { 71 }, (if s.fam == 2 { 2u64 } else { 10 }), true_hi(s.lh, s.ll), true_lo(s.lh, s.ll), s.lport, true_hi(s.ph, s.pl), true_lo(s.ph, s.pl), s.pport, 0, s.held]
         for k in 0..16u64 { w64(to + k * 8, if k < 10 { v[k] } else { 0 }) }
         return 1
     }
@@ -426,7 +432,7 @@ fn ip_drain() needs { K, Nic, std.Unsafe } {
     let sent = if calls { 1 } else if s.state == T_FIN1 || s.state == T_CLOSING || s.state == T_LAST_ACK { s.slen + 1 } else { s.slen }
     let timer: u64 = if s.state == T_WAIT { 3 } else if s.due != 0 && s.nxt != s.una || calls { 1 } else { 0 }
     let now = Nic.since()
-    let v = [st, (if s.fam == 2 { 2u64 } else { 10 }), s.lh, s.ll, s.lport, s.ph, s.pl, s.pport, sent, s.rlen + (if s.fin_at != 0 && s.rnxt >= s.fin_at && s.state != T_WAIT { 1 } else { 0 }), timer, (if timer != 0 && s.due > now { (s.due - now) / 10000000 } else { 0 }), s.tries, s.rto / 10000000, s.cwnd / std.num.max(s.mss, 1), FD0.to_u64() + i]
+    let v = [st, (if s.fam == 2 { 2u64 } else { 10 }), true_hi(s.lh, s.ll), true_lo(s.lh, s.ll), s.lport, true_hi(s.ph, s.pl), true_lo(s.ph, s.pl), s.pport, sent, s.rlen + (if s.fin_at != 0 && s.rnxt >= s.fin_at && s.state != T_WAIT { 1 } else { 0 }), timer, (if timer != 0 && s.due > now { (s.due - now) / 10000000 } else { 0 }), s.tries, s.rto / 10000000, s.cwnd / std.num.max(s.mss, 1), FD0.to_u64() + i]
     for k in 0..16u64 { w64(to + k * 8, v[k]) }
     1
 } } }
@@ -444,4 +450,4 @@ fn ip_drain() needs { K, Nic, std.Unsafe } {
 @export("kern_card_also") pub fn c_card_also(ip: u64) { provide { std.Unsafe } { provide { Nic } { if r64(Nic.slots()) != 0 { if ip == 0 { nset(N_ALSO, 0) } else if nw(N_ALSO) < 40 { nset(N_ALSO + 1 + nw(N_ALSO), ip); nset(N_ALSO, nw(N_ALSO) + 1) } } } } }
 @export("kern_card_mac") pub fn c_card_mac(mac: u64) { provide { std.Unsafe } { provide { Nic } { if r64(Nic.slots()) != 0 { p16(r64(Nic.slots()) + N_MAC * 8, mac >> 32 & 0xffff); p32(r64(Nic.slots()) + N_MAC * 8 + 2, mac & 0xffffffff) } } } }
 /// Whether the network should have a turn even if no device said anything: frames for ourselves lie there, or a time is up.
-@export("kern_ip_owed") pub fn c_ip_owed() -> i32 { provide { std.Unsafe } { provide { K } { provide { Nic } { if r64(Nic.slots()) == 0 { 0 } else if nw(N_LOOP) != 0 || Nic.since() >= nw(N_DUE) { 1 } else { 0 } } } } }
+@export("kern_ip_owed") pub fn c_ip_owed() -> i32 { provide { std.Unsafe } { provide { K } { provide { Nic } { if r64(Nic.slots()) == 0 { 0 } else if nw(N_LOOP) | nw(N_WGQ) != 0 || Nic.since() >= nw(N_DUE) { 1 } else { 0 } } } } }

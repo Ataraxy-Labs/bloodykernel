@@ -18,7 +18,7 @@ const GOING_OUT: u8 = 4
 fn pk_opt(w: World, s: u64, name: u64) -> u64 { (opt_get(w, s, 263, name) ?? (0u64, 0u64)).0 }
 /// Whether there is such an interface, whether it is on, its largest packet, its kind for ARP and its address.
 fn pk_link(w: World, n: u64, ix: u32) -> Option<(bool, u64, u64, Vec<u8>)> {
-    if link_at(w, n, ix) is .Some(i) { return .Some((w.sp.nets[n].links[i].up, w.sp.nets[n].links[i].mtu.to_u64(), if w.sp.nets[n].links[i].kind == TUN { 65534u64 } else { 1u64 }, link_mac(w, n, i))) }
+    if link_at(w, n, ix) is .Some(i) { return .Some((w.sp.nets[n].links[i].up, w.sp.nets[n].links[i].mtu.to_u64(), if w.sp.nets[n].links[i].kind == TUN || w.sp.nets[n].links[i].kind == WIREGUARD { 65534u64 } else { 1u64 }, link_mac(w, n, i))) }
     if ix == 1 { .Some((w.sp.nets[n].on, 65536u64, 772u64, zeros(6))) } else { .None }
 }
 fn pk_name(kind: u64, proto: u64, ix: u32, hat: u64, mac: [u8]) -> Vec<u8> {

@@ -174,12 +174,12 @@ fn tun_push(mut w: World, n: u64, ix: u32, d: Vec<u8>) {
 
 // ---- packets into a device, and out of one
 
-/// Whether packets can really leave through this device: a TUN, a TAP, or a bridge with a TAP in it.
+/// Whether packets can really leave through this device: WireGuard's, a TUN, a TAP, or a bridge with a TAP in it.
 fn leads_out(w: World, n: u64, ix: u32) -> bool {
-    if w.tuns.len() == 0 { return false }
+    if w.tuns.len() == 0 && w.wgs.len() == 0 { return false }
     let .Some(i) = link_at(w, n, ix) else { return false }
     let k = w.sp.nets[n].links[i].kind
-    k == TUN || k == TAP || (k == BRIDGE && w.sp.nets[n].links.any({ x => x.master == ix && x.kind == TAP }))
+    k == WIREGUARD || k == TUN || k == TAP || (k == BRIDGE && w.sp.nets[n].links.any({ x => x.master == ix && x.kind == TAP }))
 }
 fn into(n: u64, ix: u32) -> i64 { INTO + (n << 24).to_i64() + ix.to_i64() }
 /// A whole IP packet leaves by `there`; in pieces when it is larger than the device takes.
@@ -225,6 +225,7 @@ fn dev_out(mut w: World, there: i64, dst: Ad, move p: Vec<u8>) needs { K, std.Un
 }
 fn one_out(mut w: World, n: u64, ix: u32, i: u64, dst: Ad, p: Vec<u8>) needs { K, std.Unsafe } {
     if w.sp.nets[n].links[i].kind == TUN { tun_push(mut w, n, ix, p); return }
+    if w.sp.nets[n].links[i].kind == WIREGUARD { w.wg_no = wg_leave(mut w, n, ix, p); return }
     if !is_v4(dst) { return } // who has which IPv6 address isn't asked here
     let hop = dst
     if way_to(w, n, bytes_of(dst)) is .Some(y) { if y.gw.len() > 0 { hop = ad_of(y.gw) } }
@@ -299,6 +300,9 @@ fn packet_in(mut w: World, n: u64, ix: u32, p: Vec<u8>) needs { K, std.Unsafe } 
     let head: Vec<u8> = if four { p[..h].to_vec() } else { [] }
     let d: Vec<u8> = p[h..whole].to_vec()
     let ports = (proto == 6 || proto == 17) && d.len() >= 8
+    // TCP out of a tunnel is the stack's. Only the first packet of a connection is new to the rules, and those that answer us are not
+    let tcp = proto == 6 && d.len() >= 20 && w.wgs.len() > 0 && link_at(w, n, ix) is .Some(j) && w.sp.nets[n].links[j].kind == WIREGUARD && is_here(w, n.to_u32(), dst)
+    if tcp && d[13] & 18 != 2 { wg_up_(mut w, n, ix, dst, false, p[..whole].to_vec()); return }
     if proto == 17 && ports {
         // an answer to something that went out with another address
         if flow_back(w, n.to_u32(), Ad { port: be(d, 2, 2).to_u32(), ..dst }, Ad { port: be(d, 0, 2).to_u32(), ..src }) is .Some(x) {
@@ -325,7 +329,9 @@ fn packet_in(mut w: World, n: u64, ix: u32, p: Vec<u8>) needs { K, std.Unsafe } 
         dev_out(mut w, there, to, o)
         return
     }
-    if proto == 6 { return }
+    if proto == 6 { if tcp && there == n.to_i64() && same_ { wg_up_(mut w, n, ix, dst, true, p[..whole].to_vec()) }; return }
+    // the first network's own sockets are the stack's
+    if proto == 17 && ports && there == 0 && n == 0 && w.net && same_ && w.wgs.len() > 0 && !wg_has(w, 0, q.dst.port, NO_NET.to_u64()) && who_hears(w, 0, 2, q.dst, q.src).is_none() { if wg_at(w, n, ix).is_some() { wg_up_(mut w, n, ix, dst, false, p[..whole].to_vec()); return } }
     ip_here(mut w, there.to_u32(), from_, to, proto, head, d)
 }
 /// A packet that comes in pieces (RFC 791, 8200): from whom to whom and by which number, what came so far (where it lies, and the bytes), and how long it is once the last piece said so.

@@ -26,7 +26,7 @@ The weights are Linux's own numbers. They follow a rule, 1024 for nice 0 and abo
 | Blood's standard library and runtime | not in the source, but built into `out/bloodykernel` | MIT, Copyright (c) 2026 Anomaly |
 | The numbers of system calls on x86-64 and arm64, from the lists in musl | `kernel/x86/calls.blood` | MIT, Copyright (c) 2005-2020 Rich Felker and others |
 
-Written from public standards: ChaCha20 (RFC 8439), BLAKE2s (RFC 7693), TCP (RFC 5961, 6298, 6675, 7323, 9438), VXLAN (RFC 7348), LZ4, xz, ext4, FAT, squashfs, virtio.
+Written from public standards: ChaCha20 (RFC 8439), BLAKE2s (RFC 7693), TCP (RFC 5961, 6298, 6675, 7323, 9438), VXLAN (RFC 7348), HKDF (RFC 5869), XChaCha20 (draft-irtf-cfrg-xchacha), the [WireGuard paper](https://www.wireguard.com/papers/wireguard.pdf), LZ4, xz, ext4, FAT, squashfs, virtio.
 
 The disks that `tools/disk.sh` makes contain Alpine or Ubuntu with their own programs and licenses. They are not part of this repository. If you pass such a disk on, their licenses apply to you.
 

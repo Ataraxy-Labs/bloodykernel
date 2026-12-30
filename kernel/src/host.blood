@@ -75,6 +75,10 @@ shareable extern service K {
     fn blk_tree() -> i32 = "kern_tree";
     fn over_tell(what: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) = "kern_over_tell";
     fn over_ask(what: u64, k: u64) -> u64 = "kern_over_ask";
+    fn wg_take(to: u64, room: u64) -> u64 = "kern_wg_take";
+    fn wg_in(row: u64, p: u64, n: u64) = "kern_wg_in";
+    fn wg_owed() -> i32 = "kern_wg_owed";
+    fn copy_no() -> u64 = "kern_copy_no";
     fn card_ask(what: u64) -> u64 = "kern_card_ask";
     fn card_also(ip: u64) = "kern_card_also";
     fn card_tell(ip: u64, mask: u64, gate: u64, mtu: u64) = "kern_card_tell";

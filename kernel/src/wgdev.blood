@@ -1,0 +1,713 @@
+/// WireGuard as a device: `ip link add NAME type wireguard`, the generic netlink family by which `wg` sets and shows it, its clocks, and packets in and out. The protocol
+/// itself is wire.blood's.
+///
+/// A device lives in one network (`net`) and speaks through another, the one it was made in (`under`): that one keeps its UDP port when the device moves. What it sends goes as VXLAN's
+/// does, by dev_out or straight to the network that has the address; over the machine's own card by a socket of the stack (`hear`).
+///
+/// Nothing inside a tunnel is ever handed over from program to program: UDP and echoes are packets as with a TUN, and TCP is the stack's (x86/wired.blood), which gets a row for each address.
+/// Whatever can't be encrypted is not sent, and the caller is told: 126 when the address is nobody's, 89 when it is not known where its owner is.
+///
+/// All of it happens with the one lock in hand.
+namespace kern
+
+const GE_WG: u32 = 26
+const NO_NET: u32 = 0xffffffff
+/// What stands for the tunnel in the stack's rows, above all numbers of VXLAN's.
+const WG_ROW: u32 = 0x20000
+/// More handshakes than this in one second, and whoever wants another has to show first that it is where it says (5.4.7).
+const WG_BUSY: u32 = 64
+/// And then so many a second from each address.
+const WG_EACH: u32 = 20
+pub struct Wg {
+    live: bool = true, net: u32, ix: u32, under: u32, up: bool = false
+    on: bool = false, key: [u8; 32] = [0; 32], open_: [u8; 32] = [0; 32], sum_key: [u8; 32] = [0; 32]
+    port: u32 = 0, mark: u32 = 0
+    /// the stack's socket for what comes over the card; 0: none
+    hear: i32 = 0
+    /// a peer's `no` is its place here plus one; a place that is free has 0
+    peers: Vec<WgPeer>, ips: Vec<WgIp>
+    secret: [u8; 32] = [0; 32], secret_at: u64 = 0
+    /// handshakes in this second, until when only those with a cookie are answered, and who came with one
+    count: u32 = 0, count_at: u64 = 0, busy: u64 = 0, came: Vec<(Ad, u32)>
+    /// packets and bytes in and out, thrown away in and out
+    seen: [u64; 6] = [0; 6]
+}
+
+fn wg_at(w: World, n: u64, ix: u32) -> Option<u64> { for k in 0..w.wgs.len() { if w.wgs[k].live && w.wgs[k].net.to_u64() == n && w.wgs[k].ix == ix { return .Some(k) } }; .None }
+fn wg_chance(mut w: World) -> [u8; 32] needs { K, std.Unsafe } { let o: [u8; 32] = [0; 32]; for i in 0..4u64 { let v = random_word(mut w); for k in 0..8u64 { o[i * 8 + k] = (v >> k * 8 & 255).to_u8() } }; o }
+/// The time as handshakes name it (TAI64N): seconds from a start long ago, and nanoseconds, of which only the upper part is told.
+fn wg_stamp(w: World) -> [u8; 12] needs { K } { let t = wall_clock(w); let s = t / WG_SEC + 0x400000000000000a; let n = t % WG_SEC & ~0xffffffu64; let o: [u8; 12] = [0; 12]; for k in 0..8u64 { o[k] = (s >> 56 - k * 8 & 255).to_u8() }; for k in 0..4u64 { o[8 + k] = (n >> 24 - k * 8 & 255).to_u8() }; o }
+fn wg_soon(mut w: World, t: u64) { if t != 0 && (w.wg_due == 0 || t < w.wg_due) { w.wg_due = t } }
+
+// ---- making one and taking it away
+
+fn wg_new(mut w: World, n: u64, ix: u32, from_: u64, mtu_said: bool) needs { K } {
+    if w.polls == 0 { w.polls = fresh(65536) } // a machine without a card had no use for it
+    let x = Wg { net: n.to_u32(), ix, under: from_.to_u32(), peers: [], ips: [], came: [] }
+    let k: u64 = 0
+    while k < w.wgs.len() && w.wgs[k].live { k += 1 }
+    if k == w.wgs.len() { w.wgs.push(move x) } else { w.wgs[k] = move x }
+    if link_at(w, n, ix) is .Some(i) { w.sp.nets[n].links[i].mac = []; if !mtu_said { w.sp.nets[n].links[i].mtu = 1420 } }
+}
+fn wg_peer_gone(mut w: World, k: u64, i: u64) {
+    let no = w.wgs[k].peers[i].no
+    wg_forget_all(mut w.wgs[k].peers[i]); wg_wipe(mut w.wgs[k].peers[i].shared); wg_wipe(mut w.wgs[k].peers[i].both)
+    w.wgs[k].ips.retain({ x => x.no != no })
+    w.wgs[k].peers[i] = WgPeer { key: [0; 32], wait: [] }
+}
+fn wg_drop(mut w: World, n: u64, ix: u32) needs { K } {
+    let .Some(k) = wg_at(w, n, ix) else { return }
+    wg_off(mut w, k)
+    for i in 0..w.wgs[k].peers.len() { wg_peer_gone(mut w, k, i) }
+    wg_wipe(mut w.wgs[k].key); wg_wipe(mut w.wgs[k].secret)
+    w.wgs[k].live = false; w.wgs[k].peers = []; w.wgs[k].ips = []; w.wgs[k].came = []
+    while w.wgs.len() > 0 && !w.wgs[w.wgs.len() - 1].live { let _ = w.wgs.try_pop() }
+    w.wg_told = false
+}
+/// A network ended: what spoke through it is dumb from now on, wherever it lives.
+fn wg_ended(mut w: World, n: u64) needs { K } { for k in 0..w.wgs.len() { if w.wgs[k].live && w.wgs[k].under.to_u64() == n { wg_deaf(mut w, k); w.wgs[k].under = NO_NET } } }
+fn wg_deaf(mut w: World, k: u64) needs { K } { if w.wgs[k].hear > 0 { let _ = K.close(w.wgs[k].hear) }; w.wgs[k].hear = 0 }
+/// Whether UDP port `port` of network `n` is some device's, but not `but`'s.
+fn wg_has(w: World, n: u32, port: u32, but: u64) -> bool { for k in 0..w.wgs.len() { let x = w.wgs[k]; if k != but && x.live && x.up && x.under == n && x.port == port { return true } }; false }
+/// Takes the port, or one that is free. Whoever has it already keeps it: -98.
+fn wg_open_port(mut w: World, k: u64, want: u32) -> i32 needs { K, std.Unsafe } {
+    let n = w.wgs[k].under
+    if n == NO_NET { return -64 }
+    let port = want
+    for turn in 0..1000u64 {
+        if want == 0 { port = 32768 + (random_word(mut w) % 28232).to_u32() }
+        let free = !wg_has(w, n, port, k) && !w.socks.any({ s => s.live && s.bound && s.ns == n && s.typ == 2 && (s.fam == 2 || s.fam == 10) && s.proto != 1 && s.proto != 58 && s.me.port == port })
+        let h: i32 = 0
+        if free && n == 0 && w.net {
+            h = K.socket(2, 2, 0)
+            if h < 0 { return -12 }
+            let _ = K.fcntl(h, 4, 4)
+            let at_ = w.small + 1500
+            let _ = K.fill(at_, 0, 16)
+            w8(at_, 16); w8(at_ + 1, 2); w8(at_ + 2, (port >> 8).to_u8()); w8(at_ + 3, (port & 255).to_u8())
+            if K.bind(h, at_, 16) != 0 { let _ = K.close(h); h = 0; free = false }
+        }
+        if free { wg_deaf(mut w, k); w.wgs[k].hear = h; w.wgs[k].port = port; return 0 }
+        if want != 0 { return -98 }
+    }
+    -98
+}
+/// Switched on: the port is taken, and whoever is to hear from us all the time does.
+fn wg_on(mut w: World, n: u64, ix: u32) -> i32 needs { K, std.Unsafe } {
+    let .Some(k) = wg_at(w, n, ix) else { return -19 }
+    let rc = wg_open_port(mut w, k, w.wgs[k].port)
+    if rc < 0 { return rc }
+    w.wgs[k].up = true
+    w.wants = true; w.stir += 1
+    for i in 0..w.wgs[k].peers.len() { if w.wgs[k].peers[i].no != 0 && w.wgs[k].peers[i].keep != 0 { wg_empty(mut w, k, i) } }
+    0
+}
+/// Switched off, or moved: the keys go, and with them all that waited.
+fn wg_off(mut w: World, k: u64) needs { K } {
+    w.wgs[k].up = false
+    wg_deaf(mut w, k)
+    for i in 0..w.wgs[k].peers.len() { wg_quiet(mut w, k, i); wg_forget_all(mut w.wgs[k].peers[i]); w.wgs[k].peers[i].asked_at = 0; w.wgs[k].peers[i].late_asked = false }
+}
+/// No clock runs for this peer any more, and nothing waits.
+fn wg_quiet(mut w: World, k: u64, i: u64) { w.wgs[k].peers[i].wait = []; w.wgs[k].peers[i].tries = 0; w.wgs[k].peers[i].due_ask = 0; w.wgs[k].peers[i].due_quiet = 0; w.wgs[k].peers[i].quiet_more = false; w.wgs[k].peers[i].due_dead = 0; w.wgs[k].peers[i].due_wipe = 0; w.wgs[k].peers[i].due_keep = 0 }
+/// This machine is a copy of one that was put aside, or that one goes on: both would use the same keys with the same numbers. So nobody uses them.
+fn wg_copied(mut w: World) needs { K } {
+    let g = K.copy_no()
+    if g == w.wg_copy { return }
+    w.wg_copy = g
+    let now = quiet_clock(w)
+    for k in 0..w.wgs.len() {
+        w.wgs[k].secret_at = 0
+        for i in 0..w.wgs[k].peers.len() {
+            let had = w.wgs[k].peers[i].cur.live
+            wg_forget_all(mut w.wgs[k].peers[i])
+            // whoever still writes to us with the old ones would notice only after 15 seconds
+            if had { w.wgs[k].peers[i].asked_at = 0; w.wgs[k].peers[i].due_ask = now; wg_soon(mut w, now) }
+        }
+    }
+}
+
+// ---- out
+
+/// A message of the protocol for `to`, through the network the device was made in. False: it did not leave.
+fn wg_say(mut w: World, k: u64, i: u64, m: Vec<u8>, tos: u64) -> bool needs { K, std.Unsafe } { let to = w.wgs[k].peers[i].end; let from_ = w.wgs[k].peers[i].near_; wg_say_to(mut w, k, to, from_, m, tos) }
+fn wg_say_to(mut w: World, k: u64, to: Ad, from_: Ad, m: Vec<u8>, tos: u64) -> bool needs { K, std.Unsafe } {
+    let n = w.wgs[k].under
+    if n == NO_NET || to.port == 0 || !w.wgs[k].up || w.vx_deep >= DEEP { return false }
+    let dst = Ad { hi: to.hi, lo: to.lo }; let src = Ad {}
+    let there = net_reach(w, n, dst, mut src)
+    let port = w.wgs[k].port
+    if there == 0 && n == 0 && w.net && !wg_has(w, 0, to.port, NO_NET.to_u64()) && who_hears(w, 0, 2, to, Ad { port, ..src }).is_none() { there = OUTSIDE } // one of the stack's own sockets
+    if there == OUTSIDE {
+        if w.wgs[k].hear <= 0 || !is_v4(to) { return false }
+        let _ = K.copy_in(w.bounce, m, m.len())
+        let at_ = w.small + 1024
+        let _ = K.fill(at_, 0, 16)
+        w8(at_, 16); w8(at_ + 1, 2); w8(at_ + 2, (to.port >> 8 & 255).to_u8()); w8(at_ + 3, (to.port & 255).to_u8())
+        for q in 0..4u64 { w8(at_ + 4 + q, (to.lo >> 24 - q * 8 & 255).to_u8()) }
+        return K.sendto(w.wgs[k].hear, w.bounce, m.len(), 0, at_, 16) >= 0
+    }
+    if there < 0 { return false }
+    if there == into(w.wgs[k].net.to_u64(), w.wgs[k].ix) { return false } // the way to its owner leads into the tunnel itself
+    if !is_any(from_) && is_v4(from_) == is_v4(to) && is_here(w, n, Ad { hi: from_.hi, lo: from_.lo }) { src = Ad { hi: from_.hi, lo: from_.lo } }
+    src.port = 0
+    if is_any(src) || is_v4(src) != is_v4(dst) { return false }
+    let u: Vec<u8> = Vec.with_capacity(m.len() + 8)
+    put_be(mut u, port.to_u64(), 2); put_be(mut u, to.port.to_u64(), 2); put_be(mut u, m.len() + 8, 2); put_be(mut u, 0, 2); u.push_bytes(m)
+    let h = bytes_of(src); h.push_bytes(bytes_of(dst)); put_be(mut h, u.len(), 4); put_be(mut h, 17, 4)
+    sum_in(mut u, 6, net_sum(h, 0))
+    if u[6] == 0 && u[7] == 0 { u[6] = 255; u[7] = 255 }
+    let head = if is_v4(dst) { ip_head(src, dst, 17, 64, tos, random_word(mut w) & 0xffff, false, u.len()) } else { six_head(src, dst, 17, 64, u.len()) }
+    w.vx_deep += 1
+    if there >= INTO { head.push_bytes(u); dev_out(mut w, there, dst, head) } else { ip_here(mut w, there.to_u32(), src, dst, 17, if is_v4(dst) { head } else { [] }, u) }
+    w.vx_deep -= 1
+    true
+}
+/// After anything went to a peer that it can believe: no empty packet is due, and the steady one is put off.
+fn wg_sent(mut w: World, k: u64, i: u64, now: u64) { w.wgs[k].peers[i].due_quiet = 0; w.wgs[k].peers[i].quiet_more = false; wg_both(mut w, k, i, now) }
+fn wg_both(mut w: World, k: u64, i: u64, now: u64) { let s = w.wgs[k].peers[i].keep.to_u64(); if s != 0 { w.wgs[k].peers[i].due_keep = now + s * WG_SEC; wg_soon(mut w, now + s * WG_SEC) } }
+/// A number for keys that none of this peer's others has. The lower half says whose it is.
+fn wg_number(mut w: World, k: u64, i: u64) -> u32 needs { K, std.Unsafe } {
+    while true {
+        let v = (random_word(mut w) << 16 & 0xffff0000 | i & 0xffff).to_u32()
+        let p = w.wgs[k].peers[i]
+        if v != 0 && !(p.hand.live && p.hand.mine == v) && !(p.cur.live && p.cur.mine == v) && !(p.old.live && p.old.mine == v) && !(p.next.live && p.next.mine == v) { return v }
+    }
+    0
+}
+/// Asks for new keys, but not twice within five seconds. `again`: nobody answered the last time.
+fn wg_call(mut w: World, k: u64, i: u64, again: bool) needs { K, std.Unsafe } {
+    let now = quiet_clock(w)
+    if !again { w.wgs[k].peers[i].tries = 0 }
+    let was = w.wgs[k].peers[i].asked_at
+    if !w.wgs[k].on || !w.wgs[k].up || !w.wgs[k].peers[i].both_ok || w.wgs[k].peers[i].end.port == 0 { return }
+    if was != 0 && now < was + WG_RETRY { if w.wgs[k].peers[i].due_ask == 0 { w.wgs[k].peers[i].due_ask = was + WG_RETRY; wg_soon(mut w, was + WG_RETRY) }; return }
+    let eph = wg_chance(mut w); wg_clamp(mut eph)
+    let mine = wg_number(mut w, k, i)
+    let own_ = w.wgs[k].key; let open_ = w.wgs[k].open_
+    let stamp = wg_stamp(w)
+    let made = wg_ask(mut w.wgs[k].peers[i], own_, open_, eph, mine, stamp)
+    wg_wipe(mut eph); wg_wipe(mut own_)
+    w.wgs[k].peers[i].asked_at = now
+    // a little later each time by chance, so that two who ask at once do not go on doing so
+    let next = now + WG_RETRY + random_word(mut w) % 333 * 1000000
+    w.wgs[k].peers[i].due_ask = next; wg_soon(mut w, next)
+    let .Some(m) = made else { return }
+    if !wg_sums(mut w.wgs[k].peers[i], mut m, now) { return }
+    wg_sent(mut w, k, i, now)
+    if wg_say(mut w, k, i, m, 0x88) && wg_is(w, k, i) { w.wgs[k].peers[i].tx += m.len() }
+}
+/// Whether this peer is still there: what is sent may come back to this very device before the call returns.
+@inline fn wg_is(w: World, k: u64, i: u64) -> bool { k < w.wgs.len() && i < w.wgs[k].peers.len() && w.wgs[k].peers[i].no != 0 }
+/// `d` goes to a peer, empty or a packet. False: there are no keys for it now.
+fn wg_send(mut w: World, k: u64, i: u64, d: Vec<u8>) -> bool needs { K, std.Unsafe } {
+    wg_copied(mut w)
+    let now = quiet_clock(w)
+    if !wg_good(w.wgs[k].peers[i].cur, now) { return false }
+    let mtu = if link_at(w, w.wgs[k].net.to_u64(), w.wgs[k].ix) is .Some(j) { w.sp.nets[w.wgs[k].net.to_u64()].links[j].mtu.to_u64() } else { 1420 }
+    let .Some(m) = wg_pack(mut w.wgs[k].peers[i].cur, d, mtu) else { return false }
+    wg_sent(mut w, k, i, now)
+    if d.len() > 0 && w.wgs[k].peers[i].due_dead == 0 { let t = now + WG_QUIET + WG_RETRY + random_word(mut w) % 333 * 1000000; w.wgs[k].peers[i].due_dead = t; wg_soon(mut w, t) }
+    let c = w.wgs[k].peers[i].cur
+    let late = c.count >= WG_COUNT_REKEY || (c.asked && now >= c.born + WG_REKEY)
+    w.wgs[k].peers[i].tx += m.len(); w.wgs[k].seen[2] += 1; w.wgs[k].seen[3] += m.len()
+    let _ = wg_say(mut w, k, i, m, 0)
+    if late && wg_is(w, k, i) { wg_call(mut w, k, i, false) }
+    true
+}
+/// An empty packet, or the question for keys to send one with.
+fn wg_empty(mut w: World, k: u64, i: u64) needs { K, std.Unsafe } { if w.wgs[k].peers[i].wait.len() > 0 { wg_flush(mut w, k, i) } else if !wg_send(mut w, k, i, []) && wg_is(w, k, i) { wg_call(mut w, k, i, false) } }
+/// What waited for keys goes.
+fn wg_flush(mut w: World, k: u64, i: u64) needs { K, std.Unsafe } {
+    let all = std.mem.take(mut w.wgs[k].peers[i].wait)
+    for d in all { if !wg_is(w, k, i) { return }; if !wg_send(mut w, k, i, d) { if w.wgs[k].peers[i].wait.len() < WG_WAIT { w.wgs[k].peers[i].wait.push(d.clone()) } } }
+    if wg_is(w, k, i) && w.wgs[k].peers[i].wait.len() > 0 { wg_call(mut w, k, i, false) }
+}
+/// An IP packet leaves by the device. 0, or why not: nobody has its address, or it is not known where whoever has it is.
+fn wg_leave(mut w: World, n: u64, ix: u32, p: Vec<u8>) -> i32 needs { K, std.Unsafe } {
+    let .Some(k) = wg_at(w, n, ix) else { return -100 }
+    if !w.wgs[k].up || p.len() < 20 { return -100 }
+    let four = p[0] >> 4 == 4
+    if !four && p.len() < 40 { return -22 }
+    let no = wg_whose(w.wgs[k].ips, if four { Ad { lo: V4 | be(p, 16, 4) } } else { Ad { hi: be(p, 24, 8), lo: be(p, 32, 8) } })
+    if no == 0 { w.wgs[k].seen[5] += 1; return -126 }
+    let i = (no - 1).to_u64()
+    if w.wgs[k].peers[i].end.port == 0 { w.wgs[k].seen[5] += 1; return -89 }
+    if w.wgs[k].peers[i].wait.len() == 0 && wg_send(mut w, k, i, p) { return 0 }
+    if !wg_is(w, k, i) { return 0 }
+    if w.wgs[k].peers[i].wait.len() >= WG_WAIT { let _ = w.wgs[k].peers[i].wait.try_remove(0); w.wgs[k].seen[5] += 1 }
+    w.wgs[k].peers[i].wait.push(p.clone())
+    if wg_good(w.wgs[k].peers[i].cur, quiet_clock(w)) { wg_flush(mut w, k, i) } else { wg_call(mut w, k, i, false) }
+    0
+}
+
+// ---- in
+
+/// UDP came to `to` in network `n`: whether it was for a device.
+fn wg_take(mut w: World, n: u32, from_: Ad, to: Ad, d: [u8]) -> bool needs { K, std.Unsafe } {
+    for k in 0..w.wgs.len() { if w.wgs[k].live && w.wgs[k].up && w.wgs[k].under == n && w.wgs[k].port == to.port { let m: Vec<u8> = d.to_vec(); wg_hear(mut w, k, from_, to, m); return true } }
+    false
+}
+/// Anything believed came from a peer: from there it is spoken to, and it lives.
+fn wg_heard(mut w: World, k: u64, i: u64, from_: Ad, to: Ad, n: u64, now: u64) { w.wgs[k].peers[i].end = from_; w.wgs[k].peers[i].near_ = to; w.wgs[k].peers[i].rx += n; w.wgs[k].peers[i].due_dead = 0; wg_both(mut w, k, i, now) }
+fn wg_hear(mut w: World, k: u64, from_: Ad, to: Ad, m: Vec<u8>) needs { K, std.Unsafe } {
+    if m.len() < 4 || !w.wgs[k].on { return }
+    wg_copied(mut w)
+    let kind = wg_get(m, 0, 4)
+    if kind == 4 { wg_data(mut w, k, from_, to, m); return }
+    if kind == 3 && m.len() == WG_COOKIE_LEN { let i = wg_get(m, 4, 2); if wg_is(w, k, i) && wg_mine(w.wgs[k].peers[i], wg_get(m, 4, 4).to_u32()) { wg_cookie_came(mut w.wgs[k].peers[i], m, quiet_clock(w)) }; return }
+    if !(kind == 1 && m.len() == WG_ASK || kind == 2 && m.len() == WG_ANSWER) { return }
+    let end = m.len() - 32
+    // whoever does not know our public key gets no answer at all
+    if !wg_same(m[end..end + 16], wg_mac(w.wgs[k].sum_key, m[..end])) { return }
+    if !wg_may(mut w, k, from_, to, m) { return }
+    let now = quiet_clock(w)
+    let own_ = w.wgs[k].key; let open_ = w.wgs[k].open_
+    if kind == 2 {
+        let i = wg_get(m, 8, 2)
+        if wg_is(w, k, i) && w.wgs[k].peers[i].hand.live && w.wgs[k].peers[i].hand.mine == wg_get(m, 8, 4).to_u32() { if wg_answered(w.wgs[k].peers[i], own_, open_, m, now) is .Some(got) {
+            let keys = got
+            wg_new_keys(mut w.wgs[k].peers[i], keys); wg_wipe(mut keys.out); wg_wipe(mut keys.back)
+            wg_hand_over(mut w.wgs[k].peers[i].hand)
+            wg_heard(mut w, k, i, from_, to, m.len(), now); wg_shook(mut w, k, i, now)
+            // it may not send before it has heard from us
+            wg_empty(mut w, k, i)
+        } }
+        wg_wipe(mut own_)
+        return
+    }
+    let .Some(h) = wg_who(own_, open_, m) else { wg_wipe(mut own_); return }
+    wg_wipe(mut own_)
+    for i in 0..w.wgs[k].peers.len() {
+        if w.wgs[k].peers[i].no == 0 || w.wgs[k].peers[i].key != h.key { continue }
+        let .Some(stamp) = wg_when(w.wgs[k].peers[i], mut h, m) else { break }
+        w.wgs[k].peers[i].stamp = stamp
+        if w.wgs[k].peers[i].heard != 0 && now < w.wgs[k].peers[i].heard + WG_SEC / 50 { break }
+        w.wgs[k].peers[i].heard = now
+        let eph = wg_chance(mut w); wg_clamp(mut eph)
+        let mine = wg_number(mut w, k, i); let keys = WgKeys {}
+        let made = wg_answer(w.wgs[k].peers[i], mut h, eph, mine, now, mut keys)
+        wg_wipe(mut eph)
+        let .Some(r) = made else { break }
+        if !wg_sums(mut w.wgs[k].peers[i], mut r, now) { break }
+        wg_new_keys(mut w.wgs[k].peers[i], keys); wg_wipe(mut keys.out); wg_wipe(mut keys.back)
+        wg_heard(mut w, k, i, from_, to, m.len(), now)
+        w.wgs[k].peers[i].due_wipe = now + 3 * WG_REJECT; wg_soon(mut w, now + 3 * WG_REJECT)
+        wg_sent(mut w, k, i, now)
+        w.wgs[k].peers[i].tx += r.len()
+        let _ = wg_say(mut w, k, i, r, 0x88)
+        break
+    }
+    wg_wipe(mut h.chain); wg_wipe(mut h.hash)
+}
+fn wg_mine(p: WgPeer, v: u32) -> bool { p.hand.live && p.hand.mine == v || p.next.live && p.next.mine == v || p.cur.live && p.cur.mine == v }
+/// Both sides have the new keys.
+fn wg_shook(mut w: World, k: u64, i: u64, now: u64) needs { K } { w.wgs[k].peers[i].met = wall_clock(w); w.wgs[k].peers[i].due_ask = 0; w.wgs[k].peers[i].tries = 0; w.wgs[k].peers[i].due_wipe = now + 3 * WG_REJECT; wg_soon(mut w, now + 3 * WG_REJECT) }
+/// Whether there is time for a handshake. When many come, only for those that show with a cookie that they are where they say; the others are sent one.
+fn wg_may(mut w: World, k: u64, from_: Ad, to: Ad, m: Vec<u8>) -> bool needs { K, std.Unsafe } {
+    let now = quiet_clock(w)
+    if now >= w.wgs[k].count_at + WG_SEC { w.wgs[k].count_at = now; w.wgs[k].count = 0; w.wgs[k].came = [] }
+    if w.wgs[k].count >= WG_BUSY { w.wgs[k].busy = now + WG_SEC }
+    if now >= w.wgs[k].busy { w.wgs[k].count += 1; return true }
+    if w.wgs[k].secret_at == 0 || now >= w.wgs[k].secret_at + WG_COOKIE { w.wgs[k].secret = wg_chance(mut w); w.wgs[k].secret_at = now }
+    let who = bytes_of(Ad { hi: from_.hi, lo: from_.lo }); put_be(mut who, from_.port.to_u64(), 2)
+    let .Some(c) = wg_cookie_for(w.wgs[k].secret, who) else { return false }
+    let at_ = m.len() - 16
+    if wg_same(m[at_..], wg_mac(c, m[..at_])) {
+        // a real one, but not as often as it likes. IPv6 has so many addresses that a network of them counts as one
+        let a = if is_v4(from_) { Ad { lo: from_.lo } } else { Ad { hi: from_.hi } }
+        for j in 0..w.wgs[k].came.len() { if w.wgs[k].came[j].0.hi == a.hi && w.wgs[k].came[j].0.lo == a.lo { if w.wgs[k].came[j].1 >= WG_EACH { return false }; w.wgs[k].came[j].1 += 1; return true } }
+        if w.wgs[k].came.len() >= 256 { return false }
+        w.wgs[k].came.push((a, 1))
+        return true
+    }
+    let r = wg_chance(mut w)
+    if wg_cookie_msg(w.wgs[k].open_, c, r[..24], m, at_ - 16) is .Some(o) { let _ = wg_say_to(mut w, k, from_, to, o, 0) }
+    false
+}
+fn wg_data(mut w: World, k: u64, from_: Ad, to: Ad, m: Vec<u8>) needs { K, std.Unsafe } {
+    if m.len() < 32 { return }
+    let i = wg_get(m, 4, 2); let v = wg_get(m, 4, 4).to_u32()
+    if !wg_is(w, k, i) { return }
+    let now = quiet_clock(w)
+    let got: Option<Vec<u8>> = .None
+    if w.wgs[k].peers[i].cur.live && w.wgs[k].peers[i].cur.mine == v { got = wg_unpack(mut w.wgs[k].peers[i].cur, m, now) }
+    else if w.wgs[k].peers[i].old.live && w.wgs[k].peers[i].old.mine == v { got = wg_unpack(mut w.wgs[k].peers[i].old, m, now) }
+    else if w.wgs[k].peers[i].next.live && w.wgs[k].peers[i].next.mine == v {
+        got = wg_unpack(mut w.wgs[k].peers[i].next, m, now)
+        // the first with the keys we proposed: it has them, and they are used from now on
+        if got.is_some() { wg_confirmed(mut w.wgs[k].peers[i]); wg_heard(mut w, k, i, from_, to, 0, now); wg_shook(mut w, k, i, now); wg_flush(mut w, k, i); if !wg_is(w, k, i) { return } }
+    }
+    let .Some(d) = got else { w.wgs[k].seen[4] += 1; return }
+    wg_heard(mut w, k, i, from_, to, m.len(), now)
+    let c = w.wgs[k].peers[i].cur
+    if c.live && c.asked && !w.wgs[k].peers[i].late_asked && now >= c.born + WG_REJECT - WG_QUIET - WG_RETRY { w.wgs[k].peers[i].late_asked = true; wg_call(mut w, k, i, false); if !wg_is(w, k, i) { return } }
+    if d.len() == 0 { return }
+    if w.wgs[k].peers[i].due_quiet == 0 { w.wgs[k].peers[i].due_quiet = now + WG_QUIET; wg_soon(mut w, now + WG_QUIET) } else { w.wgs[k].peers[i].quiet_more = true }
+    // what is inside: a packet, no longer than what came, from an address that is this peer's
+    let four = d[0] >> 4 == 4
+    let bad = d.len() < 20 || !four && (d[0] >> 4 != 6 || d.len() < 40)
+    let all: u64 = 0
+    if !bad { all = if four { be(d, 2, 2) } else { 40 + be(d, 4, 2) }; bad = all > d.len() || all < 20 }
+    if !bad { bad = wg_whose(w.wgs[k].ips, if four { Ad { lo: V4 | be(d, 12, 4) } } else { Ad { hi: be(d, 8, 8), lo: be(d, 16, 8) } }) != w.wgs[k].peers[i].no }
+    if bad { w.wgs[k].seen[4] += 1; return }
+    w.wgs[k].seen[0] += 1; w.wgs[k].seen[1] += m.len()
+    let n = w.wgs[k].net.to_u64(); let ix = w.wgs[k].ix
+    if w.vx_deep >= DEEP { return }
+    w.vx_deep += 1; w.pk_left = 4096
+    packet_in(mut w, n, ix, d[..all].to_vec())
+    w.vx_deep -= 1
+}
+
+// ---- turns
+
+/// What came over the card for the devices, and what the stack wants sent through them. As one makes the other (a segment, its acknowledgement), until there is nothing more, or it was a lot:
+/// a full packet is some 23000 instructions, and all wait for the lock. What is left has its turn at once: see wg_news.
+fn wg_turn(mut w: World) needs { K, std.Unsafe } {
+    if w.wgs.len() == 0 || w.wg_turning { return }
+    w.wg_turning = true
+    if !w.wg_told { vx_told(mut w) }
+    let left: u64 = 64
+    while left > 0 {
+        let was = left
+        for k in 0..w.wgs.len() {
+            if k >= w.wgs.len() || !w.wgs[k].live || w.wgs[k].hear <= 0 { continue }
+            w.wants = true
+            for turn in 0..16u64 { // each its share, so that who floods one does not silence another, or us
+                if k >= w.wgs.len() || w.wgs[k].hear <= 0 { break }
+                w32(w.small + 1200, 28)
+                let c = K.recvfrom(w.wgs[k].hear, w.bounce, 65536, 0, w.small + 1024, w.small + 1200)
+                if c < 0 { break }
+                left = left.saturating_sub(1)
+                let from_ = Ad { lo: V4 | be(raw_bytes(w.small + 1028, 4), 0, 4), port: be(raw_bytes(w.small + 1026, 2), 0, 2).to_u32() }
+                let m = raw_bytes(w.bounce, c.to_u64())
+                wg_hear(mut w, k, from_, Ad {}, m)
+            }
+        }
+        for turn in 0..32u64 {
+            let v = K.wg_take(w.bounce, 65536)
+            if v == 0 { break }
+            left = left.saturating_sub(1)
+            let r = v >> 32
+            if r >= w.disks.tun_rows.len() { continue }
+            let x = w.disks.tun_rows[r]
+            if x.1 < WG_ROW || (x.1 - WG_ROW).to_u64() >= w.wgs.len() { continue }
+            let k = (x.1 - WG_ROW).to_u64()
+            let p = raw_bytes(w.bounce, v & 0xffffffff)
+            let n = w.wgs[k].net.to_u64(); let ix = w.wgs[k].ix
+            if p.len() < 20 { continue }
+            dev_out(mut w, into(n, ix), Ad {}, p) // in pieces when it is too long
+        }
+        if left == was { break }
+    }
+    w.wg_more = left == 0
+    w.wg_turning = false
+}
+/// Before a processor lies down because nobody can run: whether that is still true. The turn above gave a program's socket something after the stack's news were looked at, or left something for
+/// the next. Then it only lets go of the lock, and looks again.
+fn wg_news(w: World) -> bool needs { K } { if w.wgs.len() == 0 { return false }; let v: u64 = 0; let _ = K.get_sys(0xfff7, 0, mut v); w.wg_more || v != 0 }
+/// The clocks of section 6. Says when the next one rings.
+fn wg_alarm(mut w: World, now: u64) -> u64 needs { K, std.Unsafe } {
+    if w.wg_due == 0 || now < w.wg_due { return w.wg_due }
+    w.wg_due = 0
+    for k in 0..w.wgs.len() { for i in 0..(if k < w.wgs.len() { w.wgs[k].peers.len() } else { 0 }) {
+        if !wg_is(w, k, i) || !w.wgs[k].up { continue }
+        if wg_rang(w.wgs[k].peers[i].due_wipe, now) { w.wgs[k].peers[i].due_wipe = 0; wg_forget_all(mut w.wgs[k].peers[i]) }
+        if wg_rang(w.wgs[k].peers[i].due_ask, now) {
+            w.wgs[k].peers[i].due_ask = 0
+            if w.wgs[k].peers[i].tries >= WG_TRIES {
+                // nobody there: what waited is lost, and the old keys are not kept for ever
+                w.wgs[k].peers[i].wait = []; w.wgs[k].peers[i].tries = 0; w.wgs[k].peers[i].due_quiet = 0; w.wgs[k].peers[i].quiet_more = false
+                if w.wgs[k].peers[i].due_wipe == 0 && (w.wgs[k].peers[i].cur.live || w.wgs[k].peers[i].hand.live) { w.wgs[k].peers[i].due_wipe = now + 3 * WG_REJECT }
+            } else { w.wgs[k].peers[i].tries += 1; w.wgs[k].peers[i].near_ = Ad {}; wg_call(mut w, k, i, true) }
+        }
+        if wg_is(w, k, i) && wg_rang(w.wgs[k].peers[i].due_dead, now) { w.wgs[k].peers[i].due_dead = 0; w.wgs[k].peers[i].near_ = Ad {}; wg_call(mut w, k, i, false) }
+        if wg_is(w, k, i) && wg_rang(w.wgs[k].peers[i].due_quiet, now) {
+            let more = w.wgs[k].peers[i].quiet_more
+            w.wgs[k].peers[i].due_quiet = 0; w.wgs[k].peers[i].quiet_more = false
+            wg_empty(mut w, k, i)
+            if more && wg_is(w, k, i) { w.wgs[k].peers[i].due_quiet = now + WG_QUIET }
+        }
+        if wg_is(w, k, i) && wg_rang(w.wgs[k].peers[i].due_keep, now) { w.wgs[k].peers[i].due_keep = 0; if w.wgs[k].peers[i].keep != 0 { wg_empty(mut w, k, i) } }
+        if wg_is(w, k, i) { for t in [w.wgs[k].peers[i].due_wipe, w.wgs[k].peers[i].due_ask, w.wgs[k].peers[i].due_dead, w.wgs[k].peers[i].due_quiet, w.wgs[k].peers[i].due_keep] { wg_soon(mut w, t) } }
+    } }
+    w.wg_due
+}
+@inline fn wg_rang(t: u64, now: u64) -> bool { t != 0 && now >= t }
+
+// ---- TCP: rows, listeners and callers
+
+/// The rows of the stack's table that WireGuard's addresses have: for vx_told, which wrote all others anew. The first network's are below 128, as with VXLAN.
+fn wg_rows(mut w: World, mut used: Vec<u64>) needs { K } {
+    w.wg_told = true
+    if w.wgs.len() == 0 && w.wg_ads.len() == 0 { return }
+    while w.wg_ads.len() < 256 { w.wg_ads.push(Ad {}) }
+    while w.disks.tun_rows.len() < 256 { w.disks.tun_rows.push((0, 0, 0)) }
+    let old: Vec<u64> = []
+    for r in 1..256u64 { if w.disks.tun_rows[r].1 >= WG_ROW { old.push(r) } }
+    let want: Vec<(u32, u32, Ad)> = []
+    for k in 0..w.wgs.len() {
+        if !w.wgs[k].live || !w.wgs[k].up { continue }
+        let n = w.wgs[k].net.to_u64()
+        for x in w.sp.nets[n].ips { if x.link == w.wgs[k].ix { want.push((n.to_u32(), WG_ROW + k.to_u32(), ad_of(x.b))) } }
+    }
+    // those that stay keep their row, as connections have it in their addresses; one that lost its address is closed to all before it is another's
+    let gone: Vec<u64> = []
+    for r in old { let y = w.disks.tun_rows[r]; let a = w.wg_ads[r]; if want.any({ x => x.0 == y.0 && x.1 == y.1 && x.2.hi == a.hi && x.2.lo == a.lo }) { used.push(r) } else { gone.push(r); w.disks.tun_rows[r] = (0, 0, 0); w.wg_ads[r] = Ad {} } }
+    if gone.len() > 0 { for s in 0..w.socks.len() { for x in w.socks[s].outer.clone() { if x.0 != 0 && gone.contains(x.0) { if x.1 != 0 { let _ = K.close(x.1.to_i32()) }; w.socks[s].outer.retain({ q => q.0 != x.0 }) } } } }
+    for x in want {
+        if wg_row(w, x.0.to_u64(), (x.1 - WG_ROW).to_u64(), x.2) != 0 { continue }
+        let from_: u64 = if x.0 == 0 { 1 } else { 128 }
+        for r in from_..from_ + 127 { if w.disks.tun_rows[r].1 == 0 { w.disks.tun_rows[r] = (x.0, x.1, 0); w.wg_ads[r] = Ad { hi: x.2.hi, lo: x.2.lo }; used.push(r); break } }
+    }
+    for r in 1..256u64 {
+        let y = w.disks.tun_rows[r]
+        if y.1 < WG_ROW { continue }
+        let mtu = if link_at(w, y.0.to_u64(), w.wgs[(y.1 - WG_ROW).to_u64()].ix) is .Some(j) { w.sp.nets[y.0.to_u64()].links[j].mtu.to_u64() } else { 1420 }
+        K.over_tell(10, r, w.wg_ads[r].hi, w.wg_ads[r].lo, y.0.to_u64(), 0x1000 + (y.1 - WG_ROW).to_u64(), mtu, 0)
+    }
+}
+/// Connections of the first network that went over the card, and whose way leads into a tunnel now, end: Linux would send the rest of them through it, but here they can't change over.
+fn wg_ends_clear(mut w: World) needs { K, std.Unsafe } {
+    if !w.net || !w.wgs.any({ x => x.live && x.up && x.net == 0 }) { return }
+    let q = w.small + 1024; let i: u64 = 1
+    while true {
+        let v = K.net_row(i, q)
+        if v == 2 { return }
+        i += 1
+        if v != 1 || r64(q) >= 64 || r64(q) == 10 || r64(q) == 7 { continue }
+        let a = Ad { hi: r64(q + 40), lo: r64(q + 48) }; let h = r64(q + 120)
+        if a.hi != 0 || a.lo >> 32 != 0xffff { continue } // in a tunnel already, or ::1
+        let _ = wg_clear(w, h.to_i32(), a)
+    }
+}
+/// Whether network `n` speaks to `a` through a tunnel. Then a connection that comes from `a` in another way is not to be believed: anybody can say that it is `a`. Linux sends the answer
+/// through the tunnel, where only the true one gets it, so nothing comes of it.
+fn wg_behind(w: World, n: u32, a: Ad) -> bool {
+    if w.wgs.len() == 0 { return false }
+    let src = Ad {}
+    let c = net_reach(w, n, Ad { hi: a.hi, lo: a.lo }, mut src) - INTO
+    c >= 0 && wg_at(w, c.to_u64() >> 24, (c & 0xffffff).to_u32()).is_some()
+}
+/// Whether connection `h` of the first network with `a` goes over the card though the way to `a` is by a tunnel. Then it ends here.
+fn wg_clear(w: World, h: i32, a: Ad) -> bool needs { K, std.Unsafe } {
+    if !wg_behind(w, 0, a) { return false }
+    w32(w.small + 1500, 1)
+    K.setsockopt(h, 0xffff, 0x7004, w.small + 1500, 4) != 0
+}
+/// The row of an address of device `k`; 0: none.
+fn wg_row(w: World, n: u64, k: u64, a: Ad) -> u64 {
+    if w.wg_ads.len() == 0 { return 0 }
+    for r in 1..256u64 { let y = w.disks.tun_rows[r]; if y.1 == WG_ROW + k.to_u32() && y.0.to_u64() == n && w.wg_ads[r].hi == a.hi && w.wg_ads[r].lo == a.lo { return r } }
+    0
+}
+/// TCP came in by a device, for an address of its own network, or UDP for a socket of the stack's. It goes to the stack when that address is this device's; any other has nobody who could answer through the tunnel.
+fn wg_up_(mut w: World, n: u64, ix: u32, dst: Ad, first: bool, p: Vec<u8>) needs { K, std.Unsafe } {
+    let .Some(k) = wg_at(w, n, ix) else { return }
+    let r = wg_row(w, n, k, dst)
+    if r == 0 { return }
+    if first { wg_listeners(mut w, r) } // some may be new
+    let _ = K.copy_in(w.bounce, p, p.len())
+    K.wg_in(r, w.bounce, p.len())
+}
+/// Whether a connection may go to `a` by the device behind `there`, and the row it goes from. Negative: an error.
+/// `why`: 0 only which way it goes, 1 for a connection, 2 for a datagram that is to go now.
+fn wg_way(w: World, ns: u32, there: i64, me_: Ad, src: Ad, a: Ad, why: u32) -> i64 {
+    let c = (there - INTO).to_u64()
+    if c >> 24 != ns.to_u64() { return -113 }
+    let .Some(k) = wg_at(w, c >> 24, (c & 0xffffff).to_u32()) else { return -113 }
+    let no = wg_whose(w.wgs[k].ips, a)
+    if no == 0 && why != 0 { return if why == 2 { -126 } else { -113 } }
+    if why != 0 && w.wgs[k].peers[(no - 1).to_u64()].end.port == 0 { return if why == 2 { -89 } else { -113 } }
+    let from_ = if is_any(me_) { Ad { hi: src.hi, lo: src.lo } } else { Ad { hi: me_.hi, lo: me_.lo } }
+    let r = wg_row(w, c >> 24, k, from_)
+    if r == 0 { -99 } else { r.to_i64() }
+}
+/// A socket of the stack's that speaks from row `r`.
+fn wg_speaks(w: World, h: i32, r: u64) needs { K, std.Unsafe } { w32(w.small + 1500, r.to_u32()); let _ = K.setsockopt(h, 0xffff, 0x7003, w.small + 1500, 4) }
+/// Behind every listener of sock.blood stands one of the stack's for this row.
+fn wg_listeners(mut w: World, r: u64) needs { K, std.Unsafe } {
+    let y = w.disks.tun_rows[r]; let a = w.wg_ads[r]
+    for s in 0..w.socks.len() {
+        if !w.socks[s].live || w.socks[s].ns != y.0 || w.socks[s].typ != 1 || w.socks[s].st != 1 || (w.socks[s].fam != 2 && w.socks[s].fam != 10) || !w.socks[s].bound { continue }
+        let me_ = w.socks[s].me
+        if !(if is_any(me_) { if is_v4(a) { !w.socks[s].v6only } else { w.socks[s].fam == 10 && !is_v4(me_) } } else { me_.hi == a.hi && me_.lo == a.lo }) || w.socks[s].outer.any({ x => x.0 == r }) { continue }
+        let h = K.socket(if w.socks[s].fam == 2 { 2 } else { 30 }, 1, 0)
+        if h < 0 { continue }
+        let _ = K.fcntl(h, 4, 4)
+        wg_speaks(w, h, r)
+        w32(w.small + 1500, 1)
+        let _ = K.setsockopt(h, 0xffff, if w.socks[s].reuse_port { 0x200 } else { 4 }, w.small + 1500, 4)
+        let at_ = w.small + 1500; let six = w.socks[s].fam == 10
+        let _ = K.fill(at_, 0, 28)
+        w8(at_, if six { 28 } else { 16 }); w8(at_ + 1, if six { 30 } else { 2 }); w8(at_ + 2, (me_.port >> 8).to_u8()); w8(at_ + 3, (me_.port & 255).to_u8())
+        // kept even when it failed, so that it is not tried again each time
+        if K.bind(h, at_, if six { 28 } else { 16 }) != 0 || K.listen(h, w.socks[s].backlog.to_i32()) != 0 { let _ = K.close(h); w.socks[s].outer.push((r, 0)) } else { w.socks[s].outer.push((r, h.to_u64())) }
+    }
+}
+fn wg_ad(at_: u64) -> Ad needs { K, std.Unsafe } { let b = raw_bytes(at_, 28); let port = be(b, 2, 2).to_u32(); if b[1] == 2 { Ad { lo: V4 | be(b, 4, 4), port } } else { Ad { hi: be(b, 8, 8), lo: be(b, 16, 8), port } } }
+/// Connections that came through a tunnel go to the queues of those who listen.
+fn wg_accepts(mut w: World) needs { K, std.Unsafe } {
+    if w.wgs.len() == 0 { return }
+    for s in 0..w.socks.len() {
+        if !w.socks[s].live || w.socks[s].st != 1 || w.socks[s].typ != 1 || w.socks[s].outer.len() == 0 { continue }
+        for x in w.socks[s].outer.clone() {
+            if x.0 == 0 || x.1 == 0 || w.disks.tun_rows[x.0].1 < WG_ROW { continue }
+            while w.socks[s].came.len() <= w.socks[s].backlog {
+                w32(w.small + 1200, 28)
+                let c = K.accept(x.1.to_i32(), w.small + 1024, w.small + 1200)
+                if c < 0 { break }
+                let _ = K.fcntl(c, 4, 4)
+                let n = so_new(mut w, w.socks[s].fam, 1, 0)
+                w.socks[n].home = w.socks[s].home; w.socks[n].ns = w.socks[s].ns; w.socks[n].st = 2
+                w.socks[n].to = wg_ad(w.small + 1024); w.socks[n].me = Ad { port: w.socks[s].me.port, ..w.wg_ads[x.0] }
+                w.socks[n].outer = [(0, c.to_u64())]
+                w.socks[s].came.push(n)
+                so_stir(mut w, s)
+            }
+        }
+    }
+}
+/// What the idle machine has to listen to.
+fn wg_ears(w: World, n0: u64) -> u64 needs { K, std.Unsafe } { let n = n0; for x in w.wgs { if x.hear > 0 && n < 8000 { w32(w.polls + n * 8, x.hear.to_u32()); w32(w.polls + n * 8 + 4, 1); n += 1 } }; n }
+
+// ---- `wg`: the family "wireguard" of generic netlink, as uapi/linux/wireguard.h documents it
+
+fn wg_find(w: World, n: u64, a: Vec<(u32, Vec<u8>)>, mut k: u64) -> i32 {
+    if attr_of(a, 1).is_some() == attr_of(a, 2).is_some() { return -53 }
+    let i = if attr_of(a, 1).is_some() { link_at(w, n, word_in(a, 1)) } else { link_named(w, n, name_in(a, 2)) }
+    let .Some(j) = i else { return if word_in(a, 1) == 1 || name_in(a, 2) == "lo" { -95 } else { -19 } }
+    if w.sp.nets[n].links[j].kind != WIREGUARD { return -95 }
+    let .Some(q) = wg_at(w, n, w.sp.nets[n].links[j].ix) else { return -95 }
+    k = q
+    0
+}
+fn wg_b32(b: [u8; 32]) -> Vec<u8> { let o: Vec<u8> = []; o.push_bytes(b); o }
+fn wg_end_bytes(a: Ad) -> Vec<u8> { ad_bytes(if is_v4(a) { 2 } else { 10 }, a) }
+/// All about a device, in as many messages as it takes: `wg` reads with room for 4096 bytes.
+fn wg_get_all(w: World, n: u64, a: Vec<(u32, Vec<u8>)>, mut said: Vec<Vec<u8>>) -> i32 {
+    let k: u64 = 0
+    let rc = wg_find(w, n, a, mut k)
+    if rc < 0 { return rc }
+    let name = std.bytes.of_str(if link_at(w, n, w.wgs[k].ix) is .Some(i) { w.sp.nets[n].links[i].name.clone() } else { "" }); name.push(0)
+    let b: Vec<u8> = [0, 1, 0, 0]
+    nl_attr(mut b, 6, le16(w.wgs[k].port)); nl_attr(mut b, 7, le32(w.wgs[k].mark)); nl_attr(mut b, 1, le32(w.wgs[k].ix)); nl_attr(mut b, 2, name.clone())
+    if w.wgs[k].on { nl_attr(mut b, 3, wg_b32(w.wgs[k].key)); nl_attr(mut b, 4, wg_b32(w.wgs[k].open_)) }
+    let all: Vec<u8> = []
+    for p in w.wgs[k].peers {
+        if p.no == 0 { continue }
+        let o: Vec<u8> = []
+        nl_attr(mut o, 1, wg_b32(p.key)); nl_attr(mut o, 2, wg_b32(p.shared))
+        let t: Vec<u8> = []; put_le(mut t, p.met / WG_SEC, 8); put_le(mut t, p.met % WG_SEC, 8)
+        nl_attr(mut o, 6, t); nl_attr(mut o, 5, le16(p.keep))
+        let c: Vec<u8> = []; put_le(mut c, p.tx, 8); nl_attr(mut o, 8, c); let d: Vec<u8> = []; put_le(mut d, p.rx, 8); nl_attr(mut o, 7, d); nl_attr(mut o, 10, le32(1))
+        if p.end.port != 0 { nl_attr(mut o, 4, wg_end_bytes(p.end)) }
+        let ips: Vec<u8> = []
+        let own_: Vec<(u32, u64)> = []
+        for j in 0..w.wgs[k].ips.len() { if w.wgs[k].ips[j].no == p.no { own_.push((w.wgs[k].ips[j].nth, j)) } }
+        own_.sort()
+        for y in own_ {
+            let x = w.wgs[k].ips[y.1]
+            if b.len() + all.len() + o.len() + ips.len() > 3400 {
+                // the rest of it goes in the next one, by its key
+                if ips.len() > 0 { nl_attr(mut o, 0x8009, ips) }
+                nl_attr(mut all, 0x8000, o); nl_attr(mut b, 0x8008, all); said.push(b)
+                b = [0, 1, 0, 0]; nl_attr(mut b, 2, name.clone()); all = []; ips = []
+                o = []; nl_attr(mut o, 1, wg_b32(p.key))
+            }
+            let one: Vec<u8> = []
+            nl_attr(mut one, 3, [x.len.to_u8()]); nl_attr(mut one, 1, le16(if x.four { 2 } else { 10 })); nl_attr(mut one, 2, bytes_of(Ad { hi: x.hi, lo: x.lo }))
+            nl_attr(mut ips, 0x8000, one)
+        }
+        if ips.len() > 0 { nl_attr(mut o, 0x8009, ips) }
+        if b.len() + all.len() + o.len() > 3700 && all.len() > 0 { nl_attr(mut b, 0x8008, all); said.push(b); b = [0, 1, 0, 0]; nl_attr(mut b, 2, name.clone()); all = [] }
+        nl_attr(mut all, 0x8000, o)
+    }
+    if all.len() > 0 { nl_attr(mut b, 0x8008, all) }
+    said.push(b)
+    0
+}
+/// `v` as a key: 32 bytes.
+fn wg_key_in(v: Vec<u8>) -> Option<[u8; 32]> { if v.len() != 32 { .None } else { .Some(wg_32(v, 0)) } }
+fn wg_none(k: [u8; 32]) -> bool { let v: u8 = 0; for x in k { v = v | x }; v == 0 }
+fn wg_both_new(mut w: World, k: u64, i: u64) { let s: Option<[u8; 32]> = if w.wgs[k].on { wg_dh(w.wgs[k].key, w.wgs[k].peers[i].key) } else { .None }; if s is .Some(b) { w.wgs[k].peers[i].both = b; w.wgs[k].peers[i].both_ok = true } else { wg_wipe(mut w.wgs[k].peers[i].both); w.wgs[k].peers[i].both_ok = false } }
+fn wg_set(mut w: World, n: u64, a: Vec<(u32, Vec<u8>)>) -> i32 needs { K, std.Unsafe } {
+    let k: u64 = 0
+    let rc = wg_find(w, n, a, mut k)
+    if rc < 0 { return rc }
+    // the shape of all of it first, so that a message that is wrong changes nothing
+    for x in a { if (x.0 == 3 || x.0 == 4) && x.1.len() != 32 || (x.0 == 5 || x.0 == 7) && x.1.len() < 4 || x.0 == 6 && x.1.len() < 2 { return -34 } }
+    let peers: Vec<Vec<(u32, Vec<u8>)>> = []
+    if attr_of(a, 8) is .Some(b) { for x in nl_attrs(b, 0) { peers.push(nl_attrs(x.1, 0)) } }
+    for p in peers {
+        for x in p { if (x.0 == 1 || x.0 == 2) && x.1.len() != 32 || (x.0 == 3 || x.0 == 10) && x.1.len() < 4 || x.0 == 5 && x.1.len() < 2 || x.0 == 4 && x.1.len() < 16 { return -34 } }
+    }
+    let flags = word_in(a, 5)
+    if flags & ~1u32 != 0 { return -95 }
+    if attr_of(a, 7).is_some() { w.wgs[k].mark = word_in(a, 7) }
+    if attr_of(a, 6).is_some() {
+        let port = half_in(a, 6, 0)
+        if port != w.wgs[k].port || port == 0 { if w.wgs[k].up { let r = wg_open_port(mut w, k, port); if r < 0 { return r } } else { w.wgs[k].port = port }; for i in 0..w.wgs[k].peers.len() { w.wgs[k].peers[i].near_ = Ad {} } }
+    }
+    if flags & 1 != 0 { for i in 0..w.wgs[k].peers.len() { if w.wgs[k].peers[i].no != 0 { wg_peer_gone(mut w, k, i) } }; w.wgs[k].peers = [] }
+    if attr_of(a, 3) is .Some(v) { if wg_key_in(v) is .Some(key0) {
+        let key = key0
+        if key != w.wgs[k].key {
+            w.wgs[k].on = !wg_none(key)
+            if w.wgs[k].on { wg_clamp(mut key) }
+            w.wgs[k].key = key
+            w.wgs[k].open_ = if w.wgs[k].on { std.crypto.x25519_public(key) } else { [0; 32] }
+            w.wgs[k].sum_key = wg_mac_key(w.wgs[k].open_)
+            // whoever has our own key is not a peer; for all others there is another secret, and what was agreed with the old key ends
+            for i in 0..w.wgs[k].peers.len() { if w.wgs[k].peers[i].no != 0 { if w.wgs[k].on && w.wgs[k].peers[i].key == w.wgs[k].open_ { wg_peer_gone(mut w, k, i); continue }; wg_both_new(mut w, k, i); wg_forget_all(mut w.wgs[k].peers[i]) } }
+        }
+        wg_wipe(mut key)
+    } }
+    for p in peers { let r = wg_set_peer(mut w, k, p); if r < 0 { return r } }
+    w.stir += 1
+    0
+}
+fn wg_set_peer(mut w: World, k: u64, p: Vec<(u32, Vec<u8>)>) -> i32 needs { K, std.Unsafe } {
+    let .Some(v) = attr_of(p, 1) else { return -22 }
+    let .Some(key) = wg_key_in(v) else { return -22 }
+    if attr_of(p, 10).is_some() && word_in(p, 10) != 1 && word_in(p, 10) != 0 { return -96 }
+    let flags = word_in(p, 3)
+    if flags & ~7u32 != 0 { return -95 }
+    let i: u64 = 0
+    while i < w.wgs[k].peers.len() && !(w.wgs[k].peers[i].no != 0 && w.wgs[k].peers[i].key == key) { i += 1 }
+    if i == w.wgs[k].peers.len() {
+        if flags & 5 != 0 || w.wgs[k].on && key == w.wgs[k].open_ { return 0 }
+        for j in 0..w.wgs[k].peers.len() { if w.wgs[k].peers[j].no == 0 { i = j; break } }
+        if i >= 65535 { return -12 }
+        let x = WgPeer { key, no: i.to_u32() + 1, wait: [] }
+        if i == w.wgs[k].peers.len() { w.wgs[k].peers.push(move x) } else { w.wgs[k].peers[i] = move x }
+        wg_both_new(mut w, k, i)
+    } else if flags & 1 != 0 { wg_peer_gone(mut w, k, i); return 0 }
+    if attr_of(p, 2) is .Some(s) { if wg_key_in(s) is .Some(q) { w.wgs[k].peers[i].shared = q } }
+    if attr_of(p, 4) is .Some(b) {
+        let fam = b[0].to_u32() | b[1].to_u32() << 8
+        if fam == 2 && b.len() == 16 { w.wgs[k].peers[i].end = Ad { lo: V4 | be(b, 4, 4), port: be(b, 2, 2).to_u32() } } else if fam == 10 && b.len() == 28 { w.wgs[k].peers[i].end = Ad { hi: be(b, 8, 8), lo: be(b, 16, 8), port: be(b, 2, 2).to_u32() } }
+        w.wgs[k].peers[i].near_ = Ad {}
+    }
+    let no = w.wgs[k].peers[i].no
+    if flags & 2 != 0 { w.wgs[k].ips.retain({ x => x.no != no }) }
+    if attr_of(p, 9) is .Some(b) { for x in nl_attrs(b, 0) {
+        let q = nl_attrs(x.1, 0)
+        let fam = half_in(q, 1, 0)
+        let a = attr_of(q, 2) ?? []
+        let .Some(c) = attr_of(q, 3) else { return -22 }
+        if c.len() < 1 || !(fam == 2 && a.len() == 4 && c[0] <= 32 || fam == 10 && a.len() == 16 && c[0] <= 128) { return -22 }
+        wg_ip_put(mut w.wgs[k].ips, ad_of(a), c[0].to_u32(), no)
+    } }
+    if attr_of(p, 5).is_some() {
+        let s = half_in(p, 5, 0)
+        let was = w.wgs[k].peers[i].keep
+        w.wgs[k].peers[i].keep = s
+        if s == 0 { w.wgs[k].peers[i].due_keep = 0 } else if was == 0 && w.wgs[k].up { wg_empty(mut w, k, i) }
+    }
+    if wg_is(w, k, i) && w.wgs[k].up && w.wgs[k].peers[i].wait.len() > 0 { wg_flush(mut w, k, i) }
+    0
+}
+fn wg_asked(mut w: World, n: u64, a: Vec<(u32, Vec<u8>)>, call: u32, mut said: Vec<Vec<u8>>) -> i32 needs { K, std.Unsafe } { if call == 0 { wg_get_all(w, n, a, mut said) } else { wg_set(mut w, n, a) } }
+/// A counter by its name in /sys/class/net/NAME/statistics.
+fn wg_counts(w: World, n: u64, ix: u32, f: str) -> u64 { let .Some(k) = wg_at(w, n, ix) else { return 0 }; let c = w.wgs[k].seen; if f == "rx_packets" { c[0] } else if f == "rx_bytes" { c[1] } else if f == "tx_packets" { c[2] } else if f == "tx_bytes" { c[3] } else if f == "rx_errors" { c[4] } else if f == "tx_errors" { c[5] } else { 0 } }

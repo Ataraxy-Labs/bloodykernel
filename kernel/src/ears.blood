@@ -130,7 +130,7 @@ fn ears_for(mut w: World, nr: u64) -> Option<u64> needs { K, std.Unsafe } {
 @inline fn near_holds(w: World, now: u64) -> bool { !w.tracing && w.near_stir == w.stir && w.near_wide == w.events - w.tight && (w.near_next == 0 || now < w.near_next) }
 /// The next program from `from_` on that only waits for a processor, plus one. 0 when anything else may have to be done first: then `choose` looks at everything, as it also does whenever the timer rings.
 @overflow(wrap) fn next_ready(w: World, from_: u64) -> u64 needs { K } {
-    if w.ranks || w.sampling || w.timed_on || w.cpu_on || w.holding > 0 || w.ops.len() > 0 || w.capped || w.wants || w.fixed || w.ended || (!w.timer_on && !w.rang_calm) || w.stopped.len() > 0 { return 0 }
+    if w.ranks || w.sampling || w.timed_on || w.cpu_on || w.holding > 0 || w.ops.len() > 0 || w.wgs.len() > 0 || w.capped || w.wants || w.fixed || w.ended || (!w.timer_on && !w.rang_calm) || w.stopped.len() > 0 { return 0 }
     let now = turn_clock(w)
     // a machine whose first program has the console always has a desk. It is looked at by `choose_seat`: at least once a millisecond, and at once when something waits to be written there
     if w.desk != 0 && (!w.lean_desk || now >= w.desk_at + 1000000 || w.ttys[w.desk - 1].out.len() > 0) { return 0 }
@@ -151,7 +151,7 @@ fn ears_for(mut w: World, nr: u64) -> Option<u64> needs { K, std.Unsafe } {
     0
 }
 /// Whether `alarms` would find nothing due and change nothing: nobody waits for a time but who is in `near`, and those `stirred` asks itself.
-@inline fn no_alarms(mut w: World) -> bool needs { K } { near_holds(w, 0) && w.near_next == 0 && w.held == 0 && w.holding == 0 && !w.cpu_on && !w.blocks3 && !timed(mut w) && cold_still(w) }
+@inline fn no_alarms(mut w: World) -> bool needs { K } { near_holds(w, 0) && w.near_next == 0 && w.held == 0 && w.holding == 0 && !w.cpu_on && !w.blocks3 && w.wgs.len() == 0 && !timed(mut w) && cold_still(w) }
 /// Sleeper `i` waits for no bell, and nothing speaks for a look at it: what `stirred` finds for nearly all, in one go. False says nothing; then `stirred` is asked.
 @inline fn lies_still(w: World, i: u64, now: u64, wide: u64, wide_named: u64) -> bool {
     let t = w.tasks[i]

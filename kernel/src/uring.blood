@@ -466,7 +466,7 @@ fn op_run(mut w: World, k: u64) -> i64 needs { K, std.Unsafe } {
                 let va = s[2]; let n = len; let bid: u32 = 0; let room: u64 = 0
                 if fl & 32 != 0 {
                     // the buffer is taken only when there is something to put in it
-                    if !reg { if ready(mut w, f) & 0x2019 == 0 { return if how & 0x40 != 0 && c != 1 && c != 22 && c != 49 { -11 } else { let d: u64 = 0; timer_deadline(w, f, mut d); if w.net { net_want(mut w, f, 1) }; op_wait(mut w, k, d) } } }
+                    if !reg { if ready(mut w, f) & 0x2019 == 0 { return if how & 0x40 != 0 && c != 1 && c != 22 && c != 49 { -11 } else { let d: u64 = 0; timer_deadline(w, f, mut d); net_want(mut w, f, 1); op_wait(mut w, k, d) } } }
                     let .Some(b) = buf_next(mut w, r, group) else { return -105 }
                     va = b.0; bid = b.2; room = b.1.to_u64()
                     if c == 1 { let .Some(l) = get64(mut w, s[2].wrapping_add(8)) else { return -14 }; n = std.num.min(l, room) } else if c != 10 { n = if len == 0 { room } else { std.num.min(len, room) } }
@@ -514,14 +514,14 @@ fn op_run(mut w: World, k: u64) -> i64 needs { K, std.Unsafe } {
             timer_deadline(w, f, mut d)
             if len & 1 == 0 {
                 if got != 0 { return got.to_i64() }
-                if w.net { net_want(mut w, f, want) }
+                net_want(mut w, f, want)
                 return op_wait(mut w, k, d)
             }
             let kind = w.files[f].kind
             let mark = ready_mark(w, f, got)
             if got != 0 && (mark != w.ops[k].last || len & 8 != 0) { w.ops[k].last = mark; if f == w.urings[r].event.to_u64() || !cqe_more(mut w, r, s[4], got.to_i64(), 0) { return got.to_i64() }; if len & 8 != 0 { w.ops[k].last = mark } }
             if got == 0 { w.ops[k].last = 0 }
-            if w.net { net_want(mut w, f, want) }
+            net_want(mut w, f, want)
             op_wait(mut w, k, d)
         }
         7 => {
@@ -729,7 +729,7 @@ fn op_run(mut w: World, k: u64) -> i64 needs { K, std.Unsafe } {
         55 => uring_sys(mut w, 46, OPFD, s[1], 0, 0, 0, 0),
         56 => uring_sys(mut w, 200, OPFD, s[2], s[1], 0, 0, 0),
         57 => uring_sys(mut w, 201, OPFD, len, 0, 0, 0, 0),
-        59 => { let rc = uring_sys(mut w, 22, OPFD, s[2], len, 0, 0, 0); if rc != 0 { return rc }; let d: u64 = 0; timer_deadline(w, f, mut d); if w.net { net_want(mut w, f, 0) }; op_wait(mut w, k, d) }
+        59 => { let rc = uring_sys(mut w, 22, OPFD, s[2], len, 0, 0, 0); if rc != 0 { return rc }; let d: u64 = 0; timer_deadline(w, f, mut d); net_want(mut w, f, 0); op_wait(mut w, k, d) }
         62 => { if fd != 0 || s[1] != 0 || s[6] != 0 { return -22 }; if slot == 0 { return uring_sys(mut w, 59, s[2], how, 0, 0, 0, 0) }
             if how & 0x80000 != 0 { return -22 }
             // the program's words change only when both ends found their place

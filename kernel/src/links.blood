@@ -46,7 +46,7 @@ fn link_runs(w: World, n: u64, i: u64) -> bool {
     true
 }
 fn link_flags(w: World, n: u64, i: u64) -> u32 {
-    let f: u32 = if w.sp.nets[n].links[i].kind == DUMMY { 0x82 } else if w.sp.nets[n].links[i].kind == TUN { 0x1090 } else { 0x1002 }
+    let f: u32 = if w.sp.nets[n].links[i].kind == DUMMY { 0x82 } else if w.sp.nets[n].links[i].kind == TUN { 0x1090 } else if w.sp.nets[n].links[i].kind == WIREGUARD { 0x90 } else { 0x1002 }
     if w.sp.nets[n].links[i].kind == BOND { f = f | 0x400 } else if w.sp.nets[n].links[i].master != 0 { if link_at(w, n, w.sp.nets[n].links[i].master) is .Some(j) { if w.sp.nets[n].links[j].kind == BOND { f = f | 0x800 } } }
     if w.sp.nets[n].links[i].up { f = f | 1 }
     if link_runs(w, n, i) { f = f | 0x10040 }
@@ -64,19 +64,21 @@ fn new_mac(mut w: World) -> Vec<u8> { w.macs += 1; let h = (w.macs + 77).wrappin
 fn link_msg(w: World, n: u64, i: u64) -> Vec<u8> {
     let x = w.sp.nets[n].links[i].clone()
     let runs = link_runs(w, n, i)
-    let b: Vec<u8> = if x.kind == TUN { [0, 0, 254, 255] } else { [0, 0, 1, 0] }
+    let bare = x.kind == TUN || x.kind == WIREGUARD // no Ethernet
+    let b: Vec<u8> = if bare { [0, 0, 254, 255] } else { [0, 0, 1, 0] }
     b.push_bytes(le32(x.ix)); b.push_bytes(le32(link_flags(w, n, i))); b.push_bytes(le32(0))
     let name = std.bytes.of_str(x.name); name.push(0)
     nl_attr(mut b, 3, name); nl_attr(mut b, 13, le32(x.txq))
-    nl_attr(mut b, 16, [if runs { if x.kind == DUMMY || x.kind == VXLAN || x.kind == TUN || x.kind == TAP || (x.kind == BRIDGE && !x.had) { 0 } else { 6 } } else if !x.up || x.kind == BRIDGE || x.kind == BOND || (x.kind == VETH && x.far.to_u64() != n) { 2 } else { 3 }]); nl_attr(mut b, 17, [0]); nl_attr(mut b, 4, le32(x.mtu)); nl_attr(mut b, 27, le32(0)); nl_attr(mut b, 30, le32(if x.master != 0 { 1 } else { 0 })); nl_attr(mut b, 31, le32(1)); nl_attr(mut b, 32, le32(1))
+    nl_attr(mut b, 16, [if runs { if x.kind == DUMMY || x.kind == VXLAN || bare || x.kind == TAP || (x.kind == BRIDGE && !x.had) { 0 } else { 6 } } else if !x.up || x.kind == BRIDGE || x.kind == BOND || (x.kind == VETH && x.far.to_u64() != n) { 2 } else { 3 }]); nl_attr(mut b, 17, [0]); nl_attr(mut b, 4, le32(x.mtu)); nl_attr(mut b, 27, le32(0)); nl_attr(mut b, 30, le32(if x.master != 0 { 1 } else { 0 })); nl_attr(mut b, 31, le32(1)); nl_attr(mut b, 32, le32(1))
     nl_attr(mut b, 33, [if runs { 1 } else { 0 }])
-    nl_attr(mut b, 6, if x.kind == CARD && queue_at(w, n, x.ix).is_none() { b"pfifo_fast\0".to_vec() } else { queue_name(w, n, x.ix, x.was) }); if x.kind != TUN { nl_attr(mut b, 1, link_mac(w, n, i)); nl_attr(mut b, 2, [255, 255, 255, 255, 255, 255]) }; nl_attr(mut b, 23, zeros(200))
+    nl_attr(mut b, 6, if x.kind == CARD && queue_at(w, n, x.ix).is_none() { b"pfifo_fast\0".to_vec() } else { queue_name(w, n, x.ix, x.was) }); if !bare { nl_attr(mut b, 1, link_mac(w, n, i)); nl_attr(mut b, 2, [255, 255, 255, 255, 255, 255]) }
+    let c: Vec<u8> = []; if x.kind == WIREGUARD { for f in ["rx_packets", "tx_packets", "rx_bytes", "tx_bytes", "rx_errors", "tx_errors"] { put_le(mut c, wg_counts(w, n, x.ix, f), 8) } }; while c.len() < 200 { c.push(0) }; nl_attr(mut b, 23, c)
     if x.master != 0 { nl_attr(mut b, 10, le32(x.master)) }
     if x.kind == VETH { nl_attr(mut b, 5, le32(x.peer)); if x.far.to_u64() != n { nl_attr(mut b, 37, le32(0)) } }
     if dev_rides(x.kind) { nl_attr(mut b, 5, le32(x.low)); if x.lnet.to_u64() != n { nl_attr(mut b, 37, le32(0)) } }
     if x.kind == CARD { return b }
     let info: Vec<u8> = []
-    if dev_word(x.kind) != "" { let s = std.bytes.of_str(dev_word(x.kind)); s.push(0); nl_attr(mut info, 1, s); nl_attr(mut info, 2, dev_info(w, n, i)) } else { nl_attr(mut info, 1, if x.kind == VETH { b"veth\0".to_vec() } else if x.kind == BRIDGE { b"bridge\0".to_vec() } else if x.kind == TUN || x.kind == TAP { b"tun\0".to_vec() } else if x.kind == VXLAN { b"vxlan\0".to_vec() } else { b"dummy\0".to_vec() }) }
+    if dev_word(x.kind) != "" { let s = std.bytes.of_str(dev_word(x.kind)); s.push(0); nl_attr(mut info, 1, s); nl_attr(mut info, 2, dev_info(w, n, i)) } else { nl_attr(mut info, 1, if x.kind == VETH { b"veth\0".to_vec() } else if x.kind == BRIDGE { b"bridge\0".to_vec() } else if x.kind == TUN || x.kind == TAP { b"tun\0".to_vec() } else if x.kind == VXLAN { b"vxlan\0".to_vec() } else if x.kind == WIREGUARD { b"wireguard\0".to_vec() } else { b"dummy\0".to_vec() }) }
     if x.kind == VXLAN { vx_msg(w, x, mut info) }
     if x.master != 0 { nl_attr(mut info, 4, if w.layered && w.sp.nets[n].links[link_at(w, n, x.master) ?? 0].kind == BOND { b"bond\0".to_vec() } else { b"bridge\0".to_vec() }) }
     nl_attr(mut b, 18, info)
@@ -97,7 +99,7 @@ fn link_new(mut w: World, n: u64, name: str, kind: u8, a: Vec<(u32, Vec<u8>)>) -
     link_told(mut w, n, ix, "add", "")
     ix
 }
-fn link_drop(mut w: World, n: u64, ix: u32) {
+fn link_drop(mut w: World, n: u64, ix: u32) needs { K } {
     let .Some(i) = link_at(w, n, ix) else { return }
     let x = w.sp.nets[n].links[i].clone()
     link_told(mut w, n, ix, "remove", "")
@@ -110,11 +112,12 @@ fn link_drop(mut w: World, n: u64, ix: u32) {
     if x.kind == TUN || x.kind == TAP { tun_gone(mut w, (x.far - 1).to_u64()) }
     w.nears.retain({ q => q.net.to_u64() != n || q.ix != ix })
     if x.kind == VXLAN { vx_drop(mut w, x.peer) }
+    if x.kind == WIREGUARD { wg_drop(mut w, n, ix) }
     if x.kind == VETH { link_drop(mut w, x.far.to_u64(), x.peer) }
     if w.layered { dev_gone(mut w, n, ix) }
 }
 /// A network ended: its devices go, and the other ends of its pairs.
-fn links_gone(mut w: World, n: u64) { while w.sp.nets[n].links.len() > 0 { let ix = w.sp.nets[n].links[0].ix; link_drop(mut w, n, ix) }; vx_ended(mut w, n) }
+fn links_gone(mut w: World, n: u64) needs { K } { while w.sp.nets[n].links.len() > 0 { let ix = w.sp.nets[n].links[0].ix; link_drop(mut w, n, ix) }; vx_ended(mut w, n); wg_ended(mut w, n) }
 fn cut_to(b: [u8], len: u32) -> Vec<u8> { let o: Vec<u8> = []; for i in 0..b.len() { let k = i.to_u32() * 8; o.push(if k + 8 <= len { b[i] } else if k >= len { 0 } else { b[i] & (0xff00u32 >> (len - k) & 255).to_u8() }) }; o }
 fn way_for(mut w: World, n: u64, x: Ip) {
     if x.len.to_u64() == x.b.len() * 8 { return }
@@ -122,12 +125,12 @@ fn way_for(mut w: World, n: u64, x: Ip) {
     for y in w.sp.nets[n].ways { if y.dst == dst && y.len == x.len && y.link == x.link { return } }
     w.sp.nets[n].ways.push(Way { fam: x.fam, dst, len: x.len, gw: [], link: x.link, table: 254, proto: 2, scope: if x.fam == 2 { 253 } else { 0 }, kind: 1, prio: if x.fam == 2 { 0 } else { 256 }, src: if x.fam == 2 { x.b.clone() } else { [] } })
 }
-fn link_switch(mut w: World, n: u64, i: u64, on: bool) {
+fn link_switch(mut w: World, n: u64, i: u64, on: bool) needs { K } {
     if w.sp.nets[n].links[i].up == on { return }
     w.sp.nets[n].links[i].up = on
     if on { w.sp.nets[n].links[i].was = true }
     if w.layered { let ix = w.sp.nets[n].links[i].ix; dev_switched(mut w, n, ix, on) }
-    if !on { let ix = w.sp.nets[n].links[i].ix; pk_down(mut w, n, ix) }
+    if !on { let ix = w.sp.nets[n].links[i].ix; pk_down(mut w, n, ix); if wg_at(w, n, ix) is .Some(k) { wg_off(mut w, k); w.wg_told = false } }
     let ix = w.sp.nets[n].links[i].ix
     if on { for x in w.sp.nets[n].ips.clone() { if x.link == ix { way_for(mut w, n, x) } } } else { w.sp.nets[n].ways.retain({ q => q.link != ix }) }
     w.events += 1
@@ -139,7 +142,7 @@ fn net_named(w: World, a: Vec<(u32, Vec<u8>)>, mut out: Option<u64>) -> i32 {
     if out is .Some(k) { if !right_in(w, w.sp.nets[k].owner, 12) { return -1 } }
     0
 }
-fn link_move(mut w: World, n: u64, i: u64, to: u64) -> i32 {
+fn link_move(mut w: World, n: u64, i: u64, to: u64) -> i32 needs { K } {
     if to == n { return 0 }
     if w.sp.nets[n].links[i].kind == CARD { return -22 }
     let x = w.sp.nets[n].links[i].clone()
@@ -159,6 +162,7 @@ fn link_move(mut w: World, n: u64, i: u64, to: u64) -> i32 {
     for y in riders { let k = if y.0 == n && y.1 > i { y.1 - 1 } else { y.1 }; w.sp.nets[y.0].links[k].low = x.ix; w.sp.nets[y.0].links[k].lnet = to.to_u32() }
     if x.kind == VXLAN { vx_moved(mut w, x.peer, to, x.ix) }
     let ix = x.ix
+    if x.kind == WIREGUARD { if wg_at(w, n, old) is .Some(k) { wg_off(mut w, k); w.wgs[k].net = to.to_u32(); w.wgs[k].ix = x.ix; w.wg_told = false } }
     w.sp.nets[to].links.push(move x)
     link_told(mut w, to, ix, "add", "")
     0
@@ -178,7 +182,7 @@ fn link_rename(mut w: World, n: u64, i: u64, name: str) -> i32 {
     w.events += 1
     0
 }
-fn link_set(mut w: World, n0: u64, m: Vec<u8>, kind: u32, flags: u32) -> i32 needs { K } {
+fn link_set(mut w: World, n0: u64, m: Vec<u8>, kind: u32, flags: u32) -> i32 needs { K, std.Unsafe } {
     let n = n0
     let a = nl_attrs(m, 32)
     let name = name_in(a, 3)
@@ -191,7 +195,7 @@ fn link_set(mut w: World, n0: u64, m: Vec<u8>, kind: u32, flags: u32) -> i32 nee
         if ix != 0 && kind == 19 || kind == 19 || flags & 0x400 == 0 { return -19 }
         let info = nl_attrs(attr_of(a, 18) ?? [], 0)
         let what = name_in(info, 1)
-        let k = if what == "veth" { VETH } else if what == "bridge" { BRIDGE } else if what == "dummy" { DUMMY } else if what == "vxlan" { VXLAN } else if dev_kind(what) != 0 { dev_kind(what) } else { return -95 }
+        let k = if what == "veth" { VETH } else if what == "bridge" { BRIDGE } else if what == "dummy" { DUMMY } else if what == "vxlan" { VXLAN } else if what == "wireguard" { WIREGUARD } else if dev_kind(what) != 0 { dev_kind(what) } else { return -95 }
         if name.len() > 15 { return -34 }
         let home = to ?? n
         let full_name = link_name(w, home, if name == "" { "$what%d" } else { name })
@@ -221,6 +225,7 @@ fn link_set(mut w: World, n0: u64, m: Vec<u8>, kind: u32, flags: u32) -> i32 nee
             let me_ = link_new(mut w, home, full_name, k, a)
             if dev_kind(what) != 0 { dev_made(mut w, n, home, me_, k, a, low, tag, aux) }
             found = link_at(w, home, me_)
+            if k == WIREGUARD { wg_new(mut w, home, me_, n, attr_of(a, 4).is_some()) }
             if k == VXLAN {
                 let r = vx_new(mut w, home, me_, nl_attrs(attr_of(info, 2) ?? [], 0), n, attr_of(a, 4).is_some())
                 if r < 0 { let .Some(j) = found else { return r }; w.sp.nets[home].links[j].kind = DUMMY; link_drop(mut w, home, me_); return r }
@@ -235,7 +240,7 @@ fn link_set(mut w: World, n0: u64, m: Vec<u8>, kind: u32, flags: u32) -> i32 nee
             let rc = link_rename(mut w, n, i, name)
             if rc < 0 { return rc }
         }
-        if attr_of(a, 1) is .Some(mac) { if mac.len() != 6 { return -22 }; if mac[0] & 1 != 0 { return -99 }; w.sp.nets[n].links[i].mac = mac; w.sp.nets[n].links[i].set_mac = true }
+        if attr_of(a, 1) is .Some(mac) { if w.sp.nets[n].links[i].kind == WIREGUARD { return -95 }; if mac.len() != 6 { return -22 }; if mac[0] & 1 != 0 { return -99 }; w.sp.nets[n].links[i].mac = mac; w.sp.nets[n].links[i].set_mac = true }
         if attr_of(a, 4) is .Some(_) { let v = word_in(a, 4); if w.sp.nets[n].links[i].kind != DUMMY && (v < 68 || v > 65535) { return -22 }; w.sp.nets[n].links[i].mtu = v }
         if attr_of(a, 13) is .Some(_) { w.sp.nets[n].links[i].txq = word_in(a, 13) }
         if attr_of(a, 18) is .Some(v) { let rc = dev_change(mut w, n, i, nl_attrs(v, 0)); if rc < 0 { return rc } }
@@ -249,10 +254,12 @@ fn link_set(mut w: World, n0: u64, m: Vec<u8>, kind: u32, flags: u32) -> i32 nee
         w.sp.nets[n].links[i].master = v
     }
     let fl = nl_get(m, 24); let mask = nl_get(m, 28)
-    if fl & 1 != 0 { if !w.sp.nets[n].links[i].up { let rc = dev_may(w, n, i); if rc < 0 { return rc } }; link_switch(mut w, n, i, true) } else if mask & 1 != 0 { link_switch(mut w, n, i, false) }
+    if fl & 1 != 0 { if !w.sp.nets[n].links[i].up { let rc = link_may(mut w, n, i); if rc < 0 { return rc } }; link_switch(mut w, n, i, true) } else if mask & 1 != 0 { link_switch(mut w, n, i, false) }
     w.events += 1
     0
 }
+/// Before a device is switched on: whether it can be.
+fn link_may(mut w: World, n: u64, i: u64) -> i32 needs { K, std.Unsafe } { if w.sp.nets[n].links[i].kind == WIREGUARD { let ix = w.sp.nets[n].links[i].ix; wg_on(mut w, n, ix) } else { dev_may(w, n, i) } }
 fn ip_msg(x: Ip) -> Vec<u8> {
     let b: Vec<u8> = [x.fam.to_u8(), x.len.to_u8(), 0x80, x.scope.to_u8()]
     b.push_bytes(le32(x.link))
@@ -451,7 +458,7 @@ fn link_ioctl(mut w: World, c: u64, v: u64) -> i64 needs { K, std.Unsafe } {
     let sa: Vec<u8> = [2, 0, 0, 0]
     match c {
         0x8913 => { let fl = link_flags(w, n, i) & 0xffff; if put32(mut w, at_, fl) { 0 } else { -14 } }
-        0x8914 => { if !right_in(w, w.sp.nets[n].owner, 12) { return -1 }; let .Some(x) = get32(mut w, at_) else { return -14 }; link_switch(mut w, n, i, x & 1 != 0); card_told(mut w, n); 0 }
+        0x8914 => { if !right_in(w, w.sp.nets[n].owner, 12) { return -1 }; let .Some(x) = get32(mut w, at_) else { return -14 }; if x & 1 != 0 && !w.sp.nets[n].links[i].up { let rc = link_may(mut w, n, i); if rc < 0 { return rc.to_i64() } }; link_switch(mut w, n, i, x & 1 != 0); card_told(mut w, n); 0 }
         0x8923 => {
             if !right_in(w, w.sp.nets[n].owner, 12) { return -1 }
             let new: Vec<u8> = []
@@ -482,7 +489,7 @@ fn link_ioctl(mut w: World, c: u64, v: u64) -> i64 needs { K, std.Unsafe } {
             if rc < 0 { return rc }
             if c == 0x8924 {
                 let k = w.sp.nets[n].links[i].kind
-                if k == TUN { return -95 }
+                if k == TUN || k == WIREGUARD { return -95 }
                 if b[0] != 1 || b[1] != 0 { return -22 }
                 if b[2] & 1 != 0 || be(b, 2, 6) == 0 { return -99 }
                 w.sp.nets[n].links[i].mac = b[2..8].to_vec(); w.sp.nets[n].links[i].set_mac = true
@@ -547,14 +554,14 @@ fn place_what(w: World, net: u32, path: str) -> (u8, str) {
     if !lo { let .Some(j) = link_named(w, n, p[4]) else { return none }; i = j }
     if p.len() == 5 { return ('d', "") }
     let f = p[5].clone()
-    if f == "statistics" { return if p.len() == 6 { ('d', "") } else if one_of(p[6], DEV_COUNTS) { ('f', "0\n") } else { none } }
+    if f == "statistics" { return if p.len() == 6 { ('d', "") } else if one_of(p[6], DEV_COUNTS) { ('f', if lo { "0\n" } else { "${wg_counts(w, n, w.sp.nets[n].links[i].ix, p[6])}\n" }) } else { none } }
     if p.len() == 6 && one_of(f, DEV_FILES) {
         let x = if lo { Link { ix: 1, name: "lo", kind: 1, mac: zeros(6), up: w.sp.nets[n].on, mtu: w.sp.nets[n].lo_mtu } } else { w.sp.nets[n].links[i].clone() }
         let fl = if lo { if x.up { 9u32 } else { 8u32 } } else { link_flags(w, n, i) & 0xffff & ~0x40u32 }
         let runs = if lo { x.up } else { link_runs(w, n, i) }
-        return ('f', if f == "address" { "${mac_text(if lo { zeros(6) } else { link_mac(w, n, i) })}\n" } else if f == "broadcast" { if lo { "00:00:00:00:00:00\n" } else { "ff:ff:ff:ff:ff:ff\n" } } else if f == "addr_len" { if x.kind == TUN { "0\n" } else { "6\n" } } else if f == "carrier" { if !x.up { "" } else if runs { "1\n" } else { "0\n" } } else if f == "flags" { "0x${hex_small(fl.to_u64())}\n" }
-            else if f == "ifindex" { "${x.ix}\n" } else if f == "iflink" { "${if x.kind == VETH { x.peer } else if dev_rides(x.kind) { x.low } else { x.ix }}\n" } else if f == "mtu" { "${x.mtu}\n" } else if f == "tx_queue_len" { "${x.txq}\n" } else if f == "type" { if lo { "772\n" } else if x.kind == TUN { "65534\n" } else { "1\n" } } else if f == "speed" { if x.kind == VETH || runs { "10000\n" } else { "-1\n" } }
-            else if f == "operstate" { if lo || x.kind == DUMMY || x.kind == VXLAN || x.kind == TUN || x.kind == TAP { if x.up { "unknown\n" } else { "down\n" } } else if runs { if x.kind == BRIDGE && !x.had { "unknown\n" } else { "up\n" } } else if x.up && x.kind == VETH && x.far.to_u64() == n { "lowerlayerdown\n" } else { "down\n" } } else if f == "uevent" { "${if x.kind == BRIDGE || dev_rides(x.kind) || x.kind == BOND || x.kind == WIREGUARD { "DEVTYPE=${if x.kind == BRIDGE { "bridge" } else if x.kind == WIREGUARD { "wireguard" } else { dev_word(x.kind) }}\n" } else { "" }}INTERFACE=${x.name}\nIFINDEX=${x.ix}\n" } else if f == "ifalias" { "\n" } else if f == "dev_id" { "0x0\n" } else if f == "name_assign_type" { "3\n" } else { "0\n" })
+        return ('f', if f == "address" { "${mac_text(if lo { zeros(6) } else { link_mac(w, n, i) })}\n" } else if f == "broadcast" { if lo { "00:00:00:00:00:00\n" } else { "ff:ff:ff:ff:ff:ff\n" } } else if f == "addr_len" { if x.kind == TUN || x.kind == WIREGUARD { "0\n" } else { "6\n" } } else if f == "carrier" { if !x.up { "" } else if runs { "1\n" } else { "0\n" } } else if f == "flags" { "0x${hex_small(fl.to_u64())}\n" }
+            else if f == "ifindex" { "${x.ix}\n" } else if f == "iflink" { "${if x.kind == VETH { x.peer } else if dev_rides(x.kind) { x.low } else { x.ix }}\n" } else if f == "mtu" { "${x.mtu}\n" } else if f == "tx_queue_len" { "${x.txq}\n" } else if f == "type" { if lo { "772\n" } else if x.kind == TUN || x.kind == WIREGUARD { "65534\n" } else { "1\n" } } else if f == "speed" { if x.kind == VETH || runs { "10000\n" } else { "-1\n" } }
+            else if f == "operstate" { if lo || x.kind == DUMMY || x.kind == VXLAN || x.kind == TUN || x.kind == TAP || x.kind == WIREGUARD { if x.up { "unknown\n" } else { "down\n" } } else if runs { if x.kind == BRIDGE && !x.had { "unknown\n" } else { "up\n" } } else if x.up && x.kind == VETH && x.far.to_u64() == n { "lowerlayerdown\n" } else { "down\n" } } else if f == "uevent" { "${if x.kind == BRIDGE || dev_rides(x.kind) || x.kind == BOND || x.kind == WIREGUARD { "DEVTYPE=${if x.kind == BRIDGE { "bridge" } else if x.kind == WIREGUARD { "wireguard" } else { dev_word(x.kind) }}\n" } else { "" }}INTERFACE=${x.name}\nIFINDEX=${x.ix}\n" } else if f == "ifalias" { "\n" } else if f == "dev_id" { "0x0\n" } else if f == "name_assign_type" { "3\n" } else { "0\n" })
     }
     if lo { return none }
     if p.len() == 6 && w.sp.nets[n].links[i].far != 0 && (w.sp.nets[n].links[i].kind == TUN || w.sp.nets[n].links[i].kind == TAP) && (f == "tun_flags" || f == "owner" || f == "group") {
@@ -611,7 +618,7 @@ fn place_node(w: World, ino: u32) -> Node {
     Node { uid: own_.0, gid: own_.1, kind: if k == 'd' { N_DIR } else if k == 'l' { N_LINK } else { N_FILE }, mode: if q.1 == "/proc/net/xt_recent" { 0x16d } else if k == 'd' { 0x1ed } else if k == 'l' { 0x1ff } else if still { 0x124 } else { 0x1a4 }, nlink: if k == 0 { 0 } else { 1 }, mtime: w.boot, atime: w.boot, ctime: w.boot }
 }
 /// /proc/net/dev and /proc/net/route, when there is more than the loopback.
-fn devs_text(w: World, n: u64, first: str) -> str needs { K, std.Unsafe } { let s = first.clone(); for x in w.sp.nets[n].links { if x.kind == CARD { s.push(card_text(x.name)); continue }; s.push("${left(x.name, 6)}: ${left("0", 7)} ${left("0", 7)}    0    0    0     0          0         0 ${left("0", 8)} ${left("0", 7)}    0    0    0     0       0          0\n") }; s }
+fn devs_text(w: World, n: u64, first: str) -> str needs { K, std.Unsafe } { let s = first.clone(); for x in w.sp.nets[n].links { if x.kind == CARD { s.push(card_text(x.name)); continue }; s.push("${left(x.name, 6)}: ${left("${wg_counts(w, n, x.ix, "rx_bytes")}", 7)} ${left("${wg_counts(w, n, x.ix, "rx_packets")}", 7)} ${left("${wg_counts(w, n, x.ix, "rx_errors")}", 4)}    0    0     0          0         0 ${left("${wg_counts(w, n, x.ix, "tx_bytes")}", 8)} ${left("${wg_counts(w, n, x.ix, "tx_packets")}", 7)} ${left("${wg_counts(w, n, x.ix, "tx_errors")}", 4)}    0    0     0       0          0\n") }; s }
 fn hex_back(b: Vec<u8>) -> str { let v: u64 = 0; for i in 0..4u64 { if i < b.len() { v = v | b[i].to_u64() << (i * 8) } }; hx(v, 8, true) }
 fn ways_text(w: World, n: u64, first: str) -> str {
     let s = first.clone()
@@ -640,7 +647,7 @@ fn old_ip(mut w: World, n: u64, ix: u32, c: u64, v: Vec<u8>) -> i64 {
             new.len = len
         }
         new.cast = []
-        if new.len < 31 && w.sp.nets[n].links[i].kind != TUN { let all = cut_to(new.b, new.len); for k in 0..4u64 { all[k] = all[k] | ~cut_to([255, 255, 255, 255], new.len)[k] }; new.cast = all }
+        if new.len < 31 && w.sp.nets[n].links[i].kind != TUN && w.sp.nets[n].links[i].kind != WIREGUARD { let all = cut_to(new.b, new.len); for k in 0..4u64 { all[k] = all[k] | ~cut_to([255, 255, 255, 255], new.len)[k] }; new.cast = all }
     }
     if had is .Some(x) {
         let net = cut_to(x.b, x.len)

@@ -112,7 +112,7 @@ fn bond_by(w: World, n: u64, i: u64) -> u32 {
     best
 }
 /// A device becomes a port: it must be off, and is switched on; the first gives the bond its address, and all have that one from then on.
-fn bond_take(mut w: World, n: u64, i: u64, j: u64) -> i32 {
+fn bond_take(mut w: World, n: u64, i: u64, j: u64) -> i32 needs { K } {
     if w.sp.nets[n].links[i].up { return -1 }
     let k = w.sp.nets[n].links[i].kind
     if k == BOND || k == TUN || k == WIREGUARD { return -95 }
@@ -147,7 +147,7 @@ fn dev_info(w: World, n: u64, i: u64) -> Vec<u8> {
     o
 }
 /// A device is switched on or off: vlans on it go off with it, and can't be on without it.
-fn dev_switched(mut w: World, n: u64, ix: u32, on: bool) { if !on { for x in dev_kids(w, n, ix) { if w.sp.nets[x.0].links[x.1].kind == VLAN && w.sp.nets[x.0].links[x.1].aux & 4 == 0 { link_switch(mut w, x.0, x.1, false) } } } }
+fn dev_switched(mut w: World, n: u64, ix: u32, on: bool) needs { K } { if !on { for x in dev_kids(w, n, ix) { if w.sp.nets[x.0].links[x.1].kind == VLAN && w.sp.nets[x.0].links[x.1].aux & 4 == 0 { link_switch(mut w, x.0, x.1, false) } } } }
 fn dev_may(w: World, n: u64, i: u64) -> i32 {
     if w.sp.nets[n].links[i].kind != VLAN || w.sp.nets[n].links[i].aux & 4 != 0 { return 0 }
     let q = w.sp.nets[n].links[i].lnet.to_u64()
@@ -155,7 +155,7 @@ fn dev_may(w: World, n: u64, i: u64) -> i32 {
     -100
 }
 /// A device is gone, and with it all that rode on it.
-fn dev_gone(mut w: World, n: u64, ix: u32) {
+fn dev_gone(mut w: World, n: u64, ix: u32) needs { K } {
     while true { let k = dev_kids(w, n, ix); if k.len() == 0 { return }; let y = w.sp.nets[k[0].0].links[k[0].1].ix; link_drop(mut w, k[0].0, y) }
 }
 

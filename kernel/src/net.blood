@@ -143,6 +143,7 @@ fn net_send(mut w: World, f: u64, parts: [(u64, u64)], flags: u64, addr: u64, ad
     if !stream && sum > 65507 { return -90 }
     let n: i64 = 0
     if addr != 0 && !stream { n = addr_in(mut w, addr, addr_n, w.small + 1024); if n < 0 { return n } }
+    if !stream && w.wgs.len() > 0 { let r = net_aim_at(mut w, f, n > 0); if r < 0 { return r } }
     while true {
         let done = w.tasks[t].done
         if stream && done >= sum { return done.to_i64() }
@@ -208,6 +209,31 @@ fn net_take(mut w: World, f: u64, parts: [(u64, u64)], flags: u64, mut told: u32
     }
     0
 }
+/// The address at w.small + 1024.
+fn net_ad(w: World) -> Ad needs { K, std.Unsafe } { let b = raw_bytes(w.small + 1024, 28); let port = be(b, 2, 2).to_u32(); if b[1] == 2 { Ad { lo: V4 | be(b, 4, 4), port } } else { Ad { hi: be(b, 8, 8), lo: be(b, 16, 8), port } } }
+/// Before a socket of the first network speaks to `a`: when the way there is by WireGuard it is told to speak from that device's row, and never by the card. 1: it is so, 0: it is not, or an error.
+fn net_aim(mut w: World, f: u64, a: Ad, why: u32) -> i64 needs { K, std.Unsafe } {
+    if w.files[f].b & NET_ROW != 0 { return 1 }
+    if w.wgs.len() == 0 { return 0 }
+    let src = Ad {}
+    let there = net_reach(w, 0, a, mut src)
+    let r: i64 = if there >= INTO { wg_way(w, 0, there, Ad {}, src, a, why) } else { 0 }
+    if r < 0 { return r }
+    wg_speaks(w, w.files[f].a.to_i32(), r.to_u64())
+    if r > 0 { 1 } else { 0 }
+}
+/// The same for a datagram: `said` when its address stands at w.small + 1024, otherwise it goes to the one the socket is connected to.
+fn net_aim_at(mut w: World, f: u64, said: bool) -> i64 needs { K, std.Unsafe } {
+    if said { return net_aim(mut w, f, net_ad(w), 2) }
+    addr_room(w)
+    let h = w.files[f].a.to_i32()
+    if K.getpeername(h, w.small + 1024, w.small + 1200) != 0 { return 0 }
+    let r = net_aim(mut w, f, net_ad(w), 2)
+    if r <= 0 || w.files[f].b & NET_ROW != 0 { return r }
+    // the way may be another than when it was connected
+    let _ = K.connect(h, w.small + 1024, r32(w.small + 1200))
+    r
+}
 fn net_connect(mut w: World, f: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
     let t = w.cur
     let h = w.files[f].a.to_i32()
@@ -221,7 +247,10 @@ fn net_connect(mut w: World, f: u64, va: u64, n: u64) -> i64 needs { K, std.Unsa
     let k = addr_in(mut w, va, n, w.small + 1024)
     if k < 0 { return k }
     if k == 0 { let _ = K.connect(h, w.small + 1024, 16); return 0 } // forget the old address
-    if is_stream(w, f) {
+    let aim = net_aim(mut w, f, net_ad(w), if is_stream(w, f) { 1 } else { 0 })
+    if aim < 0 { return aim }
+    if is_stream(w, f) && aim > 0 { w.files[f].tried = true }
+    else if is_stream(w, f) {
         // what is on this machine stays inside: the Mac's own servers can't be reached from here
         let port: u32 = 0
         if walled_in(w) && !wall_port(w, (r8(w.small + 1026).to_u64() << 8) | r8(w.small + 1027).to_u64(), 2) { return -13 }
@@ -272,6 +301,7 @@ fn net_accept(mut w: World, f: u64, va: u64, len_at: u64, flags: u64) -> i64 nee
     if w.files[f].lis == 1 { return if w.files[f].flags & O_NONBLOCK != 0 { net_dry(mut w, f, IN); -11 } else { BLOCK } }
     addr_room(w)
     let h = K.accept(w.files[f].a.to_i32(), w.small + 1024, w.small + 1200)
+    while h >= 0 && w.wgs.len() > 0 && wg_clear(w, h, net_ad(w)) { let _ = K.close(h); w32(w.small + 1200, 28); h = K.accept(w.files[f].a.to_i32(), w.small + 1024, w.small + 1200) }
     if h < 0 { let e = host_error(); return if e == -11 { net_wait(mut w, f, IN, w.files[f].flags & O_NONBLOCK != 0) } else { e } }
     if !addr_out(mut w, va, len_at) { let _ = K.close(h); return -14 }
     let b = w.files[f].b

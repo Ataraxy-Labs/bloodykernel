@@ -842,6 +842,7 @@ fn step(mut w: World) needs { K, std.Unsafe } {
     let rc = if w.tasks[t].fill_to != 0 { if room_short(mut w) { 0 } else { fill_more(mut w) } } else if w.sp.any && (w.procs[me(w)].own.pid | w.procs[me(w)].own.user) != 0 { boxed_front(mut w, nr) } else { front(mut w, nr) }
     w.in_call = false
     w.may_pour = false
+    if w.wgs.len() > 0 && K.wg_owed() != 0 { wg_turn(mut w) } // what it sent through WireGuard goes now
     // memory the call needs isn't there yet: it is asked again
     if w.uf_held { w.uf_held = false; rc = BLOCK }
     w.may_hold = false
@@ -941,6 +942,7 @@ fn alarms(mut w: World) -> u64 needs { K, std.Unsafe } {
     } }
     if w.holding > 0 { next = first_of(next, held_look(mut w, now)) }
     if w.blocks3 { next = first_of(next, pk_look(mut w, now)) }
+    if w.wgs.len() > 0 { next = first_of(next, wg_alarm(mut w, now)) }
     let part_ = held_from(w)
     next = first_of(next, cold_look(mut w, now))
     held_part(mut w, 1, part_)

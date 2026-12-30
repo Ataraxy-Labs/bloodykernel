@@ -46,6 +46,8 @@ const HAS_MOST: u64 = 48
     via: u64 = 0
     /// the port it had there, for when it goes through a tunnel
     want: u64 = 0
+    /// the row it was told to speak from, whatever the ways say: that of a WireGuard device
+    row: u64 = 0
     pnext: u32 = 0, qnext: u32 = 0
     // a listener's queue of finished connections, and a connection's listener
     head: u32 = 0, tail: u32 = 0, queued: u32 = 0, half: u32 = 0, backlog: u32 = 0, parent: u32 = 0, next: u32 = 0
@@ -501,7 +503,7 @@ fn scale_for() -> u64 { 7 }
 fn tcp_settle(mut s: Plug, o: Opts, inside: bool) needs { Nic, std.Unsafe } {
     let m = if o.mss == 0 { 536 } else { std.num.max(o.mss, 88) }
     m = std.num.min(m, if inside { 65495u64 } else { mtu_of(s.pl) - 40 })
-    if !is4(s.ph, s.pl) { m = std.num.min(m, 65475) }
+    if !is4(s.ph, s.pl) { m = std.num.min(m, if inside { 65475 } else { mtu_of(s.pl) - 60 }) }
     s.sacks = o.sack_ok
     s.stamps = o.stamp
     if o.stamp { s.recent = o.val; s.recent_at = Nic.since(); m -= 12 }

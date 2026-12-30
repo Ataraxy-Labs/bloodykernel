@@ -578,6 +578,7 @@ static int told_time(void) {
 // A machine that was put aside, or a copy, wakes with the counter and KVM's clock where they stood, so the time of day is late by as long as it lay. KVM writes its clock page anew then, and asked
 // again (MSR 0x4b564d00) it says when, by the host's day, that clock would have stood at 0. Asked only after the page or the generation changed. Small differences are the two clocks of the host
 // drifting apart: those are left alone, as whoever keeps the time in here (chrony) sees to them. Called with the lock in hand. 1: the time of day has moved.
+u kern_copy_no(void) { return generation ? generation[0] : 0; } // another one in every copy of a machine that was put aside
 int kern_clock_turned(void) { static u page_[2], gen_, at_; static int met; if (!clock_page) return 0;
   u g = generation ? generation[0] : 0, t = clock_page[1], s = clock_page[2]; if (met && g == gen_ && t == page_[0] && s == page_[1]) return 0;
   const volatile U *v = (const volatile U *)clock_page; U a = v[0]; if (a & 1) return 0; __atomic_thread_fence(2); t = clock_page[1]; s = clock_page[2]; U mul = v[6]; int shift = *(const volatile signed char *)&v[7]; __atomic_thread_fence(2); if (v[0] != a) return 0; // it is being written
@@ -660,12 +661,12 @@ int kern_all_less(U *r) { v4u one = {1, 1, 1, 1}, two = {2, 2, 2, 2}, low = {0, 
 u kern_heap(void) { return heap_size; } u kern_used(void) { return used; }
 // descriptor 0 is the serial line, those from SOCK on are sockets of ip.blood, which also says when it next has to be asked
 #define SOCK 0x1000000
-extern int kern_so_ready(int); extern void kern_ip_turn(void); extern u kern_ip_due(void); extern int kern_so_close(int);
+extern int kern_so_ready(int), kern_wg_owed(void); extern void kern_ip_turn(void); extern u kern_ip_due(void); extern int kern_so_close(int);
 int poll(U *p, U n, int ms) {
   u end = since() + ms * 1000000ul, t;
   for (;;) { int k = 0, line = 0; answer(); kern_ip_turn();
     for (U i = 0; i < n; i++) { U want = p[2 * i + 1] & 0xffff, r = 0; int fd = p[2 * i]; if (fd >= SOCK) r = kern_so_ready(fd) & (want | 0x418); else { line = 1; if (heard()) r = 1; } p[2 * i + 1] = want | r << 16; k += r != 0; }
-    if (k) return k; if ((t = since()) >= end) return 0;
+    if (k) return k; if ((t = since()) >= end || kern_wg_owed()) return 0;
     u d = end - t, w = kern_ip_due(); if (line && d > 50000000) d = 50000000; // its interrupt wakes us, this is only for a machine that has none
     w = w > t ? w - t : 2000; if (d > w) d = w; if (d > 100000000) d = 100000000; nap(d < 2000 ? 2000 : d); } }
 // What the devices have to say. Their interrupts all go to the first processor, which counts them (boot.S). If it has no time, the seat that
