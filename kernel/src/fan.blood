@@ -256,7 +256,8 @@ fn sys_fan_mark(mut w: World, fd: u64, flags0: u64, mask: u64, dir: u64, path: u
 }
 fn put_le(mut b: Vec<u8>, v: u64, n: u64) { for k in 0..n { b.push((v >> (k * 8) & 255).to_u8()) } }
 /// The number a file goes by: what name_to_handle_at gives too.
-fn fan_handle(mut w: World, ino: u32, mut b: Vec<u8>) needs { K, std.Unsafe } { put_le(mut b, 12, 4); put_le(mut b, 1, 4); put_le(mut b, ino.to_u64(), 4); put_le(mut b, HANDLE ^ w.node(ino).gen.to_u64() << 40, 8) }
+fn handle_given(mut w: World, ino: u32) needs { K, std.Unsafe } { if ino & PROC == 0 { let n = w.nodes.get(ino.to_u64()); if n.disk != 0 && !n.handled { n.handled = true; w.nodes.put(mut w.heap, ino.to_u64(), n) } } }
+fn fan_handle(mut w: World, ino: u32, mut b: Vec<u8>) needs { K, std.Unsafe } { handle_given(mut w, ino); put_le(mut b, 12, 4); put_le(mut b, 1, 4); put_le(mut b, ino.to_u64(), 4); put_le(mut b, HANDLE ^ w.node(ino).gen.to_u64() << 40, 8) }
 /// Marks a handle as one of ours; open_by_handle_at looks for it.
 const HANDLE: u64 = 0x626c6f6f64
 const FSID: u64 = 0x646f6f6c62

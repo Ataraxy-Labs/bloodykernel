@@ -8,7 +8,7 @@ namespace kern
 /// A stretch of a file: blocks `at` to `at + n` of it lie at `to` on the disk. `raw`: they were set aside and hold nothing yet.
 @derive(Copy) pub struct Ext { at: u64, n: u64, to: u64, raw: bool }
 /// What is remembered about a file or folder that belongs to a disk.
-pub struct Kept { fs: u64, node: u32, ino: u32, hot: bool, up: u32, known: bool, exts: Vec<Ext>, tree: Vec<u64>, dirty: Vec<Strip>, ndirty: u64, listed: Vec<Strip>, attrs: Vec<Attr>, attrs_known: bool, attrs_hot: bool, sectors: u64 = 0, gone_: Vec<Strip> = [], holes: Vec<(u64, u64)> = [], fat: Vec<u8> = [], links: u32 = 0, asked: Vec<(u64, u64)> = [], shifted: bool = false, bare: bool = false } // asked: blocks from, to of the file that are to have a place though nothing was written there (fallocate). links: what a folder of ext4 says, itself, its dot and the ".." of each folder in it; 1 is too many to count, 0 not known. holes: blocks of the disk it no longer has, given back with the next update
+pub struct Kept { fs: u64, node: u32, ino: u32, hot: bool, up: u32, known: bool, exts: Vec<Ext>, tree: Vec<u64>, dirty: Vec<Strip>, ndirty: u64, listed: Vec<Strip>, attrs: Vec<Attr>, attrs_known: bool, attrs_hot: bool, sectors: u64 = 0, gone_: Vec<Strip> = [], holes: Vec<(u64, u64)> = [], fat: Vec<u8> = [], links: u32 = 0, asked: Vec<(u64, u64)> = [], shifted: bool = false, bare: bool = false, read: bool = false } // read: it was on the disk before anybody here saw it (disk_no). asked: blocks from, to of the file that are to have a place though nothing was written there (fallocate). links: what a folder of ext4 says, itself, its dot and the ".." of each folder in it; 1 is too many to count, 0 not known. holes: blocks of the disk it no longer has, given back with the next update
 pub struct Disk {
     few: bool = false, // no more than 65000 links for a folder: this disk has no word for "too many"
     k: i32, on: bool, raw: bool, fixed: bool, bs: u64, blocks: u64, groups: u64, per: u64, iper: u64, isz: u64, first: u64, dsz: u64, sbb: u64, sbo: u64, sums: bool, gsum: bool, seed: u32
@@ -34,6 +34,8 @@ pub struct Disk {
     fat: u64 = 0
     /// where the disk's own bookkeeping lies, in order: (from, to). Nothing a file claims may lie there
     zones: Vec<(u64, u64)> = []
+    /// numbers programs were told for files that were made here and forgotten since: from which inode, how many, and the first one's number (x86/fold.blood)
+    told: Vec<(u32, u32, u64)> = []
 }
 pub struct Disks { all: Vec<Disk>, kept: Vec<Kept>, hot: Vec<u32>, next: u64
     /// files without a name that somebody still has open: they keep their place on the disk until the last one lets go. `leaving`: the disk that is taken off now, plus one
@@ -83,6 +85,8 @@ pub struct Disks { all: Vec<Disk>, kept: Vec<Kept>, hot: Vec<u32>, next: u64
     spare_: Spare
     /// tidied.blood
     tidy: Tidy
+    /// fold.blood: `names=stay` on the command line; how many files were left the last time; a row of files and one of names that are gone
+    fold_off: bool = false, fold_tease: u64 = 0, folded: u64 = 0, folded_n: u64 = 0, no_nodes: u64 = 0, no_dents: u64 = 0
     /// blocks of the bookkeeping: the lumps they lie in, and the free places there
     lumps_on: bool = true, blocks_go: bool = true, lumps: Vec<u64> = [], lump_free: Vec<u64> = []
 }
@@ -797,7 +801,7 @@ fn disk_node(mut w: World, d: u64, ino: u32, up: u32) -> u32 needs { K, std.Unsa
     let size = r32(p + 4).to_u64() | (if kind == N_FILE { r32(p + 0x6c).to_u64() << 32 } else { 0 })
     let wide = w.disks.all[d].isz > 128 && r16(p + 128) >= 16
     let n = Node { kind, loaded: kind != N_DIR, mode: m & 0xfff, uid: r16(p + 2).to_u32() | r16(p + 0x78).to_u32() << 16, gid: r16(p + 0x18).to_u32() | r16(p + 0x7a).to_u32() << 16, nlink: if kind == N_DIR { 1 } else { r16(p + 0x1a).to_u32() }, size: std.num.min(size, MOST),
-        atime: disk_time(p, 8, if wide { 0x8c } else { 0 }), ctime: disk_time(p, 12, if wide { 0x84 } else { 0 }), mtime: disk_time(p, 16, if wide { 0x88 } else { 0 }) }
+        atime: disk_time(p, 8, if wide { 0x8c } else { 0 }), ctime: disk_time(p, 12, if wide { 0x84 } else { 0 }), mtime: disk_time(p, 16, if wide { 0x88 } else { 0 }), btime: if w.disks.all[d].isz > 128 && r16(p + 128) >= 24 { disk_time(p, 0x90, 0x94) } else { 0 } }
     if kind == N_FILE { n.host_len = n.size }
     if kind == N_FILE || kind == N_DIR { n.marks = r32(p + 0x20) & 0xf8 } // chattr's words have the same places here
     if kind == N_CHAR || kind == N_BLOCK { n.rdev = r32(p + 0x28); if n.rdev == 0 { let v = r32(p + 0x2c); n.rdev = v >> 8 & 0xfff << 8 | v & 255 } }
@@ -813,7 +817,7 @@ fn disk_node(mut w: World, d: u64, ino: u32, up: u32) -> u32 needs { K, std.Unsa
         w8(a + n.size, 0)
         n.link = a
     }
-    let at_ = kept_new(mut w, Kept { fs: d, node: 0, ino, hot: false, up, known: false, exts: [], tree: [], dirty: [], ndirty: 0, listed: [], attrs: [], links: if kind == N_DIR { r16(p + 0x1a).to_u32() } else { 0 }, attrs_known: false, attrs_hot: false, sectors: r32(p + 0x1c).to_u64() | r16(p + 0x74).to_u64() << 32 })
+    let at_ = kept_new(mut w, Kept { fs: d, node: 0, ino, hot: false, up, known: false, exts: [], tree: [], dirty: [], ndirty: 0, listed: [], attrs: [], links: if kind == N_DIR { r16(p + 0x1a).to_u32() } else { 0 }, attrs_known: false, attrs_hot: false, read: true, sectors: r32(p + 0x1c).to_u64() | r16(p + 0x74).to_u64() << 32 })
     n.disk = at_.to_u32() + 1
     acl_from_disk(mut w, at_, mut n)
     let i = node_new(mut w, n)
@@ -1213,7 +1217,8 @@ fn disk_forget(mut w: World, on: Vec<bool>) needs { K, std.Unsafe } {
         // a served file is known by the number its program gave it
         let ino = if w.disks.all[d].us != 0 { if w.disks.kept[s].tree.len() > 0 { w.disks.kept[s].tree[0] } else { 0 } } else { w.disks.kept[s].ino.to_u64() }
         if ino != 0 && w.disks.all[d].nodes.lookup(ino) == .Some(i.to_u32()) { let _ = w.disks.all[d].nodes.remove(ino) }
-        if n.pages != 0 { drop_node(mut w, i.to_u32()); n = w.nodes.get(i) }
+        // nothing about it changes: only its pages go (disk_note)
+        if n.pages != 0 { let was = w.disks.all[d].busy; w.disks.all[d].busy = true; drop_node(mut w, i.to_u32()); w.disks.all[d].busy = was; n = w.nodes.get(i) }
         n.disk = 0
         w.nodes.put(mut w.heap, i, n)
         w.disks.kept[s] = Kept { fs: d, node: 0, ino: 0, hot: w.disks.kept[s].hot, up: 0, known: true, exts: [], tree: [], dirty: [], ndirty: 0, listed: [], attrs: [], attrs_known: true, attrs_hot: false }
@@ -1666,7 +1671,7 @@ fn inode_out(mut w: World, s: u64) needs { K, std.Unsafe } {
     w16(p + 2, (n.uid & 0xffff).to_u16()); w16(p + 0x78, (n.uid >> 16).to_u16()); w16(p + 0x18, (n.gid & 0xffff).to_u16()); w16(p + 0x7a, (n.gid >> 16).to_u16())
     let wide = w.disks.all[d].isz > 128 && r16(p + 128) >= 16
     time_out(p, 8, if wide { 0x8c } else { 0 }, n.atime); time_out(p, 12, if wide { 0x84 } else { 0 }, n.ctime); time_out(p, 16, if wide { 0x88 } else { 0 }, n.mtime)
-    if fresh_ && w.disks.all[d].isz > 128 && r16(p + 128) >= 24 { time_out(p, 0x90, 0x94, n.ctime) }
+    if fresh_ && w.disks.all[d].isz > 128 && r16(p + 128) >= 24 { time_out(p, 0x90, 0x94, n.btime) }
     if n.kind != N_DIR { w16(p + 0x1a, std.num.min(n.nlink, 65000).to_u16()) }
     if n.kind == N_FILE { w32(p + 4, low32(n.size)); w32(p + 0x6c, (n.size >> 32).to_u32()) }
     if fresh_ && (n.kind == N_CHAR || n.kind == N_BLOCK) { w32(p + 0x28, n.rdev) }
@@ -2199,7 +2204,7 @@ fn disk_sb(mut w: World, kind: str, src: str, opts: str) -> i64 needs { K, std.U
 }
 fn sb_disk(mut w: World, id: u32) needs { K, std.Unsafe } { let k = disk_of(w, w.root); if k > 0 { w.sbs[id.to_u64()].minor = disk_minor(w, w.disks.all[k - 1].k); w.sbs[id.to_u64()].ro = w.disks.all[k - 1].fixed } }
 /// Nothing shows this disk any more.
-fn disk_left(mut w: World, root: u32) needs { K, std.Unsafe } { let k = disk_of(w, root); if k > 0 && root != w.root && w.disks.all[k - 1].root == root { if w.disks.all[k - 1].us != 0 { us_off(mut w, k - 1) } else if w.disks.all[k - 1].sq != 0 { sq_off(mut w, k - 1) } else { let _ = disk_off(mut w, k - 1); d_forget(mut w, k - 1) }; w.disks.all[k - 1].nodes = std.Map.new<u64, u32>(); if w.disks.loops.len() > 0 { loops_tidy(mut w) } } }
+fn disk_left(mut w: World, root: u32) needs { K, std.Unsafe } { let k = disk_of(w, root); if k > 0 && root != w.root && w.disks.all[k - 1].root == root { if w.disks.all[k - 1].us != 0 { us_off(mut w, k - 1) } else if w.disks.all[k - 1].sq != 0 { sq_off(mut w, k - 1) } else { let _ = disk_off(mut w, k - 1); d_forget(mut w, k - 1) }; w.disks.all[k - 1].nodes = std.Map.new<u64, u32>(); w.disks.all[k - 1].told = []; if w.disks.loops.len() > 0 { loops_tidy(mut w) } } }
 fn root_disk(w: World) -> str needs { K, std.Unsafe } { let k = disk_of(w, w.root); if k == 0 { "" } else { "/dev/${disk_word(w, w.disks.all[k - 1].k)}" } }
 fn letter(k: i32) -> str { std.text.from_utf8_lossy([(97 + k).to_u8()]) }
 /// The folder of devices made at the start, wherever it is mounted.

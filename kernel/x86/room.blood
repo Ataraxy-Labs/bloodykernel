@@ -56,7 +56,8 @@ fn meminfo(mut w: World) -> str needs { K, std.Unsafe } {
     for e in w.disks.all { dirty += e.dirties * 4 }
     let used = less(all, free + files)
     // what a program can have without another one having to go: not what the kernel keeps for itself, nor the last air
-    let can = if w.air_old { free + files + loose } else { less((pages_left(w) + K.kern_spares() + K.kern_loose()) * 4 + files, (ours_least(w) + last_air(w)) * 4) }
+    let names = std.num.min(names_kb(w), less(all, free + files + loose))
+    let can = names + if w.air_old { free + files + loose } else { less((pages_left(w) + K.kern_spares() + K.kern_loose()) * 4 + files, (ours_least(w) + last_air(w)) * 4) }
     "${mem_row("MemTotal", all)}${mem_row("MemFree", free)}${mem_row("MemAvailable", std.num.min(all, can))}${mem_row("Buffers", 0)}${mem_row("Cached", std.num.min(files + ram_kb(w), less(all, free)))}${mem_row("SwapCached", 0)}${mem_row("Active", used)}${mem_row("Inactive", files)}${mem_row("SwapTotal", swap_kb(w))}${mem_row("SwapFree", swap_kb(w) - swap_used(w))}${mem_row("Dirty", dirty)}${more_rows(w, all, files)}"
 }
 fn ram_kb(w: World) -> u64 { let n: u64 = 0; for x in w.sbs { n += x.used * 4 }; n }
@@ -64,7 +65,8 @@ fn more_rows(w: World, all: u64, files: u64) -> str needs { K, std.Unsafe } {
     let c = counted(w)
     let s = ""
     let zero: u64 = 0
-    for x in [("Active(anon)", c.anon), ("Inactive(anon)", zero), ("Active(file)", zero), ("Inactive(file)", files), ("AnonHugePages", wide_all(w)), ("Writeback", zero), ("AnonPages", c.anon), ("Mapped", c.mapped), ("Shmem", ram_kb(w)), ("KReclaimable", zero), ("Slab", c.slab), ("SReclaimable", zero), ("SUnreclaim", c.slab), ("Unevictable", c.locked), ("Mlocked", c.locked),
+    let names = std.num.min(names_kb(w), c.slab)
+    for x in [("Active(anon)", c.anon), ("Inactive(anon)", zero), ("Active(file)", zero), ("Inactive(file)", files), ("AnonHugePages", wide_all(w)), ("Writeback", zero), ("AnonPages", c.anon), ("Mapped", c.mapped), ("Shmem", ram_kb(w)), ("KReclaimable", names), ("Slab", c.slab), ("SReclaimable", names), ("SUnreclaim", c.slab - names), ("Unevictable", c.locked), ("Mlocked", c.locked),
         ("CommitLimit", all / 2), ("Committed_AS", c.asked)] { s.push(mem_row(x.0, x.1)) }
     s
 }
@@ -144,6 +146,8 @@ fn look_for_room(mut w: World) -> bool needs { K, std.Unsafe } {
     let files = w.disks.queue.len() - w.disks.head
     if files > w.disks.total / 16 { w.disks.back = 0 }
     if left < keep * 2 && w.disks.back > 2 * std.num.max(files, 1024) { w.disks.back = 0; short = true; over_ = true }
+    // names and facts of files that can be read again from their disk
+    if (short || left < keep * 2) && names_many(w) { names_fold(mut w); left = squeeze(mut w, keep * 2, true); w.disks.back = 0; short = left < last; over_ = false }
     // old pages of programs, where there is somewhere to write them
     if short || left < keep * 2 { if swap_out(mut w, keep * 3 - std.num.min(left, keep * 2), 0) > 0 { left = pages_left(w); w.disks.back = 0; short = left < last } }
     if short && blocks_drop(mut w) { left = squeeze(mut w, keep * 2, true); short = left < last }

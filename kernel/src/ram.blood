@@ -170,6 +170,28 @@ fn Heap.alloc(mut h: Heap, bytes: u64) -> u64 needs { K } {
     h.at += n
     a
 }
+/// How long the pieces in row `r` are (row_of).
+fn row_bytes(r: u64) -> u64 { if r <= 32 { return r * 8 }; let k = 32u64 << ((r - 33) / 4); (k + ((r - 33) % 4 + 1) * (k / 4)) * 8 }
+/// Pages in which there is nothing but free pieces go back. The pieces stay in their rows: whoever gets one writes to it first, and then such a page comes anew.
+fn Heap.thin(mut h: Heap) needs { K } {
+    let line = in_order(h.all.len(), { a, b => h.all[a].0 > h.all[b].0 })
+    let first: Vec<u64> = []
+    for i in line { if h.all[i].1 == HEAP { first.push(h.all[i].0) } }
+    if first.len() == 0 { return }
+    let free: Vec<u16> = Vec.filled(first.len() * (HEAP / PG), 0)
+    let k: u64 = 0
+    for r in 0..h.rows.len() {
+        let n = row_bytes(r)
+        for p in h.rows[r] {
+            // the stretch it lies in: most often the one of the piece before
+            if p < first[k] || p >= first[k] + HEAP { let lo: u64 = 0; let hi = first.len(); while hi - lo > 1 { let m = (lo + hi) / 2; if first[m] <= p { lo = m } else { hi = m } }; k = lo }
+            let at_ = p - first[k]
+            let end = at_ + n
+            while at_ < end { let e = std.num.min((at_ / PG + 1) * PG, end); let q = k * (HEAP / PG) + at_ / PG; free[q] = free[q] + (e - at_).to_u16(); at_ = e }
+        }
+    }
+    for q in 0..free.len() { if free[q].to_u64() == PG { let _ = K.madvise(first[q / (HEAP / PG)] + q % (HEAP / PG) * PG, PG, 4) } }
+}
 /// A copy of `b` with a zero after it.
 fn Heap.bytes(mut h: Heap, b: [u8]) -> u64 needs { K } {
     let a = h.alloc(b.len() + 1)

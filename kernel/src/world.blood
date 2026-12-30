@@ -54,8 +54,14 @@ pub struct World {
     /// how many shared tables got a name, and for which places in /proc something may have a node of /proc in hand (proc_named)
     shares: u32 = 0, pid_named: Vec<u64> = [], new_no: u32 = 0
     next_key: u32 = 0
+    /// no file that is gone was given out under its number more often, as far as nobody remembers how often it was (x86/fold.blood)
+    gen_low: u32 = 0
     spare_dents: Vec<u32> = []
     made: u64 = 0
+    /// files that are gone since tidy_files ran: what was known about them is still there
+    dead_n: u64 = 0
+    /// when they were looked for the last time, in ticks (names_dead)
+    dead_at: u64 = 0
     sweep_at: u64 = 4096
     host_fds: u64 = 0
     file_low: u64 = 1 // no open file before this one is free

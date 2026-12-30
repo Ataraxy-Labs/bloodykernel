@@ -164,7 +164,9 @@ fn tidy_spaces(mut w: World) needs { K, std.Unsafe } {
 
 /// Records of files and names nobody leads to any more are used again. What is in use is found from everything that can hold a file: programs, open files,
 /// mounts, watches and so on; from there down every folder, and up to where a file lies. It runs between two calls, once as many were made as are in use.
-fn tidy_files(mut w: World) needs { K, std.Unsafe } {
+/// With `fold` the folders of disks go too in which nothing is in use, with `back` the rows in which nothing is left (x86/fold.blood).
+fn tidy_files(mut w: World, fold: bool, back: bool) needs { K, std.Unsafe } {
+    if back { gens_up(w) }
     opens_all(mut w)
     w.made = 0
     if w.saves.len() > 0 || w.rec_on || w.forked || w.base_ino != 0 { return }
@@ -172,19 +174,32 @@ fn tidy_files(mut w: World) needs { K, std.Unsafe } {
     let on_d: Vec<bool> = Vec.filled(w.dents.len, false)
     let todo = files_held(w)
     disk_held(mut w, mut todo)
+    // folders all of whose names stay; without `fold` that is every one
+    let whole: Vec<u32> = []
+    let wide: Vec<bool> = if fold { Vec.filled(w.nodes.len, false) } else { [] }
+    if fold { fold_held(w, mut todo, mut whole) }
     for i in 1..w.nodes.len { let n = w.nodes.get(i); if n.opens > 0 && n.seq != GONE { todo.push(i.to_u32()) } }
     let live: u64 = 0
-    while todo.try_pop() is .Some(i) {
+    while true {
+        if whole.try_pop() is .Some(d) {
+            if d == 0 || d & PROC != 0 || d.to_u64() >= wide.len() || wide[d.to_u64()] { continue }
+            wide[d.to_u64()] = true
+            let e = w.nodes.get(d.to_u64()).first
+            while e != 0 { on_d[e.to_u64()] = true; let x = w.dents.get(e.to_u64()); todo.push(x.ino); e = x.sib }
+            continue
+        }
+        let .Some(i) = todo.try_pop() else { break }
         if i == 0 || i & PROC != 0 || i.to_u64() >= on.len() || on[i.to_u64()] { continue }
         on[i.to_u64()] = true
         live += 1
         let n = w.nodes.get(i.to_u64())
         if n.seq == GONE { let b = std.bytes.of_str("kern: the number of a file that is gone, $i, is still in use\n"); let _ = K.write_all(2, b); continue }
         todo.push(n.same)
-        if n.dent != 0 { on_d[n.dent.to_u64()] = true; todo.push(w.dents.get(n.dent.to_u64()).parent) }
+        if n.dent != 0 { let up = w.dents.get(n.dent.to_u64()).parent; on_d[n.dent.to_u64()] = true; todo.push(up); if fold { whole.push(up) } }
         if n.kind != N_DIR { continue }
         todo.push(n.parent)
         if n.ov != 0 { let f = n.ov.to_u64() - 1; todo.push(w.folds[f].up); for x in w.folds[f].lows { todo.push(x) } }
+        if fold { if !may_fold(w, n) { whole.push(i) }; continue }
         let e = n.first
         while e != 0 { on_d[e.to_u64()] = true; let x = w.dents.get(e.to_u64()); todo.push(x.ino); e = x.sib }
     }
@@ -195,6 +210,7 @@ fn tidy_files(mut w: World) needs { K, std.Unsafe } {
     }
     if w.attrs.len() > 0 { let gone: Vec<u32> = []; for k in w.attrs.keys() { if k & PROC == 0 && !on[k.to_u64()] { gone.push(k) } }; for k in gone { let _ = w.attrs.remove(k) } }
     w.hints.retain({ x => x.0 & PROC != 0 || x.0.to_u64() >= on.len() || on[x.0.to_u64()] })
+    if fold { fold_all(mut w, on, wide) }
     disk_forget(mut w, on)
     w.spare_dents.clear()
     let i = w.dents.len
@@ -213,10 +229,12 @@ fn tidy_files(mut w: World) needs { K, std.Unsafe } {
         w.spare_dents.push(i.to_u32())
     }
     w.spare_nodes.clear()
+    let dead: u64 = 0
     i = w.nodes.len
     while i > 1 {
         i -= 1
-        if on[i] { continue }
+        // one that is gone here and not yet on its disk
+        if on[i] { if back { let n = w.nodes.get(i); if n.nlink == 0 && n.opens == 0 && n.disk != 0 { dead += 1 } }; continue }
         let n = w.nodes.get(i)
         if n.seq != GONE {
             if n.pages != 0 { drop_node(mut w, i.to_u32()) }
@@ -228,6 +246,8 @@ fn tidy_files(mut w: World) needs { K, std.Unsafe } {
         w.spare_nodes.push(i.to_u32())
     }
     w.sweep_at = std.num.max(4096, live)
+    w.dead_n = dead
+    if back { rows_back(mut w, on, on_d) }
     // folders of overlays that are gone, once no file says it is one of them
     if w.overs.len() > 0 {
         let has_: Vec<bool> = Vec.filled(w.folds.len(), false)
