@@ -334,3 +334,6 @@ T('memory moved', moved)
 def sure(): # what a mapping must know, or be refused
     f = os.open('sync', 0x42, 0o600); os.write(f, b'x' * 4096); r, w = os.pipe(); return [sc(9, 0, 4096, 3, k, f, 0) if isinstance(sc(9, 0, 4096, 3, k, f, 0), str) else 'ok' for k in (3, 0x80003, 0x4003, 1)], sc(9, 0x20000000, 4096, 3, 0x100013, f, 0), sc(9, 0, 4096, 1, 1, w, 0), sc(9, 0, 4096, 1, 1, r, 0), sc(9, 0, 4096, 3, 1, r, 0)
 T('mappings that must be sure', sure)
+def shared_word(): # FUTEX_WAKE_OP looks at both words before it changes the second
+    v = ctypes.c_uint32(7); m = sc(9, 0, 4096, 0, 0x22, -1, 0); return [(sc(202, a, op, 1, 1, ctypes.byref(v), 0x01001001), v.value) for a, op in ((m, 5), (-4096, 5), (-4096, 0x85), (A(st), 5))]
+T('a wake with a change', shared_word)

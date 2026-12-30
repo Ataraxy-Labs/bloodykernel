@@ -608,10 +608,12 @@ fn futex_key(mut w: World, va: u64, shared: bool) -> (u64, u64) {
 }
 /// A place for every word of a page: whether anybody may wait on a word there, in whatever program. Two mappings of a file differ only above that.
 fn futex_mark(mut w: World, va: u64) needs { std.Unsafe } { let k = va >> 2 & 1023; let was = w.futex_at[k / 64]; w.futex_at[k / 64] = was | 1 << k % 64; if w.futex_at[k / 64] != was { futex_said(mut w, k / 64) } }
+/// A private word is only a number for whoever does not read it; one that others may share has to be there.
+fn futex_here(mut w: World, va: u64, private: bool) -> bool needs { K, std.Unsafe } { if private { va < LIMIT } else { get32(mut w, va).is_some() } }
 /// Wakes one who waits at `va`... or finds out quickly that nobody does. A private word is only a number here: nobody looks whether there is memory, as in Linux.
 fn futex_plain(mut w: World, va: u64, most: u64, private: bool) -> i64 needs { K, std.Unsafe } {
     if va & 3 != 0 { return -22 }
-    if private { if va >= LIMIT { return -14 } } else if get32(mut w, va).is_none() { return -14 }
+    if !futex_here(mut w, va, private) { return -14 }
     futex_wake(mut w, va, most & 0xffffffff, 0xffffffff)
 }
 fn futex_wake(mut w: World, va: u64, most: u64, bits: u32) -> i64 needs { K, std.Unsafe } {
@@ -680,7 +682,7 @@ fn sys_futex(mut w: World, va: u64, op: u64, val: u32, time: u64, va2: u64, val3
         return hold_on(mut w, wait, 0)
     }
     if what == 1 { return futex_plain(mut w, va, std.num.max(val, 0).to_u64(), op & 128 != 0) }
-    if what == 10 { if val3 == 0 { return -22 }; if get32(mut w, va).is_none() { return -14 }; return futex_wake(mut w, va, std.num.max(val, 0).to_u64(), if what == 10 { val3 } else { 0xffffffff }) }
+    if what == 10 { if val3 == 0 { return -22 }; if !futex_here(mut w, va, op & 128 != 0) { return -14 }; return futex_wake(mut w, va, std.num.max(val, 0).to_u64(), if what == 10 { val3 } else { 0xffffffff }) }
     if what == 3 || what == 4 {
         if val >> 31 != 0 || time.to_u32() >> 31 != 0 || va2 & 3 != 0 { return -22 }
         let .Some(v) = get32(mut w, va) else { return -14 }
@@ -697,6 +699,7 @@ fn sys_futex(mut w: World, va: u64, op: u64, val: u32, time: u64, va2: u64, val3
     }
     if what == 5 {
         if va2 & 3 != 0 { return -22 }
+        if !futex_here(mut w, va, op & 128 != 0) { return -14 } // before the other word changes
         // both numbers have a sign: 0xfff is minus one
         let arg_ = ((val3 << 8).to_i32() >> 20).to_u32()
         let cmp = ((val3 << 20).to_i32() >> 20).to_u32()
