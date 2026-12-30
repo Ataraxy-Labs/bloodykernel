@@ -375,6 +375,7 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
         return sum.to_i64()
     }
     if is_any(to) { to = Ad { port: to.port, ..near(to) } }
+    if fam == 10 && !is_v4(to) { let ix = (opt_get(w, s, 41, 50) ?? (0u64, 0u64)).0.to_u32(); if ix != 0 && group_link(w, s, ix, 0) == 0 { return -101 } }
     if is_group(to) {
         // out by the interface it chose, or the one of its own address; there is no other way to a group here
         let ix: u32 = if opt_get(w, s, if is_v4(to) { 0 } else { 41 }, if is_v4(to) { 32 } else { 17 }) is .Some(v) { v.1.to_u32() } else { 0 }
@@ -1097,7 +1098,19 @@ fn so_set(mut w: World, s: u64, level: u64, name: u64, va: u64, n: u64) -> i64 n
     if level == 6 && name == 13 { let b: Vec<u8> = []; let rc = raw_in(mut w, va, std.num.min(n, 15), mut b); if rc < 0 { return rc }; let t = c_word(b); return if t == "cubic" || t == "reno" { opt_put(mut w, s, 6, 13, if t == "reno" { 1 } else { 0 }, 0); 0 } else { -2 } }
     if level == 6 && name == 31 && w.socks[s].typ == 1 { return ulp_set(mut w, s, va, n) }
     if level == 282 && w.socks[s].tls.len() > 0 { return tls_set(mut w, s, name, va, n) }
-    if n == 0 && (level != 0 || name == 15) { return -22 } // without a word IP's options mean 0
+    if level == 41 && name == 50 && fam == 10 {
+        // IPV6_PKTINFO for all that is sent from now on: Linux takes the address and then goes by the device alone
+        if n < 20 { return -22 }
+        let b: Vec<u8> = []
+        let rc = raw_in(mut w, va, 20, mut b)
+        if rc < 0 { return rc }
+        let ix = r_le(b, 16, 4)
+        let tied = (opt_get(w, s, 1, 62) ?? (0u64, 0u64)).0
+        if tied != 0 && ix != tied { return -22 }
+        opt_put(mut w, s, 41, 50, ix, 0)
+        return 0
+    }
+    if n == 0 && (level != 0 || name == 15) { return if level_known(w, s, level) { -22 } else { -92 } } // without a word IP's options mean 0
     if level == 0 && name == 32 {
         if n < 4 { return -22 }
         let b: Vec<u8> = []

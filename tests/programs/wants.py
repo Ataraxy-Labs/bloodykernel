@@ -31,3 +31,11 @@ for n, k in KINDS.items():
 print('times'); s = S.socket(); r = lambda name, v: (v, t(s.setsockopt, 6, name, v), number(s, name, 6))
 print(' until the first bytes', *[r(9, v) for v in (0, 1, 2, 3, 4, 7, 8, 15, 16, 60, 64, 127, 128, 247, 248, 1000, 29887, 100000, 0x7fffffff, -1, 5, -5)])
 print(' after the end', number(s, 8, 6), *[r(8, v) for v in (0, 1, 60, 119, 120, 121, 65535, -1, -2, 5)], flush=True)
+print('out of which device')
+def info(ix, a='::1'): return S.inet_pton(10, a) + struct.pack('i', ix)
+for n in 'tcp6', 'udp6', 'udp':
+    s = S.socket(*KINDS[n]); print('', n, [(i, t(s.setsockopt, 41, 50, info(i))) for i in (0, 1, 9, -1)], 'too short', t(s.setsockopt, 41, 50, bytes(19)), t(s.setsockopt, 41, 50, b''), 'longer', t(s.setsockopt, 41, 50, bytes(30)), 'an address of nobody', t(s.setsockopt, 41, 50, info(0, '2001:db8::9')), 'asked', t(s.getsockopt, 41, 50, 20))
+s = S.socket(10, 2); s.setsockopt(1, 62, 1); print(' tied to the first', [(i, t(s.setsockopt, 41, 50, info(i))) for i in (0, 1, 2)])
+for to in '::1', '::ffff:127.0.0.1':
+    for ix in 0, 1, 9:
+        b = S.socket(10, 2); b.setsockopt(41, 26, 0); b.bind((to, 0)); b.settimeout(9); a = S.socket(10, 2); a.setsockopt(41, 50, info(ix)); r = t(a.sendto, b'hello', b.getsockname()); print(' to', to, 'out of', ix, r, b.recvfrom(9)[1][0] if r == 5 else '', flush=True)
