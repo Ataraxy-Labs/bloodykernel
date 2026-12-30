@@ -707,10 +707,7 @@ fn front_plain(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             }
             n
         }
-        1136 => { // ustat: how full the disk is
-            let zero: [u8; 32] = [0; 32]
-            if put_bytes(mut w, b, zero) { 0 } else { -14 }
-        }
+        1136 => sys_ustat(mut w, a & 0xffffffff, b),
         1154 => sys_modify_ldt(mut w, a, b, c) & 0xffffffff, // its answer is 32 bits wide, whatever it says
         1172 => sys_iopl(mut w, a),
         1173 => sys_ioperm(mut w, a, b, c),
@@ -720,6 +717,28 @@ fn front_plain(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
         2000 => -22,
         _ => { w.old_calls += 1; -38 }
     }
+}
+
+/// ustat: how many blocks and files are free on the mounted file system with this number.
+fn sys_ustat(mut w: World, dev: u64, va: u64) -> i64 needs { K, std.Unsafe } {
+    lay_out(mut w)
+    for m in 1..w.mnts.len() {
+        w.at_m = m.to_u32()
+        if !w.mnts[m].live || dev_number(w) != dev { continue }
+        let root = w.mnts[m].root
+        let u = us_of(w, root)
+        let s = w.small + 512
+        let room: (u64, u64) = (0, 0)
+        if u != 0 {
+            let r = us_ask(mut w, u - 1, 17, 1, [])
+            if r < 0 { return r }
+            let q = w.disks.served[u - 1].wishes[r.to_u64()].back.clone()
+            room = (u8_(q, 8), u8_(q, 32))
+        } else { fs_facts(mut w, s, root); let k = disk_of(w, root); if k > 0 { disk_facts(mut w, k - 1, s) }; room = (r64(s + 24), r64(s + 48)) }
+        w64(s, room.0 & 0xffffffff); w64(s + 8, room.1); w64(s + 16, 0); w64(s + 24, 0)
+        return if to_user(mut w, va, s, 32) { 0 } else { -14 }
+    }
+    -22
 }
 
 /// prctl(PR_SET_SYSCALL_USER_DISPATCH): from now on this task's calls come back to it as SIGSYS, as Wine wants, unless they are made from one stretch of code or a byte says no.

@@ -2013,6 +2013,16 @@ fn disk_all(mut w: World, off: bool) -> i64 needs { K, std.Unsafe } { let r: i64
 
 // ---- what programs ask that concerns disks; everything else goes on as before
 fn disk_of(w: World, ino: u32) -> u64 needs { std.Unsafe } { if ino == 0 || ino & PROC != 0 { return 0 }; let s = w.nodes.get(ino.to_u64()).disk; if s == 0 { 0 } else { w.disks.kept[s.to_u64() - 1].fs + 1 } }
+/// statfs for a disk, over what is at `s` for every file system.
+fn disk_facts(mut w: World, e: u64, s: u64) needs { K, std.Unsafe } {
+    let bs = w.disks.all[e].bs
+    if w.disks.all[e].fat != 0 { return vf_stat(w, e, s) }
+    if w.disks.all[e].sq != 0 { w64(s, 0x73717368); w64(s + 8, bs); w64(s + 16, w.disks.all[e].blocks); w64(s + 24, 0); w64(s + 32, 0); w64(s + 40, w.disks.all[e].ifree); w64(s + 48, 0); w64(s + 56, 0); w64(s + 64, 256); w64(s + 72, bs); return }
+    let q = d_sb(mut w, e)
+    let keep = r32(q + 8).to_u64()
+    let used = w.disks.all[e].dirties * PG / bs
+    w64(s, 0xef53); w64(s + 8, bs); w64(s + 16, less(w.disks.all[e].blocks, own_blocks(w.disks.all[e], r32(q + 0x248).to_u64()))); w64(s + 24, less(w.disks.all[e].free, used)); w64(s + 32, less(w.disks.all[e].free, used + keep)); w64(s + 40, w.disks.all[e].groups * w.disks.all[e].iper); w64(s + 48, w.disks.all[e].ifree); w64(s + 72, bs)
+}
 fn disk_call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
     let a = arg(w, 0); let b = arg(w, 1); let c = arg(w, 2); let d = arg(w, 3)
     if nr == 40 {
@@ -2088,23 +2098,7 @@ fn disk_call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             let i: u32 = 0
             if nr == 43 { let _ = find_node(mut w, 0xffffff9c, a, true, mut i) } else { let f = open_of(w, a); if f != 0 { i = w.files[f].ino } }
             let k = disk_of(w, i)
-            if r == 0 && k > 0 && w.disks.all[k - 1].sq != 0 {
-                let e = k - 1; let s = w.small + 512
-                w64(s, 0x73717368); w64(s + 8, w.disks.all[e].bs); w64(s + 16, w.disks.all[e].blocks); w64(s + 24, 0); w64(s + 32, 0); w64(s + 40, w.disks.all[e].ifree); w64(s + 48, 0); w64(s + 56, 0); w64(s + 64, 256); w64(s + 72, w.disks.all[e].bs)
-                if !to_user(mut w, b, s, 80) { return -14 }
-            } else if r == 0 && k > 0 && w.disks.all[k - 1].fat != 0 {
-                let s = w.small + 512
-                vf_stat(w, k - 1, s)
-                if !to_user(mut w, b, s, 80) { return -14 }
-            } else if r == 0 && k > 0 {
-                let e = k - 1
-                let s = w.small + 512
-                let q = d_sb(mut w, e)
-                let keep = r32(q + 8).to_u64()
-                let used = w.disks.all[e].dirties * PG / w.disks.all[e].bs
-                w64(s, 0xef53); w64(s + 8, w.disks.all[e].bs); w64(s + 16, less(w.disks.all[e].blocks, own_blocks(w.disks.all[e], r32(q + 0x248).to_u64()))); w64(s + 24, less(w.disks.all[e].free, used)); w64(s + 32, less(w.disks.all[e].free, used + keep)); w64(s + 40, w.disks.all[e].groups * w.disks.all[e].iper); w64(s + 48, w.disks.all[e].ifree); w64(s + 72, w.disks.all[e].bs)
-                if !to_user(mut w, b, s, 120) { return -14 }
-            }
+            if r == 0 && k > 0 { disk_facts(mut w, k - 1, w.small + 512); if !to_user(mut w, b, w.small + 512, 80) { return -14 } }
         }
         64 | 66 | 68 | 70 | 47 | 71 | 76 | 285 | 287 => {
             let f = open_of(w, if nr == 285 || nr == 76 { c } else { a })
