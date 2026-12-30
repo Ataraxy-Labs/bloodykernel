@@ -785,6 +785,7 @@ fn zc_free(mut w: World, r: u64, t: u64, f: u64, s: Vec<u64>, res: i64) needs { 
             let until: u64 = w.socks[o - 1].taken + w.socks[o - 1].have - most
             let wait_: Vec<u64> = [ZC_WAIT, a, o - 1, until, s[4], 0, told, 0]
             let _ = op_push(mut w, r, t, [wait_])
+            w.socks[o - 1].lent = true
             return
         }
     }

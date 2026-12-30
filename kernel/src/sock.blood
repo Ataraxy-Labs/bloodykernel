@@ -20,8 +20,8 @@ pub struct Sock {
     st: u32 = 0
     /// the other end, plus one
     peer: u64 = 0
-    list: Vec<Msg>, have: u64 = 0, total: u64 = 0, taken: u64 = 0,
-    /// `taken`: bytes read of a stream, higher at each new use of the place
+    list: Vec<Msg>, have: u64 = 0, total: u64 = 0, taken: u64 = 0, lent: bool = false,
+    /// `taken`: bytes read of a stream, higher at each new use of the place; `lent`: a zero-copy send waits for that
     /// when something first came since an epoll last looked, and when room was first made (World.arrived)
     stirred: u64 = 0, eased: u64 = 0,
     /// nobody answered the beginning of a connection: until then it goes on trying, and only then says so
@@ -716,7 +716,7 @@ fn so_take(mut w: World, f: u64, parts: [(u64, u64)], most_own: u64, mut own: Ve
                 if a + k == w.socks[s].list[i].data.len() { if w.socks[s].list.try_remove(i) is .Some(m) { if m.data.len() + PG > TUB { tub_back(mut w, move m.data) } } } else { w.socks[s].list[i].at = a + k }
                 let o = w.socks[s].peer
                 if fam == VSOCK { vs_ate(mut w, s) }
-                if o != 0 { so_eased(mut w, o - 1) } else { w.events += 1 }
+                if o != 0 { so_eased(mut w, o - 1) } else if w.socks[s].lent { w.events += 1 } // nobody waits for room at an end that is gone
             }
             if gave { return so_done(mut w) }
         }
