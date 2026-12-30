@@ -208,7 +208,7 @@ fn tidy_files(mut w: World) needs { K, std.Unsafe } {
             let d = head(w, h)
             if d.to_u64() == i { w.heads.put(mut w.heap, h, e.next) } else { while d != 0 { let q = w.dents.get(d.to_u64()); if q.next.to_u64() == i { q.next = e.next; w.dents.put(mut w.heap, d.to_u64(), q); break }; d = q.next } }
             if e.name != 0 { w.heap.later(e.name, e.len.to_u64() + 1) }
-            w.dents.put(mut w.heap, i, Dent { parent: 0, ino: 0, next: 0, sib: 0, name: 0, len: 0, seq: GONE })
+            w.dents.put(mut w.heap, i, Dent { parent: 0, ino: 0, next: 0, sib: 0, name: 0, len: 0, seq: GONE, prev: 0 })
         }
         w.spare_dents.push(i.to_u32())
     }

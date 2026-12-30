@@ -62,7 +62,7 @@ const N_SOCK: u8 = 6
     dacl: u32 = 0
     btime: u64 = 0
 }
-@derive(Copy) pub struct Dent { parent: u32, ino: u32, next: u32, sib: u32, name: u64, len: u32, seq: u32 }
+@derive(Copy) pub struct Dent { parent: u32, ino: u32, next: u32, sib: u32, name: u64, len: u32, seq: u32, prev: u32 }
 
 /// Names with this bit are made up on the spot by proc.blood.
 const PROC: u32 = 0x80000000
@@ -182,7 +182,7 @@ fn enter(mut w: World, dir: u32, name: [u8], ino: u32) needs { K, std.Unsafe } {
     n.seq += 1
     let a = w.heap.bytes(name)
     sieve_in(w, dir, a, name.len()) // before the folder's counter moves
-    w.dents.put(mut w.heap, i, Dent { parent: dir, ino, next: head(w, h), sib: 0, name: a, len: name.len().to_u32(), seq: n.seq })
+    w.dents.put(mut w.heap, i, Dent { parent: dir, ino, next: head(w, h), sib: 0, name: a, len: name.len().to_u32(), seq: n.seq, prev: n.last })
     w.heads.put(mut w.heap, h, i.to_u32())
     if n.last != 0 { let l = w.dents.get(n.last.to_u64()); l.sib = i.to_u32(); w.dents.put(mut w.heap, n.last.to_u64(), l) } else { n.first = i.to_u32() }
     n.last = i.to_u32()
@@ -209,11 +209,8 @@ fn leave(mut w: World, dir: u32, name: [u8]) needs { K, std.Unsafe } {
         while true { let q = w.dents.get(p.to_u64()); if q.next == d { q.next = e.next; w.dents.put(mut w.heap, p.to_u64(), q); break }; p = q.next }
     }
     let n = w.node(dir)
-    if n.first == d { n.first = e.sib; if n.last == d { n.last = 0 } } else {
-        let p = n.first
-        while true { let q = w.dents.get(p.to_u64()); if q.sib == d { q.sib = e.sib; w.dents.put(mut w.heap, p.to_u64(), q); break }; p = q.sib }
-        if n.last == d { n.last = p }
-    }
+    if e.prev == 0 { n.first = e.sib } else { let q = w.dents.get(e.prev.to_u64()); q.sib = e.sib; w.dents.put(mut w.heap, e.prev.to_u64(), q) }
+    if e.sib == 0 { n.last = e.prev } else { let q = w.dents.get(e.sib.to_u64()); q.prev = e.prev; w.dents.put(mut w.heap, e.sib.to_u64(), q) }
     w.set_node(dir, n)
     if n.disk != 0 { disk_kid(mut w, n.disk, e.ino, false) }
 }
