@@ -14,8 +14,19 @@ const E_BIG: u64 = 0x80
 @inline fn is_wide(e: u64) -> bool { e & E_BIG != 0 }
 
 fn wide_seat(w: World, p: u64) -> u64 needs { std.Unsafe } { at(w, r32(w.side.twin + (p - w.b.host) / PG * 4).to_u64()) + p % PG }
-/// The page of the table behind the wide entry at `p`.
-fn wide_table(w: World, p: u64) -> u64 needs { std.Unsafe } { r64(wide_seat(w, p)) }
+/// The page of the table behind the wide entry at `p`. After a fork it may be unwritten so far (WIDE_LATER): it says what the entry says, so whoever is first to ask writes it.
+const WIDE_LATER: u64 = 0x100000000
+fn wide_table(w: World, p: u64) -> u64 needs { std.Unsafe } {
+    let s = wide_seat(w, p)
+    let t = r64(s)
+    if t & WIDE_LATER == 0 { return t }
+    t -= WIDE_LATER
+    let e = r64(p) & ~E_BIG
+    let a = at(w, t)
+    for i in 0..512u64 { w64(a + i * 8, e + i * PG) }
+    w64(s, t)
+    t
+}
 /// Writes down that table `t` stands behind the entry at `p`, in program `m`.
 fn wide_note(mut w: World, m: u64, p: u64, t: u64) needs { K, std.Unsafe } {
     let k = w.side.twin + (p - w.b.host) / PG * 4
@@ -190,12 +201,14 @@ fn wide_zap(mut w: World, m: u64, va: u64, p: u64) needs { K, std.Unsafe } {
 /// The child of a fork gets the wide entry at `p` too, at `q`, and neither of them may write there until it is asked for.
 fn wide_fork(mut w: World, n: u64, p: u64, q: u64) needs { K, std.Unsafe } {
     let e = r64(p)
-    let t = wide_table(w, p)
-    if !is_ro(e) { for i in 0..512u64 { let a = at(w, t) + i * 8; w64(a, make_ro(r64(a))) }; w64(p, make_ro(e)) }
+    if !is_ro(e) {
+        if r64(wide_seat(w, p)) & WIDE_LATER == 0 { let t = at(w, wide_table(w, p)); for i in 0..512u64 { let a = t + i * 8; w64(a, make_ro(r64(a))) } }
+        w64(p, make_ro(e))
+    }
+    // most children end before they need the table itself
     let new = frame_dirty(mut w)
-    let _ = K.copy(at(w, new), at(w, t), PG)
     w.mms[n].tables.push(new.to_u32())
-    wide_note(mut w, n, q, new)
+    wide_note(mut w, n, q, new | WIDE_LATER)
     w64(q, make_ro(e))
     let f = frame_of(e)
     // the 512 of a wide page all have one owner
