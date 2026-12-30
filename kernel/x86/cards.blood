@@ -275,7 +275,7 @@ fn acts_tell(w: World, f: u64) needs { std.Unsafe } {
 /// The program goes on after a call that this file could have answered: what was missing is put out, for the next time.
 fn calls_tell(mut w: World) needs { K, std.Unsafe } {
     let f = w.c.frame
-    if w.cards != 0 { acts_tell(w, f); opens_ready(mut w); small_tell(w); owe_tell(mut w) }
+    if w.cards != 0 { acts_tell(w, f); opens_ready(mut w); small_tell(w); owe_tell(mut w); if w.brought.len() > 0 { brought_out(mut w) } }
     if w.cards == 0 || r64(f + X_CALL) == 0 { return }
     let x = asked_near(f)
     if x == N_STATAT && w.fstat_on && r64(f + X_10) & 0xfffff7ff == 0x1000 { x = N_STAT }
@@ -319,7 +319,7 @@ fn file_tell(mut w: World, i: u64) -> bool needs { K, std.Unsafe } {
     let ino = w.files[i].ino
     if ino == 0 || ino & PROC != 0 { return false }
     let n = w.nodes.get(ino.to_u64())
-    if !n.known || n.kind != N_FILE || n.host != 0 || n.pipe != 0 || (if n.pages == 0 { !w.empties_on } else { n.by != w.id }) { return false }
+    if !n.known || n.kind != N_FILE || n.pipe != 0 || (if n.pages == 0 { !w.empties_on } else { n.by != w.id }) { return false }
     let key = bytes_key(n, ino)
     // another file's card may lie here: it goes
     if r64(card_pages(w.cards, key) + P_KEY) != key { bytes_tell(mut w, ino, n, key) }

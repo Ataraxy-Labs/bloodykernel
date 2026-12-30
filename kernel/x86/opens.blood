@@ -182,9 +182,19 @@ fn opens_in(mut w: World, k: u64) needs { K, std.Unsafe } {
         w.files[f].pos = pos
         while w.procs[p].fds.len() <= fd { w.procs[p].fds.push(Fd {}) }
         w.procs[p].fds[fd] = Fd { file: f.to_u32(), cloexec: clo }
+        w.brought.push((p, fd))
     }
     // only its own turn may say so: a road of another seat may be writing it right now
     if k == w.who { w64(page + S_OUTS, 0) }
+}
+/// The end of a turn that brought files into World: most often the program reads them next, so their cards go out again.
+fn brought_out(mut w: World) needs { K, std.Unsafe } {
+    let p = w.tasks[w.cur].proc
+    while w.brought.try_pop() is .Some(x) {
+        if x.0 != p || x.1 >= C_FDS { continue }
+        let i = slot_of(w, p, x.1)
+        if i != 0 && i < files_most(w) && w.files[i].kind == F_REG && file_tell(mut w, i) { w64(board_at(w.cards, p, x.1), p << 32 | i) }
+    }
 }
 /// The same for all seats: who has which file open is about to matter.
 fn opens_all(mut w: World) needs { K, std.Unsafe } {
