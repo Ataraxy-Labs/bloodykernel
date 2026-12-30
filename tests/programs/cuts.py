@@ -23,6 +23,8 @@ print('empty', again(), names())
 os.pwrite(d, table(old(0x83, 2048, 20480, 0x80), old(0x0c, 22528, 30000), old(5, 60000, 60000), old(0x83, N + 8, 100)), 0)
 os.pwrite(d, table(old(0x83, 63, 9999), old(5, 20000, 30000)), 60000 * 512); os.pwrite(d, table(old(0x83, 2048, 27952)), 80000 * 512)
 print('read', again()); show('older')
+def shape(x): f = os.open('/dev/' + x, os.O_RDONLY); b = bytearray(16); r = e(fcntl.ioctl, f, 0x301, b); os.close(f); return r if isinstance(r, str) else struct.unpack('BBHxxxxQ', b)
+print('shape', [(x[3:], g if isinstance(g, str) else (0 < g[0] * g[1] * g[2] <= N, g[3])) for x in [D] + names() for g in [shape(x)]]) # heads, sectors and cylinders are the host's
 
 # a file system on one: it is there again after the table was read anew, and nobody may cut the disk while it is used
 p = f'/dev/{D}1'; os.makedirs('/tmp/m', exist_ok=True); sh = lambda c: subprocess.run(c, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode

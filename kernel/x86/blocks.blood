@@ -198,6 +198,12 @@ fn block_call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             0x1260 => if put64(mut w, v, size / 512) { 0 } else { -14 }, // BLKGETSIZE
             0x80081272 => if put64(mut w, v, size) { 0 } else { -14 }, // BLKGETSIZE64
             0x1268 | 0x127b | 0x1278 => if put32(mut w, v, disk_lba(w, dk).to_u32()) { 0 } else { -14 }, // sector sizes
+            0x301 => { // HDIO_GETGEO: heads, sectors, cylinders, and where a partition starts. mkfs.vfat makes whole tracks
+                if dk >= 64 { return -25 }
+                let x = K.blk_shape(dk).to_u64()
+                if x == 0 { x = 64 | 32 << 8 | (disk_size(w, whole_of(w, dk)) >> 20 & 0xffff) << 16 }
+                if put64(mut w, v, x) && put64(mut w, v.wrapping_add(8), part_first(w, dk) / 512) { 0 } else { -14 }
+            }
             0x80081270 => if put32(mut w, v, 4096) { 0 } else { -14 }, // BLKBSZGET
             0x1279 | 0x127a | 0x127c => if put32(mut w, v, 0) { 0 } else { -14 },
             0x125e => if put32(mut w, v, if disk_shut(w, disk_number(w, w.nodes.get(ino.to_u64()))) { 1 } else { 0 }) { 0 } else { -14 }, // BLKROGET

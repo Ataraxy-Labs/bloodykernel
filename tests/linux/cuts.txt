@@ -6,6 +6,7 @@ older nodes True
    3 3 0o6 ['3', '60000', '2', '0'] 3 True ['DEVTYPE=partition', 'PARTN=3'] 2
    5 5 0o6 ['5', '60063', '9999', '0'] 5 True ['DEVTYPE=partition', 'PARTN=5'] 9999
    6 6 0o6 ['6', '82048', '27952', '0'] 6 True ['DEVTYPE=partition', 'PARTN=6'] 27952
+shape [('', (True, 0)), ('1', (True, 2048)), ('2', (True, 22528)), ('3', (True, 60000)), ('5', (True, 60063)), ('6', (True, 82048))]
 made 0 0
 in use EBUSY EBUSY EBUSY EBUSY 0
 later 0 0 True 0

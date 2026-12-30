@@ -27,6 +27,7 @@ shareable extern service K {
     fn blk_part(k: i32, no: i32, from: u64, len: u64, dev: u32) -> i32 = "blk_part";
     fn blk_part_len(k: i32, len: u64) = "blk_part_len";
     fn blk_lba(k: i32) -> u32 = "blk_lba";
+    fn blk_shape(k: i32) -> u32 = "blk_shape";
     fn blk_where(k: i32) -> u32 = "blk_where";
     fn nic_where() -> u32 = "nic_where";
     fn again() = "kern_again_";
