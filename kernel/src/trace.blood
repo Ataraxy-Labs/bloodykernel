@@ -279,7 +279,7 @@ fn trace_wait(mut w: World, which: i64, peek: bool, exits: bool, mut any: bool) 
     let g = w.procs[me(w)].pgid
     for k in 0..w.leftovers.len() {
         let x = w.leftovers[k]
-        if x.by != my || (which > 0 && x.tid.to_i64() != which) || (which == 0 && x.pgid != g) || (which < -1 && x.pgid.to_i64() != -which) { continue }
+        if x.by != my || (which > 0 && x.tid.to_i64() != which) || (which == 0 && x.pgid != g) || (which < -1 && x.pgid.to_i64() != -which & 0x7fffffff) { continue }
         any = true
         if !exits { continue }
         if !peek { note_done(mut w, k) }
@@ -288,7 +288,7 @@ fn trace_wait(mut w: World, which: i64, peek: bool, exits: bool, mut any: bool) 
     for i in 0..w.tasks.len() {
         if w.tasks[i].by != my || w.tasks[i].state == 2 { continue }
         let pg = w.procs[w.tasks[i].proc].pgid
-        if (which > 0 && w.tasks[i].tid.to_i64() != which) || (which == 0 && pg != g) || (which < -1 && pg.to_i64() != -which) { continue }
+        if (which > 0 && w.tasks[i].tid.to_i64() != which) || (which == 0 && pg != g) || (which < -1 && pg.to_i64() != -which & 0x7fffffff) { continue }
         any = true
         if w.tasks[i].stop == 0 || w.tasks[i].told || w.tasks[i].listening { continue }
         if !peek { w.tasks[i].told = true }

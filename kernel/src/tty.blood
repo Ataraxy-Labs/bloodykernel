@@ -72,14 +72,15 @@ fn stop_waiting(mut w: World, t: u64) -> bool {
     true
 }
 /// A child that stopped or went on and wasn't reported yet.
-fn find_news(w: World, which: i64, stopped_: bool, went: bool) -> Option<u64> {
+fn find_news(w: World, which: i64, options: u64) -> Option<u64> {
     let me_ = w.procs[me(w)].pid
     let g = w.procs[me(w)].pgid
     for i in 1..w.procs.len() {
         let c = w.procs[i]
         if c.ppid != me_ || c.state != 0 || c.news == 0 { continue }
-        if (which > 0 && c.pid.to_i64() != which) || (which == 0 && c.pgid != g) || (which < -1 && c.pgid.to_i64() != -which) { continue }
-        if (c.news == 0xffff && went) || (c.news != 0xffff && stopped_) { return .Some(i) }
+        if (which > 0 && c.pid.to_i64() != which) || (which == 0 && c.pgid != g) || (which < -1 && c.pgid.to_i64() != -which & 0x7fffffff) { continue }
+        if !asked_for(c.exit_sig, options) { continue }
+        if (c.news == 0xffff && options & 8 != 0) || (c.news != 0xffff && options & 2 != 0) { return .Some(i) }
     }
     .None
 }

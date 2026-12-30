@@ -1,0 +1,40 @@
+# what tests/fuzz found, cut down to the few calls that matter; each line failed before its fix
+import ctypes, errno, mmap, os, signal, struct, sys, time
+c = ctypes.CDLL(None, use_errno=True); c.syscall.restype = ctypes.c_long; L = ctypes.c_long; ALL, CLONE = 0x40000000, 0x80000000
+def sc(n, *a):
+    ctypes.set_errno(0); r = c.syscall(L(n), *[L(x) if isinstance(x, int) else x for x in a]); return r if r >= 0 else errno.errorcode[ctypes.get_errno()]
+def T(name, f):
+    try: print(name, f(), flush=True)
+    except BaseException as e: print(name, 'raised', repr(e), flush=True)
+def child(f): # what it says, and how it ends
+    r, w = os.pipe(); p = os.fork()
+    if p == 0:
+        try: os.write(w, repr(f()).encode())
+        except BaseException as e: os.write(w, repr(e).encode())
+        finally: os._exit(0)
+    os.close(w); s = os.waitpid(p, 0)[1]; b = b''
+    while x := os.read(r, 999): b += x
+    os.close(r); return b.decode(), s
+os.chdir(os.environ.get('HERE', '/w')); st = ctypes.create_string_buffer(256); A = ctypes.addressof; signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+# a child that ends without SIGCHLD is seen by those only that ask for it
+def silent(): # clone without a signal
+    p = sc(56, 0, 0, 0, 0, 0)
+    if p == 0: os._exit(5)
+    return p
+def waits():
+    p = silent(); time.sleep(.2); a = sc(61, p, st, 1, 0), sc(61, -1, st, 0, 0), sc(247, 0, 0, st, 0x1000005, 0); b = sc(61, p, st, CLONE, 0) == p, st.raw[1]
+    q = os.fork()
+    if q == 0: os._exit(6)
+    time.sleep(.2); d = sc(61, q, st, CLONE | 1, 0), sc(61, q, st, ALL, 0) == q, st.raw[1]; return a, b, d
+T('wait', lambda: child(waits))
+def turned(): # a new program ends like any other, whatever clone was told
+    p = sc(56, 0, 0, 0, 0, 0)
+    if p == 0: os.execv('/bin/true', ['true'])
+    time.sleep(.5); return sc(61, p, st, 0, 0) == p
+T('wait for a new program', lambda: child(turned))
+def group_one():
+    os.setpgid(0, 0); p = os.fork()
+    if p == 0: os._exit(0)
+    return sc(247, 2, 1, st, 4, 0), os.waitpid(p, 0)[1]
+T('group 1 is not everybody', lambda: child(group_one))
