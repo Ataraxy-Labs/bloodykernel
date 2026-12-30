@@ -642,7 +642,7 @@ fn write_file(mut w: World, f: u64, va: u64, want: u64, at_pos: Option<u64>) -> 
         return done.to_i64()
     }
     if kind == F_COUNT {
-        if n < 8 { return -22 }
+        if n != 8 { return -22 } // not more, either
         let .Some(v) = get64(mut w, va) else { return -14 }
         if v == 0xffffffffffffffff { return -22 }
         if v > 0xfffffffffffffffe - w.files[f].a { return if wait { -11 } else { BLOCK } }
