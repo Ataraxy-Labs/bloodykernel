@@ -420,3 +420,9 @@ def cut_away(): # a file that gets shorter takes its pages from maps of one's ow
         h = sc(285, f, 3, 0, 4096); x = [look(m + i * 4096) for i in range(4)]; os.ftruncate(f, 4097); y = [look(m + i * 4096) for i in range(4)]; os.ftruncate(f, 12288); o.append((h, x, y, [look(m + i * 4096) for i in range(4)], ctypes.string_at(m + 4096, 2))); os.close(f); sc(11, m, 16384)
     return o
 T('cut away', cut_away)
+def number_nowhere(): # clone with a place for the child's number that cannot be written
+    p = sc(56, 0x100011, 0, 8, 0, 0)
+    if p == 0: os._exit(7)
+    if not isinstance(p, int): return p
+    q, s = os.waitpid(p, 0); return q == p, s >> 8
+T('a number for nowhere', number_nowhere)

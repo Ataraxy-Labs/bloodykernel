@@ -322,7 +322,7 @@ fn sys_clone(mut w: World, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u6
     let task = Task { tid, no, proc: q, regs, seat: if w.born_on && w.many { w.who.to_u32() } else { 0 }, cpus: w.tasks[t].cpus, asked: w.tasks[t].asked, pol: w.tasks[t].pol, mask: w.tasks[t].mask, clear_tid: if rest & 0x200000 != 0 { ctid } else { 0 }, many: [], infos: [], name, seen: w.events, rs: if rest & 0x100 == 0 { w.tasks[t].rs } else { 0 }, rs_len: w.tasks[t].rs_len, rs_sig: w.tasks[t].rs_sig }
     if !thread || rest & 0x100 == 0 { if rest & 0x100 == 0 { task.alt = w.tasks[t].alt; task.alt_size = w.tasks[t].alt_size; task.alt_flags = w.tasks[t].alt_flags } }
     if w.tasks[t].plan | w.tasks[t].io != 0 || w.tasks[t].forks_plain { born_policy(mut w, t, mut task); if w.tasks[t].forks_plain && !thread && w.procs[q].nice < 0 { w.procs[q].nice = 0 } }
-    if rest & 0x100000 != 0 && !put32(mut w, ptid, pid_seen(w, tid)) { return -14 }
+    if rest & 0x100000 != 0 { let _ = put32(mut w, ptid, pid_seen(w, tid)) } // the child is made by now: whether its number can be written changes nothing, as on Linux
     let i = task_new(mut w, move task)
     if thread { keys_thread(mut w, i) }
     if w.thread_rules { apart_born(mut w, t, i) }
