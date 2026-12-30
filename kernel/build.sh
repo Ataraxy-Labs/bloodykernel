@@ -1,10 +1,10 @@
 #!/bin/sh
 # build.sh   builds the kernel: out/bloodykernel, a file that Firecracker and QEMU can start.
-# Needs blood 0.0.24, and clang, ld.lld, llvm-strip and llvm-nm of LLVM 22, all on the PATH; python3, gzip and od.
+# Needs blood 0.0.27, and clang, ld.lld, llvm-strip and llvm-nm of LLVM 22, all on the PATH; python3, gzip and od.
 set -e
 cd "$(dirname "$0")"; O=../out
 for t in blood clang ld.lld llvm-strip llvm-nm python3 gzip od; do command -v $t > /dev/null || { echo "build.sh: $t is missing"; exit 1; }; done
-case "$(blood --version)" in "blood 0.0.24 "*) ;; *) echo "build.sh: this source is for blood 0.0.24, and here is $(blood --version). Blood changes a lot between versions, so this may fail";; esac
+case "$(blood --version)" in "blood 0.0.27 "*) ;; *) echo "build.sh: this source is for blood 0.0.27, and here is $(blood --version). Blood changes a lot between versions, so this may fail";; esac
 rm -rf $O/src; mkdir -p $O/src; cp src/*.blood x86/*.blood $O/src/
 
 # 1. the clock functions that every program gets, as a table of bytes; and the list of what this kernel has, for /proc/config.gz

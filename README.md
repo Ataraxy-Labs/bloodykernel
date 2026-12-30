@@ -83,7 +83,7 @@ Type `exit` to end the machine. Two lines about job control at the start are har
 <summary>On Ubuntu 24.04, x86-64, with about 4 GB of free memory</summary>
 <br>
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.24, LLVM 22 and Python 3.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.27, LLVM 22 and Python 3.
 
 ```sh
 sudo apt-get update && sudo apt-get install -y ca-certificates curl git python3
@@ -91,7 +91,7 @@ git clone https://github.com/Ataraxy-Labs/bloodykernel && cd bloodykernel
 curl -fsS https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm.asc > /dev/null
 echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
 sudo apt-get update && sudo apt-get install -y clang-22 lld-22 llvm-22
-mkdir -p ~/blood && curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz | tar xz -C ~/blood
+mkdir -p ~/blood && curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-x86_64.tar.gz | tar xz -C ~/blood
 export PATH=~/blood:/usr/lib/llvm-22/bin:$PATH
 kernel/build.sh                            # makes out/bloodykernel
 ```
