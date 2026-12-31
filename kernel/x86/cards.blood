@@ -714,7 +714,7 @@ fn spot_near(q: u64, s: u64, va: u64, write: bool) -> u64 needs { K, std.Unsafe 
     let h = walk_near(q, s, va, write)
     if h > 1 { return h }
     // only where nothing was: the processor may still remember a page that was there before, and nobody would tell it
-    if h == 0 || !near_page(q, s, va, write) { return 0 }
+    if h == 0 || !near_page(q, s, 0, va, write) { return 0 }
     let g = walk_near(q, s, va, write)
     if g > 1 { g } else { 0 }
 }
