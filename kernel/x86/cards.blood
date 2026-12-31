@@ -156,8 +156,9 @@ fn node_moves(w: World, ino: u32, n: Node) needs { K, std.Unsafe } {
     let o = w.nodes.get(ino.to_u64())
     if o.pages != 0 && o.pages == n.pages && o.room == n.room && o.size == n.size && o.kind == n.kind && o.known == n.known && o.host == n.host && o.pipe == n.pipe && o.by == n.by { facts_off(w, o.pages) } else { bytes_shut(w, ino) }
 }
-/// The bytes of a pipe are back in World, and stay there for the rest of the turn.
+/// The bytes of a pipe are back in World, in one row, and stay there for the rest of the turn.
 fn pipe_shut(mut w: World, p: u64) needs { K, std.Unsafe } {
+    if w.pipes[p].tubs.len() > 0 { tubs_flat(mut w, p) }
     if w.cards == 0 || p >= C_PIPES { return }
     let c = card_pipe(w.cards, p)
     if r64(c + C_OUT) == 0 { return }
@@ -384,7 +385,7 @@ fn pipe_goes(mut w: World, p: u64, owe: u64) -> bool needs { K, std.Unsafe } {
     let n = w.pipes[p].data.len() - w.pipes[p].from_
     // an epoll tells of pipes in the order the bytes came, which nobody writes down here
     // nor does an entry of a ring that waits for one sleep where `pipe_lonely` looks
-    if w.pipes[p].ringed || (w.listen && w.pipes[p].named) || w.pipes[p].packet || w.pipes[p].heard || w.pipes[p].readers == 0 || w.pipes[p].writers == 0 || w.pipes[p].room != RING || n > PG || w.pipes[p].gifts.len() > 0 || w.pipes[p].lent.len() > 0 || pipe_lonely(mut w, p) != (owe == 0) { return false }
+    if w.pipes[p].ringed || (w.listen && w.pipes[p].named) || w.pipes[p].packet || w.pipes[p].heard || w.pipes[p].readers == 0 || w.pipes[p].writers == 0 || w.pipes[p].room != RING || n > PG || w.pipes[p].gifts.len() > 0 || w.pipes[p].lent.len() > 0 || w.pipes[p].tubs.len() > 0 || pipe_lonely(mut w, p) != (owe == 0) { return false }
     if r64(c + Q_AT) == 0 { if room_near(w) { return false }; let m = if w.calls_tease == 10 { K.pages(RING) } else { K.pages_if(RING) }; if m == 0 { return false }; w64(c + Q_AT, m) }
     let a = w.pipes[p].from_
     card_lock(w, c)

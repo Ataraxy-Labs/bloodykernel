@@ -152,6 +152,87 @@ fn pipe_put(mut w: World, q: u64, part: [u8]) needs { K, std.Unsafe } {
     if w.pipes[q].packet { packets_in(mut w, q, part.len(), LOOSE) }
     noted(mut w, pipe_key(q)); aside(mut w)
 }
+/// A stream from one connection to another goes through a pipe without being copied, as on Linux: what lies in the one socket is hung into the pipe as it is, and from there into the other one's list.
+/// Only the piece that does not fit whole is copied. Everybody else who has to do with the pipe finds its bytes in one row (pipe_shut). How many came; 0: they go the ordinary way.
+fn tubs_in(mut w: World, x: u64, q: u64, n: u64) -> u64 needs { K, std.Unsafe } {
+    let s = w.files[x].a
+    if !w.hauls || w.socks[s].typ != 1 || w.socks[s].fam == VSOCK || w.socks[s].st != 2 || w.socks[s].tls.len() > 0 || w.pipes[q].packet { return 0 }
+    if w.pipes[q].tubs.len() == 0 { pipe_shut(mut w, q); if waiting(w, q) > 0 { return 0 } }
+    let got: u64 = 0
+    while got < n && w.socks[s].list.len() > 0 && w.pipes[q].tubs.len() < 64 && w.socks[s].list[0].gifts.len() == 0 {
+        let a = w.socks[s].list[0].at
+        let k = std.num.min(w.socks[s].list[0].data.len() - a, n - got)
+        if a + k == w.socks[s].list[0].data.len() {
+            if w.socks[s].list.try_remove(0) is .Some(m) { w.pipes[q].tubs.push(Tub { data: move m.data, at: a }) }
+        } else {
+            let part: Vec<u8> = w.socks[s].list[0].data[a..a + k].to_vec()
+            w.pipes[q].tubs.push(Tub { data: move part, at: 0 }); w.socks[s].list[0].at = a + k
+        }
+        got += k
+    }
+    if got == 0 { return 0 }
+    w.socks[s].have -= got; w.socks[s].taken += got; sock_pays(mut w, s)
+    let o = w.socks[s].peer
+    if o != 0 { so_eased(mut w, o - 1) } else if w.socks[s].lent { w.events += 1 }
+    pipe_came(mut w, q)
+    w.pipes[q].tubbed += got; w.pipes[q].total += got
+    pipe_pays(mut w, q)
+    noted(mut w, pipe_key(q)); aside(mut w)
+    got
+}
+/// From the pipe into the list of whoever the socket `y` talks to. 0: the ordinary way, which knows the errors.
+fn tubs_out(mut w: World, p: u64, y: u64, n: u64, nb: bool) -> i64 needs { K, std.Unsafe } {
+    let s = w.files[y].a
+    if w.socks[s].typ != 1 || w.socks[s].fam == VSOCK || w.socks[s].st != 2 || w.socks[s].err != 0 || w.socks[s].wr || w.socks[s].peer == 0 || w.socks[s].tls.len() > 0 || w.socks[s].held.len() > 0 || opt_on(w, s, 6, 3) { return 0 }
+    let q = w.socks[s].peer - 1
+    if w.socks[q].rd { return 0 }
+    let got: u64 = 0
+    pipe_opens(mut w, p)
+    while got < n && w.pipes[p].tubs.len() > 0 {
+        let a = w.pipes[p].tubs[0].at
+        let whole = w.pipes[p].tubs[0].data.len() - a
+        let room = so_room(w, s, q)
+        if room == 0 || room < PG && w.socks[q].have > 0 && whole > room { break }
+        let k = std.num.min(std.num.min(whole, n - got), room)
+        if !sock_may(mut w, q, k) { if got == 0 { return -12 }; break }
+        let who = said_by(w, s, q, .None); let name = w.socks[s].name.clone()
+        if k == whole {
+            if w.pipes[p].tubs.try_remove(0) is .Some(m) { so_push(mut w, q, Msg { data: move m.data, at: a, name, gifts: [], who }) }
+        } else {
+            let part: Vec<u8> = w.pipes[p].tubs[0].data[a..a + k].to_vec()
+            so_push(mut w, q, Msg { data: move part, name, gifts: [], who }); w.pipes[p].tubs[0].at = a + k
+        }
+        got += k; w.pipes[p].tubbed -= k
+    }
+    if got == 0 { return so_wait(mut w, w.socks[s].out_time, nb) }
+    pipe_pays(mut w, p)
+    noted(mut w, pipe_key(p)); aside(mut w)
+    got.to_i64()
+}
+/// One of them into a file at `pos`, or all to where nobody wants them.
+fn tubs_lay(mut w: World, p: u64, y: u64, pos: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    let reg = w.files[y].kind == F_REG; let i = w.files[y].ino
+    if reg && w.listen { w.at_m = w.files[y].m }
+    let got: u64 = 0
+    while got < n && w.pipes[p].tubs.try_remove(0) is .Some(m) {
+        let whole = m.data.len() - m.at
+        let k = std.num.min(whole, n - got)
+        let c = if reg { file_put(mut w, i, pos, m.data[m.at..m.at + k]) } else { k.to_i64() }
+        if c > 0 { k = c.to_u64(); pipe_opens(mut w, p); w.pipes[p].tubbed -= k; got += k } else { k = 0 }
+        // what the file didn't take stays in the pipe
+        if k == whole { tub_back(mut w, move m.data) } else { m.at += k; try { w.pipes[p].tubs.insert(0, move m)? } catch { std.NotFound => {} } }
+        if c <= 0 { return c }
+        if reg { break }
+    }
+    pipe_pays(mut w, p)
+    noted(mut w, pipe_key(p)); aside(mut w)
+    got.to_i64()
+}
+/// They become the pipe's bytes like any others.
+fn tubs_flat(mut w: World, q: u64) {
+    w.pipes[q].tubbed = 0
+    while w.pipes[q].tubs.try_remove(0) is .Some(m) { w.pipes[q].data.push_bytes(m.data[m.at..]); tub_back(mut w, move m.data) }
+}
 fn nobody_reads(mut w: World) -> i64 needs { K, std.Unsafe } { let t = w.cur; signal_task(mut w, t, 13, 0); -32 }
 /// Nothing is there: the end, or a wait for whoever still writes.
 fn pipe_dry(w: World, p: u64, nb: bool) -> i64 { if w.pipes[p].writers == 0 { 0 } else if nb { -11 } else { BLOCK } }
@@ -201,6 +282,8 @@ fn sys_splice(mut w: World, a: u64, off_a: u64, b: u64, off_b: u64, n: u64, flag
             if c < 0 { let e = host_error(); return if e == -11 { net_wait(mut w, x, IN, nb_from) } else { e } }
             part = raw_bytes(w.bounce, c.to_u64())
         } else if kind == F_SO {
+            let k = tubs_in(mut w, x, q, std.num.min(n, room))
+            if k > 0 { return k.to_i64() }
             let c = so_out(mut w, x, most, nb, mut part)
             if c <= 0 { return c }
         } else if kind == F_TTY || kind == F_PTM {
@@ -225,11 +308,17 @@ fn sys_splice(mut w: World, a: u64, off_a: u64, b: u64, off_b: u64, n: u64, flag
     let pos = if off_b != 0 { get64(mut w, off_b) ?? { return -14 } } else { w.pos_of(y) }
     if place && pos >> 63 != 0 { return -22 }
     let nb_to = nb || w.files[y].flags & O_NONBLOCK != 0
-    pipe_shut(mut w, p)
+    if kind == F_SO && w.pipes[p].tubs.len() > 0 { let c = tubs_out(mut w, p, y, n, nb_to); if c != 0 { return c } }
+    let whole = w.pipes[p].tubs.len() > 0 && (kind == F_NULL || kind == F_ZERO || kind == F_REG && w.files[y].b != SECRET)
+    if !whole { pipe_shut(mut w, p) }
     if waiting(w, p) == 0 { return pipe_dry(w, p, nb || w.files[x].flags & O_NONBLOCK != 0) }
     let k = std.num.min(std.num.min(n, waiting(w, p)), 65536)
     if place {
-        if kind == F_REG {
+        if whole {
+            let c = tubs_lay(mut w, p, y, pos, n)
+            if c < 0 { return c }
+            k = c.to_u64()
+        } else if kind == F_REG {
             if w.files[y].b == SECRET { return -22 }
             let i = w.files[y].ino
             if w.listen { w.at_m = w.files[y].m }
@@ -245,11 +334,11 @@ fn sys_splice(mut w: World, a: u64, off_a: u64, b: u64, off_b: u64, n: u64, flag
             if c < 0 { return c }
             k = c.to_u64()
         }
-        let part = pipe_out(mut w, p, k)
         if kind == F_TEXT {
+            let part = pipe_out(mut w, p, k)
             let c = text_write(mut w, y, move part, k)
             if c < 0 { return c }
-        }
+        } else if !whole { pipe_gone(mut w, p, k) }
         if off_b != 0 { if !put64(mut w, off_b, pos + k) { return -14 } } else { w.pos_to(y, pos + k) }
         return k.to_i64()
     }
@@ -273,7 +362,7 @@ fn sys_splice(mut w: World, a: u64, off_a: u64, b: u64, off_b: u64, n: u64, flag
         if c < 0 { let e = host_error(); return if e == -11 { net_wait(mut w, y, OUT, nb_to) } else { e } }
     } else if w.keep { w.out.push_bytes(part); c = k.to_i64() }
     else { c = K.write(if w.files[y].a == 2 { 2 } else { 1 }, K.copy_in(w.bounce, part, k), k); if c < 0 { return nobody_reads(mut w) } }
-    if c > 0 { let _ = pipe_out(mut w, p, c.to_u64()) }
+    if c > 0 { pipe_gone(mut w, p, c.to_u64()) }
     c
 }
 

@@ -128,6 +128,11 @@ fn pipe_out(mut w: World, p: u64, k0: u64) -> Vec<u8> needs { K, std.Unsafe } {
     pipe_shut(mut w, p)
     let k = std.num.min(k0, waiting(w, p))
     let part: Vec<u8> = pipe_part(w, p, k)
+    pipe_gone(mut w, p, k)
+    part
+}
+/// The next `k` bytes leave it, without anybody looking at them any more.
+fn pipe_gone(mut w: World, p: u64, k: u64) needs { K, std.Unsafe } {
     pipe_opens(mut w, p)
     if w.pipes[p].packet { let _ = packets_of(mut w, p, k, true) }
     w.pipes[p].from_ += k
@@ -135,5 +140,4 @@ fn pipe_out(mut w: World, p: u64, k0: u64) -> Vec<u8> needs { K, std.Unsafe } {
     if w.pipes[p].lent.len() > 0 { lent_back(mut w, p) }
     pipe_pays(mut w, p)
     noted(mut w, pipe_key(p)); aside(mut w)
-    part
 }

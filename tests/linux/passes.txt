@@ -1,0 +1,34 @@
+tcp to tcp True
+tcp to unix True
+unix to tcp True
+unix to unix True
+tcp then a write 40000 40004 True 0 True
+as much as fits True True
+half of it 20000 True True
+in order True
+the rest True
+no room True True True True EAGAIN
+the end 10 0 b'last words'
+unix then a write 40000 40004 True 0 True
+as much as fits True True
+half of it 20000 True True
+in order True
+the rest True
+no room True True True True EAGAIN
+the end 10 0 b'last words'
+nobody there EPIPE 50000 True
+no reader EPIPE EPIPE 1
+in one call 150000 150000 150000 True
+tcp into a file 0 True 0 True True
+its place 20000 100 9000 9100 11000 True 1000 True
+no more than it may 12288 EFBIG 7712
+the rest stayed True
+only at the end EINVAL 500
+not open for it EBADF 500
+unix into a file 0 True 0 True True
+its place 20000 100 9000 9100 11000 True 1000 True
+no more than it may 12288 EFBIG 7712
+the rest stayed True
+only at the end EINVAL 500
+not open for it EBADF 500
+end

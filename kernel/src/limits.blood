@@ -40,7 +40,7 @@ fn unpay(mut w: World, f: u64, clear: bool) needs { std.Unsafe } {
 /// What lies in a pipe or between two sockets is memory of the group whose program wrote first into the empty one.
 @inline fn pipe_pays(mut w: World, p: u64) { if w.counting || w.pipes[p].paid != 0 { pipe_pays_now(mut w, p) } }
 fn pipe_pays_now(mut w: World, p: u64) {
-    let want = (w.pipes[p].data.len() + PG - 1) / PG
+    let want = (w.pipes[p].data.len() + w.pipes[p].tubbed + PG - 1) / PG
     let had = w.pipes[p].paid
     if want == had { return }
     if had == 0 { w.pipes[p].payer = if w.cur < w.tasks.len() { w.procs[me(w)].own.group } else { 0 } }
@@ -71,7 +71,7 @@ fn bill(mut w: World, g0: u32, had: u64, want: u64) {
     }
 }
 /// Whether `n` more bytes may come into a pipe or a socket. A program of a full group may have to go for it, and gets the processor to do so; false only when there is none that may be made to.
-@inline fn pipe_may(mut w: World, p: u64, n: u64) -> bool needs { K, std.Unsafe } { !w.counting || more_may(mut w, w.pipes[p].data.len() + n, w.pipes[p].paid) }
+@inline fn pipe_may(mut w: World, p: u64, n: u64) -> bool needs { K, std.Unsafe } { !w.counting || more_may(mut w, w.pipes[p].data.len() + w.pipes[p].tubbed + n, w.pipes[p].paid) }
 @inline fn sock_may(mut w: World, s: u64, n: u64) -> bool needs { K, std.Unsafe } { !w.counting || more_may(mut w, w.socks[s].have + n, w.socks[s].paid) }
 fn more_may(mut w: World, bytes: u64, paid: u64) -> bool needs { K, std.Unsafe } {
     let g = w.procs[me(w)].own.group

@@ -164,7 +164,7 @@ fn file_gone(mut w: World, f: u64) needs { K, std.Unsafe } {
     if kind == F_WRITE_END || kind == F_BOTH { w.pipes[a].writers -= 1; if w.pipes[a].writers == 0 { pipe_came(mut w, a) }; noted(mut w, pipe_key(a)); end_gone(mut w, a) }
     if kind == F_PAIR { w.pipes[a].readers -= 1; w.pipes[b].writers -= 1; pipe_came(mut w, b); noted(mut w, pipe_key(a)); noted(mut w, pipe_key(b)); end_gone(mut w, a); end_gone(mut w, b)
         if w.pipes[a].readers == 0 && w.pipes[a].gifts.len() > 0 { let left = w.pipes[a].gifts.clone(); w.pipes[a].gifts = []; for g in left { gifts_land(mut w, g.files, g.by); for x in g.files { file_drop(mut w, x.to_u64()) } } } }
-    if (kind == F_READ_END || kind == F_WRITE_END || kind == F_BOTH) && w.pipes[a].readers == 0 && w.pipes[a].writers == 0 { w.pipes[a].data = []; w.pipes[a].from_ = 0; if w.pipes[a].lent.len() > 0 { lent_back(mut w, a) }; pipe_pays(mut w, a); if w.odds.len() > 0 { odd_drop(mut w, 1 << 40 | a) } }
+    if (kind == F_READ_END || kind == F_WRITE_END || kind == F_BOTH) && w.pipes[a].readers == 0 && w.pipes[a].writers == 0 { w.pipes[a].tubs = []; w.pipes[a].tubbed = 0; w.pipes[a].data = []; w.pipes[a].from_ = 0; if w.pipes[a].lent.len() > 0 { lent_back(mut w, a) }; pipe_pays(mut w, a); if w.odds.len() > 0 { odd_drop(mut w, 1 << 40 | a) } }
     if kind == F_PAIR { for q in [a, b] { if w.pipes[q].readers == 0 && w.pipes[q].writers == 0 { w.pipes[q].data = []; w.pipes[q].from_ = 0; if w.pipes[q].lent.len() > 0 { lent_back(mut w, q) }; pipe_pays(mut w, q) } } }
     if kind == F_SO { so_close(mut w, a) }
     if kind == F_NET { let _ = K.close(a.to_i32()); aside(mut w) }
@@ -454,7 +454,7 @@ fn open_node(mut w: World, ino0: u32, flags: u32) -> i64 needs { K, std.Unsafe }
 }
 
 /// Bytes waiting in a pipe.
-@inline fn waiting(w: World, p: u64) -> u64 needs { std.Unsafe } { if pipe_out_now(w, p) is .Some(n) { n } else { w.pipes[p].data.len() - w.pipes[p].from_ } }
+@inline fn waiting(w: World, p: u64) -> u64 needs { std.Unsafe } { if pipe_out_now(w, p) is .Some(n) { n } else { w.pipes[p].data.len() - w.pipes[p].from_ + w.pipes[p].tubbed } }
 fn pipe_read(mut w: World, p: u64, va: u64, n: u64, nonblock: bool, peek: bool) -> i64 needs { K, std.Unsafe } {
     pipe_shut(mut w, p)
     let have = waiting(w, p)
@@ -1668,7 +1668,7 @@ fn copy_piece(mut w: World, from_: u64, to: u64, off_in: u64, off_out: u64, most
 /// A signal ends a waiting sendfile, copy_file_range or splice: what the other side has of the last piece is gone from here, too. How much went in all.
 fn copy_cut(mut w: World, nr: u64, part: u64) -> u64 needs { K, std.Unsafe } {
     let a = open_of(w, arg(w, if nr == 71 { 1 } else { 0 })); let off = arg(w, 2)
-    if nr == 76 { if part > 0 && a != 0 && w.files[a].kind != F_SO && pipe_reads(w.files[a].kind) { let p = w.files[a].a; let _ = pipe_out(mut w, p, part) }; return part }
+    if nr == 76 { if part > 0 && a != 0 && w.files[a].kind != F_SO && pipe_reads(w.files[a].kind) { let p = w.files[a].a; pipe_gone(mut w, p, part) }; return part }
     if nr == 71 && part > 0 && a != 0 { if off != 0 { if get64(mut w, off) is .Some(p) { let _ = put64(mut w, off, p + part) } } else { let p = w.pos_of(a); w.pos_to(a, p + part) } }
     (if nr == 71 { part } else { 0 }) + w.tasks[w.cur].copied
 }
