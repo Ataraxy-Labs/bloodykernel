@@ -715,7 +715,7 @@ fn write_file(mut w: World, f: u64, va: u64, want: u64, at_pos: Option<u64>) -> 
     }
     if kind == F_WRITE_END || kind == F_BOTH { if n == 0 { return 0 }; let p = w.files[f].a; return pipe_write(mut w, p, va, n, wait) } // nothing at all is written even where nobody reads
     if kind == F_PAIR { let p = w.files[f].b; return pipe_write(mut w, p, va, n, wait) }
-    if kind == F_PTM || kind == F_TTY { return if at_pos.is_some() { -29 } else { tty_write(mut w, f, va, n) } }
+    if kind == F_PTM || kind == F_TTY { return if at_pos.is_some() { -29 } else { tty_write(mut w, f, [(va, n)]) } }
     if kind == F_MEM { return mem_file(mut w, f, va, n, at_pos, true) }
     if kind == F_NLINK { return nl_call(mut w, f, 206, va, n, 0, 0, 0) }
     if kind == F_RANDOM { return random_told(mut w, va, n) }
@@ -783,6 +783,7 @@ fn sys_vec(mut w: World, fd: u64, va: u64, count: u64, pos: Option<u64>, writing
     if pos is .Some(p) { if p.wrapping_add(sum) >> 63 != 0 { return -22 } }
     if w.files[f].kind == F_SO { if pos.is_some() { return -29 }; return if writing { so_send(mut w, f, parts, .None, 0, [], [], .None) } else { so_read(mut w, f, parts) } }
     if w.files[f].kind == F_KMSG && writing { return klog_write(mut w, parts, sum) } // one message
+    if writing && (w.files[f].kind == F_TTY || w.files[f].kind == F_PTM) { return tty_write(mut w, f, parts) } // a wait in a later part must not begin the first anew
     if w.files[f].kind == F_TUN { return if writing { tun_write(mut w, f, parts) } else { tun_read(mut w, f, parts) } } // one packet, however many parts
     if w.files[f].kind == F_NET { if pos.is_some() { return -29 }; let told: u32 = 0; return if writing { net_send(mut w, f, parts, 0, 0, 0) } else { net_take(mut w, f, parts, 0, mut told) } }
     let t = w.cur

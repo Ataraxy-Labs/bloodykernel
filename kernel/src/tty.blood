@@ -308,6 +308,7 @@ fn tty_read(mut w: World, f: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe 
         let k = std.num.min(n, w.ttys[y].lines[0].len())
         let part: Vec<u8> = w.ttys[y].lines[0][..k].to_vec()
         if k > 0 && !put_bytes(mut w, va, part) { return -14 }
+        tty_eased(mut w, y)
         if k == w.ttys[y].lines[0].len() { let _ = w.ttys[y].lines.try_remove(0) } else { w.ttys[y].lines[0].drop_front(k) }
         return k.to_i64()
     }
@@ -323,29 +324,57 @@ fn tty_read(mut w: World, f: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe 
     let k = std.num.min(n, have)
     let part: Vec<u8> = w.ttys[y].raw[..k].to_vec()
     if !put_bytes(mut w, va, part) { return -14 }
+    tty_eased(mut w, y)
     w.ttys[y].raw.drop_front(k)
     k.to_i64()
 }
-fn tty_write(mut w: World, f: u64, va: u64, n0: u64) -> i64 needs { K, std.Unsafe } {
+/// Whether as much was typed and not read as a terminal holds: whoever types more waits, or it would be lost.
+fn tty_full(w: World, y: u64) -> bool {
+    let n = w.ttys[y].raw.len()
+    for x in w.ttys[y].lines { n += x.len() }
+    n > 65536 - TTY_STEP
+}
+/// Before something typed is read: if that makes room, who types hears of it.
+fn tty_eased(mut w: World, y: u64) { if tty_full(w, y) { w.ttys[y].out_n = w.ttys[y].out_n.wrapping_add(1); w.events += 1 } }
+/// Why nothing can be written there now: 0 when it can.
+fn tty_shut(mut w: World, f: u64) -> i64 needs { std.Unsafe } {
     let y = w.files[f].a
-    let n = std.num.min(n0, 4096)
-    if n == 0 { return 0 }
-    let master = w.files[f].kind == F_PTM
-    if !master {
+    let full = if w.files[f].kind == F_PTM { tty_full(w, y) } else {
         if w.ttys[y].gone || w.files[f].hung { return -5 }
         if w.ttys[y].l & 0x100 != 0 && !by_console(w, f) { let rc = tty_behind(mut w, y, TTOU); if rc != 0 { return rc } }
-        if w.ttys[y].out.len() > 16384 || w.ttys[y].paused { return if w.files[f].flags & O_NONBLOCK != 0 { -11 } else { BLOCK } }
+        w.ttys[y].out.len() > 16384 || w.ttys[y].paused
     }
-    if !from_user(mut w, w.bounce, va, n) { return -14 }
-    let part = raw_bytes(w.bounce, n)
-    for b in part { if master { tty_type(mut w, y, b) } else { tty_show(mut w, y, b) } }
-    if w.desk != 0 { console(mut w) }
-    w.events += 1
-    n.to_i64()
+    if !full { 0 } else if w.files[f].flags & O_NONBLOCK != 0 { -11 } else { BLOCK }
+}
+/// How much goes in between two looks whether there is room.
+const TTY_STEP: u64 = 4096
+/// All of it, however often it has to wait for room: many programs never look whether a write to a terminal was cut short. What went so far stands in `done`.
+fn tty_write(mut w: World, f: u64, parts: [(u64, u64)]) -> i64 needs { K, std.Unsafe } {
+    let t = w.cur; let y = w.files[f].a
+    let master = w.files[f].kind == F_PTM
+    let sum: u64 = 0
+    for x in parts { sum += x.1 }
+    w.tasks[t].deadline = 0
+    let from_ = w.tasks[t].done
+    while w.tasks[t].done < sum {
+        let done = w.tasks[t].done
+        if done - from_ >= 65536 { w.tasks[t].deadline = quiet_clock(w) + 1; return BLOCK } // others get the lock
+        let rc = tty_shut(mut w, f)
+        if rc == BLOCK { return rc }
+        let k = std.num.min(sum - done, TTY_STEP)
+        if rc == 0 { rc = parts_copy(mut w, parts, done, k, false) }
+        if rc <= 0 { return if done > 0 { done.to_i64() } else { rc } }
+        let part = raw_bytes(w.bounce, rc.to_u64())
+        for b in part { if master { tty_type(mut w, y, b) } else { tty_show(mut w, y, b) } }
+        if w.desk != 0 { console(mut w) }
+        w.events += 1
+        w.tasks[t].done = done + rc.to_u64()
+    }
+    sum.to_i64()
 }
 fn tty_ready(w: World, f: u64) -> u32 {
     let y = w.files[f].a
-    if w.files[f].kind == F_PTM { return (if w.ttys[y].out.len() > 0 && !w.ttys[y].paused { 1 } else { 0 }) | (if w.ttys[y].met && w.ttys[y].users == 0 { 16 } else { 0 }) | 4 }
+    if w.files[f].kind == F_PTM { return (if w.ttys[y].out.len() > 0 && !w.ttys[y].paused { 1 } else { 0 }) | (if w.ttys[y].met && w.ttys[y].users == 0 { 16 } else { 0 }) | (if tty_full(w, y) { 0 } else { 4 }) }
     if w.ttys[y].gone || w.files[f].hung { return 1 | 4 | 16 | 8 }
     let have = if w.ttys[y].l & 2 != 0 { w.ttys[y].lines.len() > 0 } else { let need = if w.ttys[y].cc[5] == 0 { std.num.max(w.ttys[y].cc[6], 1).to_u64() } else { 1 }; w.ttys[y].raw.len() >= need }
     (if have { 1 } else { 0 }) | (if w.ttys[y].out.len() <= 16384 && !w.ttys[y].paused { 4 } else { 0 })

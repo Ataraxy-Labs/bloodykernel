@@ -1,0 +1,11 @@
+program writes 200000 True
+program writes parts 90000 True
+program is full True []
+then it waits -1 EINTR
+all of it came True True
+master writes 200000 True
+master writes parts 90000 True
+master is full True []
+then it waits -1 EINTR
+all of it came True True
+end
