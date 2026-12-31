@@ -1,0 +1,44 @@
+== 127.0.0.1
+not asked: said 3 poll 0 pending 0 list EAGAIN read EAGAIN
+connected, not asked: said 3 poll 8 list EAGAIN read ECONNREFUSED then 0
+connected, named the same: said 3 poll 8 read ECONNREFUSED
+connected, named another: said 3 poll 0 list EAGAIN
+asked: 1 said 5 poll 8
+  looked at (5, b'first', '0x2000', '127.0.0.1', True, [(0, 11, 32, 'ECONNREFUSED', (2, 3, 3, 0, 0, 0), '0200', '00007f0000010000000000000000')])
+  poll 0 pending 0 list EAGAIN
+the next call hears it: ECONNREFUSED poll 8 again EAGAIN
+  still listed (5, b'first', '0x2000', '127.0.0.1', True, [(0, 11, 32, 'ECONNREFUSED', (2, 3, 3, 0, 0, 0), '0200', '00007f0000010000000000000000')]) poll 0
+the next send hears it: ECONNREFUSED poll 8
+  listed (5, b'first', '0x2000', '127.0.0.1', True, [(0, 11, 32, 'ECONNREFUSED', (2, 3, 3, 0, 0, 0), '0200', '00007f0000010000000000000000')]) EAGAIN
+asked for it: ECONNREFUSED poll 8
+  one (5, b'first') pending 111 poll 8
+  two (6, b'second') pending 0 poll 0
+long: (520, b'xxxxxx', '0x2000')
+cut: (3, b'abc', '0x2020')
+no room beside: (6, b'abcdef', '0x2008')
+no longer asked: poll 8 list EAGAIN pending ECONNREFUSED poll 0
+epoll [8] []
+  once more [8]
+somebody there: poll 0 got b'heard' list EAGAIN
+== ::1
+not asked: said 3 poll 0 pending 0 list EAGAIN read EAGAIN
+connected, not asked: said 3 poll 8 list EAGAIN read ECONNREFUSED then 0
+connected, named the same: said 3 poll 8 read ECONNREFUSED
+connected, named another: said 3 poll 0 list EAGAIN
+asked: 1 said 5 poll 8
+  looked at (5, b'first', '0x2000', '::1', True, [(41, 25, 44, 'ECONNREFUSED', (3, 1, 4, 0, 0, 0), '0a00', '0000000000000000000000000000000000000000000100000000')])
+  poll 0 pending 0 list EAGAIN
+the next call hears it: ECONNREFUSED poll 8 again EAGAIN
+  still listed (5, b'first', '0x2000', '::1', True, [(41, 25, 44, 'ECONNREFUSED', (3, 1, 4, 0, 0, 0), '0a00', '0000000000000000000000000000000000000000000100000000')]) poll 0
+the next send hears it: ECONNREFUSED poll 8
+  listed (5, b'first', '0x2000', '::1', True, [(41, 25, 44, 'ECONNREFUSED', (3, 1, 4, 0, 0, 0), '0a00', '0000000000000000000000000000000000000000000100000000')]) EAGAIN
+asked for it: ECONNREFUSED poll 8
+  one (5, b'first') pending 111 poll 8
+  two (6, b'second') pending 0 poll 0
+long: (1184, b'xxxxxx', '0x2000')
+cut: (3, b'abc', '0x2020')
+no room beside: (6, b'abcdef', '0x2008')
+no longer asked: poll 8 list EAGAIN pending ECONNREFUSED poll 0
+epoll [8] []
+  once more [8]
+somebody there: poll 0 got b'heard' list EAGAIN

@@ -39,6 +39,22 @@ fn pipe_free(w: World, q: u64) -> u64 needs { std.Unsafe } { w.pipes[q].room - s
 /// `n` bytes went in by one write: a packet, or several when they are more than a page. What came by splice (`kind` LOOSE) takes pages as well, but is no packet.
 fn packets_in(mut w: World, q: u64, n: u64, kind: u64) { let left = n; while left > 0 { let k = std.num.min(left, PG); w.pipes[q].packets.push(k | kind); left -= k } }
 const LOOSE: u64 = 1 << 40
+/// Beside LOOSE: what somebody wrote who keeps no packets. What is written next goes behind it while its page has room, whoever writes that.
+const JOINS: u64 = 1 << 41
+/// From now on it is known where each piece ends, because somebody who writes here wants his writes kept apart (O_DIRECT). That is said by each open file for itself, as on Linux.
+fn pipe_apart(mut w: World, q: u64) needs { K, std.Unsafe } {
+    if w.pipes[q].packet { return }
+    pipe_shut(mut w, q)
+    let n = waiting(w, q)
+    w.pipes[q].packet = true
+    packets_in(mut w, q, n, LOOSE | JOINS)
+}
+/// One write put `n` bytes in, `first` of them behind what was there; `apart`: the others are packets.
+fn packets_wrote(mut w: World, q: u64, n: u64, first: u64, apart: bool) {
+    let k = std.num.min(first, n)
+    if k > 0 { let m = w.pipes[q].packets.len() - 1; w.pipes[q].packets[m] += k }
+    packets_in(mut w, q, n - k, if apart { 0 } else { LOOSE | JOINS })
+}
 /// How many bytes a read of `n` looks at, and in how many pieces: it goes on over what is no packet, and ends with the first one that is.
 fn packets_to(w: World, q: u64, n: u64) -> (u64, u64) {
     let sum: u64 = 0
@@ -52,9 +68,10 @@ fn packets_to(w: World, q: u64, n: u64) -> (u64, u64) {
 /// They are read: how many bytes go. The rest of a packet that didn't fit is lost, as in Linux, the rest of anything else stays.
 fn packets_read(mut w: World, q: u64, n: u64) -> u64 {
     let (sum, m) = packets_to(w, q, n)
-    let keeps = sum > n && w.pipes[q].packets[m - 1] & LOOSE != 0
+    let last = if m > 0 { w.pipes[q].packets[m - 1] } else { 0 }
+    let keeps = sum > n && last & LOOSE != 0
     w.pipes[q].packets.drop_front(if keeps { m - 1 } else { m })
-    if keeps { w.pipes[q].packets[0] = sum - n | LOOSE; n } else { sum }
+    if keeps { w.pipes[q].packets[0] = sum - n | last & ~(LOOSE - 1); n } else { sum }
 }
 /// The pieces of the next `n` bytes, the last one cut where they end; `gone`: they leave, and what is left of the last one stays what it was.
 fn packets_of(mut w: World, q: u64, n: u64, gone: bool) -> Vec<u64> {
@@ -273,6 +290,7 @@ fn sys_splice(mut w: World, a: u64, off_a: u64, b: u64, off_b: u64, n: u64, flag
             let l = lent_too(mut w, p, std.num.min(most, waiting(w, p)))
             let l_ = if w.pipes[p].packet { packets_of(mut w, p, std.num.min(most, waiting(w, p)), false) } else { [] }
             part = pipe_out(mut w, p, most)
+            if l_.any({ x => x & LOOSE == 0 }) { pipe_apart(mut w, q) } // a packet stays one where it goes
             pipe_put(mut w, q, part)
             packets_as(mut w, q, l_, part.len())
             lent_on(mut w, q, l, part.len())
@@ -428,8 +446,10 @@ fn sys_tee(mut w: World, a: u64, b: u64, n: u64, flags: u64) -> i64 needs { K, s
     let k = std.num.min(std.num.min(n, waiting(w, s)), room)
     let part: Vec<u8> = pipe_part(w, s, k)
     let l = lent_too(mut w, s, k)
+    let l_ = if w.pipes[s].packet { packets_of(mut w, s, k, false) } else { [] }
+    if l_.any({ x => x & LOOSE == 0 }) { pipe_apart(mut w, q) }
     pipe_put(mut w, q, part)
-    if w.pipes[s].packet { let l_ = packets_of(mut w, s, k, false); packets_as(mut w, q, l_, k) }
+    packets_as(mut w, q, l_, k)
     lent_on(mut w, q, l, k)
     k.to_i64()
 }

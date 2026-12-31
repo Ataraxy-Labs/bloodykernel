@@ -31,6 +31,8 @@ pub struct Sock {
     /// the connection was thrown away, and whoever reads here has heard so: that is no end to be read
     broken: bool = false
     err: u32 = 0
+    /// datagrams that were refused, for MSG_ERRQUEUE: the beginning of each, `ad` where it was to go, `hops` the error
+    bad: Vec<Msg> = []
     /// a connect that didn't wait has not been asked about yet
     fresh: bool = false
     /// a connect that found the listener's queue full: the listener, and what the two ends are called there
@@ -64,7 +66,7 @@ pub struct Sock {
     /// land's recorder: the run and the task that made it
     lrun: u32 = 0, ltid: u32 = 0
 }
-pub struct Got { any: bool = false, ad: Ad = Ad {}, dst: Ad = Ad {}, name: Vec<u8>, gifts: Vec<u32>, who: Cred = Cred {}, time: u64 = 0, told: u32 = 0, whole: u64 = 0, kind: u8 = 0, control: bool = false, hops: u8 = 64, tos: u8 = 0 }
+pub struct Got { any: bool = false, ad: Ad = Ad {}, dst: Ad = Ad {}, name: Vec<u8>, gifts: Vec<u32>, who: Cred = Cred {}, time: u64 = 0, told: u32 = 0, whole: u64 = 0, kind: u8 = 0, control: bool = false, hops: u8 = 64, tos: u8 = 0, bad: u8 = 0 }
 fn got_none() -> Got { Got { name: [], gifts: [] } }
 
 fn so_new(mut w: World, fam: u32, typ: u32, proto: u32) -> u64 {
@@ -445,8 +447,38 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
         if w.socks[q].filter.len() > 0 || w.socks[q].prog != 0 { let h = udp_heads(w, s, from_, to, sum); if !sift(mut w, q, h.0, h.1, mut d, (if is_v4(to) { 0x800 } else { 0x86dd }, 0, 1, 772), 0) { return sum.to_i64() } }
         let h = hops_of(w, s, to)
         so_push(mut w, q, Msg { data: move d, ad: from_, dst: to, name: [], gifts: [], time: quiet_clock(w), hops: h.0, tos: h.1 })
-    } else { if w.socks[s].st == 2 && dest.len() == 0 { w.socks[s].err = 111; so_stir(mut w, s) }; port_closed(mut w, ns, from_, to, d) }
+    } else { so_refused(mut w, s, dest.len() == 0, to, from_, d, 111); port_closed(mut w, ns, from_, to, d) }
     sum.to_i64()
+}
+/// Nobody takes a datagram: the socket hears of it if this is who it is connected to, or if it asked for such news (IP_RECVERR, IPV6_RECVERR) and is connected to nobody. Who asked finds it in a list too,
+/// with as many of its bytes as come back in Linux's ICMP: 576 in all, 1280 with IPv6.
+fn so_refused(mut w: World, s: u64, told: bool, to: Ad, from_: Ad, d: [u8], e: u32) needs { K } {
+    let four = is_v4(to)
+    let asked = if four { opt_on(w, s, 0, 11) } else { opt_on(w, s, 41, 25) }
+    if if w.socks[s].st == 2 { !told && !same_ad(to, w.socks[s].to) } else { !asked } { return }
+    w.socks[s].err = e
+    if asked {
+        let k = std.num.min(d.len(), if four { 520 } else { 1184 })
+        let have = w.socks[s].have + w.socks[s].list.len() * 768
+        for x in w.socks[s].bad { have += x.data.len() + 768 }
+        if have + k + 768 <= (if w.socks[s].rcv != 0 { w.socks[s].rcv } else { SOCK_ROOM }) { w.socks[s].bad.push(Msg { data: d[..k].to_vec(), ad: to, dst: from_, name: [], gifts: [], time: quiet_clock(w), hops: e.to_u8() }) }
+    }
+    so_stir(mut w, s)
+}
+/// The first of that list. The error the socket has is then that of the next one.
+fn so_bad(mut w: World, s: u64, parts: [(u64, u64)], mut got: Got) -> i64 needs { K, std.Unsafe } {
+    if w.socks[s].bad.len() == 0 { return -11 }
+    let .Some(m) = w.socks[s].bad.try_remove(0) else { return -11 }
+    w.socks[s].err = if w.socks[s].bad.len() > 0 { w.socks[s].bad[0].hops.to_u32() } else { 0 }
+    let done: u64 = 0
+    for x in parts {
+        let k = std.num.min(x.1, m.data.len() - done)
+        if k > 0 && !put_bytes(mut w, x.0, m.data[done..done + k]) { return -14 }
+        done += k
+    }
+    got.any = true; got.ad = m.ad; got.dst = m.dst; got.time = m.time; got.bad = m.hops
+    got.told = 0x2000 | (if done < m.data.len() { 0x20 } else { 0 })
+    done.to_i64()
 }
 const HELD_NOW: u64 = 0x100000000
 const WITH_CONNECT: u64 = 0x20000000 // MSG_FASTOPEN
@@ -562,7 +594,7 @@ fn udp_far(mut w: World, s: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, sum:
         there = net_pass(w, net, mut p)
         nth_keep(mut w, p)
         if there == -110 { return sum.to_i64() } // thrown away without a word
-        if there == -111 || there == -113 { if told { w.socks[s].err = (-there).to_u32(); so_stir(mut w, s) }; return sum.to_i64() }
+        if there == -111 || there == -113 { let .Some(d) = so_bytes(mut w, parts, own, 0, sum) else { return -14 }; so_refused(mut w, s, told, to, mine, d, (-there).to_u32()); return sum.to_i64() }
         if there < 0 { return there }
         if there == OUTSIDE { if vx_out(mut w, s, parts, own, sum, p.dst) is .Some(r) { return r } }
         if there == OUTSIDE || (there == 0 && net != 0 && w.net && !wg_has(w, 0, p.dst.port, NO_NET.to_u64()) && who_hears(w, 0, 2, p.dst, p.src).is_none()) { return OUTSIDE }
@@ -589,7 +621,7 @@ fn udp_far(mut w: World, s: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, sum:
         if w.socks[q].rd || w.socks[q].have + w.socks[q].list.len() * 768 + sum > most { return sum.to_i64() }
         let h = hops_of(w, s, dst)
         so_push(mut w, q, Msg { data: move d, ad: from_, dst, name: [], gifts: [], time: quiet_clock(w), hops: h.0, tos: h.1 })
-    } else { if told { w.socks[s].err = 111; so_stir(mut w, s) }; port_closed(mut w, there.to_u32(), from_, dst, d) }
+    } else { so_refused(mut w, s, told, to, mine, d, 111); port_closed(mut w, there.to_u32(), from_, dst, d) }
     sum.to_i64()
 }
 /// Only this machine can be reached. No address at all means this machine too.
@@ -668,7 +700,7 @@ fn so_take(mut w: World, f: u64, parts: [(u64, u64)], most_own: u64, mut own: Ve
     let nb = w.files[f].flags & O_NONBLOCK != 0 || flags & 0x40 != 0
     let t = w.cur
     let peek = flags & 2 != 0
-    if flags & 0x2000 != 0 && w.socks[s].fam != UNIX && w.socks[s].fam != NETLINK { return -11 } // those two have no list of errors, and do not look at the word
+    if flags & 0x2000 != 0 && w.socks[s].fam != UNIX && w.socks[s].fam != NETLINK { return so_bad(mut w, s, parts, mut got) } // those two have no list of errors, and do not look at the word
     let sum = most_own
     for x in parts { sum += x.1 }
     let fam = w.socks[s].fam
@@ -790,7 +822,7 @@ fn so_state(w: World, z: Sock, s: u64, out: bool) -> u32 needs { K } {
     if z.silent != 0 && so_silent(w, s) { return 0 }
     let r: u32 = 0
     if if z.tls.len() > 0 && tls_rx(w, s) { tls_ready(w, s) } else { z.list.len() > 0 } { r = 1 }
-    if z.err != 0 { r = r | 8 }
+    if z.err != 0 || z.bad.len() > 0 { r = r | 8 }
     if z.urgent.is_some() { r = r | 2 }
     if z.typ == 2 || z.typ == 3 {
         if z.rd { r = r | 1 | SHUT; if z.wr { r = r | 16 } }
@@ -1251,6 +1283,7 @@ fn so_set(mut w: World, s: u64, level: u64, name: u64, va: u64, n: u64) -> i64 n
         v = last
     }
     if level == 41 && name == 17 && v != 0 && group_link(w, s, v, 0) == 0 { return -19 }
+    if v == 0 && (level == 0 && name == 11 || level == 41 && name == 25) { w.socks[s].bad = [] }
     opt_put(mut w, s, level, name, if k.1 == 1 { if v != 0 { 1 } else { 0 } } else { v.to_u64() }, if level == 41 && name == 17 { v.to_u64() } else { 0 })
     if level == 6 && (name == 3 && v == 0 || name == 1 && v != 0) { held_out(mut w, s) }
     if level == 17 && name == 1 && v == 0 && w.socks[s].held_on { for f in 0..w.files.len() { if w.files[f].kind == F_SO && w.files[f].a == s && w.files[f].refs > 0 { let _ = datagram_out(mut w, f, s); break } } }
@@ -1409,6 +1442,15 @@ fn so_message(mut w: World, f: u64, m: u64, flags: u64, sending: bool) -> i64 ne
             if opt_on(w, s, 41, 8) && !ctl_put(mut w, ctl, ctl_n, mut used, 41, 8, [g.hops, 0, 0, 0]) { told = told | 8 }
             if opt_on(w, s, 41, 66) && !ctl_put(mut w, ctl, ctl_n, mut used, 41, 67, [g.tos, 0, 0, 0]) { told = told | 8 }
         }
+    }
+    if g.bad != 0 {
+        // what went wrong, who said so (2 ICMP, 3 ICMPv6), its kind and code, and from where
+        let six = !is_v4(g.ad)
+        let b: Vec<u8> = []
+        put_le(mut b, g.bad.to_u64(), 4)
+        b.push_bytes([if six { 3 } else { 2 }, if six { 1 } else { 3 }, if g.bad == 111 { if six { 4 } else { 3 } } else if six { 3 } else { 1 }, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        b.push_bytes(ad_bytes(fam, Ad { port: 0, ..g.ad }))
+        if !ctl_put(mut w, ctl, ctl_n, mut used, if fam == 10 { 41 } else { 0 }, if fam == 10 { 25 } else { 11 }, b) { told = told | 8 }
     }
     if g.kind != 0 && ctl_n > 0 && !ctl_put(mut w, ctl, ctl_n, mut used, 282, 2, [g.kind]) { told = told | 8 }
     if (fam == UNIX || fam == NETLINK) && w.socks[s].pass && (g.any || w.socks[s].typ == 1) { let b: Vec<u8> = []; if !g.any { b = Vec.filled(12, 0) } else { put_le(mut b, pid_seen(w, g.who.pid).to_u64(), 4); put_le(mut b, uid_seen(w, g.who.uid).to_u64(), 4); put_le(mut b, gid_seen(w, g.who.gid).to_u64(), 4) }; if !ctl_put(mut w, ctl, ctl_n, mut used, 1, 2, b) { told = told | 8 } }

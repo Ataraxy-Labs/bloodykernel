@@ -375,6 +375,7 @@ fn open_node(mut w: World, ino0: u32, flags: u32) -> i64 needs { K, std.Unsafe }
         if n.pipe == 0 { let q = pipe_new(mut w); w.pipes[q].room = pipe_room(w); w.pipes[q].named = true; w.pipes[q].node = ino; n.pipe = q.to_u32() + 1; w.set_node(ino, n) }
         let q = n.pipe.to_u64() - 1
         pipe_shut(mut w, q)
+        if flags & 0x10000 != 0 { return if acc == 1 && flags & O_NONBLOCK != 0 && w.pipes[q].readers == 0 { -6 } else { -22 } } // packets are asked for later, by fcntl
         if acc == 2 {
             // both ends at once never waits
             let f = file_new(mut w, F_BOTH, ino, keep)
@@ -494,19 +495,25 @@ fn pipe_read(mut w: World, p: u64, va: u64, n: u64, nonblock: bool, peek: bool) 
     k.to_i64()
 }
 /// How much of a write of `n` bytes goes first behind the last bytes of a pipe: what is over whole pages, if the last page still has room for it.
-fn pipe_first(w: World, p: u64, n: u64, done: u64) -> u64 needs { std.Unsafe } { let used = waiting(w, p) % PG; if done == 0 && used != 0 && used + n % PG <= PG && !w.pipes[p].packet { n % PG } else { 0 } }
+fn pipe_first(w: World, p: u64, n: u64, done: u64) -> u64 needs { std.Unsafe } {
+    if done != 0 { return 0 }
+    if w.pipes[p].packet { let m = w.pipes[p].packets.len(); return if m > 0 && w.pipes[p].packets[m - 1] & JOINS != 0 && (w.pipes[p].packets[m - 1] & (LOOSE - 1)) + n % PG <= PG { n % PG } else { 0 } }
+    let used = waiting(w, p) % PG
+    if used != 0 && used + n % PG <= PG { n % PG } else { 0 }
+}
 /// How much of a write of more than a page fits now: whole pages after that, or all of it.
 fn pipe_fits(free: u64, left: u64, first: u64) -> u64 { if free >= left { left } else if free < first { 0 } else { first + (free - first) / PG * PG } }
-fn pipe_write(mut w: World, p: u64, va: u64, n: u64, nonblock: bool) -> i64 needs { K, std.Unsafe } {
+/// `apart`: whoever writes keeps his writes apart.
+fn pipe_write(mut w: World, p: u64, va: u64, n: u64, nonblock: bool, apart: bool) -> i64 needs { K, std.Unsafe } {
     let t = w.cur
     pipe_shut(mut w, p)
     if w.pipes[p].readers == 0 { if w.tasks[t].done > 0 { return w.tasks[t].done.to_i64() }; signal_task(mut w, t, 13, 0); return -32 }
     if n == 0 { return 0 }
     let done = w.tasks[t].done
-    let free = pipe_free(w, p)
     let left = n - done
     // up to 4096 bytes go in one piece or not at all
     let first = pipe_first(w, p, n, done)
+    let free = pipe_free(w, p) + (if w.pipes[p].packet { first } else { 0 }) // where pages are counted, the room in the last one is not among the free
     let k = pipe_fits(free, left, first)
     if k == 0 || (n <= PG && k < left) { return if nonblock { if done > 0 { done.to_i64() } else { -11 } } else { BLOCK } }
     if !pipe_may(mut w, p, k) { return if done > 0 { done.to_i64() } else { -12 } }
@@ -528,7 +535,7 @@ fn pipe_write(mut w: World, p: u64, va: u64, n: u64, nonblock: bool) -> i64 need
         got += c
     }
     pipe_pays(mut w, p)
-    if w.pipes[p].packet { packets_in(mut w, p, got, 0) }
+    if w.pipes[p].packet { packets_wrote(mut w, p, got, first, apart) }
     owe_note(mut w, p)
     touched(mut w, p)
     if done + got < n && got == k {
@@ -707,8 +714,8 @@ fn write_file(mut w: World, f: u64, va: u64, want: u64, at_pos: Option<u64>) -> 
         if k > 0 && at_pos.is_none() { w.pos_to(f, pos + k.to_u64()) }
         return k
     }
-    if kind == F_WRITE_END || kind == F_BOTH { if n == 0 { return 0 }; let p = w.files[f].a; return pipe_write(mut w, p, va, n, wait) } // nothing at all is written even where nobody reads
-    if kind == F_PAIR { let p = w.files[f].b; return pipe_write(mut w, p, va, n, wait) }
+    if kind == F_WRITE_END || kind == F_BOTH { if n == 0 { return 0 }; let p = w.files[f].a; return pipe_write(mut w, p, va, n, wait, w.files[f].flags & 0x10000 != 0) } // nothing at all is written even where nobody reads
+    if kind == F_PAIR { let p = w.files[f].b; return pipe_write(mut w, p, va, n, wait, true) }
     if kind == F_PTM || kind == F_TTY { return if at_pos.is_some() { -29 } else { tty_write(mut w, f, [(va, n)], .None) } }
     if kind == F_MEM { return mem_file(mut w, f, va, n, at_pos, true) }
     if kind == F_NLINK { return nl_call(mut w, f, 206, va, n, 0, 0, 0) }
@@ -789,7 +796,7 @@ fn sys_vec(mut w: World, fd: u64, va: u64, count: u64, pos: Option<u64>, writing
         let skip = w.tasks[t].done
         for x in parts { let i: u64 = std.num.min(skip, x.1); skip -= i; while i < x.1 && all.len() < 1048576 { let h = user(mut w, x.0 + i, false); if h == 0 { return -14 }; let k = std.num.min(x.1 - i, PG - (x.0 + i) % PG); let b = raw_bytes(h, k); all.push_bytes(b); i += k } }
         let p = if w.files[f].kind == F_PAIR { w.files[f].b } else { w.files[f].a }
-        return pipe_give(mut w, p, all, sum, w.files[f].flags & O_NONBLOCK != 0)
+        return pipe_give(mut w, p, all, sum, w.files[f].flags & O_NONBLOCK != 0, w.files[f].kind == F_PAIR || w.files[f].flags & 0x10000 != 0)
     }
     let total: i64 = 0
     for x in parts {
@@ -806,22 +813,23 @@ fn sys_vec(mut w: World, fd: u64, va: u64, count: u64, pos: Option<u64>, writing
 }
 /// Writes bytes we hold ourselves to a pipe.
 /// `all` is what comes after the part already given, or the start of that; `sum` how much there is in total.
-fn pipe_give(mut w: World, p: u64, all: [u8], sum: u64, nonblock: bool) -> i64 needs { K, std.Unsafe } {
+fn pipe_give(mut w: World, p: u64, all: [u8], sum: u64, nonblock: bool, apart: bool) -> i64 needs { K, std.Unsafe } {
     let t = w.cur
     pipe_shut(mut w, p)
     if w.pipes[p].readers == 0 { if w.tasks[t].done > 0 { return w.tasks[t].done.to_i64() }; signal_task(mut w, t, 13, 0); return -32 }
     let done = w.tasks[t].done
     let left = sum - std.num.min(done, sum)
-    let free = pipe_free(w, p)
+    let first = pipe_first(w, p, sum, done)
+    let free = pipe_free(w, p) + (if w.pipes[p].packet { first } else { 0 })
     if left > 0 && (free == 0 || (sum <= PG && free < left)) { return if nonblock { if done > 0 { done.to_i64() } else { -11 } } else { BLOCK } }
-    let k = std.num.min(all.len(), pipe_fits(free, left, pipe_first(w, p, sum, done)))
+    let k = std.num.min(all.len(), pipe_fits(free, left, first))
     if left > 0 && k == 0 { return if nonblock { if done > 0 { done.to_i64() } else { -11 } } else { BLOCK } }
     if k > 0 && !pipe_may(mut w, p, k) { return if done > 0 { done.to_i64() } else { -12 } }
     pipe_came(mut w, p)
     w.pipes[p].data.push_bytes(all[..k])
     pipe_pays(mut w, p)
     w.pipes[p].total += k
-    if w.pipes[p].packet { packets_in(mut w, p, k, 0) }
+    if w.pipes[p].packet { packets_wrote(mut w, p, k, first, apart) }
     touched(mut w, p)
     if done + k < sum { if nonblock { return (done + k).to_i64() }; w.tasks[t].done = done + k; return BLOCK }
     sum.to_i64()
@@ -1637,7 +1645,7 @@ fn copy_piece(mut w: World, from_: u64, to: u64, off_in: u64, off_out: u64, most
         let q = w.files[b].a
         pipe_shut(mut w, q)
         let had = w.tasks[t].done; let came = w.pipes[q].total
-        k = pipe_give(mut w, if kind == F_PAIR { w.files[b].b } else { w.files[b].a }, part[std.num.min(part.len(), w.tasks[w.cur].done)..], part.len(), w.files[b].flags & O_NONBLOCK != 0)
+        k = pipe_give(mut w, if kind == F_PAIR { w.files[b].b } else { w.files[b].a }, part[std.num.min(part.len(), w.tasks[w.cur].done)..], part.len(), w.files[b].flags & O_NONBLOCK != 0, kind == F_PAIR)
         if kind != F_PAIR && w.files[a].kind == F_REG { let n = w.pipes[q].total - came; pipe_lend(mut w, q, src, pos + had, n) }
         if k < 0 { return k }
     } else if kind == F_NULL { k = part.len().to_i64() } else if kind == F_HOST {
@@ -1718,7 +1726,7 @@ fn ready_rest(mut w: World, f: u64) -> u32 needs { K, std.Unsafe } {
     let a = w.files[f].a
     let b = w.files[f].b
     if k == F_NULL { let r = user_ready(w, f); if r >= 0 { return r.to_u32() } }
-    if k == F_BOTH { return (if waiting(w, a) > 0 { 1 } else { 0 }) | (if w.pipes[a].room >= waiting(w, a) + PG { 4 } else { 0 }) }
+    if k == F_BOTH { return (if waiting(w, a) > 0 { 1 } else { 0 }) | (if w.pipes[a].room >= pipe_used(w, a) + PG { 4 } else { 0 }) }
     if k == F_WRITE_END { return (if w.pipes[a].readers == 0 { 8 } else { 0 }) | (if w.pipes[a].room >= pipe_used(w, a) + PG { 4 } else { 0 }) }
     if k == F_PAIR {
         let gone = w.pipes[a].writers == 0
@@ -2272,6 +2280,7 @@ fn sys_fcntl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsa
             if (v ^ w.files[f].flags.to_u64()) & 0x2000 != 0 && can_tell(w.files[f].kind) { async_set(mut w, f, fd, v & 0x2000 != 0) }
             file_shut(mut w, f)
             w.files[f].flags = w.files[f].flags & ~O_SET | v.to_u32() & O_SET
+            if v & 0x10000 != 0 && (w.files[f].kind == F_WRITE_END || w.files[f].kind == F_BOTH) { let q = w.files[f].a; pipe_apart(mut w, q) }
             0
         }
         5 | 6 | 7 | 36 | 37 | 38 => {
@@ -2313,7 +2322,7 @@ fn sys_fcntl(mut w: World, fd: u64, cmd: u64, v: u64) -> i64 needs { K, std.Unsa
             if kind == 0 && w.files[f].flags & 3 == 1 { return -9 }
             lock_file(mut w, ino, owner, kind, a, b, false, cmd == 7 || cmd == 38)
         }
-        1031 => { let k = w.files[f].kind; if k != F_READ_END && k != F_WRITE_END && k != F_BOTH { return -9 }; let q = w.files[f].a; pipe_shut(mut w, q); let want = v & 0xffffffff; if want > 0x80000000 { return -22 }; let room: u64 = 4096; while room < want { room *= 2 }; if room > w.pipes[q].room && room > setting(w, "/proc/sys/fs/pipe-max-size", 1048576) && !right_in(w, 0, 24) { return -1 }; if room < waiting(w, q) { return -16 }; if room > 268435456 { return -12 }; w.pipes[q].room = room; noted(mut w, pipe_key(q)); room.to_i64() }
+        1031 => { let k = w.files[f].kind; if k != F_READ_END && k != F_WRITE_END && k != F_BOTH { return -9 }; let q = w.files[f].a; pipe_shut(mut w, q); let want = v & 0xffffffff; if want > 0x80000000 { return -22 }; let room: u64 = 4096; while room < want { room *= 2 }; if room > w.pipes[q].room && room > setting(w, "/proc/sys/fs/pipe-max-size", 1048576) && !right_in(w, 0, 24) { return -1 }; if room < pipe_used(w, q) { return -16 }; if room > 268435456 { return -12 }; w.pipes[q].room = room; noted(mut w, pipe_key(q)); room.to_i64() }
         1032 => { let k = w.files[f].kind; if k != F_READ_END && k != F_WRITE_END && k != F_BOTH { return -9 }; w.pipes[w.files[f].a].room.to_i64() }
         1033 => { let ino = w.files[f].ino; if w.files[f].flags & 3 == 0 { return -1 }; if v & ~0x3fu64 != 0 { return -22 }; if ino != 0 && w.node(ino).seals == 0 && w.node(ino).sb != 0 && w.node(ino).kind == N_FILE { return -1 }; if ino == 0 || w.node(ino).seals == 0 { return -22 }; let n = w.node(ino); if n.seals & 1 != 0 { return -1 }; if v & 8 != 0 && n.seals & 8 == 0 && w.mms.any({ m => m.maps.any({ r => r.ino == ino && r.flags & (SHARED | NO_WRITE) == SHARED }) }) { return -16 }; n.seals = n.seals | v.to_u32() | (if v & 32 != 0 && n.mode & 0x49 != 0 { 30 } else { 0 }); w.set_node(ino, n); 0 }
         1034 => { let ino = w.files[f].ino; if ino != 0 && w.node(ino).seals == 0 && w.node(ino).sb != 0 && w.node(ino).kind == N_FILE { return 1 }; if ino == 0 || w.node(ino).seals == 0 { return -22 }; (w.node(ino).seals & 63).to_i64() }

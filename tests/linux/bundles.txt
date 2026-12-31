@@ -1,0 +1,32 @@
+on True
+two pages [(4096, 'a'), (4096, 'b')]
+three small [(5, 'a'), (5, 'b'), (5, 'c')]
+a long one [(4096, 'a'), (4096, 'a'), (1808, 'a'), (1, 'b')]
+too little asked b'ab' [(3, 'x')]
+bytes before it [(20, 'a')]
+few of those before b'aaa' [(7, 'a')]
+pages before it [(5000, 'a'), (4005, 'a')]
+off False
+bytes after it [(5, 'a'), (10, 'b')]
+empty, then bytes [(10, 'd')]
+on, off, on [(5, 'a'), (15, 'b')]
+small ones that fit 16 False
+one gone True 1
+full, then off False 0
+all of it [(1, 'f'), (1, 'f'), (1, 'f'), (1, 'f'), (1, 'f'), (1, 'f'), (1, 'f'), (1, 'f'), (1, 'f'), (1, 'f'), (1, 'f'), (1, 'f'), (1, 'f'), (1, 'f'), (1, 'f'), (1, 'f')]
+bytes that fit 65536
+full, then on False 0
+all of it [(65536, 'f')]
+told at the reading end True
+[(10, 'a')]
+one of two writers [(6, 'a')]
+a pipe with a name, opened for packets 22
+a pipe with a name, opened for packets 22
+a pipe with a name, opened for packets 22
+told later [(4097, 'a'), (1, 'c'), (2, 'd')]
+made smaller 16
+65536 9
+made with it, then off [(2, 'a')]
+spliced on 10 [(5, 'a'), (5, 'b')]
+teed 10 [(6, 'z'), (5, 'b')] [(5, 'a'), (5, 'b')]
+two programs 2000 wrong 0

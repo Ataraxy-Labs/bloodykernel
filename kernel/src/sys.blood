@@ -710,7 +710,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             if nr == 206 && e != 0 && g > 0 && user(mut w, e, false) == 0 { return -14 }
             if d & 0x2000 != 0 { return -11 } // no errors wait on the side
             let nb = w.files[f].flags & O_NONBLOCK != 0 || d & 0x40 != 0
-            if nr == 206 { let q = w.files[f].b; if d & 0x4000 != 0 && w.pipes[q].readers == 0 { return -32 }; return pipe_write(mut w, q, b, c, nb) }
+            if nr == 206 { let q = w.files[f].b; if d & 0x4000 != 0 && w.pipes[q].readers == 0 { return -32 }; return pipe_write(mut w, q, b, c, nb, true) }
             let q = w.files[f].a
             if d & 0x100 != 0 && !nb && d & 2 == 0 && waiting(w, q) < std.num.min(c, w.pipes[q].room) && w.pipes[q].writers > 0 { return BLOCK }
             if d & 0x22 == 0x20 && w.files[f].fam > 1 && waiting(w, q) > 0 { let n = std.num.min(c, waiting(w, q)); pipe_opens(mut w, q); w.pipes[q].from_ += n; w.events += 1; return n.to_i64() } // thrown away, only counted
