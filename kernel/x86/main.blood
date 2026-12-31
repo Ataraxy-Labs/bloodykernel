@@ -20,7 +20,7 @@ fn finish(code: i32) needs { K } { K.exit(code) }
         if env.len() == 0 { env = [std.bytes.of_str("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"), std.bytes.of_str("HOME=/root")] }
         let b = make_box()?
         let c = make_cpu(b, 0)?
-        let w = world_new(b, side_for(end), c, Pool { next: first, end, back: [] }, 1)
+        let w = world_new(b, side_for(end), c, Pool { next: first, end, back: [], old: K.kern_old() != 0 }, 1)
         w.disks.total = pages_left(w)
         let t0 = K.ticks()
         w.t0 = t0

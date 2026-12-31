@@ -83,7 +83,7 @@ fn wide_frames(mut w: World, base: u64) -> u64 needs { K, std.Unsafe } {
     // Only a used one, and nobody has cleared it: this seat does so on its way back, without the one lock, and the program asks again. Clearing takes a hundred times as long as such a turn
     if ready == 0 && w.demand_on && w.in_uf && w.pool.wide.len() > 0 && w.wide_for != base + 1 && wide_ready(mut w) { w.wide_for = base + 1; w.wide_again = true; w.k_ns[1] += 1; return 0 }
     if ready != 0 { f = ready } else if w.pool.wide.try_pop() is .Some(x) { f = x.to_u64(); used = true } else { 
-        f = pool_wide(mut w.pool)
+        f = pool_wide(mut w.pool); used = w.pool.old
         if f == 0 {
             f = wide_home(mut w); used = true
             if f != 0 && w.home_on && w.demand_on && w.in_uf && w.wide_for != base + 1 && wide_may(w) && r64(w.seats[w.who].page + S_WIDE) == 0 { wide_lay(w, f); w.wide_for = base + 1; w.wide_again = true; w.c_ns[0] += 1; return 0 }

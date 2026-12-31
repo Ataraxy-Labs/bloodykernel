@@ -39,6 +39,7 @@ shareable extern service K {
     fn kern_spares() -> u64 = "kern_spares";
     fn kern_least(n: u64) = "kern_least";
     fn kern_short() -> i32 = "kern_short";
+    fn kern_old() -> i32 = "kern_old";
     fn answer() = "kern_answer";
     fn kern_queue() -> i32 = "kern_queue";
     fn kern_page_in(p: u64) = "kern_page_in";

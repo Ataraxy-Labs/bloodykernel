@@ -20,6 +20,10 @@ def ask(name, kernel, linux):
         second = t + '/second' if open(f'{H}/programs/{name}.py').readline().startswith('# with a second disk') else None
         if second: open(second, 'wb').truncate(64 << 20)
         c = machine.command(['/p/guest.sh', name], kernel, o.disk, linux, o.cpus, 1024, o.qemu, t, second=second)
+        if o.qemu and open(f'{H}/programs/{name}.py').readline().startswith('# twice in the same memory'): # Firecracker has no such start: there it runs once
+            c[c.index('-M') + 1] += ',memory-backend=ram'; c += ['-object', f'memory-backend-file,id=ram,size=1024M,mem-path={t}/ram,share=on']
+            try: subprocess.run(c, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=o.limit)
+            except subprocess.TimeoutExpired: pass
         try: b = subprocess.run(c, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=o.limit).stdout
         except subprocess.TimeoutExpired as e: b = e.stdout or b''
         outside = ['the disk ' + hashlib.md5(open(second, 'rb').read()).hexdigest()] if second else [] # where a write really went only shows from outside

@@ -3,8 +3,8 @@ namespace kern
 
 const CHUNK: u64 = 16
 
-/// One worker's part of the machine's memory. Chunks that come back are dirty; fresh ones are zero.
-pub struct Pool { next: u64, end: u64, back: Vec<u32>, wide: Vec<u32> = [] } // `wide`: used pieces of 2 MB in a row, by their first page
+/// One worker's part of the machine's memory. Chunks that come back are dirty; fresh ones are zero, unless the machine was started again in the memory of an earlier run (`old`).
+pub struct Pool { next: u64, end: u64, back: Vec<u32>, wide: Vec<u32> = [], old: bool = false } // `wide`: used pieces of 2 MB in a row, by their first page; `old`: what was never handed out is not empty either
 
 /// Side tables for every frame: who owns its chunk, how many users it has, and whether its code is visible to the processor.
 @derive(Copy) pub struct Side { owner: u64, refs: u64, code: u64, grp: u64, twin: u64 = 0, whole: u64 = 0 } // `twin`, `whole`: huge.blood
@@ -48,7 +48,7 @@ fn take(mut free: Vec<u32>, mut next: u64, mut end: u64, side: Side, id: u32, mu
             let row = pool_next(mut pool)
             if row == 0 { return 0 }
             next = row
-            chunk_dirty = false
+            chunk_dirty = pool.old
         }
         end = next + CHUNK
         w32(side.owner + next / CHUNK * 4, id)

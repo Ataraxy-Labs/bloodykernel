@@ -887,6 +887,11 @@ extern u pdpt[]; static void map_high(u top) { for (u g = 4; g << 30 < top; g++)
 #else
 #define STAGE(c)
 #endif
+// Memory that nobody has used yet is not cleared before a program gets it, because a new machine's is empty. One that is started again without losing its memory (a reset in QEMU) has what the
+// run before left there. That one wrote a mark into a page that no monitor and no kernel of ours uses: who finds it clears everything.
+#define MARK_AT 0x80000ul
+static int old_memory; int kern_old(void) { return old_memory; }
+static void mark_look(void) { static const u say[2] = {0x6e72656b2064656cul, 0x7365647520736177ul}; volatile u *p = (volatile u *)(PHYS + MARK_AT); if (p[0] == say[0] && p[1] == say[1]) old_memory = 1; p[0] = say[0]; p[1] = say[1]; }
 void machine_start(u where) {
   STAGE('a');
   struct info *I = (void *)(PHYS + where); static struct { struct info i; struct mod m; struct span s[128]; } z; const b *p = (void *)I;
@@ -909,6 +914,7 @@ void machine_start(u where) {
   for (u i = 0; i < mem.n; i++) for (u k = i + 1; k < mem.n; k++) if (mem.s[k].lo < mem.s[i].lo) { u x = mem.s[i].lo, y = mem.s[i].hi; mem.s[i] = mem.s[k]; mem.s[k].lo = x; mem.s[k].hi = y; }
   for (u i = 0; i < mem.n; i++) { mem.s[i].lo = (mem.s[i].lo + 65535) & -65536ul; mem.s[i].hi &= -65536ul; if (mem.s[i].hi < mem.s[i].lo) mem.s[i].hi = mem.s[i].lo; heap_size += (mem.s[i].hi - mem.s[i].lo) / 3; if (mem.s[i].hi > top) top = mem.s[i].hi; }
   if (!mem.n) { kern_said("the machine did not say how much memory it has\n"); _exit(96); }
+  if (I->version) for (U i = 0; i < I->maps; i++) if (s[i].type == 1 && s[i].at <= MARK_AT && s[i].at + s[i].size >= MARK_AT + 4096) mark_look();
   STAGE('d'); map_high(top); STAGE('e');
   const char *job = 0;
   if (m && m->size > 16) { const b *z = (b *)(PHYS + m->at) + m->size - 16; if (!memcmp(z + 8, "BLOODJOB", 8)) { job = (char *)z - *(u *)z; aside = quiet_in = 1; } }
