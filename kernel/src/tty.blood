@@ -283,18 +283,26 @@ fn tty_behind(mut w: World, y: u64, s: u32) -> i64 {
     BLOCK
 }
 fn tty_waiting(w: World, y: u64) -> u64 { if w.ttys[y].l & 2 != 0 { if w.ttys[y].lines.len() > 0 { w.ttys[y].lines[0].len() } else { 0 } } else { w.ttys[y].raw.len() } }
-fn tty_read(mut w: World, f: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+/// Nothing was typed: how long a reader waits for the first byte is a setting.
+fn tty_dry(mut w: World, y: u64, nb: bool) -> i64 needs { K } {
+    let least = w.ttys[y].cc[6]
+    let time = w.ttys[y].cc[5].to_u64() * 100000000
+    if nb { return if least == 0 && time == 0 { 0 } else { -11 } }
+    if least != 0 { return BLOCK }
+    if time == 0 || time_up(w) { return 0 }
+    if w.tasks[w.cur].state == 1 { BLOCK } else { hold_on(mut w, .Some(time), 0) }
+}
+/// Takes what is there now, up to `n` bytes or the end of a line.
+fn tty_out(mut w: World, f: u64, n: u64, mut part: Vec<u8>) -> i64 needs { K, std.Unsafe } {
     let y = w.files[f].a
     let nb = w.files[f].flags & O_NONBLOCK != 0
-    if n == 0 { return 0 }
     if w.files[f].kind == F_PTM {
         let have = w.ttys[y].out.len()
         if have == 0 || w.ttys[y].paused { return if w.ttys[y].met && w.ttys[y].users == 0 { -5 } else if nb { -11 } else { BLOCK } }
         let room = if w.ttys[y].packet { n - 1 } else { n }
         let k = std.num.min(have, room)
-        let part: Vec<u8> = if w.ttys[y].packet { [0u8] } else { [] }
+        if w.ttys[y].packet { part.push(0) }
         part.push_bytes(w.ttys[y].out[..k])
-        if !put_bytes(mut w, va, part) { return -14 }
         if w.ttys[y].out.len() > 16384 { w.ttys[y].in_n = w.ttys[y].in_n.wrapping_add(1) } // the program may write again
         w.ttys[y].out.drop_front(k)
         w.events += 1
@@ -306,27 +314,42 @@ fn tty_read(mut w: World, f: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe 
     if w.ttys[y].l & 2 != 0 {
         if w.ttys[y].lines.len() == 0 { return if nb { -11 } else { BLOCK } }
         let k = std.num.min(n, w.ttys[y].lines[0].len())
-        let part: Vec<u8> = w.ttys[y].lines[0][..k].to_vec()
-        if k > 0 && !put_bytes(mut w, va, part) { return -14 }
+        part.push_bytes(w.ttys[y].lines[0][..k])
         tty_eased(mut w, y)
         if k == w.ttys[y].lines[0].len() { let _ = w.ttys[y].lines.try_remove(0) } else { w.ttys[y].lines[0].drop_front(k) }
         return k.to_i64()
     }
-    let have = w.ttys[y].raw.len()
-    let least = w.ttys[y].cc[6].to_u64()
-    let time = w.ttys[y].cc[5].to_u64() * 100000000
-    if have == 0 || have < std.num.min(least, n) {
-        if nb { if have == 0 { return if least == 0 && time == 0 { 0 } else { -11 } } }
-        else if least == 0 { if time == 0 { return 0 }; if time_up(w) { return 0 }; return if w.tasks[w.cur].state == 1 { BLOCK } else { hold_on(mut w, .Some(time), 0) } }
-        else if have == 0 || time == 0 { return BLOCK }
-        else if !time_up(w) { if w.tasks[w.cur].limit == 0 || w.tasks[w.cur].done != have { w.tasks[w.cur].done = have; w.tasks[w.cur].limit = 0; return hold_on(mut w, .Some(time), 0) }; return BLOCK }
-    }
-    let k = std.num.min(n, have)
-    let part: Vec<u8> = w.ttys[y].raw[..k].to_vec()
-    if !put_bytes(mut w, va, part) { return -14 }
+    let k = std.num.min(n, w.ttys[y].raw.len())
+    if k == 0 { return tty_dry(mut w, y, nb) }
+    part.push_bytes(w.ttys[y].raw[..k])
     tty_eased(mut w, y)
     w.ttys[y].raw.drop_front(k)
     k.to_i64()
+}
+/// What is there goes to the program at once, also while the call waits for as many bytes as the terminal is set to: a signal that ends the wait finds them handed over. How many stands in `done`.
+fn tty_read(mut w: World, f: u64, parts: [(u64, u64)]) -> i64 needs { K, std.Unsafe } {
+    let t = w.cur; let y = w.files[f].a
+    let sum: u64 = 0
+    for x in parts { sum += x.1 }
+    if sum == 0 { return 0 }
+    let done = w.tasks[t].done
+    let raw = w.files[f].kind == F_TTY && w.ttys[y].l & 2 == 0
+    let least = std.num.min(w.ttys[y].cc[6].to_u64(), sum)
+    let new = false
+    if done == 0 || raw && w.ttys[y].raw.len() > 0 {
+        let part: Vec<u8> = []
+        let k = tty_out(mut w, f, std.num.min(sum - done, 65536), mut part)
+        if k <= 0 { return if done > 0 && k != BLOCK { done.to_i64() } else { k } }
+        let _ = K.copy_in(w.bounce, part, k.to_u64())
+        if parts_copy(mut w, parts, done, k.to_u64(), true) != k { return if done > 0 { done.to_i64() } else { -14 } }
+        done += k.to_u64(); w.tasks[t].done = done
+        new = true
+    }
+    if !raw || done >= least || w.files[f].flags & O_NONBLOCK != 0 || w.ttys[y].gone || w.files[f].hung { return done.to_i64() }
+    let time = w.ttys[y].cc[5].to_u64() * 100000000
+    if time == 0 { return BLOCK }
+    if new { w.tasks[t].limit = 0; return hold_on(mut w, .Some(time), 0) } // every byte begins the time anew
+    if time_up(w) { done.to_i64() } else { BLOCK }
 }
 /// Whether as much was typed and not read as a terminal holds: whoever types more waits, or it would be lost.
 fn tty_full(w: World, y: u64) -> bool {

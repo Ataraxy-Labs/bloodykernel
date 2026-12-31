@@ -1,0 +1,16 @@
+cut short (2, b'ab-------')
+left EAGAIN
+nothing came ('EINTR', b'---------')
+in parts 2 b'cd-------'
+enough (7, b'abcdefg--') fewer (3, (3, b'xyz'))
+cut short (2, b'ab-------')
+left EAGAIN
+nothing came ('EINTR', b'---------')
+in parts 2 b'cd-------'
+enough (7, b'abcdefg--') fewer (3, (3, b'xyz'))
+time is up (3, b'abc------') True
+no time before the first byte (5, b'late!----')
+time alone (0, b'---------') True
+(1, b'x--------')
+hung up (2, b'ab-------')
+end
