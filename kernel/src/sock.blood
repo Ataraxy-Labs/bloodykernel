@@ -28,6 +28,8 @@ pub struct Sock {
     silent: u64 = 0
     /// nothing more comes in; nothing more may go out; the other end is gone altogether
     rd: bool = false, wr: bool = false, gone: bool = false
+    /// the connection was thrown away, and whoever reads here has heard so: that is no end to be read
+    broken: bool = false
     err: u32 = 0
     /// a connect that didn't wait has not been asked about yet
     fresh: bool = false
@@ -267,7 +269,7 @@ fn so_push(mut w: World, o: u64, move m: Msg) {
     so_stir(mut w, o)
 }
 fn pipe_broke(mut w: World, flags: u64) -> i64 { if flags & 0x4000 == 0 { let t = w.cur; signal_task(mut w, t, 13, 0) }; -32 }
-fn so_error(mut w: World, s: u64) -> i64 needs { K } { if so_silent(w, s) { return -11 }; let e = w.socks[s].err; w.socks[s].err = 0; -(e.to_i64()) }
+fn so_error(mut w: World, s: u64) -> i64 needs { K } { if so_silent(w, s) { return -11 }; let e = w.socks[s].err; w.socks[s].err = 0; if e == 104 { w.socks[s].broken = true }; -(e.to_i64()) }
 /// Sends the bytes of `parts`, or `own` when the kernel has them itself. `dest`: an address as the program wrote it, or nothing.
 fn so_send(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, flags: u64, dest: [u8], move gifts: Vec<u32>, cred: Option<Cred>) -> i64 needs { K, std.Unsafe } {
     let k = so_send2(mut w, f, parts, own, flags, dest, gifts, cred)
@@ -933,7 +935,7 @@ fn so_join(mut w: World, s: u64, l: u64) {
     w.socks[x].bound = w.socks[l].fam != UNIX
     // TCP makes this end from the listener, so its limits of time come along, and its priority does not. A Unix socket's end is a new one
     if w.socks[l].fam != UNIX { w.socks[x].in_time = w.socks[l].in_time; w.socks[x].out_time = w.socks[l].out_time; w.socks[x].opts.retain({ y => y.0 != PRIORITY }) }
-    w.socks[s].st = 2; w.socks[s].peer = x + 1; w.socks[s].peer_name = w.socks[l].name.clone(); w.socks[s].other = w.socks[l].other
+    w.socks[s].st = 2; w.socks[s].peer = x + 1; w.socks[s].broken = false; w.socks[s].peer_name = w.socks[l].name.clone(); w.socks[s].other = w.socks[l].other
     w.socks[l].came.push(x)
     so_stir(mut w, l)
     so_stir(mut w, s)

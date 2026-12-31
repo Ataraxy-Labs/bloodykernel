@@ -456,7 +456,7 @@ fn more_in(w: World, f: u64) -> bool needs { std.Unsafe } {
     if w.files[f].kind != F_SO || w.socks[a].typ != 1 || w.socks[a].tls.len() > 0 { return false }
     if !fam_ip(w.socks[a].fam) { return w.socks[a].fam == UNIX && w.socks[a].list.len() > 0 }
     let o = w.socks[a].peer
-    w.socks[a].list.len() > 0 || (w.socks[a].rd && w.socks[a].err == 0 && (w.socks[a].gone || (o != 0 && w.socks[o - 1].wr)))
+    w.socks[a].list.len() > 0 || (w.socks[a].rd && w.socks[a].err == 0 && !w.socks[a].broken && (w.socks[a].gone || (o != 0 && w.socks[o - 1].wr)))
 }
 fn op_wait(mut w: World, k: u64, until: u64) -> i64 { let t = w.cur; w.tasks[t].deadline = until; BLOCK }
 
@@ -1157,7 +1157,7 @@ fn ring_file(w: World, fd: u64, slot: bool, mut f: u64) -> i64 {
 /// entries, and nothing has happened yet.
 fn ring_takes(mut w: World, r: u64, s: [u64; 8]) -> bool needs { K, std.Unsafe } {
     let how = s[3] >> 32
-    if how & ~64u64 != 0 || s[5] != 0 || w.urings[r].drains || w.urings[r].next_drain || w.lr.on || w.trace || w.tf.any || w.disks.user || w.uf_ranges.len() > 0 || op_check(w, r, s) != 0 { return false }
+    if how & ~64u64 != 0 || s[5] != 0 || w.urings[r].drains || w.urings[r].next_drain || w.trace || w.tf.any || w.disks.user || w.uf_ranges.len() > 0 || op_check(w, r, s) != 0 { return false }
     let fd = s[0] >> 32
     let f = if op_bits(s) & 1 == 0 { open_of(w, fd) } else if fd < w.urings[r].files.len() { w.urings[r].files[fd].to_u64() } else { 0 }
     if f == 0 || w.files[f].kind != F_SO { return false }

@@ -39,11 +39,11 @@ for name, make in (('tcp', tcp), ('unix', S.socketpair)):
     y.close(); time.sleep(.02); print(name, 'gone', r.do(take(x)))
     x, y = make(); y.send(b'q'); time.sleep(.02); x.shutdown(0); print(name, 'shut here', r.do(take(x)), r.do(take(x)))
     x, y = make(); x.setblocking(False); y.send(b'q' * 9); time.sleep(.02); print(name, 'a file that does not wait', r.do(take(x, 4)), r.do(take(x, 4, how=0)), x.getblocking())
-x, y = tcp(); x.send(b'left'); time.sleep(.02); y.close(); time.sleep(.02); print('cut off', r.do(take(x)), r.do(take(x)))
+r.told = 3; x, y = tcp(); x.send(b'left'); time.sleep(.02); y.close(); time.sleep(.02); print('cut off', r.do(take(x)), r.do(take(x)), r.do(take(x, how=0)))
 u = S.socket(); print('no connection', r.do(take(u))); u = S.create_server(('127.0.0.1', 0)); print('one that listens', r.do(take(u)))
 u = S.socket(S.AF_INET, S.SOCK_DGRAM); print('letters', r.do(take(u))); x, y = S.socketpair(S.AF_UNIX, S.SOCK_SEQPACKET); y.send(b'one'); y.send(b'two'); print('records', r.do(take(x, 2)), r.do(take(x, 9)))
 # descriptors that come with the bytes are dropped, and closed
-x, y = S.socketpair(); p, q = os.pipe(); y.sendmsg([b'ab'], [(S.SOL_SOCKET, S.SCM_RIGHTS, array.array('i', [q]))]); os.close(q); print('with a descriptor', r.do(take(x, 1)), 'its end', select.select([p], [], [], 1)[0] == [p], r.do(take(x, 5)))
+r.told = 2; x, y = S.socketpair(); p, q = os.pipe(); y.sendmsg([b'ab'], [(S.SOL_SOCKET, S.SCM_RIGHTS, array.array('i', [q]))]); os.close(q); print('with a descriptor', r.do(take(x, 1)), 'its end', select.select([p], [], [], 1)[0] == [p], r.do(take(x, 5)))
 # those that may wait: what is there comes at once, and else they wait for it
 r.told = 3; x, y = tcp(); y.send(b'abcd'); time.sleep(.02); print('may wait', r.do(take(x, 2, how=0)), r.do(take(x, 9, how=0)), r.do(take(x, 3, how=0), want=0), end=' '); y.send(b'efg'); print(r.wait(1), b[:3])
 # a registered file, a full ring of answers, and who listens to the ring

@@ -24,11 +24,11 @@ unix the end [(1, 0)] [(1, 0)] [(1, 0)]
 unix gone [(1, 0)]
 unix shut here [(1, 1)] [(1, 0)]
 unix a file that does not wait [(1, 4)] [(1, 4)] False
-cut off [(1, -104)] [(1, 0)]
-no connection [(1, -107)]
-one that listens [(1, -107)]
-letters [(1, -11)]
-records [(1, 2)] [(1, 3)]
+cut off [(1, -104, 0)] [(1, 0, 0)] [(1, 0, 0)]
+no connection [(1, -107, 0)]
+one that listens [(1, -107, 0)]
+letters [(1, -11, 0)]
+records [(1, 2, 0)] [(1, 3, 0)]
 with a descriptor [(1, 1)] its end True [(1, 1)]
 may wait [(1, 2, 4)] [(1, 2, 0)] [] [(1, 3, 0)] b'efg'
 registered 0
