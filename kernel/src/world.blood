@@ -512,6 +512,9 @@ pub struct World {
     near_stir: u64 = 0
     near_wide: u64 = 0
     near_next: u64 = 0
+    /// Those outside `near` whose time comes, and when; the next one last, once `near_sorted`
+    near_times: Vec<(u64, u32)> = []
+    near_sorted: bool = false
     near_made: u64 = 0
     near_used: u64 = 0
     /// Somebody outside `near` waits for what is typed.

@@ -163,10 +163,12 @@ fn ears_for(mut w: World, nr: u64) -> Option<u64> needs { K, std.Unsafe } {
 }
 fn near_look(mut w: World, now: u64) {
     // it still holds. But who fell asleep since is in it, too, and everybody who looks for work passes them: with several, it is made anew now and then
+    if w.near_next != 0 && now >= w.near_next && near_holds(w, 0) { near_due(mut w, now) }
     if near_holds(w, now) { w.near_used += 1; if w.near_used < 32 || w.near.len() <= 8 || !(w.lean_wakes || w.lean_still) { return } }
     w.near_used = 0
     if w.signs && w.signs_on { w.signs_n += 1; if w.signs_n & 15 == 0 { w.signs = signs_any(w) } }
     w.near.clear()
+    w.near_times.clear(); w.near_sorted = false
     w.near_input = false
     let next: u64 = 0
     let wide = wide_of(w, false); let wide_named = wide_of(w, true)
@@ -174,19 +176,42 @@ fn near_look(mut w: World, now: u64) {
         if w.tasks[i].state == 2 { continue }
         if lies_still(w, i, now, wide, wide_named) {
             let d = w.tasks[i].deadline
-            if d != 0 && (next == 0 || d < next) { next = d }
+            if d != 0 { w.near_times.push((d, i.to_u32())); if next == 0 || d < next { next = d } }
             if w.tasks[i].hears { w.near_input = true }
             continue
         }
         if w.tasks[i].state == 1 && !w.tasks[i].frozen && !w.tasks[i].paged && (w.tasks[i].narrow == 2 || (w.tasks[i].narrow == 1 && w.tasks[i].ears == 0) || w.tasks[i].futex_bits != 0) && !stirred(w, i, now) {
             let d = w.tasks[i].deadline
-            if d != 0 && (next == 0 || d < next) { next = d }
+            if d != 0 { w.near_times.push((d, i.to_u32())); if next == 0 || d < next { next = d } }
             if !w.near_input && waits_input(w, i) { w.near_input = true }
             continue
         }
         w.near.push(i.to_u32())
     }
     w.near_stir = w.stir; w.near_wide = w.events - w.tight; w.near_next = next; w.near_made += 1
+}
+/// Nothing happened since `near` was made but that the time of some outside it has come: only they are added. With eight hundred threads that each sleep for 5 ms at most, a look at
+/// everybody for each of them took more than the 5 ms.
+fn near_due(mut w: World, now: u64) {
+    if !w.near_sorted { w.near_times.sort(); w.near_times.reverse(); w.near_sorted = true }
+    w.near_next = 0
+    while w.near_times.len() > 0 {
+        let x = w.near_times[w.near_times.len() - 1]
+        if x.0 > now { w.near_next = x.0; break }
+        let _ = w.near_times.pop() ?? (0, 0)
+        near_join(mut w, x.1)
+    }
+    w.near_made += 1
+}
+/// `near` is in order, and has nobody twice.
+fn near_join(mut w: World, i: u32) {
+    let p = w.near.len()
+    while p > 0 && w.near[p - 1] > i { p -= 1 }
+    if p > 0 && w.near[p - 1] == i { return }
+    w.near.push(i)
+    let q = w.near.len() - 1
+    while q > p { w.near[q] = w.near[q - 1]; q -= 1 }
+    w.near[p] = i
 }
 /// Where in `near` a round that begins at task `from_` starts, and how many are left of it once `from_` is reached again.
 /// Task `i` was woken by a call of its own kind (a futex). Nothing else about anybody has changed: it goes into `near`, and whoever looks for news (`still_at`) sees `wakes`.
@@ -195,10 +220,9 @@ fn woke_one(mut w: World, i: u64) {
     if !w.lean_wakes { w.stir += 1; return }
     w.wakes += 1
     if w.near_stir != w.stir { return } // `near` is made anew anyway
-    let p = w.near.len()
-    for k in 0..w.near.len() { if w.near[k].to_u64() == i { return } }
-    w.near.push(i.to_u32())
-    while p > 0 && w.near[p - 1] > w.near[p] { let x = w.near[p - 1]; w.near[p - 1] = w.near[p]; w.near[p] = x; p -= 1 }
+    let n = w.near.len()
+    near_join(mut w, i.to_u32())
+    if w.near.len() == n { return }
     w.near_made += 1
 }
 fn near_at(w: World, from_: u64) -> u64 { let p: u64 = 0; while p < w.near.len() && w.near[p].to_u64() < from_ { p += 1 }; p }

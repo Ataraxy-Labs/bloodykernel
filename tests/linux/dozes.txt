@@ -1,0 +1,3 @@
+asleep came 1600 early 0 most in time True all within two seconds True
+waiting for a word came 1600 early 0 most in time True all within two seconds True
+waiting for a word, some poked came 1600 early 0 most in time True all within two seconds True

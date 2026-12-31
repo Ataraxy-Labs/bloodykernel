@@ -981,7 +981,7 @@ fn alarms(mut w: World) -> u64 needs { K, std.Unsafe } {
     held_part(mut w, 1, part_)
     near_look(mut w, now)
     if w.near_next != 0 && (next == 0 || w.near_next < next) { next = w.near_next }
-    for x in w.near { let i = x.to_u64(); let d = w.tasks[i].deadline; if d != 0 && w.tasks[i].state == 1 && (next == 0 || d < next) { next = d } }
+    for x in w.near { let i = x.to_u64(); let d = w.tasks[i].deadline; if d != 0 && w.tasks[i].state == 1 && (next == 0 || d < next) { next = d; if d <= now { break } } }
     next
 }
 /// Task `i` waits for a child, and asking its call again would find what it found when it lay down: no child of its program has ended, stopped or gone on, and none was fetched since, by whomever.
