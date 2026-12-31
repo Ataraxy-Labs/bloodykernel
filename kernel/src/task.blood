@@ -631,23 +631,31 @@ fn futex_find(mut w: World, va: u64, most: u64, bits: u32) -> i64 needs { K, std
     let k = futex_key(mut w, va, true)
     let n: u64 = 0
     let lists = false // whether anybody waits for several words at once
-    // the one that has waited longest goes first, a higher rank before that
+    let row = fut_row(k.0, k.1)
+    // the one that has waited longest goes first, a higher rank before that. Who wakes several looks through them once
     while n < most {
-        let best = w.tasks.len()
-        let next_ = if w.futs_on { fut_next(mut w, 0) } else { 0 }
+        let all: Vec<(u32, u64, u64)> = []
+        let next_ = if w.futs_on { fut_next(mut w, row, 0) } else { 0 }
         while next_ < w.tasks.len() {
             let i = next_
-            next_ = if w.futs_on { fut_next(mut w, i + 1) } else { i + 1 }
-            if w.tasks[i].state != 1 { continue }
-            if w.tasks[i].many.len() > 0 { lists = true }
+            next_ = if w.futs_on { fut_next(mut w, row, i + 1) } else { i + 1 }
             let t = w.tasks[i]
-            if t.state == 1 && t.futex_bits & bits != 0 && !t.woken && t.futex_mm == k.0 && t.futex == k.1 && (best == w.tasks.len() || (if w.ranks && level(w, i) != level(w, best) { level(w, i) > level(w, best) } else { t.since < w.tasks[best].since })) { best = i }
+            if t.state != 1 { continue }
+            if t.many.len() > 0 { lists = true }
+            if t.futex_bits & bits == 0 || t.woken || t.futex_mm != k.0 || t.futex != k.1 { continue }
+            let x = (if w.ranks { 100 - level(w, i) } else { 0 }, t.since, i)
+            if most > 1 || all.len() == 0 { all.push(x) } else if x < all[0] { all[0] = x }
         }
-        if best == w.tasks.len() { break }
-        if w.tasks[best].lent != 0 && owf_in(mut w, best) { continue } // somebody else's wake was his already
-        w.tasks[best].woken = true; woke_one(mut w, best)
-        if most == 1 { owf_note(mut w, best) }
-        n += 1
+        if all.len() == 0 { break }
+        if all.len() > 1 { all.sort() }
+        for x in all {
+            if n >= most { break }
+            let best = x.2
+            if w.tasks[best].lent != 0 && owf_in(mut w, best) { continue } // somebody else's wake was his already
+            w.tasks[best].woken = true; woke_one(mut w, best)
+            if most == 1 { owf_note(mut w, best) }
+            n += 1
+        }
     }
     if n < most && lists { n += wake_many(mut w, k, most - n) }
     if n < most && w.ops.len() > 0 { n += wake_ops(mut w, k, most - n, bits) }
@@ -696,7 +704,7 @@ fn sys_futex(mut w: World, va: u64, op: u64, val: u32, time: u64, va2: u64, val3
         let b = futex_key(mut w, va2, true)
         let moved: u64 = 0
         futex_mark(mut w, va2)
-        for i in 0..w.tasks.len() { if moved < time & 0xffffffff && w.tasks[i].state == 1 && w.tasks[i].futex_bits != 0 && !w.tasks[i].woken && w.tasks[i].futex_mm == a.0 && w.tasks[i].futex == a.1 { w.tasks[i].futex_mm = b.0; w.tasks[i].futex = b.1; moved += 1 } }
+        for i in 0..w.tasks.len() { if moved < time & 0xffffffff && w.tasks[i].state == 1 && w.tasks[i].futex_bits != 0 && !w.tasks[i].woken && w.tasks[i].futex_mm == a.0 && w.tasks[i].futex == a.1 { w.tasks[i].futex_mm = b.0; w.tasks[i].futex = b.1; fut_note(mut w, i); moved += 1 } }
         return n + moved.to_i64()
     }
     if what == 5 {

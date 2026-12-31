@@ -24,22 +24,31 @@ fn place_low(mut w: World) -> u64 {
     }
     0
 }
-/// Task `t` begins to wait for a word. Said wherever `futex_bits` becomes something else than 0.
+/// Those who wait for a word stand in two of 128 rows: in one of the first 64 by the word itself, for whoever wakes them, and in one of the others by its place in `futex_at`. Whoever waits
+/// for several words stands in all of them. With one row for everybody a wake beside a thousand sleepers took four times as long.
+const FUT_ROWS: u64 = 128
+@inline fn fut_row(mm: u64, at_: u64) -> u64 { (mm ^ at_ >> 2).wrapping_mul(0x9e3779b97f4a7c15) >> 58 }
+@inline fn fut_place(va: u64) -> u64 { 64 + (va >> 2 & 63) }
+@inline fn fut_mark(mut w: World, row: u64, t: u64) { let k = t / 64 * FUT_ROWS + row; w.fut_may[k] = w.fut_may[k] | 1 << t % 64 }
+/// Task `t` begins to wait for a word, or for another one. Said wherever `futex_bits` becomes something else than 0.
 fn fut_note(mut w: World, t: u64) {
-    while w.fut_may.len() <= t / 64 { w.fut_may.push(0) }
-    w.fut_may[t / 64] = w.fut_may[t / 64] | 1 << t % 64
+    while w.fut_may.len() < (t / 64 + 1) * FUT_ROWS { w.fut_may.push(0) }
+    if w.tasks[t].many.len() > 0 { for r in 0..FUT_ROWS { fut_mark(mut w, r, t) }; return }
+    let a = fut_row(w.tasks[t].futex_mm, w.tasks[t].futex)
+    let b = fut_place(w.tasks[t].futex)
+    fut_mark(mut w, a, t); fut_mark(mut w, b, t)
 }
-/// The next task from `from_` on that has a word to wait for, or the number of tasks. Marks of those that have none any more go away here; nobody else takes them away.
-fn fut_next(mut w: World, from_: u64) -> u64 {
+/// The next task from `from_` on that waits for a word of this row, or the number of tasks. Marks of those that do not any more go away here; nobody else takes them away.
+fn fut_next(mut w: World, row: u64, from_: u64) -> u64 {
     let k = from_ / 64
     let skip = from_ % 64
-    while k < w.fut_may.len() {
-        let x = w.fut_may[k] >> skip << skip
+    while k * FUT_ROWS + row < w.fut_may.len() {
+        let x = w.fut_may[k * FUT_ROWS + row] >> skip << skip
         skip = 0
         while x != 0 {
             let i = k * 64 + x.trailing_zeros()
-            if i < w.tasks.len() && (w.tasks[i].futex_bits != 0 || w.tasks[i].many.len() > 0) { return i }
-            w.fut_may[k] = w.fut_may[k] & ~(1 << i % 64)
+            if i < w.tasks.len() && (w.tasks[i].many.len() > 0 || (w.tasks[i].futex_bits != 0 && (if row < 64 { fut_row(w.tasks[i].futex_mm, w.tasks[i].futex) } else { fut_place(w.tasks[i].futex) }) == row)) { return i }
+            w.fut_may[k * FUT_ROWS + row] = w.fut_may[k * FUT_ROWS + row] & ~(1 << i % 64)
             x = x & (x - 1)
         }
         k += 1
@@ -48,11 +57,11 @@ fn fut_next(mut w: World, from_: u64) -> u64 {
 }
 /// Whether anybody at all waits for a word that has the same place in `futex_at` as `va`.
 fn fut_any(mut w: World, va: u64) -> bool {
-    let i = fut_next(mut w, 0)
+    let i = fut_next(mut w, fut_place(va), 0)
     while i < w.tasks.len() {
         let t = w.tasks[i]
         if t.state != 2 && (t.many.len() > 0 || (t.futex_bits != 0 && (t.futex ^ va) >> 2 & 1023 == 0)) { return true }
-        i = fut_next(mut w, i + 1)
+        i = fut_next(mut w, fut_place(va), i + 1)
     }
     false
 }

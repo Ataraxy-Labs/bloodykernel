@@ -77,10 +77,11 @@ fn owf_tell(mut w: World) needs { K, std.Unsafe } {
     if t.state != 1 || t.on != 0 || t.frozen || t.tr || t.woken || t.lent != 0 || t.pi != 0 || t.many.len() > 0 || t.futex_bits != 0xffffffff || t.futex_mm != m || t.futex & 3 != 0 || t.futex >= LIMIT { return }
     let va = t.futex; let since = t.since
     // he has to be the one a wake would choose: the one that has waited longest
-    let j = if w.futs_on { fut_next(mut w, 0) } else { 0 }
+    let row = fut_row(m, va)
+    let j = if w.futs_on { fut_next(mut w, row, 0) } else { 0 }
     while j < w.tasks.len() {
         if j != i && w.tasks[j].state == 1 && (w.tasks[j].many.len() > 0 || (w.tasks[j].futex_bits != 0 && w.tasks[j].futex_mm == m && w.tasks[j].futex == va && w.tasks[j].since <= since)) { return }
-        j = if w.futs_on { fut_next(mut w, j + 1) } else { j + 1 }
+        j = if w.futs_on { fut_next(mut w, row, j + 1) } else { j + 1 }
     }
     w64(page + S_OWF_VA, va); w64(page + S_OWF_AT, 0)
     w.tasks[i].lent = w.who.to_u32() + 1
