@@ -24,7 +24,7 @@ fn loan_fit(w: World, v: Range) -> bool { w.lend_on && w.lents != 0 && w.shares_
 fn loan(mut w: World, ino: u32) needs { K, std.Unsafe } {
     if w.lents == 0 || !w.lend_on || ino == 0 || ino & PROC != 0 { return }
     let n = w.nodes.get(ino.to_u64())
-    if n.kind != N_FILE || n.disk != 0 || n.host != 0 || n.pages == 0 || n.room > FLAT || n.by != w.id || w.forked || w.lean || w.asides.len() > 0 || !w.many { return }
+    if n.kind != N_FILE || n.disk != 0 || n.host != 0 || n.pages == 0 || n.room > FLAT || n.by != w.id || w.lean || w.asides.len() > 0 || !w.many { return }
     let d = loan_card(w.lents, ino.to_u64())
     let last = std.num.min(n.room, pages_in(n.size))
     if r64(d + L_INO) == ino.to_u64() && r64(d + L_PAGES) == n.pages && r64(d + L_LAST) == last { return }

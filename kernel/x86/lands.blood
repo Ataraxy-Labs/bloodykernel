@@ -63,7 +63,7 @@ fn put_down(mut w: World, f: u64, how: u64, rc: i64, at_: u64) -> i64 needs { K,
     w.disks.lands.push(Land { tid, d, s, light, rc, f, ino, at: at_, over: false })
     if w.disks.landing == 0 { w.disks.lands_at = K.blk_since() }
     w.disks.landing += 1
-    let odd = w.inner_call || !w.many || w.rec_on || w.fixed || w.forked || w.saves.len() > 0 || w.uf_ranges.len() > 0 || w.tf.any || w.tasks[t].tr || w.tasks[t].trap || due(w, t) != 0
+    let odd = w.inner_call || !w.many || w.rec_on || w.fixed || w.saves.len() > 0 || w.uf_ranges.len() > 0 || w.tf.any || w.tasks[t].tr || w.tasks[t].trap || due(w, t) != 0
     if !odd && (w.disks.flight != 0 || w.disks.landing < 64 && K.kern_queue() > 0 || lands_hold(w)) { return land_lies(mut w) }
     lands_do(mut w, !odd)
     let i = land_of(w, tid)

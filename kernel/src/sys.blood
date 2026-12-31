@@ -858,7 +858,7 @@ fn step(mut w: World) needs { K, std.Unsafe } {
     if w.quick && w.calls & 1023 == 0 { day_turned(mut w); clock_follow(mut w) }
     w.tasks[t].away = false
     w.may_hold = may_hold(w, nr)
-    if w.many && (nr >= 63 && nr <= 66 || nr == 206 || nr == 207 || nr == 211 || nr == 212) && !w.tasks[t].tr && !w.ranks && !w.fixed && !w.tf.any && !w.trace && w.saves.len() == 0 { w.may_pour = w.pours && (nr == 206 || nr == 64 || nr == 66 || nr == 211); w.may_haul = w.hauls && !w.rec_on && !w.forked }
+    if w.many && (nr >= 63 && nr <= 66 || nr == 206 || nr == 207 || nr == 211 || nr == 212) && !w.tasks[t].tr && !w.ranks && !w.fixed && !w.tf.any && !w.trace && w.saves.len() == 0 { w.may_pour = w.pours && (nr == 206 || nr == 64 || nr == 66 || nr == 211); w.may_haul = w.hauls && !w.rec_on }
     if was == 1 && (w.may_pour || w.may_haul) { w.tasks[t].woken = false } // that was for the seat's own turn: from here on it sleeps until something comes
     w.in_call = true
     let named = if w.tf.any { said_nr(w.c.frame) } else { nr } // the trace has the machine's own number
@@ -1053,7 +1053,7 @@ fn choose(mut w: World, turn: bool) -> bool needs { K, std.Unsafe } {
         if progress || later { continue }
         if fill_hurry(mut w) { next = alarms(mut w) }
         // a wait shorter than macOS needs to lay us down and get us up is watched on the clock
-        if next != 0 && !w.fixed && !w.at_fork && next < quiet_clock(w) + SOON {
+        if next != 0 && !w.fixed && next < quiet_clock(w) + SOON {
             // but what is typed is heard within a thousandth of a second, also when somebody sleeps like this for ever
             let c = K.ticks()
             if c >= w.heard_at + 24000 {
@@ -1068,8 +1068,6 @@ fn choose(mut w: World, turn: bool) -> bool needs { K, std.Unsafe } {
         for i in 0..w.tasks.len() { if w.tasks[i].proc != 0 && (w.tasks[i].state == 1 || w.tasks[i].frozen) || (w.capped && w.tasks[i].state == 0) { host = true; break } }
         if !host { let _ = halt(mut w, "no program is left to run"); return false }
         if w.fixed && next != 0 { if w.now < next { w.now = next }; continue }
-        // everybody sleeps; a timer that is still running (java always has one) goes off in the copies instead
-        if w.at_fork { return false }
         let now = quiet_clock(w)
         put_away(mut w) // so that the running program's registers can be looked at like the others'
         let input = w.desk != 0 || wants_input(mut w)

@@ -565,7 +565,6 @@ pub struct Seen { b: Vec<u8>, ttl: u32, at: u64, stamps: Vec<u64> }
 /// A list: how many stamps an address keeps, less one; the addresses, the one not seen for longest first.
 pub struct Recent { net: u64, name: str, mask: Vec<u8>, room: u64, all: Vec<Seen> }
 fn copy_recent(x: Recent) -> Recent { let all: Vec<Seen> = []; for y in x.all { all.push(Seen { b: y.b.clone(), ttl: y.ttl, at: y.at, stamps: y.stamps.clone() }) }; Recent { net: x.net, name: x.name.clone(), mask: x.mask.clone(), room: x.room, all } }
-fn copy_recents(v: Vec<Recent>) -> Vec<Recent> { let o: Vec<Recent> = []; for x in v { o.push(copy_recent(x)) }; o }
 /// Which lists the rules of a network name, with the mask of the first and the most stamps any of them asks for.
 fn recent_named(w: World, n: u64) -> Vec<(str, Vec<u8>, u64)> {
     let o: Vec<(str, Vec<u8>, u64)> = []

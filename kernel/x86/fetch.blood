@@ -160,7 +160,7 @@ fn to_fetch(mut w: World, node: u32, i: u64) -> bool needs { K, std.Unsafe } {
     if n.disk == 0 || n.kind != N_FILE || i * PG >= n.host_len || i * PG >= n.size { return false }
     if w.tasks[t].tried && w.tasks[t].away_ino == node && w.tasks[t].away_page == i || w.tasks[t].tries >= TRIES { w.tasks[t].tried = false; w.tasks[t].tries = 0; return false }
     // a wait like this can't be broken off, as in Linux; who has a signal waiting reads now
-    if w.rec_on || w.fixed || w.forked || w.saves.len() > 0 || w.uf_ranges.len() > 0 || w.tasks[t].tr || due(w, t) != 0 { return false }
+    if w.rec_on || w.fixed || w.saves.len() > 0 || w.uf_ranges.len() > 0 || w.tasks[t].tr || due(w, t) != 0 { return false }
     if on_sq(w, node) {
         let was = w.disks.asked
         if !w.tables_on || !sq_page_waits(mut w, node, i) || !disk_aside(mut w) { w.tasks[t].tries = 0; return false }

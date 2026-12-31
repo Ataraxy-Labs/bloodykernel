@@ -38,7 +38,7 @@ fn wash_open(mut w: World, k: u64) needs { K, std.Unsafe } {
         if room_near(w) && r64(a) + r64(a + 8) != 0 { wash_rest(mut w, k); return }
         if r64(a + 16) == 0 { continue }
         w64(a + 16, 0)
-        if w.lean || room_near(w) || w.swaps.len() > 0 || w.counting || w.rec_on || w.fixed || w.forked || w.ended { wash_rest(mut w, k); return }
+        if w.lean || room_near(w) || w.swaps.len() > 0 || w.counting || w.rec_on || w.fixed || w.ended { wash_rest(mut w, k); return }
         let n = r64(a) + r64(a + 8)
         if n > WASH_MOST / 2 { continue }
         while n < WASH_MOST {
@@ -68,7 +68,7 @@ fn wide_ready(mut w: World) -> bool needs { std.Unsafe } {
     if w.pool.wide.try_pop() is .Some(x) { wide_lay(w, x.to_u64()); return true }
     false
 }
-fn wide_may(w: World) -> bool { w.many && w.wash_on && w.rows_on && w.who < w.seats.len() && !w.lean && !room_near(w) && w.swaps.len() == 0 && !w.rec_on && !w.fixed && !w.forked && !w.ended }
+fn wide_may(w: World) -> bool { w.many && w.wash_on && w.rows_on && w.who < w.seats.len() && !w.lean && !room_near(w) && w.swaps.len() == 0 && !w.rec_on && !w.fixed && !w.ended }
 fn wide_lay(w: World, f: u64) needs { std.Unsafe } { let a = w.seats[w.who].page; w64(a + S_WIDE, f); w64(a + S_WDIRT, 1); w64(a + S_WAGE, 0); w64(a + S_WASH + W_HOST, w.b.host) }
 /// The end of a turn that made a wide page: one that was used before is laid ready for the next, uncleared. Clearing 2 MB is a hundred times all the rest of such a fault, and used to be done
 /// with the one lock. What nobody wants for 64 turns goes back. Pages that were never used need no clearing and stay where they are.
@@ -77,7 +77,7 @@ fn wide_open(mut w: World, k: u64) needs { std.Unsafe } {
     let want = r64(a + S_WWANT) != 0
     if !want && r64(a + S_WIDE) == 0 { return }
     w64(a + S_WWANT, 0)
-    let short = w.lean || room_near(w) || w.swaps.len() > 0 || w.rec_on || w.fixed || w.forked || w.ended
+    let short = w.lean || room_near(w) || w.swaps.len() > 0 || w.rec_on || w.fixed || w.ended
     if r64(a + S_WIDE) != 0 {
         w64(a + S_WAGE, if want { 0 } else { r64(a + S_WAGE) + 1 })
         if short || r64(a + S_WAGE) >= 64 { w.pool.wide.push(r64(a + S_WIDE).to_u32()); w64(a + S_WIDE, 0); w64(a + S_WDIRT, 0) }

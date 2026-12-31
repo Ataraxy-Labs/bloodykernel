@@ -383,5 +383,3 @@ fn udp_out(mut w: World, s: u64, there: i64, from_: Ad, to: Ad, d: Vec<u8>) need
     dev_out(mut w, there, b, p)
 }
 fn six_head(a: Ad, b: Ad, proto: u32, ttl: u64, n: u64) -> Vec<u8> { let h: Vec<u8> = [0x60, 0, 0, 0]; put_be(mut h, n, 2); h.push(proto.to_u8()); h.push(ttl.to_u8()); h.push_bytes(bytes_of(a)); h.push_bytes(bytes_of(b)); h }
-fn copy_tuns(w: World) -> Vec<Tun> { let o: Vec<Tun> = []; for x in w.tuns { o.push(Tun { net: x.net, ix: x.ix, flags: x.flags, owner: x.owner, group: x.group, files: x.files, live: x.live, list: x.list.clone(), offload: x.offload }) }; o }
-fn copy_nears(w: World) -> Vec<Near> { let o: Vec<Near> = []; for x in w.nears { o.push(Near { net: x.net, ix: x.ix, ip: x.ip, mac: x.mac.clone(), since: x.since, wait: x.wait.clone(), st: x.st, fl: x.fl }) }; o }

@@ -105,5 +105,3 @@ fn finish(code: i32) needs { K } { K.exit(code) }
         finish((if s & 127 == 0 { s >> 8 } else { 128 + (s & 127) }).to_i32())
     } catch { Halt { why } => { say("HALT: $why"); finish(98) } }
 } } } }
-/// Only copies of worlds ask for this, and there are none here.
-fn footprint() -> u64 { 0 }

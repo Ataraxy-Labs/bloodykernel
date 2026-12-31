@@ -12,10 +12,6 @@ pub struct World {
     asid_start: u64 = 1
     asid_end: u64 = 4096
     asid_round: bool = false
-    /// the task that is reading /dev/fork
-    asker: u64 = 0
-    /// how many times this world has been handed an order
-    orders: u64 = 0
     next: u64 = 0
     end: u64 = 0
     chunk_dirty: bool = false
@@ -414,10 +410,6 @@ pub struct World {
     out: Vec<u8>
     /// keep what the program writes instead of passing it on
     keep: bool = false
-    order: Vec<u8>
-    /// a program is reading /dev/fork and no order has come: this is where copies are made
-    at_fork: bool = false
-    forked: bool = false
     stopped: str
     si_code: u64 = 0
     trace: bool = false
@@ -939,7 +931,6 @@ const F_PAIR: u8 = 11
 const F_COUNT: u8 = 12
 const F_EPOLL: u8 = 13
 const F_TIMER: u8 = 14
-const F_FORK: u8 = 15
 const F_PATH: u8 = 16
 const F_NET: u8 = 18
 const F_SIGNAL: u8 = 19
@@ -1080,7 +1071,7 @@ fn world_new(b: Box0, side: Side, c: Cpu, move pool: Pool, id: u32) -> World nee
     let w = World {
         b, side, c, id, pool, pool_asid: 0, free: [], chunks: [], free2: [], chunks2: [], hot: [], notes: [], heap: Heap { all: [], wait: [], rows: [] }, small, bounce: small + 65536,
         nodes: Table.make<Node>(), dents: Table.make<Dent>(), heads: Table.make<u32>(), files: [], pipes: [], locks: [], nth: [], recents: [], said_often: [(0, 0), (0, 0)], klog: [Said { pri: 5, us: 0, text: std.bytes.of_str("Linux version $RELEASE (blood) $VERSION") }], said: "", mms: [], procs: [], tasks: [],
-        out: [], order: [], stopped: "", disks: Disks.none(), urings: [], ops: [], pts: [], places: [], acls: [], rests: [], echoes: [], tuns: [], nears: [], ran: [], flows: [], ring_slots: [], rulesets: [], uf_ranges: [], uf_waits: [], gongs: [], drives: [], fans: [], fan_asks: [], ghosts: [], keys: [], key_rings: [], ttys: [], socks: [], seats: [], limbo: [], knobs: [], saves: [], save_not: [], marks: [], shown: [], save_fds: [], asyncs: [], leases: [], loops: [], hints: [], odds: [], dir_news: [], leftovers: [], posts: [], homes: [], books: [], joined: [], rings: [], domain: [], letters: [], sems: [], undos: [], ipcs: [], sem_sleeps: [], ears: [], mnts: [], sbs: [], covers: [], drafts: [], overs: [], folds: [], attrs: std.Map.new<u32, Vec<(Vec<u8>, Vec<u8>)>>(), sp: Spaces.first(), shms: [], host_name: b"blood", told: [], rec: Rec.none()
+        out: [], stopped: "", disks: Disks.none(), urings: [], ops: [], pts: [], places: [], acls: [], rests: [], echoes: [], tuns: [], nears: [], ran: [], flows: [], ring_slots: [], rulesets: [], uf_ranges: [], uf_waits: [], gongs: [], drives: [], fans: [], fan_asks: [], ghosts: [], keys: [], key_rings: [], ttys: [], socks: [], seats: [], limbo: [], knobs: [], saves: [], save_not: [], marks: [], shown: [], save_fds: [], asyncs: [], leases: [], loops: [], hints: [], odds: [], dir_news: [], leftovers: [], posts: [], homes: [], books: [], joined: [], rings: [], domain: [], letters: [], sems: [], undos: [], ipcs: [], sem_sleeps: [], ears: [], mnts: [], sbs: [], covers: [], drafts: [], overs: [], folds: [], attrs: std.Map.new<u32, Vec<(Vec<u8>, Vec<u8>)>>(), sp: Spaces.first(), shms: [], host_name: b"blood", told: [], rec: Rec.none()
     }
     w.now = 1767225600000000000 // the fixed clock starts at 2026-01-01
     w.boot = if w.fixed { w.now - 1000000000000 } else { K.clock_ns(0) - 1000000000000 }

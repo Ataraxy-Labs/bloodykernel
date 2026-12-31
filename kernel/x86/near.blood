@@ -232,7 +232,7 @@ fn near_open(mut w: World, k: u64) needs { K, std.Unsafe } {
     let page = w.seats[k].page
     if w.split && w.near_tease != 5 { w64(page + S_SPLIT, 1) }
     let q = page + S_KEEP
-    if w.counting || w.rec_on || w.fixed || w.forked || w.trace || w.tracing || !w.near_on || w.swaps.len() > 0 || w.sampling || w.tf.any || w.uf_ranges.len() > 0 || w.perfs.len() > 0 || w.saves.len() > 0 || w.ended || !w.loaded {
+    if w.counting || w.rec_on || w.fixed || w.trace || w.tracing || !w.near_on || w.swaps.len() > 0 || w.sampling || w.tf.any || w.uf_ranges.len() > 0 || w.perfs.len() > 0 || w.saves.len() > 0 || w.ended || !w.loaded {
         for i in 0..w.seats.len() { if w.seats[i].page != 0 { w64(w.seats[i].page + S_SPACE, 0) } }
         if r64(q) > 0 { near_rest(mut w, k) }
         loan_off(mut w)

@@ -211,6 +211,7 @@ def copies():
     o = [sc(40, g, f, 0, 2000000), open('out', 'rb').read() == BIG, os.lseek(f, 0, 1), sc(40, n, f, ctypes.byref(p), 900000), p.value]; os.ftruncate(g, 0); p.value = 3
     return o, sc(326, f, ctypes.byref(p), g, ctypes.byref(q), 700000, 0), p.value, q.value, open('out', 'rb').read() == BIG[3:700003], sc(40, n, os.open('/dev/zero', 0), 0, 3000000)
 T('copies in the kernel', copies)
+T('a device to copy machines by', lambda: os.path.exists('/dev/fork'))
 def itself(): # sendfile sees what it adds itself, copy_file_range does not
     o = []
     for n, size, at, want in ((40, 100, 100, 1000), (40, 70000, 70000, 300000), (326, 100, 200, 1000), (326, 100, 50, 1000), (326, 70000, 70001, 300000)):

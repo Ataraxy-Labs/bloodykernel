@@ -13,6 +13,7 @@ const Q_MEM: u32 = 6 // program a, page pos: what the parent had in memory there
 pub struct Rec { facts: Vec<Fact>, seen: std.Map<u64, u64>, first: std.Map<u64, u64>, never: str, heap: Heap }
 fn Rec.none() -> Rec { Rec { facts: [], seen: std.Map.new<u64, u64>(), first: std.Map.new<u64, u64>(), never: "", heap: Heap { all: [], wait: [], rows: [] } } }
 
+fn mix(h: u64, v: u64) -> u64 { let x = (h ^ v).wrapping_mul(0x9e3779b97f4a7c15); x ^ x >> 29 }
 /// Whether a file was there before this copy began. What a copy made itself is no fact about its parent.
 @inline fn old_ino(w: World, ino: u32) -> bool { ino & PROC == 0 && ino != 0 && (w.base_ino == 0 || ino < w.base_ino) }
 fn never(mut w: World, why: str) { if w.rec.never.len() == 0 { w.rec.never = why.clone() } }

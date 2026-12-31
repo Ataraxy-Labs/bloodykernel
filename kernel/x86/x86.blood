@@ -57,7 +57,7 @@ fn only_more(w: World, e: u64, new: u64) -> bool {
 
 // ---- the frame page. Words 0 to 5 and 8 are the call as the shared code sees it; the program's own registers lie from X_DI on, in boot.S's order.
 const RAM: u64 = 0
-/// Only for copies of worlds (src/copy.blood), which this machine never makes; what there really is stands in machine.c.
+/// Only a guess of how much memory there may be; what there really is stands in machine.c.
 const RAM_BYTES: u64 = 4 << 30
 const MAX_CPUS: u64 = 32
 const FIRST_FREE: u64 = 32

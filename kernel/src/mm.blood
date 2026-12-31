@@ -201,7 +201,7 @@ fn fault(mut w: World, m: u64, va: u64, access: u64) -> i64 needs { K, std.Unsaf
                 if w.shares_on && v.prot & X == 0 { shares_around(mut w, v, page, s) }
             } else {
                 // The program asks again at once, finds the page read-only, and copies it without the lock (near_page); its neighbours are there by then too and need no turn of their own
-                if w.first_on && WIDE && !hole && w.many && w.in_uf && v.prot & X == 0 && !w.mms[m].threads && w.mms[m].users == 1 && w.near_tease == 0 && !w.lean && !w.counting && !w.rec_on && !w.forked && !w.fixed && w.uf_ranges.len() == 0 && w.swaps.len() == 0 && w.saves.len() == 0 && !room_near(w) {
+                if w.first_on && WIDE && !hole && w.many && w.in_uf && v.prot & X == 0 && !w.mms[m].threads && w.mms[m].users == 1 && w.near_tease == 0 && !w.lean && !w.counting && !w.rec_on && !w.fixed && w.uf_ranges.len() == 0 && w.swaps.len() == 0 && w.saves.len() == 0 && !room_near(w) {
                     if page_of(mut w, v.ino, index) == 0 { return BUS }
                     if w.asides.len() > 0 { aside_used(mut w, v.ino, index) }
                     show_ready(mut w, m, i, page, s, page)
@@ -257,7 +257,7 @@ fn fault(mut w: World, m: u64, va: u64, access: u64) -> i64 needs { K, std.Unsaf
 /// Shared memory that a program fills from one end to the other: after each page in a row twice as many come at once, 32 at the most, and never more than it has just filled itself.
 /// They come from the stock this seat has cleared without the lock. Never past the 2 MB of the table `s` lies in, nor past the end of the memory.
 fn row_on(mut w: World, m: u64, v: Range, page: u64, s: u64, index: u64) needs { K, std.Unsafe } {
-    if !w.rows_on || !w.many || w.counting || w.lean || w.rec_on || w.forked || w.fixed || w.saves.len() > 0 || w.swaps.len() > 0 || w.uf_ranges.len() > 0 || room_near(w) { return }
+    if !w.rows_on || !w.many || w.counting || w.lean || w.rec_on || w.fixed || w.saves.len() > 0 || w.swaps.len() > 0 || w.uf_ranges.len() > 0 || room_near(w) { return }
     let n = w.nodes.get(v.ino.to_u64())
     if v.ino & PROC != 0 || n.kind != N_FILE || n.disk != 0 || n.host != 0 { return }
     // By the program's own touch only for memory that nobody can name (mmap with MAP_SHARED | MAP_ANONYMOUS, no times): of a file everybody can ask how much room it takes, and that must be what was touched
@@ -282,7 +282,7 @@ fn row_on(mut w: World, m: u64, v: Range, page: u64, s: u64, index: u64) needs {
 /// so nobody has to learn which page is new, and the page keeps its place. Not while anything counts, records, saves, swaps or watches pages (as in row_on).
 fn shares_fit(w: World, v: Range, n: Node) -> bool {
     w.shares_on && w.many && v.flags & SHARED != 0 && v.prot & W != 0 && v.flags & (NO_WRITE | GUARDED) == 0 && v.ino != 0 && v.ino & PROC == 0 && n.kind == N_FILE && n.disk == 0 && n.host == 0 && n.pages != 0
-        && !w.counting && !w.rec_on && !w.forked && !w.fixed && w.saves.len() == 0 && w.swaps.len() == 0 && w.uf_ranges.len() == 0 && !w.lean
+        && !w.counting && !w.rec_on && !w.fixed && w.saves.len() == 0 && w.swaps.len() == 0 && w.uf_ranges.len() == 0 && !w.lean
 }
 /// One such page: ours, not the page of zeros, and not room that was only set aside.
 fn shares_page(w: World, ino: u32, k: u64, f: u64) -> bool needs { std.Unsafe } { f != 0 && f != w.zeros && own(w, f) && (w.asides.len() == 0 || aside_end(w, ino, k) == 0) }
@@ -319,7 +319,7 @@ fn show_ready(mut w: World, m: u64, i: u64, page: u64, s: u64, asked: u64) needs
     while j < w.mms[m].maps.len() { let x = w.mms[m].maps[j]; if x.start >= high || x.ino != v.ino || x.flags != v.flags || x.prot & (R | X) == 0 { break }; let a = x.start; show_piece(mut w, x, a, s + (a - page) / PG * 8, 1, if x.prot & W == 0 { w.around } else { 65536 }, false); j += 1 }
 }
 /// Nobody watches, counts or limits single pages, and there is room: then pages may come before anybody asks for them.
-fn plain_pages(w: World) -> bool { w.many && !w.lean && !w.counting && !w.rec_on && !w.forked && !w.fixed && !w.sampling && w.uf_ranges.len() == 0 && w.swaps.len() == 0 && w.saves.len() == 0 && w.perfs.len() == 0 && w.asides.len() == 0 && !room_near(w) }
+fn plain_pages(w: World) -> bool { w.many && !w.lean && !w.counting && !w.rec_on && !w.fixed && !w.sampling && w.uf_ranges.len() == 0 && w.swaps.len() == 0 && w.saves.len() == 0 && w.perfs.len() == 0 && w.asides.len() == 0 && !room_near(w) }
 /// Range `v` of a program's file is new: what is in memory of it comes into view here and now, not at the first touch, which would be a turn of its own. A program that starts touches all its parts
 /// anyway. A short part that it may write (32 KB) is shown for reading, and the first write copies a page without the lock (near_page). Of a very long part only the piece around `near_`.
 fn show_early(mut w: World, m: u64, v: Range, near_: u64) needs { K, std.Unsafe } {
@@ -653,7 +653,7 @@ const TRIM: u64 = 32 << 20
 /// The tables of whole 2 MB in [a, b), of which `zap` has just emptied every entry and where nothing is mapped any more. (The space's lock is held since `zap`.)
 /// First the way to them is gone, then every processor has forgotten it, and only then their pages are free: a processor also goes through tables by guessing.
 fn tables_back(mut w: World, m: u64, a: u64, b: u64) needs { K, std.Unsafe } {
-    if !w.trim_on || w.uf_ranges.len() > 0 || w.rec_on || w.fixed || w.forked { return }
+    if !w.trim_on || w.uf_ranges.len() > 0 || w.rec_on || w.fixed { return }
     let gone: Vec<u64> = []
     let va = (a + 0x1fffff) / 0x200000 * 0x200000
     while va + 0x200000 <= b {
@@ -925,28 +925,6 @@ fn mm_drop(mut w: World, m: u64) needs { K, std.Unsafe } {
     w.shown_now = true
     for v in old { if v.ino != 0 { release_ino(mut w, v.ino) } }
     w.giving = was_
-}
-/// Makes everything read-only so that copies can share it. Pages of shared memory are found again through their file.
-fn mm_freeze(w: World, m: u64) needs { std.Unsafe } {
-    let i: u64 = 0
-    while i < GIGS {
-        let g = gig_at(w, w.mms[m].root, i)
-        if g == 0 || !own(w, frame_of(r64(at(w, w.mms[m].root) + (i >> 9) * 8))) { i = next_top(i); continue }
-        let e1 = r64(g)
-        i += 1
-        if e1 == 0 || !own(w, frame_of(e1)) { continue }
-        let l2 = at(w, frame_of(e1))
-        for j in 0..512u64 {
-            let e2 = r64(l2 + j * 8)
-            if e2 == 0 || !own(w, frame_of(e2)) { continue }
-            let l3 = at(w, frame_of(e2))
-            for k in 0..512u64 {
-                let e = r64(l3 + k * 8)
-                if e & 1 == 0 { continue }
-                if e & E_SHARED != 0 { w64(l3 + k * 8, 0) } else if !is_ro(e) { w64(l3 + k * 8, make_ro(e)) }
-            }
-        }
-    }
 }
 /// File `k` is mapped by somebody for himself. That stays written down: a number that is used again only means a look for nothing.
 fn own_mapped(mut w: World, k: u64) { while w.own_bits.len() <= k / 64 { w.own_bits.push(0) }; w.own_bits[k / 64] = w.own_bits[k / 64] | 1 << k % 64 }

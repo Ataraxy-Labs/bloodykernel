@@ -24,7 +24,7 @@ fn buf_give(p: u64, n: u64) needs { K } { let _ = K.munmap(p, pages_in(n) * PG) 
 /// Whether the program that runs now can be put aside at all. Such a wait can't be broken off, as in Linux; who has a signal waiting reads now.
 fn may_wait(w: World) -> bool needs { K, std.Unsafe } {
     let t = w.cur
-    w.many && w.fetching && w.tables_on && !(w.rec_on || w.fixed || w.forked || w.saves.len() > 0 || w.uf_ranges.len() > 0 || w.tasks[t].tr || due(w, t) != 0)
+    w.many && w.fetching && w.tables_on && !(w.rec_on || w.fixed || w.saves.len() > 0 || w.uf_ranges.len() > 0 || w.tasks[t].tr || due(w, t) != 0)
 }
 /// Puts it aside until everything has come that was asked for up to now. False: nothing is on its way, and nobody would ever wake it.
 fn disk_aside(mut w: World) -> bool {

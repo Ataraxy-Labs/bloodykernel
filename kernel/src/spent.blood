@@ -117,7 +117,6 @@ fn timer_due(mut w: World, i: u64, k: u64, x: Clock0, n: u64) {
 
 fn timer_taken(mut w: World, p: u64, x: Info) { let k = x.pid.to_u64(); if k < w.procs[p].timers.len() { w.procs[p].timers[k].last = w.procs[p].timers[k].over } }
 
-fn copy_klog(p: World) -> Vec<Said> { let o: Vec<Said> = []; for x in p.klog { o.push(Said { pri: x.pri, us: x.us, text: x.text.clone() }) }; o }
 /// The number after the last message that can be seen.
 fn klog_end(w: World) -> u64 { w.klog_gone + w.klog.len() - (if w.klog_open { 1 } else { 0 }) }
 const KLOG: u64 = 2048

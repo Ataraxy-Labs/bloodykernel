@@ -215,7 +215,7 @@ fn pipe_lonely(mut w: World, p: u64) -> bool {
 }
 /// Anything that counts, watches, records or serves reads and writes, for all programs.
 fn calls_odd(w: World) -> bool {
-    !w.calls_on || (if w.ears_fall { w.ears_use } else { w.listen }) || w.fans.len() > 0 || w.counting || w.rec_on || w.fixed || w.forked || w.trace || w.tracing || w.saves.len() > 0 || w.ended || w.sampling || w.tf.any
+    !w.calls_on || (if w.ears_fall { w.ears_use } else { w.listen }) || w.fans.len() > 0 || w.counting || w.rec_on || w.fixed || w.trace || w.tracing || w.saves.len() > 0 || w.ended || w.sampling || w.tf.any
         || w.perfs.len() > 0 || w.asyncs.len() > 0 || w.fan_asks.len() > 0 || w.fan_views.len() > 0 || w.ranks || w.uf_ranges.len() > 0 || w.uf_held || disks_odd(w)
 }
 /// Files that somebody else serves, whose room is counted in clusters, whose pages may be out on a disk, or that look different through each mount.

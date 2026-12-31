@@ -103,7 +103,6 @@ shareable extern service K {
     fn count(at: u64, n: i32) -> u32 = "kern_count";
     fn all_less(r: u64) -> i32 = "kern_all_less";
     fn vsk_cid() -> u64 = "vsk_cid";
-    fn thread(job: u64, k: u64) -> u64 = "kern_thread"; // our own, in copy.blood
     fn cpu(crew: u64, k: u64) -> u64 = "kern_cpu"; // our own, in smp.blood
     fn add(n: i64, at: u64) -> i64 = "OSAtomicAdd64Barrier";
     fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap";

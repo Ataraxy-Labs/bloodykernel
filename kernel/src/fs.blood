@@ -284,7 +284,7 @@ fn own_pages(mut w: World, ino: u32, need: u64) -> Node needs { K, std.Unsafe } 
     if n.by == w.id && n.room >= need && n.pages != 0 { return n }
     let room = if n.room >= need { n.room } else if need > TWO || need > SPARSE && pages_held(n) * PG < need / 128 { FAR } else { std.num.max(need, if n.room != 0 { std.num.min(n.room * (if n.room < 4096 { 4 } else { 2 }), TWO) } else { 1 }) }
     if room == FAR { return own_far(mut w, ino, n) }
-    let mine = n.by == w.id && !w.forked
+    let mine = n.by == w.id
     let a: u64 = 0
     if room <= FLAT {
         a = w.heap.alloc(room * 4 + 8) + 8
@@ -367,7 +367,7 @@ fn own_far(mut w: World, ino: u32, old: Node) -> Node needs { K, std.Unsafe } {
     } else if old.pages != 0 {
         let i: u64 = 0
         while true { i = pg_next(old, i, old.room); if i >= old.room { break }; let f = pg(old, i); pg_put(mut w, n, i, f); i += 1 }
-        if old.by == w.id && !w.forked { pg_free(mut w, old) }
+        if old.by == w.id { pg_free(mut w, old) }
     }
     n.by = w.id
     w.set_node(ino, n)
@@ -556,7 +556,7 @@ fn file_read(mut w: World, ino: u32, pos: u64, va: u64, want: u64) -> i64 needs 
     if pos >= size { if w.rec_on { note_read(mut w, ino, pos, 0, want) }; return 0 }
     let n = std.num.min(want, size - pos)
     let done: u64 = 0
-    let holes = w.node(ino).host == 0 && !w.rec_on && !w.forked
+    let holes = w.node(ino).host == 0 && !w.rec_on
     let far_ = w.node(ino).disk != 0
     while done < n {
         let k = std.num.min(n - done, PG - (pos + done) % PG)
@@ -654,7 +654,7 @@ fn file_lay(mut w: World, ino: u32, pos: u64, b: [u8], len: u64, src: u32, at_: 
             if !room_on(mut w, (pos + done) / PG, done) { break }
             let s = w.nodes.get(src.to_u64())
             let g = if s.pages != 0 && p / PG < s.room { pg(s, p / PG).to_u64() } else { 0 }
-            if g == 0 && (s.host != 0 || w.forked || !is_hole(w, src, p / PG)) {
+            if g == 0 && (s.host != 0 || !is_hole(w, src, p / PG)) {
                 g = page_of(mut w, src, p / PG)
                 if g == 0 { if done == 0 { return -5 }; break }
             }
@@ -689,7 +689,7 @@ fn read_bytes(mut w: World, ino: u32, pos: u64, n: u64) -> Vec<u8> needs { K, st
     let end = std.num.min(size, if pos >= size || n > size - pos { size } else { pos + n })
     let p = pos
     let out: Vec<u8> = Vec.filled(less(end, pos), 0) // all of it at once: grown page by page it was copied again and again
-    let holes = w.node(ino).host == 0 && !w.rec_on && !w.forked
+    let holes = w.node(ino).host == 0 && !w.rec_on
     while p < end {
         // a hole is only read, so nothing has to be there
         if holes && is_hole(w, ino, p / PG) { p += std.num.min(end - p, PG - p % PG); continue }
@@ -713,7 +713,7 @@ fn drop_node(mut w: World, ino: u32) needs { K, std.Unsafe } {
     if n.nlink == 0 { w.dead_n += 1 }
     if n.pages != 0 { let next_ = 0; let last_ = std.num.min(pages_in(n.size), n.room); while true { let i = pg_next(n, next_, last_); if i >= last_ { break }; next_ = i + 1; let f = pg(n, i); if f != 0 { drop_frame(mut w, f.to_u64()); if n.sb != 0 { tm_less(mut w, n.sb) } } } }
     if n.sb != 0 { tm_gone(mut w, n.sb); n.sb = 0 }
-    if n.pages != 0 && n.by == w.id && !w.forked { pg_free(mut w, n) }
+    if n.pages != 0 && n.by == w.id { pg_free(mut w, n) }
     if n.kind == N_LINK && n.link != 0 { w.heap.later(n.link, n.size + 1); n.link = 0 }
     n.pages = 0; n.room = 0; n.size = 0; n.host_len = 0; n.acl = 0; n.dacl = 0
     if w.saves.len() > 0 && n.hfd >= 0 { let _ = K.close(n.hfd); n.hfd = -1; w.host_fds -= 1 }
@@ -958,7 +958,7 @@ fn furnish(mut w: World) needs { K, std.Unsafe } {
     for x in [("tmp", 0x3ffu32), ("run", 0x1edu32)] { let at_ = std.bytes.of_str(x.0); if !has_in(mut w, at_) { let _ = make_node(mut w, w.root, at_, N_DIR, x.1) } }
     enter(mut w, w.root, b"proc", PROC)
     enter(mut w, w.root, b"sys", PROC | P_SYS)
-    for x in [("null", 0x103u32), ("zero", 0x105u32), ("full", 0x107u32), ("random", 0x108u32), ("urandom", 0x109u32), ("tty", 0x500u32), ("ptmx", 0x502u32), ("fork", 0xaffu32), ("userfaultfd", UF_DEV)] {
+    for x in [("null", 0x103u32), ("zero", 0x105u32), ("full", 0x107u32), ("random", 0x108u32), ("urandom", 0x109u32), ("tty", 0x500u32), ("ptmx", 0x502u32), ("userfaultfd", UF_DEV)] {
         let i = make_node(mut w, dev, std.bytes.of_str(x.0), N_CHAR, if x.1 == UF_DEV { 0x180 } else { 0x1b6 })
         let n = w.node(i); n.rdev = x.1; w.set_node(i, n)
     }

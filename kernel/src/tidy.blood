@@ -169,7 +169,7 @@ fn tidy_files(mut w: World, fold: bool, back: bool) needs { K, std.Unsafe } {
     if back { gens_up(w) }
     opens_all(mut w)
     w.made = 0
-    if w.saves.len() > 0 || w.rec_on || w.forked || w.base_ino != 0 { return }
+    if w.saves.len() > 0 || w.rec_on || w.base_ino != 0 { return }
     let on: Vec<bool> = Vec.filled(w.nodes.len, false)
     let on_d: Vec<bool> = Vec.filled(w.dents.len, false)
     let todo = files_held(w)
@@ -373,7 +373,7 @@ fn aside_find(w: World, ino: u32, a: u64, b: u64) -> Vec<Aside> needs { std.Unsa
 
 /// Whether page `i` is a hole of a file on a disk, so that looking at it needs no page. A file in memory gets its page by being looked at, as in Linux, and so does what has no name (shared memory, rings).
 fn hole_in(w: World, ino: u32, i: u64) -> bool needs { std.Unsafe } {
-    if !is_hole(w, ino, i) || w.rec_on || w.forked { return false }
+    if !is_hole(w, ino, i) || w.rec_on { return false }
     disk_like(w.nodes.get(ino.to_u64())) && i * PG < w.nodes.get(ino.to_u64()).size
 }
 @inline fn disk_like(n: Node) -> bool { n.kind == N_FILE && n.disk == 0 && n.sb == 0 && n.host == 0 && n.seals == 0 && (n.dent != 0 || n.same != 0) }

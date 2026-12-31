@@ -54,7 +54,7 @@ fn tidy_next(mut w: World, b: u64) -> Option<u32> {
 }
 /// Nobody runs. When it wants to go on, 0 for never. `mine`: this seat is the one that sleeps for all; otherwise it only says when.
 fn tidy_turn(mut w: World, now: u64, mine: bool) -> u64 needs { K, std.Unsafe } {
-    if w.disks.tidy.off || w.disks.spare_.on != 2 || w.fixed || w.forked || w.rec_on || w.ended { return 0 }
+    if w.disks.tidy.off || w.disks.spare_.on != 2 || w.fixed || w.rec_on || w.ended { return 0 }
     let busy = w.disks.tidy.n > 0 || w.disks.tidy.going
     if !busy && w.free.len() < TIDY_LEAST { w.disks.tidy.at = 0; return 0 }
     // a machine that stops for a moment between two calls is not idle
