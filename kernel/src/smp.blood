@@ -504,7 +504,8 @@ fn seat_turn(mut w: World, k: u64, back: u64, why: u64, heard: bool, c: Cpu, bel
     let owed = owe_home(mut w, k)
     let quick = if back == 2 && why == 0 && !pours_ && !w.seats[k].hit && !w.seats[k].one && !w.seats[k].fresh { seat_short(mut w, k) } else { 1 }
     if quick == 0 && owed { rouse(mut w) } // whoever has news is ready, and this turn did not go to him
-    if quick == 0 { let _ = K.add(1, w.seats[k].page + S_INSIDE); return .Run }
+    // up to where time was charged goes with the seat, whichever short way it was, or the next turn charges the same time again
+    if quick == 0 { w.seats[k].turn_at = w.turn_at; let _ = K.add(1, w.seats[k].page + S_INSIDE); return .Run }
     let fresh_ = w.seats[k].fresh || back != 2
     let cut_ = false
     if back == 2 && w.seats[k].one { step_off(w) }

@@ -352,7 +352,7 @@ fn seat_passes(mut w: World, k: u64, t: u64, f: u64) -> bool needs { K, std.Unsa
     charge_left(mut w)
     took_turn(mut w, i)
     switch_to(mut w, i)
-    w.seats[k].cur = i; w.seats[k].turn_at = w.turn_at
+    w.seats[k].cur = i
     who_card(mut w, f, i)
     near_open(mut w, k)
     calls_open(mut w, k)
@@ -434,7 +434,6 @@ fn seat_steps(mut w: World, k: u64, t: u64, f: u64, r: u64) -> u64 needs { K, st
     rouse(mut w)
     if r64(f + F_CARD) != w.stir { who_card(mut w, f, t) }
     tell_after(mut w, t, f)
-    w.seats[k].turn_at = w.turn_at
     0
 }
 /// Without an alarm, news may be for somebody who needs one now. Mostly there is nobody, as when a program writes to itself: then what `seat_turn` would find is found here.
@@ -457,7 +456,7 @@ fn seat_hands(mut w: World, k: u64, t: u64, f: u64) -> u64 needs { K, std.Unsafe
     w.seats[k].partner = 0; w.seats[k].favours += 1
     took_turn(mut w, i)
     switch_to(mut w, i)
-    w.seats[k].cur = i; w.seats[k].turn_at = w.turn_at
+    w.seats[k].cur = i
     w.tick_ = 0
     step(mut w)
     w.tick_ = 0
@@ -507,7 +506,6 @@ fn seat_short(mut w: World, k: u64) -> u64 needs { K, std.Unsafe } {
     if told { rouse(mut w) }
     if r64(f + F_CARD) != w.stir { who_card(mut w, f, t) }
     tell_after(mut w, t, f)
-    w.seats[k].turn_at = w.turn_at // a call that asks for processor time has charged for it up to now
     0
 }
 /// Whether a signal goes from the only thread it can be for to itself, and is an ordinary one: nobody else has to be looked at.
