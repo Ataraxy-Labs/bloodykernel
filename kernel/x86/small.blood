@@ -18,6 +18,8 @@ const S_ALONE: u64 = 712 // no alarm is set: nobody waits for this processor
 const S_TIMED: u64 = 720 // 1: the clock on A_SAID is the program's, 2: it says the time of day
 const S_SMALL: u64 = 728 // this road is open
 const S_FEW: u64 = 736 // the 32 or 64 bits just read from the program
+const S_WAVES: u64 = 752 // so many times in a row the program may be told at once that it gave way (waved_on)
+const S_WAVED: u64 = 760 // and so many times it was
 const S_DICE: u64 = 79360 // 256 random bytes on their way
 const S_RAN: u64 = 80128 // how long the program has run since it last woke somebody, in ticks: outside of the kernel, or on a road without the lock
 const N_SIGMASK: u64 = 14
@@ -51,6 +53,7 @@ fn small_tell(w: World) needs { std.Unsafe } {
     w64(q + S_MASK, w.tasks[w.cur].mask)
     w64(q + S_ALONE, if w.timer_on { 0 } else { 1 })
     w64(q + S_TIMED, if !w.quick { 0 } else if w.sp.any { 2 } else { 3 })
+    w64(q + S_WAVES, if w.ranks { 0 } else { w.waves })
     w64(q + S_SMALL, if w.small_on { 1 } else { 0 })
 }
 
@@ -60,7 +63,7 @@ fn small_near(page: u64, f: u64, x: u64) -> bool needs { K, std.Unsafe } {
     if r64(page + S_SMALL) == 0 { return false }
     let six = six_at(f + X_DI)
     let rc = LONG
-    if x == N_YIELD { if r64(page + S_ALONE) == 0 { return false }; rc = 0 }
+    if x == N_YIELD { if r64(page + S_ALONE) == 0 && !waved_on(page) { return false }; rc = 0 }
     else if x == N_FUTEX && six.b & 0xffffffff == 129 {
         // a private word: only a number here, nobody looks whether there is memory
         if six.a & 3 != 0 || six.a >= LIMIT { return false }
@@ -79,6 +82,18 @@ fn small_near(page: u64, f: u64, x: u64) -> bool needs { K, std.Unsafe } {
     if rc == LONG { return false }
     w64(f, rc.to_u64())
     w64(f + F_DO, 0)
+    true
+}
+/// sched_yield while somebody waits for this processor, but another one has the lock: whoever gives way would only stand at the gate, and what it hopes for has often happened by then. So it goes on
+/// and looks again. Not for ever: who it hopes for may need this very processor, so after so many times it waits for the lock and gives way. Threads that look a few times before they sleep
+/// (rayon) otherwise all stand at the gate together: with 8 on 4 processors that was two thirds of all time. The price: two that take turns on one processor while others keep the lock busy hand over
+/// later by those times (77 us, not 54, in an emulator). `waves=0`: always the long way.
+/// Broken rule for tests: calls_tease=35 nobody ever gives way.
+fn waved_on(page: u64) -> bool needs { std.Unsafe } {
+    let n = r64(page + S_WAVED)
+    if r64(page + S_CTEASE) == 35 { return true }
+    if n >= r64(page + S_WAVES) || r32(r64(page + S_CARDS) + A_HELD) == 0 { if n != 0 { w64(page + S_WAVED, 0) }; return false }
+    w64(page + S_WAVED, n + 1)
     true
 }
 /// The same sum as `real_clock` and the programs' own page.

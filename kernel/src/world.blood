@@ -132,6 +132,8 @@ pub struct World {
     /// cards.blood: where the cards lie (0: there are none), whether they are used, which rule is broken for a test, how many calls went that way, and what `stir` was
     /// writes.blood: whether files are written without the lock, the file whose rights to run as somebody else this turn took away, when the disks are due as the seats were told, and the file systems whose files may grow without the lock, and for how many turns yet
     writes_on: bool = true, clean_ino: u32 = 0, beat_was: u64 = 0, grows: [u64; 8] = [0; 8], grow_live: u64 = 0
+    /// small.blood: how often in a row a program that gives way is told at once that it did
+    waves: u64 = 16
     /// takes.blood: whether connections are read without the lock, and the open files that have a card for that
     takes_on: bool = true, takes: [u32; 8] = [0; 8], takes_n: u64 = 0, takes_next: u64 = 0
     /// rings.blood: whether rings are entered without the lock, how many seats have one, and the connection (open file and descriptor) an entry last took from
