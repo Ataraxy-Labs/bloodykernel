@@ -335,6 +335,16 @@ fn cpu_watched(mut w: World) needs { K } {
     w.cpu_on = true
     for k in 0..w.seats.len() { if k != w.who && w.seats[k].loaded && !w.seats[k].timer_on { w.seats[k].fresh = true; nudge(w, k) } }
 }
+/// A signal because processor time went by is for a thread that uses it, as on Linux: a profiler counts where that thread stands, and the first one may sleep all the while.
+/// It gets it itself, or the first would take it. Where nobody runs who may take it, it is for the whole program.
+fn cpu_signal(mut w: World, p: u64, x: Info) {
+    for k in 0..w.seats.len() + 1 {
+        if k > 0 && (k - 1 == w.who || !w.seats[k - 1].loaded) { continue }
+        let t = if k == 0 { w.cur } else { w.seats[k - 1].cur }
+        if t < w.tasks.len() && w.tasks[t].proc == p && w.tasks[t].state == 0 && w.tasks[t].by == 0 && w.tasks[t].mask & bit(x.sig) == 0 { signal_with(mut w, t, x); return }
+    }
+    signal_proc(mut w, p, x)
+}
 /// Timers, sleeps and limits that count processor time. Looked at on every turn from when a program sets one until none is left.
 fn cpu_alarms(mut w: World) needs { K } {
     let some = false
@@ -348,7 +358,7 @@ fn cpu_alarms(mut w: World) needs { K } {
             if at_ == 0 || used < at_ { continue }
             let every = w.procs[i].cpu_alarm[k * 2 + 1]
             w.procs[i].cpu_alarm[k * 2] = if every == 0 { 0 } else { at_ + ((used - at_) / every + 1) * every }
-            signal_proc(mut w, i, Info { sig: if k == 0 { 26 } else { 27 }, code: 128, pid: 0, value: 0, addr: 0 })
+            cpu_signal(mut w, i, Info { sig: if k == 0 { 26 } else { 27 }, code: 128, pid: 0, value: 0, addr: 0 })
         }
         for k in 0..w.procs[i].timers.len() {
             let x = w.procs[i].timers[k]
@@ -364,7 +374,7 @@ fn cpu_alarms(mut w: World) needs { K } {
             if l.0 != 0xffffffffffffffff || l.1 != 0xffffffffffffffff { some = true }
             let s = used / 1000000000
             if l.1 != 0xffffffffffffffff && s >= std.num.max(l.1, 1) { signal_proc(mut w, i, Info { sig: 9, code: 128, pid: 0, value: 0, addr: 0 }) }
-            else if l.0 != 0xffffffffffffffff && s >= std.num.max(l.0, 1) && s > w.procs[i].cpu_told { w.procs[i].cpu_told = s; signal_proc(mut w, i, Info { sig: 24, code: 128, pid: 0, value: 0, addr: 0 }) }
+            else if l.0 != 0xffffffffffffffff && s >= std.num.max(l.0, 1) && s > w.procs[i].cpu_told { w.procs[i].cpu_told = s; cpu_signal(mut w, i, Info { sig: 24, code: 128, pid: 0, value: 0, addr: 0 }) }
         }
     }
     for t in 0..w.tasks.len() { if w.tasks[t].state != 2 && w.tasks[t].cpu_until != 0 { some = true; if w.tasks[t].state == 1 && w.procs[w.tasks[t].cpu_who].cpu >= w.tasks[t].cpu_until { w.tasks[t].woken = true; w.stir += 1 } } }
@@ -372,7 +382,7 @@ fn cpu_alarms(mut w: World) needs { K } {
 }
 fn timer_fire(mut w: World, i: u64, k: u64, x: Clock0) {
     let note = Info { sig: x.sig, code: -2, pid: k.to_u32(), value: x.value, addr: 0 }
-    if x.sig != 0 { if x.who == 0 { signal_proc(mut w, i, note) } else { for t in 0..w.tasks.len() { if w.tasks[t].tid == x.who && w.tasks[t].proc == i && w.tasks[t].state != 2 { signal_with(mut w, t, note) } } } }
+    if x.sig != 0 { if x.who == 0 { if is_cpu(x.clock) { cpu_signal(mut w, i, note) } else { signal_proc(mut w, i, note) } } else { for t in 0..w.tasks.len() { if w.tasks[t].tid == x.who && w.tasks[t].proc == i && w.tasks[t].state != 2 { signal_with(mut w, t, note) } } } }
 }
 fn put_usage(mut w: World, va: u64, all: u64, sys: u64, pages: u64, had: [u64; 3]) -> bool needs { K, std.Unsafe } {
     let s = w.small + 512

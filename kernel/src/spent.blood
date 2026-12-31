@@ -109,7 +109,7 @@ fn queue_full(w: World, i: u64) -> bool {
 fn timer_due(mut w: World, i: u64, k: u64, x: Clock0, n: u64) {
     let there = false
     for y in w.procs[i].infos { if y.code == -2 && y.pid.to_u64() == k && y.sig == x.sig { there = true } }
-    if x.who != 0 { for t in w.tasks { if t.tid == x.who && t.state != 2 { for y in t.infos { if y.code == -2 && y.pid.to_u64() == k && y.sig == x.sig { there = true } } } } }
+    if x.who != 0 || is_cpu(x.clock) { for t in w.tasks { if t.proc == i && (x.who == 0 || t.tid == x.who) && t.state != 2 { for y in t.infos { if y.code == -2 && y.pid.to_u64() == k && y.sig == x.sig { there = true } } } } }
     let had = if there { w.procs[i].timers[k].over + 1 } else { 0 }
     w.procs[i].timers[k].over = std.num.min(had + n, 0x7fffffff)
     if !there { timer_fire(mut w, i, k, x) }
