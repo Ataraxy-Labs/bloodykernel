@@ -449,8 +449,8 @@ pub struct World {
     held_by: u64 = 0
     timer_on: bool = false
     timer_at: u64 = 0
-    /// With one processor: when the turn that goes on began, when its program woke somebody, who that was and how often such a one came first in a row (`woken_next`)
-    turn_from: u64 = 0, woke_tick: u64 = 0, first: u64 = 0, firsts: u32 = 0, woke_ev: u64 = 0
+    /// With one processor: when the turn that goes on began, when its program woke somebody, who that was and when such ones began to come first in a row (`woken_next`)
+    turn_from: u64 = 0, woke_tick: u64 = 0, first: u64 = 0, firsts: u64 = 0, woke_ev: u64 = 0
     /// Moves when something may have made another program ready without `events` moving; and where both stood when `set_timer` last looked.
     stir: u64 = 1
     still_stir: u64 = 0
@@ -649,6 +649,9 @@ pub struct Task {
     short_not: u64 = 0 // `stir` when something was
     /// how often in a row this task woke somebody and lay down itself within SYNC_NS (at most 3), and when it last woke somebody and has not lain down since
     soon: u8 = 0
+    mate: u64 = 0 // whom it woke last, plus one (woken_next)
+    turn: u64 = 0 // `switches` when it had its last turn
+    passed: bool = false // could already go on when another one was chosen (waits_longest): not whom the program that runs now woke
     pal: u32 = 0 // the pipe + 1 it last wrote to the long way, and how often its card went out for nothing since (owe.blood)
     pal_idle: u32 = 0
     pal_t: u32 = 0 // the task + 1 it last woke at a futex

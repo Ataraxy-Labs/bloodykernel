@@ -1007,7 +1007,7 @@ const SOON: u64 = 8000
 /// Finds a task that can go on, in turn. False when the world stands still: ended, at the fork point, or stopped.
 fn choose(mut w: World, turn: bool) -> bool needs { K, std.Unsafe } {
     let from_ = if turn { w.cur + 1 } else { w.cur }
-    if w.first != 0 && w.firsts < 8 { from_ = w.first - 1; w.firsts += 1 } else { w.firsts = 0 }
+    if w.first == 0 { w.firsts = 0 } else if row_over(w, w.firsts) { w.firsts = 0; from_ = waits_longest(mut w, from_) } else { from_ = w.first - 1; if w.firsts == 0 { w.firsts = K.ticks() } }
     w.first = 0
     let idle: u64 = 0
     let last_: u64 = 0
@@ -1109,12 +1109,12 @@ fn set_timer(mut w: World) needs { K } {
 /// With one processor: did the program that goes on wake somebody who slept? He is next, and has not to wait for a whole turn (`turn_short`).
 fn woken_next(mut w: World, t: u64) needs { K } {
     w.woke_ev = w.events + w.wakes
-    // one that lies down soon after each time: nobody has to be looked for. If it goes on for once, `soon` starts anew with its next turn
-    if w.tasks[t].soon >= 2 { if w.woke_tick == 0 { w.woke_tick = K.ticks() }; return }
+    // one that lies down soon after each time: nobody has to be looked for, it is the same one as before. If it goes on for once, `soon` starts anew with its next turn
+    if w.tasks[t].soon >= 2 { if w.woke_tick == 0 { w.woke_tick = K.ticks() }; w.first = w.tasks[t].mate; return }
     for x in w.near {
         let i = x.to_u64()
-        if i == t || w.tasks[i].state != 1 || w.tasks[i].frozen || !stirred(w, i, 0) { continue }
-        w.woke_tick = K.ticks(); w.first = i + 1
+        if i == t || w.tasks[i].state != 1 || w.tasks[i].frozen || w.tasks[i].passed || !stirred(w, i, 0) { continue }
+        w.woke_tick = K.ticks(); w.first = i + 1; w.tasks[t].mate = i + 1
         turn_short(mut w)
         return
     }

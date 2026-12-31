@@ -442,10 +442,10 @@ fn news_odd(mut w: World) -> bool needs { K, std.Unsafe } { w.seats[w.who].spare
 @inline fn seat_odd(mut w: World, t: u64, f: u64) -> bool needs { K, std.Unsafe } {
     w.stir != w.still_stir || w.poke || w.repoll || w.yielded || r64(f + F_DO) & 14 != 0 || w.tasks[t].frozen || w.tasks[t].restart || w.tasks[t].trap || w.tasks[t].pending | w.procs[w.tasks[t].proc].pending != 0 || net_first(w) || w.disks.flight != 0 || w.disks.landing != 0 || (!w.timer_on && w.events + w.wakes != w.still_at && news_odd(mut w))
 }
-/// Task `t` lies down. The one it woke goes on in its place, but not more often in a row than `sync_first` would let him. 2: the round looks for somebody.
+/// Task `t` lies down. The one it woke goes on in its place, but not for longer in a row than `sync_first` would let him. 2: the round looks for somebody.
 fn seat_hands(mut w: World, k: u64, t: u64, f: u64) -> u64 needs { K, std.Unsafe } {
     let x = w.seats[k].partner
-    if x == 0 || x == t + 1 || w.seats[k].favours >= 8 || w.stir != w.still_stir || w.poke || w.repoll || w.poller == k + 1 || r64(f + F_DO) & 14 != 0 || r64(w.seats[k].page + S_KEEP + K_DROPS) != 0 || ops_call(w) { return 2 }
+    if x == 0 || x == t + 1 || row_over(w, w.seats[k].favours) || w.stir != w.still_stir || w.poke || w.repoll || w.poller == k + 1 || r64(f + F_DO) & 14 != 0 || r64(w.seats[k].page + S_KEEP + K_DROPS) != 0 || ops_call(w) { return 2 }
     let i = x - 1
     if w.tasks[i].state != 1 || w.tasks[i].on != 0 || w.tasks[i].trap || w.tasks[i].paged || w.tasks[i].vfork || !just_runs(w, i) || w.tasks[i].cpus != w.tasks[t].cpus || (w.tasks[i].rs != 0 && w.tasks[i].rs_cpu != k.to_u32() + 1) { return 2 }
     tick_take(mut w)
@@ -453,7 +453,7 @@ fn seat_hands(mut w: World, k: u64, t: u64, f: u64) -> u64 needs { K, std.Unsafe
     near_back(mut w, k)
     charge_left(mut w)
     sync_learn(mut w, t)
-    w.seats[k].partner = 0; w.seats[k].favours += 1
+    w.seats[k].partner = 0; if w.seats[k].favours == 0 { w.seats[k].favours = K.ticks() }
     took_turn(mut w, i)
     switch_to(mut w, i)
     w.seats[k].cur = i

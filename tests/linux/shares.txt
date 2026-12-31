@@ -1,0 +1,7 @@
+two programs beside one that computes at least half of a fair share True the others too True
+two programs beside three that compute at least half of a fair share True the others too True
+two threads beside one that computes at least half of a fair share True the others too True
+three in a ring beside one that computes at least half of a fair share True the others too True
+three pairs each at least half of a fair share True
+three programs of two threads each at least half of a fair share True
+two rings each at least half of a fair share True

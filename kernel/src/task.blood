@@ -51,7 +51,7 @@ fn switch_half(mut w: World, i: u64, late: bool) needs { K, std.Unsafe } {
     w.loaded = true
     w.tasks[i].held = 0
     if w.many { let m = w.procs[w.tasks[i].proc].mm; space_take(mut w, m); opens_due(mut w, m) }
-    w.switches += 1
+    w.switches += 1; w.tasks[i].turn = w.switches; w.tasks[i].passed = false
     if w.sampling { sample_from(mut w, i) }
     if w.strains { let now = quiet_clock(w); if strain_due(w, now) { strain_look(mut w, now) } }
     let f = w.c.frame

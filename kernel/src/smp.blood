@@ -35,7 +35,7 @@ pub struct Chair {
     bell_out: i32 = -1
     /// where this seat looks next for somebody to run, once programs are tied to processors
     rota: u64 = 0
-    /// the task this seat's program woke and nobody was called for, plus one; since when; and how often in a row such a one went first
+    /// the task this seat's program woke and nobody was called for, plus one; since when; and when such ones began to go first in a row (ticks, 0: they don't)
     partner: u64 = 0
     lent_to: u64 = 0 // the sleeper its program may wake without the lock (owe.blood)
     held_at: u64 = 0
@@ -245,11 +245,14 @@ fn rouse(mut w: World) needs { K, std.Unsafe } {
     let now = turn_clock(w)
     near_look(mut w, now)
     let skip = sync_may(mut w)
+    let tied = false
     // nothing in here makes `near` anew, so it needs no copy
     let copy: Vec<u32> = if w.lean_rouse { [] } else { w.near.clone() }
     for q in 0..w.near.len() {
         let i = if w.lean_rouse { w.near[q].to_u64() } else { copy[q].to_u64() }
-        if w.tasks[i].state == 2 || w.tasks[i].on != 0 || w.tasks[i].frozen || w.tasks[i].cpus & (free | calm) == 0 { continue }
+        if w.tasks[i].state == 2 || w.tasks[i].on != 0 || w.tasks[i].frozen { continue }
+        // for one who may only run here it does not matter that others are free
+        if w.tasks[i].cpus & (free | calm) == 0 { if w.tasks[i].state == 1 && w.tasks[i].cpus == 1u64 << me_ { tied = true }; continue }
         if w.tasks[i].state == 1 && !stirred(w, i, now) { until = first_of(until, w.tasks[i].deadline); ears = ears | bells_of(w, i); continue }
         if w.place_on && w.tasks[i].state == 1 && !sync_kept(w, i, now) && sleeps_on(mut w, i, now) { until = first_of(until, w.tasks[i].deadline); ears = ears | bells_of(w, i); continue }
         keeps = false
@@ -264,8 +267,9 @@ fn rouse(mut w: World) needs { K, std.Unsafe } {
         if !found { for k in 0..w.seats.len() { if free >> k & 1 != 0 && may_run(w, i, k) { ring(mut w, k); free = free & ~(1u64 << k); found = true; break } } }
         if found && w.loaded && w.tasks[w.cur].state == 0 { sync_woke(mut w, now) }
         if !found { for k in 0..w.seats.len() { if calm >> k & 1 != 0 && may_run(w, i, k) { w.seats[k].fresh = true; nudge(w, k); calm = calm & ~(1u64 << k); break } } }
-        if free | calm == 0 { return }
+        if free | calm == 0 { break }
     }
+    if tied { sync_full(mut w) } // not before: it may make `near` anew
     if keeps { w.seats[me_].calm_ev = ev; w.seats[me_].calm_mask = mask; w.seats[me_].calm_until = first_of(until, w.near_next); w.none_ev = ev - w.tight; w.none_bells = ears; w.rang_bells = if w.events == began { 0 } else { NO_EARS }; w.none_mask = free | calm; w.none_until = first_of(until, w.near_next) }
 }
 /// How long who wakes another may still compute before it lies down itself, for the other to wait for this processor, in nanoseconds of the program's own time: the interrupt for
@@ -299,7 +303,7 @@ fn sync_full(mut w: World) needs { K, std.Unsafe } {
     near_look(mut w, now)
     for x in w.near {
         let i = x.to_u64()
-        if w.tasks[i].state != 1 || w.tasks[i].on != 0 || w.tasks[i].frozen || w.tasks[i].held != 0 || !may_run(w, i, k) || !stirred(w, i, now) { continue }
+        if w.tasks[i].state != 1 || w.tasks[i].on != 0 || w.tasks[i].frozen || w.tasks[i].held != 0 || w.tasks[i].passed || !may_run(w, i, k) || !stirred(w, i, now) { continue }
         if sync_may(mut w) { sync_hold(mut w, i, now) } else { sync_woke(mut w, now); w.seats[k].partner = i + 1; turn_short(mut w) }
         return
     }
@@ -325,13 +329,30 @@ fn sync_learn(mut w: World, t: u64) needs { K, std.Unsafe } {
     w.tasks[t].woke_at = 0
     w.tasks[t].soon = if w.tasks[t].state == 1 && sync_ran(w) < SYNC_NS { std.num.min(w.tasks[t].soon + 1, 3) } else { 0 }
 }
-/// Where this seat begins to look for somebody: at the one its last program woke, but not more than eight times in a row, or two who take turns would keep everybody else out.
-fn sync_first(mut w: World, from_: u64) -> u64 {
+/// Two who take turns may do so for as long as one program that only computes has a turn, or they would keep everybody else out. Counted in time: eight times in a row were 50 us, and then
+/// whoever only computes had 4 ms, so that the two came to a twentieth of the processor where Linux gives them half.
+@inline fn row_over(w: World, since: u64) -> bool needs { K } { since != 0 && K.ticks().saturating_sub(since) >= w.turn_ticks }
+/// A row is over: whoever can go on and had no turn for the longest time. The next one in the round may be of those who took turns, and two such pairs would never change places. `from_` when there is nobody.
+fn waits_longest(mut w: World, from_: u64) -> u64 needs { K } {
+    tick_take(mut w)
+    let now = turn_clock(w)
+    near_look(mut w, now)
+    let best = from_; let since: u64 = ALL
+    for x in w.near {
+        let i = x.to_u64()
+        if i == w.cur || w.tasks[i].on != 0 || w.tasks[i].frozen || w.tasks[i].state == 2 || !may_run(w, i, w.who) { continue }
+        if w.tasks[i].state == 0 || stirred(w, i, now) { w.tasks[i].passed = true; if w.tasks[i].turn < since { best = i; since = w.tasks[i].turn } }
+    }
+    best
+}
+/// Where this seat begins to look for somebody: at the one its last program woke, unless that went on for long enough.
+fn sync_first(mut w: World, from_: u64) -> u64 needs { K } {
     let k = w.who
     let i = w.seats[k].partner
     w.seats[k].partner = 0
-    if i == 0 || w.seats[k].favours >= 8 { w.seats[k].favours = 0; return from_ }
-    w.seats[k].favours += 1
+    if i == 0 { w.seats[k].favours = 0; return from_ }
+    if row_over(w, w.seats[k].favours) { w.seats[k].favours = 0; w.seats[k].own_n = OWN_MOST; return waits_longest(mut w, from_) } // nor does `own_first` choose now
+    if w.seats[k].favours == 0 { w.seats[k].favours = K.ticks() }
     i - 1
 }
 /// A call began to wait: whether the seat that watches the clock and the input has to know.
