@@ -715,7 +715,7 @@ fn write_file(mut w: World, f: u64, va: u64, want: u64, at_pos: Option<u64>) -> 
     }
     if kind == F_WRITE_END || kind == F_BOTH { if n == 0 { return 0 }; let p = w.files[f].a; return pipe_write(mut w, p, va, n, wait) } // nothing at all is written even where nobody reads
     if kind == F_PAIR { let p = w.files[f].b; return pipe_write(mut w, p, va, n, wait) }
-    if kind == F_PTM || kind == F_TTY { return if at_pos.is_some() { -29 } else { tty_write(mut w, f, [(va, n)]) } }
+    if kind == F_PTM || kind == F_TTY { return if at_pos.is_some() { -29 } else { tty_write(mut w, f, [(va, n)], .None) } }
     if kind == F_MEM { return mem_file(mut w, f, va, n, at_pos, true) }
     if kind == F_NLINK { return nl_call(mut w, f, 206, va, n, 0, 0, 0) }
     if kind == F_RANDOM { return random_told(mut w, va, n) }
@@ -783,7 +783,7 @@ fn sys_vec(mut w: World, fd: u64, va: u64, count: u64, pos: Option<u64>, writing
     if pos is .Some(p) { if p.wrapping_add(sum) >> 63 != 0 { return -22 } }
     if w.files[f].kind == F_SO { if pos.is_some() { return -29 }; return if writing { so_send(mut w, f, parts, .None, 0, [], [], .None) } else { so_read(mut w, f, parts) } }
     if w.files[f].kind == F_KMSG && writing { return klog_write(mut w, parts, sum) } // one message
-    if w.files[f].kind == F_TTY || w.files[f].kind == F_PTM { return if writing { tty_write(mut w, f, parts) } else { tty_read(mut w, f, parts) } } // a wait in a later part must not begin the first anew
+    if w.files[f].kind == F_TTY || w.files[f].kind == F_PTM { return if writing { tty_write(mut w, f, parts, .None) } else { tty_read(mut w, f, parts) } } // a wait in a later part must not begin the first anew
     if w.files[f].kind == F_TUN { return if writing { tun_write(mut w, f, parts) } else { tun_read(mut w, f, parts) } } // one packet, however many parts
     if w.files[f].kind == F_NET { if pos.is_some() { return -29 }; let told: u32 = 0; return if writing { net_send(mut w, f, parts, 0, 0, 0) } else { net_take(mut w, f, parts, 0, mut told) } }
     let t = w.cur
@@ -1548,7 +1548,7 @@ fn sys_copy(mut w: World, from_: u64, to: u64, off_in: u64, off_out: u64, want: 
     let t = w.cur
     let b = open_of(w, to)
     // nothing waits where these end, so they stop by themselves
-    let turns = !w.fixed && !w.rec_on && b != 0 && (w.files[b].kind == F_REG || w.files[b].kind == F_NULL || w.files[b].kind == F_LOOP)
+    let turns = !w.fixed && !w.rec_on && b != 0 && (w.files[b].kind == F_REG || w.files[b].kind == F_NULL || w.files[b].kind == F_LOOP || w.files[b].kind == F_PTM)
     let since: u64 = 0
     if turns { since = quiet_clock(w); w.tasks[t].deadline = 0 }
     if w.tasks[t].copied == 0 { w.tasks[t].copied_of = std.num.min(want, 0x7ffff000) }
@@ -1656,6 +1656,9 @@ fn copy_piece(mut w: World, from_: u64, to: u64, off_in: u64, off_out: u64, most
         if k < 0 { let e = host_error(); return if e == -11 { net_wait(mut w, b, OUT, w.files[b].flags & O_NONBLOCK != 0) } else { e } }
     } else if kind == F_SO {
         k = so_give(mut w, b, move part, false)
+        if k < 0 { return k }
+    } else if kind == F_TTY || kind == F_PTM {
+        k = tty_write(mut w, b, [], .Some(move part))
         if k < 0 { return k }
     } else { return -22 }
     if k.to_u64() < long && !w.disk_held { all = false } // less because the next page is still on its way from the disk: the next piece waits for it

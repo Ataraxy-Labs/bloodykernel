@@ -292,7 +292,7 @@ fn tty_dry(mut w: World, y: u64, nb: bool) -> i64 needs { K } {
     if time == 0 || time_up(w) { return 0 }
     if w.tasks[w.cur].state == 1 { BLOCK } else { hold_on(mut w, .Some(time), 0) }
 }
-/// Takes what is there now, up to `n` bytes or the end of a line.
+/// Takes what is there now, up to `n` bytes or the end of a line. splice takes that too, however many bytes a reader would wait for.
 fn tty_out(mut w: World, f: u64, n: u64, mut part: Vec<u8>) -> i64 needs { K, std.Unsafe } {
     let y = w.files[f].a
     let nb = w.files[f].flags & O_NONBLOCK != 0
@@ -372,10 +372,11 @@ fn tty_shut(mut w: World, f: u64) -> i64 needs { std.Unsafe } {
 /// How much goes in between two looks whether there is room.
 const TTY_STEP: u64 = 4096
 /// All of it, however often it has to wait for room: many programs never look whether a write to a terminal was cut short. What went so far stands in `done`.
-fn tty_write(mut w: World, f: u64, parts: [(u64, u64)]) -> i64 needs { K, std.Unsafe } {
+/// `own` instead of `parts`: the kernel has the bytes itself, from splice or sendfile.
+fn tty_write(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>) -> i64 needs { K, std.Unsafe } {
     let t = w.cur; let y = w.files[f].a
     let master = w.files[f].kind == F_PTM
-    let sum: u64 = 0
+    let sum: u64 = if own is .Some(b) { b.len() } else { 0 }
     for x in parts { sum += x.1 }
     w.tasks[t].deadline = 0
     let from_ = w.tasks[t].done
@@ -385,9 +386,9 @@ fn tty_write(mut w: World, f: u64, parts: [(u64, u64)]) -> i64 needs { K, std.Un
         let rc = tty_shut(mut w, f)
         if rc == BLOCK { return rc }
         let k = std.num.min(sum - done, TTY_STEP)
-        if rc == 0 { rc = parts_copy(mut w, parts, done, k, false) }
+        if rc == 0 { rc = if own.is_some() { k.to_i64() } else { parts_copy(mut w, parts, done, k, false) } }
         if rc <= 0 { return if done > 0 { done.to_i64() } else { rc } }
-        let part = raw_bytes(w.bounce, rc.to_u64())
+        let part = if own is .Some(b) { b[done..done + k].to_vec() } else { raw_bytes(w.bounce, rc.to_u64()) }
         for b in part { if master { tty_type(mut w, y, b) } else { tty_show(mut w, y, b) } }
         if w.desk != 0 { console(mut w) }
         w.events += 1

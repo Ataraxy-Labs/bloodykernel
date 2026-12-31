@@ -1,0 +1,22 @@
+pipe to terminal 6 b'hello\n' 0
+pipe to master 6 b'typed\n' 0
+some of it 2 b'pa' 2 b'rt'
+a line end 4 b'a\r\nb\r\n'
+typed lines 9 b'line\n' b'line\r\nmore'
+line to pipe 3 2 b'more\n'
+terminal to pipe 2 b'in'
+master to pipe 3 b'out'
+file to terminal 9 True 9
+file to master 9 True 18
+sendfile from a terminal EINVAL b'xy'
+a long file 100000 None True
+a full pipe 60000 None True 0
+a place EINVAL EINVAL b'12'
+read only EBADF b'12'
+nothing typed EAGAIN
+full EAGAIN 4
+room again 4 b'late' 0
+a signal EINTR 4 b'kept'
+hung up EINVAL 4 EINVAL 4
+nobody there EIO 4
+end

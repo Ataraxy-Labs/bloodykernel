@@ -168,6 +168,8 @@ fn sys_splice(mut w: World, a: u64, off_a: u64, b: u64, off_b: u64, n: u64, flag
     let from_pipe = pipe_reads(w.files[x].kind)
     let to_pipe = pipe_writes(w.files[y].kind)
     if !from_pipe && !to_pipe { return -22 }
+    // nothing goes to or from a terminal that was hung up
+    for f in [x, y] { if w.files[f].kind == F_TTY && (w.files[f].hung || w.ttys[w.files[f].a].gone) { return -22 } }
     let nb = flags & 2 != 0
     if to_pipe {
         let q = w.files[y].a
@@ -175,7 +177,7 @@ fn sys_splice(mut w: World, a: u64, off_a: u64, b: u64, off_b: u64, n: u64, flag
         let kind = w.files[x].kind
         let nb_from = nb || w.files[x].flags & O_NONBLOCK != 0
         if from_pipe && w.files[x].a == q { return -22 }
-        if !from_pipe && !can_give(w, x) && kind != F_NET && kind != F_SO && kind != F_PAIR { return -22 }
+        if !from_pipe && !can_give(w, x) && kind != F_NET && kind != F_SO && kind != F_PAIR && kind != F_TTY && kind != F_PTM { return -22 }
         let pos = if off_a != 0 { if no_place(kind) { return -22 }; get64(mut w, off_a) ?? { return -14 } } else { w.pos_of(x) }
         if pos >> 63 != 0 { return -22 }
         if w.pipes[q].readers == 0 { return nobody_reads(mut w) }
@@ -201,6 +203,9 @@ fn sys_splice(mut w: World, a: u64, off_a: u64, b: u64, off_b: u64, n: u64, flag
         } else if kind == F_SO {
             let c = so_out(mut w, x, most, nb, mut part)
             if c <= 0 { return c }
+        } else if kind == F_TTY || kind == F_PTM {
+            let c = tty_out(mut w, x, most, mut part)
+            if c <= 0 { return c }
         } else {
             part = part_of(mut w, x, pos, most)
             if part.len() == 0 && part_bad(w, x, pos) { return -5 }
@@ -214,7 +219,7 @@ fn sys_splice(mut w: World, a: u64, off_a: u64, b: u64, off_b: u64, n: u64, flag
     let p = w.files[x].a
     let kind = w.files[y].kind
     let place = kind == F_REG || kind == F_LOOP || kind == F_TEXT || kind == F_NULL || kind == F_ZERO || kind == F_RANDOM
-    if !place && kind != F_SO && kind != F_PAIR && kind != F_NET && kind != F_HOST { return -22 }
+    if !place && kind != F_SO && kind != F_PAIR && kind != F_NET && kind != F_HOST && kind != F_TTY && kind != F_PTM { return -22 }
     if off_b != 0 && !place { return -22 }
     if w.files[y].flags & O_APPEND != 0 { return -22 }
     let pos = if off_b != 0 { get64(mut w, off_b) ?? { return -14 } } else { w.pos_of(y) }
@@ -261,6 +266,7 @@ fn sys_splice(mut w: World, a: u64, off_a: u64, b: u64, off_b: u64, n: u64, flag
     let part: Vec<u8> = pipe_part(w, p, k)
     let c: i64 = 0
     if kind == F_SO { c = so_give(mut w, y, move part, nb) }
+    else if kind == F_TTY || kind == F_PTM { c = tty_write(mut w, y, [], .Some(move part)) }
     else if kind == F_NET {
         if w.lr.on { lr_goes(mut w, y) }
         c = K.sendto(w.files[y].a.to_i32(), K.copy_in(w.bounce, part, k), k, 0, 0, 0)
