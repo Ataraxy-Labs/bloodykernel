@@ -42,7 +42,7 @@ A small kernel for [Firecracker](https://github.com/firecracker-microvm/firecrac
 **You already use Firecracker?** Download one file and put it where your Linux kernel was. Your disk has to be ext4, and the server needs an Intel Haswell or AMD Zen processor or a newer one.
 
 ```sh
-curl -fsSLO https://github.com/Ataraxy-Labs/bloodykernel/releases/download/v0.1.4/bloodykernel
+curl -fsSLO https://github.com/Ataraxy-Labs/bloodykernel/releases/download/v0.1.5/bloodykernel
 ```
 
 ```json
@@ -56,7 +56,7 @@ mkdir bloody && cd bloody
 sudo apt-get install -y curl squashfs-tools e2fsprogs
 
 # the kernel, Firecracker, and an ordinary Ubuntu
-curl -fsSLO https://github.com/Ataraxy-Labs/bloodykernel/releases/download/v0.1.4/bloodykernel
+curl -fsSLO https://github.com/Ataraxy-Labs/bloodykernel/releases/download/v0.1.5/bloodykernel
 curl -fsSL https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz | tar xz --strip-components=1
 curl -fsSLO https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/ubuntu-24.04.squashfs
 sudo unsquashfs -q -n -d ubuntu ubuntu-24.04.squashfs
