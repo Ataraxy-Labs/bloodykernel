@@ -1,0 +1,29 @@
+tcp bytes 50
+tcp left [93, 86, 79, 72, 65] [5] b'xxx' 65 0 [4]
+tcp nowhere -1 EFAULT b'bcdefgh'
+tcp pieces True True EAGAIN
+tcp waits ['EAGAIN', 'EAGAIN', 'EAGAIN'] EAGAIN True
+tcp woken 40
+tcp end b'a' b'st' [0, 0, 0] [8197]
+tcp back 3 b'ye' 1 EAGAIN
+tcp gone [b'q', 'EAGAIN', 'EAGAIN'] [0, 0]
+tcp other [b'a', b'c', b'c', b'cc', 'EAGAIN']
+tcp room True False
+tcp shared True
+unix bytes 50
+unix left [93, 86, 79, 72, 65] [5] b'xxx' 65 0 [4]
+unix nowhere -1 EFAULT b'bcdefgh'
+unix pieces True True EAGAIN
+unix waits ['EAGAIN', 'EAGAIN', 'EAGAIN'] EAGAIN True
+unix woken 40
+unix end b'a' b'st' [0, 0, 0] [8197]
+unix back 3 b'ye' 1 EAGAIN
+unix gone [b'q', 'EAGAIN', 'EAGAIN'] [0, 0]
+unix other [b'a', b'c', b'c', b'cc', 'EAGAIN']
+unix room True False
+unix shared True
+tcp reset EAGAIN ECONNRESET 0
+unix gift b'2' b'3' b''
+many 1200
+filter [1, 1, 1, 0, 0, 'EXDEV', 'EXDEV', 'EXDEV', 1] 5 EAGAIN
+over

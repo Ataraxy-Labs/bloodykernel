@@ -1,0 +1,139 @@
+/// read and recvfrom of a connection without the one lock: when the bytes are there, or when there are none and the program does not want to wait.
+///
+/// The card of the open file says where the next bytes of the first piece lie. As with writes (writes.blood) it is one or the other: while a turn goes on nobody takes on this road, and a turn begins only when
+/// nobody does. The turn first brings home what was taken (`takes_home`), so World is right from its start to its end and nothing that touches a connection has to know of this.
+/// A turn may change a connection in very many places. So none of them says so: at the end of every turn each card that is out is said anew from World, or taken back (`takes_say`). That is why there are only a few.
+///
+/// Whoever finds nothing needs only the card's lock: a send is over when its turn is, and by then the card says that there is something.
+/// Nobody ever sleeps for room in a connection whose card is out: what waits there is little, and no end has set a limit of its own.
+///
+/// Broken rules for tests: calls_tease=31 nobody looks whether a turn goes on, 32 a card is not said anew, 33 what was taken is not brought home, 34 the end of a connection is taken for nothing being there. takes=off: all go the long way.
+namespace kern
+
+/// Words of a seat's page, behind those of writes.blood: how many cards it took from since the last turn, and which.
+const S_TOOK: u64 = 81056
+const S_TOOK_AT: u64 = 81064
+/// So many connections have a card at once; no seat has more news than that.
+const TAKES_MOST: u64 = 8
+/// What F_WHAT says of a connection. Then F_POS is where the piece's first byte lies that was there at the end of the last turn, F_KEY how many there were, F_INO how many of them are taken.
+const W_FLOW: u64 = 6
+/// Bits of F_MORE for it, none of those that plain files have.
+const M_NOWAIT: u64 = 8 // the open file does not wait
+const M_BEHIND: u64 = 16 // another piece lies behind this one
+const M_EMPTY: u64 = 32 // when all is taken there is nothing, and that is all there is to say
+const N_RECV: u64 = 45
+
+// ---- with the one lock
+
+/// Whether open file `f` is a connection of which nothing is special.
+fn takes_fit(w: World, f: u64) -> bool {
+    if w.files[f].kind != F_SO || w.files[f].flags & O_PATH != 0 { return false }
+    let s = w.files[f].a
+    if w.socks[s].typ != 1 || w.socks[s].st != 2 || w.socks[s].peer == 0 || !(w.socks[s].fam == UNIX || fam_ip(w.socks[s].fam)) { return false }
+    let o = w.socks[s].peer - 1
+    if w.socks[s].err != 0 || w.socks[s].silent != 0 || w.socks[s].fresh || w.socks[s].lent || w.socks[s].pass || w.socks[s].lost || w.socks[s].tls.len() > 0 || w.socks[s].outer.len() > 0 || w.socks[s].paid != 0 { return false }
+    if w.socks[s].have > RING || w.socks[s].rcv != 0 || w.socks[o].snd != 0 { return false }
+    w.socks[s].list.len() == 0 || w.socks[s].list[0].gifts.len() == 0
+}
+/// Writes the card of open file `f`, which fits. Nobody uses it: a turn goes on, and who only asks whether there is something has its lock.
+fn takes_put(mut w: World, f: u64) needs { K, std.Unsafe } {
+    let s = w.files[f].a
+    let c = card_file(w.cards, f)
+    let at_: u64 = 0; let n: u64 = 0
+    let m = w.socks[s].list.len()
+    if m > 0 { let i = w.socks[s].list[0].at; n = w.socks[s].list[0].data.len() - i; at_ = bytes_at(mut w.socks[s].list[0].data) + i }
+    let more = (if w.files[f].flags & O_NONBLOCK != 0 { M_NOWAIT } else { 0 }) | (if m > 1 { M_BEHIND } else { 0 }) | (if m < 2 && (!w.socks[s].rd || w.calls_tease == 34) { M_EMPTY } else { 0 })
+    card_lock(w, c)
+    w64(c + F_WHAT, W_FLOW); w64(c + F_POS, at_); w64(c + F_KEY, n); w64(c + F_INO, 0); w64(c + F_MORE, more); w64(c + C_OUT, 1)
+    card_free(w, c)
+}
+/// The program goes on after a read of open file `f`: the next one may find a card. False: this one gets none.
+fn takes_tell(mut w: World, f: u64) -> bool needs { K, std.Unsafe } {
+    if !w.takes_on || !takes_fit(w, f) { return false }
+    for i in 0..w.takes_n { if w.takes[i] == f.to_u32() { if r64(card_file(w.cards, f) + C_OUT) == 0 { takes_put(mut w, f) }; return true } }
+    let i = w.takes_n
+    if i < TAKES_MOST { w.takes_n += 1 } else { i = w.takes_next % TAKES_MOST; w.takes_next += 1; takes_off(mut w, w.takes[i].to_u64()) }
+    w.takes[i] = f.to_u32()
+    takes_put(mut w, f)
+    true
+}
+fn takes_off(mut w: World, f: u64) needs { K, std.Unsafe } { let c = card_file(w.cards, f); if r64(c + C_OUT) != 0 && r64(c + F_WHAT) == W_FLOW { file_shut(mut w, f) } }
+/// The last thing in a turn: every card that is out says what World says.
+@inline fn takes_say(mut w: World) needs { K, std.Unsafe } { if w.takes_n != 0 { takes_say_now(mut w) } }
+fn takes_say_now(mut w: World) needs { K, std.Unsafe } {
+    if w.calls_tease == 32 { return }
+    let i: u64 = 0
+    while i < w.takes_n {
+        let f = w.takes[i].to_u64()
+        let c = card_file(w.cards, f)
+        // closed meanwhile, or another file by now
+        let mine = r64(c + C_OUT) != 0 && r64(c + F_WHAT) == W_FLOW
+        if mine && takes_fit(w, f) { takes_put(mut w, f); i += 1; continue }
+        if mine { file_shut(mut w, f) }
+        w.takes_n -= 1
+        w.takes[i] = w.takes[w.takes_n]
+    }
+}
+/// What seat `k` took since the last turn, as `so_take` would have it.
+fn takes_home(mut w: World, k: u64) needs { K, std.Unsafe } {
+    let page = w.seats[k].page
+    let m = r64(page + S_TOOK)
+    if m == 0 { return }
+    w64(page + S_TOOK, 0)
+    for i in 0..m {
+        let f = r64(page + S_TOOK_AT + i * 8)
+        let c = card_file(w.cards, f)
+        let n = r64(c + F_INO)
+        w64(c + F_INO, 0)
+        // another seat took from it too, and that is home already
+        if n == 0 || w.calls_tease == 33 { continue }
+        let s = w.files[f].a
+        w.socks[s].have -= n; w.socks[s].taken += n
+        let to = w.socks[s].list[0].at + n
+        if to == w.socks[s].list[0].data.len() { if w.socks[s].list.try_remove(0) is .Some(x) { if x.data.len() + PG > TUB { tub_back(mut w, move x.data) } } } else { w.socks[s].list[0].at = to }
+        let o = w.socks[s].peer
+        if o != 0 { so_eased(mut w, o - 1) }
+    }
+}
+
+// ---- without the one lock from here on
+
+/// Takes up to `n` bytes to `va` from the connection whose open card is `c`, number `f`. The space's lock is held. `nowait`: this call does not wait.
+fn take_near(page: u64, who: u64, b: u64, e: u64, c: u64, s: u64, va: u64, n: u64, nowait: bool) -> i64 needs { K, std.Unsafe } {
+    if !K.swap32(0, 1, c) { return LONG }
+    let rc = LONG
+    if still(page, b, e, c) && r64(c + F_WHAT) == W_FLOW {
+        if r64(c + F_KEY) == r64(c + F_INO) { let more = r64(c + F_MORE); if more & M_EMPTY != 0 && (nowait || more & M_NOWAIT != 0) { rc = -11 } } else {
+            // the program's pages first, as in `write_near`: a turn that begins waits for what comes after this
+            let most = std.num.min(n, r64(c + F_KEY) - r64(c + F_INO))
+            let k: u64 = 0
+            while k < most { if va + k >= LIMIT || spot_near(page + S_KEEP, s, va + k, true) == 0 { let _ = K.swap32(1, 0, c); return LONG }; k += PG - (va + k) % PG }
+            let a = r64(page + S_CARDS)
+            let _ = K.swap32(0, 1, page + S_WRITES)
+            if r32(a + A_WROTE) == 0 { let _ = K.swap32(0, 1, a + A_WROTE) }
+            std.sync.fence(.SeqCst)
+            rc = AGAIN
+            // a turn that is over by now may have changed all that was read up to here, so it is read again
+            if r32(a + A_HELD) == 0 || r64(page + S_CTEASE) == 31 { rc = if r64(page + S_CALLS) == who && still(page, b, e, c) && r64(c + F_WHAT) == W_FLOW { card_take(page, e & 0xffffffff, c, s, va, n) } else { LONG } }
+            std.sync.fence(.Release)
+            w32(page + S_WRITES, 0)
+        }
+    }
+    let _ = K.swap32(1, 0, c)
+    rc
+}
+fn card_take(page: u64, f: u64, c: u64, s: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
+    let had = r64(c + F_INO)
+    let left = r64(c + F_KEY) - had
+    // a read goes on into the next piece
+    if left == 0 || (n > left && r64(c + F_MORE) & M_BEHIND != 0) { return LONG }
+    let k = std.num.min(n, left)
+    if !user_near(page, s, va, 0, r64(c + F_POS) + had, k, true) { return LONG }
+    if had == 0 {
+        let m = r64(page + S_TOOK)
+        if m >= TAKES_MOST { return LONG }
+        w64(page + S_TOOK_AT + m * 8, f); w64(page + S_TOOK, m + 1)
+    }
+    w64(c + F_INO, had + k)
+    k.to_i64()
+}

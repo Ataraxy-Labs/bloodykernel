@@ -38,7 +38,7 @@ fn finish(code: i32) needs { K } { K.exit(code) }
         wide_start(mut w)
         // brief.blood: each short answer can be left out; before the first name is written down, for the names' chains cannot change later
         for o in c_text(Nic.line()).split(" ") { if o == "heads=off" { w.heads_n = 65536 }; if o == "places=off" { w.places_on = false }; if o == "futs=off" { w.futs_on = false }; if o == "shown=off" { w.unshow_on = false }; if o == "kept=off" { w.kept_on = false }; if o == "sums=off" { w.sums_on = false } }
-        for o in c_text(Nic.line()).split(" ") { if o == "signs=off" { w.signs_on = false }; if o == "netwalk=on" { w.net_walk = true }; if o == "ears=all" { w.ears_fall = false }; if o == "shares=stay" { w.shares_fall = false }; if o == "cards=few" { w.cards_few = true }; if o == "pread=off" { w.pread_on = false }; if o == "nopipe=off" { w.nopipe_on = false }; if o == "writes=off" { w.writes_on = false } }
+        for o in c_text(Nic.line()).split(" ") { if o == "signs=off" { w.signs_on = false }; if o == "netwalk=on" { w.net_walk = true }; if o == "ears=all" { w.ears_fall = false }; if o == "shares=stay" { w.shares_fall = false }; if o == "cards=few" { w.cards_few = true }; if o == "pread=off" { w.pread_on = false }; if o == "nopipe=off" { w.nopipe_on = false }; if o == "writes=off" { w.writes_on = false }; if o == "takes=off" { w.takes_on = false } }
         w.root = if disk_tree() { node_new(mut w, Node { kind: N_DIR, known: false, loaded: false, host: w.heap.bytes([]) }) } else { node_new(mut w, Node { kind: N_DIR, mode: 0x1ed, size: 4096 }) }
         furnish(mut w)
         drives_look(mut w)

@@ -46,11 +46,11 @@ const A_FACTS: u64 = 1646592
 const A_FEW: u64 = 1122296
 /// Words of a card: its lock (of a file's pages: only the top bit, for who takes it back; who reads says so in S_READS of its seat), whether it is out.
 const C_OUT: u64 = 8
-const F_WHAT: u64 = 16 // 1 a plain file, 4 one that is only written: its place, its facts and that it is no terminal, 5 a folder (lists.blood), 2 the end of a pipe that is read, 3 the one that is written
+const F_WHAT: u64 = 16 // 1 a plain file, 4 one that is only written: its place, its facts and that it is no terminal, 5 a folder (lists.blood), 6 a connection (takes.blood), 2 the end of a pipe that is read, 3 the one that is written
 const F_POS: u64 = 24
 const F_KEY: u64 = 32 // where the table of its pages lies, or the number of the pipe
 const F_INO: u64 = 40
-const F_MORE: u64 = 48 // 1: only read, so a road may close it; 2 and 4: writes.blood; from bit 8 on the mount it was opened through
+const F_MORE: u64 = 48 // 1: only read, so a road may close it; 2 and 4: writes.blood; 8, 16 and 32: takes.blood; from bit 8 on the mount it was opened through
 const P_KEY: u64 = 8 // the table the card is about; 0 none
 const P_INO: u64 = 16
 const P_SIZE: u64 = 24
@@ -260,9 +260,9 @@ fn roads_tell(w: World, k: u64) needs { std.Unsafe } {
     let noted = w.tasks[w.cur].lrun != 0
     w64(page + S_ROADS, (if w.pread_on { 1 } else { 0 }) | (if w.nopipe_on { 2 } else { 0 }) | (if w.statx_on && !noted { 4 } else { 0 }) | (if w.longer_on { 8 } else { 0 }) | (if w.fstat_on && !noted { 16 } else { 0 }) | (if w.writes_on { 32 } else { 0 }) | (if noted { 0 } else { ROAD_NAMES }))
 }
-/// The calls that are ever answered without the lock, by near_call: 0 to 6, 8, 13, 14, 16 to 18, 21, 24, 72, 202, 217, 228, 257, 262, 269, 295, 318, 327, 332; and by card_of in boot.S:
+/// The calls that are ever answered without the lock, by near_call: 0 to 6, 8, 13, 14, 16 to 18, 21, 24, 45, 72, 202, 217, 228, 257, 262, 269, 295, 318, 327, 332; and by card_of in boot.S:
 /// 39, 102, 104, 107, 108, 110, 186. Whoever adds one there adds it here, or a filter against it is not heard (tests/programs/filters.py).
-const ROADS: [u64; 6] = [0x800127617f, 0x594000000100, 0x400000000000000, 0x1002000400, 0x4000008000002042, 0x1080]
+const ROADS: [u64; 6] = [0x20800127617f, 0x594000000100, 0x400000000000000, 0x1002000400, 0x4000008000002042, 0x1080]
 /// A filter wants to see calls of this task that a road would answer.
 @inline fn judged_too(w: World, t: u64) -> bool {
     if !w.filters_on { return false }
@@ -301,7 +301,7 @@ fn calls_tell(mut w: World) needs { K, std.Unsafe } {
     if w.cards == 0 || r64(f + X_CALL) == 0 { return }
     let x = asked_near(f)
     if x == N_STATAT && w.fstat_on && r64(f + X_10) & 0xfffff7ff == 0x1000 { x = N_STAT }
-    if x != N_READ && x != N_WRITE && x != N_SEEK && x != N_STAT && x != N_IOCTL && x != N_OPEN && x != N_OPENAT && x != N_STATX && (!w.pread_on || (x != N_PREAD && x != N_PREADV && x != N_PWRITE)) { return }
+    if x != N_READ && x != N_WRITE && x != N_SEEK && x != N_STAT && x != N_IOCTL && x != N_OPEN && x != N_OPENAT && x != N_STATX && x != N_RECV && (!w.pread_on || (x != N_PREAD && x != N_PREADV && x != N_PWRITE)) { return }
     let p = w.tasks[w.cur].proc
     // the first word of a call that is over holds its answer: the new descriptor of an open. What was asked stands beside it
     let fd = if x == N_OPEN || x == N_OPENAT { r64(f) } else { r64(f + X_DI) & 0xffffffff }
@@ -342,6 +342,7 @@ fn file_tell(mut w: World, i: u64) -> bool needs { K, std.Unsafe } {
         if r64(c + C_OUT) == 0 { card_put(w, c, if kind == F_READ_END { 2 } else { 3 }, 0, p, 0) }
         return true
     }
+    if kind == F_SO { return takes_tell(mut w, i) }
     // direct reads (0x10000) want their address and length checked
     if kind != F_REG || w.files[i].b == SECRET || w.files[i].b == QUIET || (w.files[i].flags & 3 == 1 && !w.empties_on) || w.files[i].flags & (O_PATH | 0x10000) != 0 { return false }
     let ino = w.files[i].ino
@@ -472,7 +473,7 @@ fn near_call(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
         w64(f + F_DO, 0)
         return true
     }
-    if x != N_READ && x != N_WRITE && x != N_SEEK && x != N_STAT && x != N_IOCTL && x != N_CLOSE && x != N_PREAD && x != N_PREADV && x != N_DENTS && x != N_FCNTL && x != N_PWRITE || fd >= C_FDS { return false }
+    if x != N_READ && x != N_WRITE && x != N_SEEK && x != N_STAT && x != N_IOCTL && x != N_CLOSE && x != N_PREAD && x != N_PREADV && x != N_DENTS && x != N_FCNTL && x != N_PWRITE && x != N_RECV || fd >= C_FDS { return false }
     let more_ = r64(page + S_ROADS)
     if (x == N_PREAD || x == N_PREADV) && more_ & 1 == 0 { return false }
     let a = r64(page + S_CARDS)
@@ -484,8 +485,26 @@ fn near_call(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
     let what = r64(c + F_WHAT)
     let n = r64(f + X_DX)
     let rc = LONG
+    if (what == W_FLOW) != (x == N_RECV) && x != N_READ { return false }
     if what == 5 && x != N_CLOSE && x != N_STAT && x != N_DENTS && x != N_FCNTL { return false }
-    if x == N_DENTS {
+    if what == W_FLOW {
+        // a flag other than MSG_DONTWAIT, and who wants to hear whose bytes they are
+        let nowait = x == N_RECV && r64(f + X_10) & 64 != 0
+        let s = r64(page + S_SPACE)
+        if s == 0 || n == 0 || n > RING || (x == N_RECV && (r64(f + X_10) & 0xffffffff & ~64u64 != 0 || r64(f + X_8) != 0)) { return false }
+        let since: u64 = 0
+        while true {
+            // that nothing is there may be said while a turn goes on, so the first try does not wait for it
+            if (since != 0 && !turn_over(a, n, mut since)) || !space_near(s) { return false }
+            w64(page + S_NEAR, 1)
+            rc = take_near(page, who, b, e, c, s, r64(f + X_SI), n, nowait)
+            w64(page + S_NEAR, 0)
+            let _ = K.swap32(1, 0, s)
+            if rc != AGAIN { break }
+            if since == 0 { since = K.ticks() }
+        }
+        if rc > 0 && x == N_READ { let q = page + S_DID; w64(q, r64(q) + 1); w64(q + 8, r64(q + 8) + rc.to_u64()) }
+    } else if x == N_DENTS {
         let s = r64(page + S_SPACE)
         if s == 0 || what != 5 || more_ & ROAD_NAMES == 0 || !K.swap32(0, 1, s) { return false }
         w64(page + S_NEAR, 1)
