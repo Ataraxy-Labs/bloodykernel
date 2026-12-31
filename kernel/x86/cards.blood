@@ -188,7 +188,7 @@ fn rings_back(mut w: World) needs { K, std.Unsafe } {
     pipes_home(mut w)
     for p in 0..C_PIPES { let c = card_pipe(w.cards, p); let m = r64(c + Q_AT); if m != 0 && r64(c + C_OUT) == 0 { card_lock(w, c); w64(c + Q_AT, 0); card_free(w, c); let _ = K.munmap(m, RING) } }
 }
-/// The first ring: from here on pipes stay in.
+/// All pipes come in.
 fn pipes_home(mut w: World) needs { K, std.Unsafe } { if w.cards != 0 { for p in 0..std.num.min(w.pipes.len(), C_PIPES) { pipe_shut(mut w, p) } } }
 /// How much a pipe holds while its card is out; for those who only ask.
 @inline fn pipe_out_now(w: World, p: u64) -> Option<u64> needs { std.Unsafe } {
@@ -381,8 +381,8 @@ fn pipe_goes(mut w: World, p: u64, owe: u64) -> bool needs { K, std.Unsafe } {
     let c = card_pipe(w.cards, p)
     let n = w.pipes[p].data.len() - w.pipes[p].from_
     // an epoll tells of pipes in the order the bytes came, which nobody writes down here
-    // nor does a ring that waits for one sleep where `pipe_lonely` looks
-    if w.urings.len() > 0 || (w.listen && w.pipes[p].named) || w.pipes[p].packet || w.pipes[p].heard || w.pipes[p].readers == 0 || w.pipes[p].writers == 0 || w.pipes[p].room != RING || n > PG || w.pipes[p].gifts.len() > 0 || w.pipes[p].lent.len() > 0 || pipe_lonely(mut w, p) != (owe == 0) { return false }
+    // nor does an entry of a ring that waits for one sleep where `pipe_lonely` looks
+    if w.pipes[p].ringed || (w.listen && w.pipes[p].named) || w.pipes[p].packet || w.pipes[p].heard || w.pipes[p].readers == 0 || w.pipes[p].writers == 0 || w.pipes[p].room != RING || n > PG || w.pipes[p].gifts.len() > 0 || w.pipes[p].lent.len() > 0 || pipe_lonely(mut w, p) != (owe == 0) { return false }
     if r64(c + Q_AT) == 0 { if room_near(w) { return false }; let m = if w.calls_tease == 10 { K.pages(RING) } else { K.pages_if(RING) }; if m == 0 { return false }; w64(c + Q_AT, m) }
     let a = w.pipes[p].from_
     card_lock(w, c)
@@ -539,7 +539,7 @@ fn near_call(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
         // the space's lock keeps the program's pages where they are while they are copied to or from
         let s = r64(page + S_SPACE)
         if s == 0 || (if x == N_STAT { what != 1 && what != 4 && what != 5 } else if x == N_PREAD { what != 1 || n == 0 || n > 0x7ffff000 || r64(f + X_10) >= MOST } else if x == N_PREADV { what != 1 || n == 0 || n > PIECES_MOST || r64(f + X_SI) % 8 != 0 || r64(f + X_10) >= MOST } else if what == 4 { true } else { n == 0 || (n > RING && (what != 1 || more_ & 1 == 0 || n > 0x7ffff000)) || (x == N_READ) == (what == 3) }) { return false }
-        if !K.swap32(0, 1, s) { return false }
+        if !space_near(s) { return false }
         w64(page + S_NEAR, 1)
         rc = if x == N_STAT { facts_near(page, a, b, e, c, s, r64(f + X_SI)) } else if what == 1 { file_near(page, a, b, e, c, s, r64(f + X_SI), n, if x == N_PREAD || x == N_PREADV { r64(f + X_10) } else { AT_PLACE }, x == N_PREADV) } else { pipe_near(page, a, b, e, c, s, r64(f + X_SI), n, x == N_WRITE) }
         w64(page + S_NEAR, 0)
@@ -550,6 +550,14 @@ fn near_call(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
     w64(f, rc.to_u64())
     w64(f + F_DO, 0)
     true
+}
+/// The lock of the program's space, for a call that has nothing in hand yet. Another thread of the program has it for as long as its call takes, a few microseconds; who gives up at once
+/// stands in line for the one lock just as long, and then has a whole turn to go through. Not for ever: who has it may wait for this processor.
+fn space_near(s: u64) -> bool needs { K, std.Unsafe } {
+    if K.swap32(0, 1, s) { return true }
+    let until = K.ticks()
+    while ns(K.ticks().saturating_sub(until)) < 12000 { for _ in 0..8u64 { let _ = K.add(0, s + 32) }; if r32(s) == 0 && K.swap32(0, 1, s) { return true } }
+    false
 }
 /// Whether the descriptor still means this open file, and its card is out. With the lock that whoever closes it has to take.
 @inline fn still(page: u64, b: u64, e: u64, c: u64) -> bool needs { std.Unsafe } { r64(page + S_CTEASE) == 1 || (r64(b) == e && r64(c + C_OUT) != 0) }

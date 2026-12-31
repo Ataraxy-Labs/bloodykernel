@@ -9,7 +9,7 @@
 ///   that number before and after. Futexes: a bit for each of 1024 places of a word in its page, set while anybody may wait there.
 /// Why no wakeup is lost: who waits sets the bit (full barrier), then looks at the word, then sleeps, all with the lock. Who wakes has changed the word, then comes here (full
 /// barrier), then looks at the bit. One of both sees the other: either the bit is there and the waker takes the lock, or the word has changed and nobody sleeps. Bits are
-/// cleared only with the lock in hand and nobody waiting. Once there is a ring (io_uring waits for words, too) all bits are set.
+/// cleared only with the lock in hand and nobody waiting. Once an entry of a ring has waited for a word (io_uring can do that, too) all bits are set.
 /// The order of locks is that of near.blood: the space's lock alone, never the one lock while it is held.
 namespace kern
 
@@ -32,7 +32,7 @@ const D_CLOCK: u64 = 192
 @inline fn sync_zero(w: World) needs { std.Unsafe } { w64(w.seats[w.who].page + S_RAN, 0) }
 fn futex_said(mut w: World, k: u64) needs { std.Unsafe } {
     if w.cards == 0 { return }
-    w64(w.cards + A_SAID + k * 8, if w.urings.len() > 0 { 0xffffffffffffffff } else { w.futex_at[k] })
+    w64(w.cards + A_SAID + k * 8, if w.ring_words { 0xffffffffffffffff } else { w.futex_at[k] })
     std.sync.fence(.SeqCst)
 }
 @overflow(wrap) fn clock_said(mut w: World) needs { std.Unsafe } {
@@ -69,7 +69,7 @@ fn small_near(page: u64, f: u64, x: u64) -> bool needs { K, std.Unsafe } {
         if r64(r64(page + S_CARDS) + A_SAID + k / 64 * 8) >> k % 64 & 1 != 0 { if !owf_near(page, six.a, six.c & 0xffffffff) { return false }; rc = 1 } else { rc = 0 }
     } else {
         let s = r64(page + S_SPACE)
-        if s == 0 || !K.swap32(0, 1, s) { return false }
+        if s == 0 || !space_near(s) { return false }
         w64(page + S_NEAR, 1)
         rc = if x == N_CLOCK { clock_near(page, s, six.a, six.b) } else if x == N_SIGMASK { mask_near(page, s, six.a & 0xffffffff, six.b, six.c, six.d) }
             else if x == N_RANDOM { random_near(page, s, six.a, six.b, six.c & 0xffffffff) } else { word_near(page, s, six.a, six.b & 0xffffffff, six.c & 0xffffffff, six.d, six.g & 0xffffffff) }

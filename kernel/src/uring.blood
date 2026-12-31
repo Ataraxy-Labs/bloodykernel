@@ -153,9 +153,7 @@ fn sys_uring_setup(mut w: World, n0: u64, va: u64) -> i64 needs { K, std.Unsafe 
     }
     let k = w.urings.len()
     for i in 0..w.urings.len() { if !w.urings[i].live { k = i; break } }
-    if w.urings.len() == 0 { pipes_home(mut w) }
     if k == w.urings.len() { w.urings.push(move r) } else { w.urings[k] = move r }
-    for i in 0..16u64 { futex_said(mut w, i) } // a ring may wait for words: from here on every wake is for the lock
     for q in [(16u64, sq - 1), (20u64, cq - 1), (24u64, sq), (28u64, cq)] { ring_put(mut w, k, q.0, q.1.to_u32()) }
     ring_note(mut w, k)
     if !ring_told(mut w, va, sq, cq, fl, array) { return -14 }
@@ -658,6 +656,7 @@ fn op_run(mut w: World, k: u64) -> i64 needs { K, std.Unsafe } {
             let x = if how & 0x80000000 != 0 { if slot < w.urings[r].files.len() { w.urings[r].files[slot].to_u64() } else { 0 } } else { open_of(w, slot) }
             if x == 0 { return -9 }
             w.files[x].refs += 1
+            pipe_ringed(mut w, x)
             let p = me(w)
             let h = fd_new(mut w, x, true, 0)
             if h < 0 { return h }
@@ -949,6 +948,11 @@ fn op_still(w: World, k: u64) -> bool {
     if c == 9 || c == 10 || c == 13 || c == 26 || c == 27 { return kind == F_SO || kind == F_PAIR }
     (c == 1 || c == 2 || c == 22 || c == 23 || c == 49) && (kind == F_READ_END || kind == F_WRITE_END || kind == F_PAIR || kind == F_COUNT || kind == F_SO)
 }
+/// An entry of a ring is about a pipe, and may come to wait for it where `pipe_lonely` does not look: the pipe stays in from here on.
+fn pipe_ringed(mut w: World, f: u64) needs { K, std.Unsafe } {
+    let k = w.files[f].kind
+    if (k == F_READ_END || k == F_WRITE_END || k == F_BOTH) && w.calls_tease != 29 { let p = w.files[f].a; if !w.pipes[p].ringed { w.pipes[p].ringed = true; pipe_shut(mut w, p) } }
+}
 /// One try. True if it is over; `next` is what follows it.
 fn op_try(mut w: World, id: u64, mut next: u64) -> bool needs { K, std.Unsafe } {
     let .Some(k) = op_at(w, id) else { return true }
@@ -972,6 +976,7 @@ fn op_try(mut w: World, id: u64, mut next: u64) -> bool needs { K, std.Unsafe } 
             if f == 0 { w.cur = back; next = op_end(mut w, id, -9, 0, -125); return true }
             w.files[f].refs += 1
             w.ops[k].file = f.to_u32()
+            pipe_ringed(mut w, f)
         }
         w.cur = back
     }
@@ -998,6 +1003,7 @@ fn op_try(mut w: World, id: u64, mut next: u64) -> bool needs { K, std.Unsafe } 
     if own_ != 0 { mine_ = .Some(who_now(w, 0)); for x in w.urings[r].who.clone() { if x.id.to_u64() == own_ { who_set(mut w, x) } } }
     let still = op_still(w, k); let first_ = !w.ops[k].asked; let asks = w.disks.asked
     if !still && first_ { w.stir += 1 }
+    if first_ && (c == 51 || c == 53) && !w.ring_words && w.calls_tease != 30 { w.ring_words = true; for i in 0..16u64 { futex_said(mut w, i) } } // before the word is looked at
     w.by_ring = true
     let rc = op_run(mut w, k)
     if !still && !first_ && (rc != BLOCK || w.disks.asked != asks) { w.stir += 1 }

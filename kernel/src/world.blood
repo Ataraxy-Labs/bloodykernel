@@ -179,6 +179,8 @@ pub struct World {
     letter_at: Vec<u32> = []
     /// io_uring: the rings, the entries that wait, and the file of the one that runs
     urings: Vec<Uring>
+    /// an entry of a ring has waited for a word: from then on every wake is for the lock
+    ring_words: bool = false
 /// where in a page words lie that somebody may wait for (futex_mark)
     futex_at: Vec<u64> = Vec.filled(16, 0)
     /// tidy.blood: pages of files in memory that were set aside and never written
@@ -950,7 +952,7 @@ const F_UFFD: u8 = 26
 const F_FAN: u8 = 27
 const F_LOCK: u8 = 28
 
-pub struct Pipe { lent: Vec<Lent> = [], payer: u32 = 0, paid: u64 = 0, sleeper: u32 = 0, heard: bool = false, shy: u32 = 0, stays: u32 = 0, hand: u32 = 0, node: u32 = 0, data: Vec<u8>, from_: u64 = 0, readers: u32 = 0, writers: u32 = 0, opened: u64 = 0, room: u64 = 65536, packets: Vec<u64>, packet: bool = false, named: bool = false, met_r: u64 = 0, met_w: u64 = 0, total: u64 = 0, gifts: Vec<Gift>,
+pub struct Pipe { lent: Vec<Lent> = [], payer: u32 = 0, paid: u64 = 0, sleeper: u32 = 0, heard: bool = false, ringed: bool = false, shy: u32 = 0, stays: u32 = 0, hand: u32 = 0, node: u32 = 0, data: Vec<u8>, from_: u64 = 0, readers: u32 = 0, writers: u32 = 0, opened: u64 = 0, room: u64 = 65536, packets: Vec<u64>, packet: bool = false, named: bool = false, met_r: u64 = 0, met_w: u64 = 0, total: u64 = 0, gifts: Vec<Gift>,
     /// when something first came since an epoll last looked: which one of several connections spoke first
     first: u64 = 0
     /// and when there first was room again, or nobody read any more

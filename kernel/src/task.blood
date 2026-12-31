@@ -620,7 +620,7 @@ fn futex_plain(mut w: World, va: u64, most: u64, private: bool) -> i64 needs { K
 }
 fn futex_wake(mut w: World, va: u64, most: u64, bits: u32) -> i64 needs { K, std.Unsafe } {
     let place = va >> 2 & 1023
-    if w.futex_at[place / 64] >> place % 64 & 1 == 0 && w.ops.len() == 0 { return 0 }
+    if w.futex_at[place / 64] >> place % 64 & 1 == 0 && !w.ring_words { return 0 }
     let n = futex_find(mut w, va, most, bits)
     // nobody at all: if no word at this place has anybody waiting, the next one who wakes need not look
     if n == 0 && w.futs_on { if !fut_any(mut w, va) { w.futex_at[place / 64] = w.futex_at[place / 64] & ~(1 << place % 64); futex_said(mut w, place / 64) }; return n }

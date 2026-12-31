@@ -72,7 +72,7 @@ fn owf_tell(mut w: World) needs { K, std.Unsafe } {
     let page = w.seats[w.who].page
     let i = w.tasks[w.cur].pal_t.to_u64() - 1
     let m = w.procs[w.tasks[w.cur].proc].mm
-    if i >= w.tasks.len() || i == w.cur || r32(page + S_OWF) != 0 || w.ops.len() > 0 || w.urings.len() > 0 { return }
+    if i >= w.tasks.len() || i == w.cur || r32(page + S_OWF) != 0 || w.ring_words { return }
     let t = w.tasks[i]
     if t.state != 1 || t.on != 0 || t.frozen || t.tr || t.woken || t.lent != 0 || t.pi != 0 || t.many.len() > 0 || t.futex_bits != 0xffffffff || t.futex_mm != m || t.futex & 3 != 0 || t.futex >= LIMIT { return }
     let va = t.futex; let since = t.since
