@@ -261,7 +261,7 @@ fn roads_tell(w: World, k: u64) needs { std.Unsafe } {
     w64(page + S_ROADS, (if w.pread_on { 1 } else { 0 }) | (if w.nopipe_on { 2 } else { 0 }) | (if w.statx_on && !noted { 4 } else { 0 }) | (if w.longer_on { 8 } else { 0 }) | (if w.fstat_on && !noted { 16 } else { 0 }) | (if w.writes_on { 32 } else { 0 }) | (if noted { 0 } else { ROAD_NAMES }))
 }
 /// The calls that are ever answered without the lock, by near_call: 0 to 6, 8, 13, 14, 16 to 18, 21, 24, 45, 72, 202, 217, 228, 257, 262, 269, 295, 318, 327, 332; and by card_of in boot.S:
-/// 39, 102, 104, 107, 108, 110, 186. Whoever adds one there adds it here, or a filter against it is not heard (tests/programs/filters.py).
+/// 39, 102, 104, 107, 108, 110, 186. Whoever adds one there adds it here, or a filter against it is not heard (tests/programs/filters.py). 426 asks for itself (rings.blood).
 const ROADS: [u64; 6] = [0x20800127617f, 0x594000000100, 0x400000000000000, 0x1002000400, 0x4000008000002042, 0x1080]
 /// A filter wants to see calls of this task that a road would answer.
 @inline fn judged_too(w: World, t: u64) -> bool {
@@ -300,6 +300,7 @@ fn calls_tell(mut w: World) needs { K, std.Unsafe } {
     if w.cards != 0 { acts_tell(w, f); opens_ready(mut w); small_tell(w); owe_tell(mut w); if w.brought.len() > 0 { brought_out(mut w) } }
     if w.cards == 0 || r64(f + X_CALL) == 0 { return }
     let x = asked_near(f)
+    if x == N_ENTER { ring_tell(mut w, f); return }
     if x == N_STATAT && w.fstat_on && r64(f + X_10) & 0xfffff7ff == 0x1000 { x = N_STAT }
     if x != N_READ && x != N_WRITE && x != N_SEEK && x != N_STAT && x != N_IOCTL && x != N_OPEN && x != N_OPENAT && x != N_STATX && x != N_RECV && (!w.pread_on || (x != N_PREAD && x != N_PREADV && x != N_PWRITE)) { return }
     let p = w.tasks[w.cur].proc
@@ -414,6 +415,7 @@ fn near_call(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
     if who == 0 || r64(f + X_CALL) != 1 { return false }
     let x = asked_near(f)
     let fd = r64(f + X_DI) & 0xffffffff
+    if x == N_ENTER { return enter_near(page, f, who) }
     if x == N_SIGMASK || x == N_YIELD || x == N_FUTEX || x == N_CLOCK || x == N_RANDOM { return small_near(page, f, x) }
     if x == N_ACTION {
         let g = fd

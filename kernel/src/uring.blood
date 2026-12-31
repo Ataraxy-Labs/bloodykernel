@@ -6,7 +6,7 @@ pub struct BufGroup { id: u32, ring: bool = false, va: u64 = 0, ino: u32 = 0, n:
 pub struct Uring { file: u32, sq: u32, cq: u32, flags: u32, ino: u32 = 0, ino_s: u32 = 0, va: u64 = 0, va_s: u64 = 0, array: u64 = 0, live: bool = true, orphan: bool = false, no_drain: bool = false, drains: bool = false, next_drain: bool = false, fired: u64 = 0, off: bool = false, owner: u32 = 0,
     files: Vec<u32>, file_tags: Vec<u64>, has_files: bool = false, bufs: Vec<(u64, u64)>, buf_tags: Vec<u64>, has_bufs: bool = false, hint: u64 = 0, from_: u32 = 0, span: u32 = 0,
     event: u32 = 0, event_late: bool = false, late: Vec<(u64, i64, u32)>, posted: u64 = 0, groups: Vec<BufGroup>, who: Vec<Who>, next_who: u32 = 1,
-    near_: u64 = 0, near_at: u64 = 0, ruled: bool = false, ok_reg: Vec<u32>, ok_op: Vec<u32>, ok_flags: u32 = 0, must: u32 = 0 }
+    near_: u64 = 0, near_at: u64 = 0, watched: bool = false, ruled: bool = false, ok_reg: Vec<u32>, ok_op: Vec<u32>, ok_flags: u32 = 0, must: u32 = 0 }
 /// Whose rights an entry may borrow.
 pub struct Who { id: u32, uid: u32, euid: u32, suid: u32, gid: u32, egid: u32, sgid: u32, groups: Vec<u32>, permitted: u32, caps: u32 }
 fn who_now(w: World, id: u32) -> Who { let p = w.procs[me(w)]; Who { id, uid: p.uid, euid: p.euid, suid: p.suid, gid: p.gid, egid: p.egid, sgid: p.sgid, groups: p.groups.clone(), permitted: p.permitted, caps: p.caps } }
@@ -88,6 +88,7 @@ fn ring_flush(mut w: World, r: u64) needs { K, std.Unsafe } {
     ring_note(mut w, r)
 }
 fn ring_ready(mut w: World, r: u64) -> u32 needs { K, std.Unsafe } {
+    w.urings[r].watched = true
     let t = ring_get(mut w, r, 4); let h = ring_get(mut w, r, 0)
     (if ring_have(mut w, r) > 0 || w.urings[r].late.len() > 0 { 1 } else { 0 }) | (if t.wrapping_sub(h) < w.urings[r].sq { 4 } else { 0 })
 }
@@ -1178,6 +1179,7 @@ fn ring_takes(mut w: World, r: u64, s: [u64; 8]) -> bool needs { K, std.Unsafe }
     let more: u32 = if rc >= 0 && more_in(w, f) { 4 } else { 0 }
     for x in got.gifts { file_drop(mut w, x.to_u64()) }
     cqe(mut w, r, s[4], rc, more)
+    if op_bits(s) & 1 == 0 && how != 0 { w.ring_from = f; w.ring_fd = fd }
     true
 }
 fn ring_submit(mut w: World, r: u64, most: u64) -> u64 needs { K, std.Unsafe } {

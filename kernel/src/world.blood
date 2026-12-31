@@ -138,6 +138,8 @@ pub struct World {
     writes_on: bool = true, clean_ino: u32 = 0, beat_was: u64 = 0, grows: [u64; 8] = [0; 8], grow_live: u64 = 0
     /// takes.blood: whether connections are read without the lock, and the open files that have a card for that
     takes_on: bool = true, takes: [u32; 8] = [0; 8], takes_n: u64 = 0, takes_next: u64 = 0
+    /// rings.blood: whether rings are entered without the lock, how many seats have one, and the connection (open file and descriptor) an entry last took from
+    rings_on: bool = true, rings_out: u64 = 0, ring_from: u64 = 0, ring_fd: u64 = 0
     cards: u64 = 0, calls_on: bool = true, empties_on: bool = true, calls_tease: u64 = 0, calls_n: u64 = 0, calls_stir: u64 = 0
     /// plates.blood: where they lie and how many there are; whose turn it is of two that want one place (there and in cards.blood); the folder a path ended in, the mount it was seen through, what was found there, how much of the path was left
     /// for its name, and how many of `deps` are about the way to the folder. `plates=off`: names are remembered path by path only

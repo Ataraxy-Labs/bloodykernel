@@ -1,0 +1,171 @@
+/// io_uring_enter without the one lock, for the one thing an event loop asks nearly always: hand in one entry that takes bytes from a connection and does not wait, and wait for nothing.
+///
+/// Only for a ring that a single thread may use (SINGLE_ISSUER with DEFER_TASKRUN): then nobody else can sleep over its answers, but for who polls the ring itself, and a ring that was ever asked about
+/// like that (`watched`) has no part in this. The seat's page says which ring the program of this seat has, and where the page with its counters, the page of the next entries and that of the next answers lie.
+/// As with writes and takes, nobody is on this road while a turn goes on, and at the end of every turn all of that is said anew from World (`rings_say`), so nothing else that touches a ring has to know.
+/// The bytes come from the connection's card, as in takes.blood. The next turn hears how many answers there were (`rings_home`).
+///
+/// After ENTERS_MOST such calls one goes the long way, so that entries whose time has come are not left waiting.
+///
+/// Broken rules for tests: calls_tease=31 nobody looks whether a turn goes on, 36 nobody asks whether there is room for an answer, 37 a ring that is watched takes part, 38 what was said is not said anew. rings=off: all go the long way.
+namespace kern
+
+/// Words of a seat's page: the ring's number + 1, 0: none; the thread it is for; whether the rest holds; what the program calls the ring; where the counters are; which page of entries and where, the same for
+/// answers; how many of both the ring has; how many calls may still come this way; how many answers there were since the last turn.
+const S_RING: u64 = 81408
+const S_RING_TID: u64 = 81416
+const S_RING_ON: u64 = 81424
+const S_RING_FD: u64 = 81432
+const S_RING_AT: u64 = 81440
+const S_RING_SI: u64 = 81448
+const S_RING_SA: u64 = 81456
+const S_RING_CI: u64 = 81464
+const S_RING_CA: u64 = 81472
+const S_RING_SQ: u64 = 81480
+const S_RING_CQ: u64 = 81488
+const S_RING_LEFT: u64 = 81496
+const S_RING_N: u64 = 81504
+const ENTERS_MOST: u64 = 32
+const N_ENTER: u64 = 426
+
+// ---- with the one lock
+
+/// Whether ring `r` of task `t` is one of which nothing is special, and nothing in it waits to be looked at.
+fn ring_fit(w: World, r: u64, t: u64) -> bool needs { K } {
+    let fl = w.urings[r].flags
+    if fl & 0x13000 != 0x13000 || fl & 0x4c03 != 0 || w.urings[r].off || w.urings[r].owner != w.tasks[t].tid { return false }
+    if w.urings[r].event != 0 || w.urings[r].late.len() > 0 || w.urings[r].drains || w.urings[r].next_drain || w.urings[r].ruled || (w.urings[r].watched && w.calls_tease != 37) { return false }
+    if !let_through(w, t, N_ENTER) || w.ops.len() > 64 || ops_call(w) { return false }
+    // one that waits for so many answers
+    for i in 0..w.ops.len() { if w.ops[i].target != 0 && w.ops[i].ring == r { return false } }
+    true
+}
+/// Whether the thread still has the ring under this number: it can give that up, or give it to another ring.
+fn ring_named(w: World, r: u64, tid: u32, no: u64) -> bool { for x in w.ring_slots { if x.0 == tid && x.1.to_u64() == no { return x.2 == w.urings[r].file } }; false }
+/// Says on seat `k`'s page where the next entry and the next answer of its ring lie.
+fn ring_say(mut w: World, k: u64) needs { K, std.Unsafe } {
+    let page = w.seats[k].page
+    let r = r64(page + S_RING) - 1
+    let t = w.seats[k].cur
+    if !w.seats[k].loaded || t >= w.tasks.len() || w.tasks[t].tid.to_u64() != r64(page + S_RING_TID) || r >= w.urings.len() || !w.urings[r].live || !ring_named(w, r, w.tasks[t].tid, r64(page + S_RING_FD)) { w64(page + S_RING_ON, 0); w64(page + S_RING, 0); w.rings_out -= 1; return }
+    let h = if ring_fit(w, r, t) { ring_page(w, w.urings[r].ino, 0) } else { 0 }
+    if h == 0 { w64(page + S_RING_ON, 0); return }
+    let to = at(w, h)
+    let si = (r32(to) & (w.urings[r].sq - 1)).to_u64() / (PG / 64)
+    let ci = (RING_HEAD + (r32(to + 12) & (w.urings[r].cq - 1)).to_u64() * 16) / PG
+    let s = ring_page(w, w.urings[r].ino_s, si); let c = ring_page(w, w.urings[r].ino, ci)
+    if s == 0 || c == 0 { w64(page + S_RING_ON, 0); return }
+    w64(page + S_RING_AT, to); w64(page + S_RING_SI, si); w64(page + S_RING_SA, at(w, s)); w64(page + S_RING_CI, ci); w64(page + S_RING_CA, at(w, c))
+    w64(page + S_RING_SQ, w.urings[r].sq.to_u64()); w64(page + S_RING_CQ, w.urings[r].cq.to_u64())
+    w64(page + S_RING_ON, 1)
+}
+/// The last thing in a turn.
+@inline fn rings_say(mut w: World) needs { K, std.Unsafe } { if w.rings_out != 0 { for k in 0..w.seats.len() { if r64(w.seats[k].page + S_RING) != 0 && (w.calls_tease != 38 || r64(w.seats[k].page + S_RING_ON) == 0) { ring_say(mut w, k) } } } }
+/// The program goes on after an io_uring_enter of the kind this road answers: the next one may find all it needs. `rings_say` comes after this and says the rest.
+fn ring_tell(mut w: World, f: u64) needs { K, std.Unsafe } {
+    let i = w.ring_from; let fd = w.ring_fd
+    w.ring_from = 0
+    if !w.rings_on || i == 0 || r64(f + X_10) & 0xffffffff != 17 || r64(f + X_SI) & 0xffffffff != 1 || r64(f + X_DX) & 0xffffffff != 0 { return }
+    let g: u64 = 0
+    if ring_file(w, r64(f + X_DI), true, mut g) != 0 { return }
+    let r = w.files[g].a; let p = w.tasks[w.cur].proc
+    if fd >= C_FDS || i >= files_most(w) || slot_of(w, p, fd) != i || !ring_fit(w, r, w.cur) || !takes_tell(mut w, i) { return }
+    w64(board_at(w.cards, p, fd), p << 32 | i)
+    let page = w.seats[w.who].page
+    if r64(page + S_RING) == 0 { w.rings_out += 1 }
+    w64(page + S_RING, r + 1); w64(page + S_RING_TID, w.tasks[w.cur].tid.to_u64()); w64(page + S_RING_FD, r64(f + X_DI) & 0xffffffff); w64(page + S_RING_LEFT, ENTERS_MOST)
+}
+/// The answers seat `k` gave since the last turn, as `cqe` would have it.
+fn rings_home(mut w: World, k: u64) needs { std.Unsafe } {
+    let page = w.seats[k].page
+    let n = r64(page + S_RING_N)
+    if n == 0 { return }
+    w64(page + S_RING_N, 0)
+    let r = r64(page + S_RING)
+    if r == 0 { return }
+    w.urings[r - 1].posted += n
+    if w.named_on { rung_all(mut w, ring_bell(r - 1)) } else { w.events += 1 }
+}
+
+// ---- without the one lock from here on
+
+fn enter_near(page: u64, f: u64, who: u64) -> bool needs { K, std.Unsafe } {
+    if r64(page + S_RING_ON) == 0 || r64(page + S_RING_LEFT) == 0 || r64(f + X_DI) & 0xffffffff != r64(page + S_RING_FD) || r64(f + X_SI) & 0xffffffff != 1 || r64(f + X_DX) & 0xffffffff != 0 || r64(f + X_10) & 0xffffffff != 17 { return false }
+    let s = r64(page + S_SPACE)
+    if s == 0 { return false }
+    let since: u64 = 0
+    let rc = AGAIN
+    while true {
+        if !turn_over(r64(page + S_CARDS), 1, mut since) || !space_near(s) { return false }
+        w64(page + S_NEAR, 1)
+        rc = enter_try(page, who, s)
+        w64(page + S_NEAR, 0)
+        let _ = K.swap32(1, 0, s)
+        if rc != AGAIN { break }
+        if since == 0 { since = K.ticks() }
+    }
+    if rc == LONG { return false }
+    w64(page + S_RING_LEFT, r64(page + S_RING_LEFT) - 1)
+    w64(f, 1); w64(f + F_DO, 0)
+    true
+}
+fn enter_try(page: u64, who: u64, s: u64) -> i64 needs { K, std.Unsafe } {
+    let to = r64(page + S_RING_AT)
+    let sh = r32(to)
+    if r32(to + 4) == sh { return LONG }
+    std.sync.fence(.Acquire)
+    let i = (sh & (r64(page + S_RING_SQ) - 1).to_u32()).to_u64()
+    if i / (PG / 64) != r64(page + S_RING_SI) { return LONG }
+    // the entry is read once: the program may write to it at any time
+    let q = r64(page + S_RING_SA) + i % (PG / 64) * 64
+    let x: [u64; 8] = [0; 8]
+    for j in 0..8u64 { x[j] = r64(q + j * 8) }
+    let fd = x[0] >> 32; let va = x[2]; let n = x[3] & 0xffffffff
+    if x[0] & 0xffffffff != 27 || x[3] >> 32 != 64 || x[1] | x[5] | x[6] | x[7] != 0 || n == 0 || n > RING || fd >= C_FDS { return LONG }
+    let a = r64(page + S_CARDS)
+    let b = board_at(a, who - 1, fd)
+    let e = r64(b)
+    if e == 0 || e >> 32 != who - 1 { return LONG }
+    let c = card_file(a, e & 0xffffffff)
+    if r64(c + C_OUT) == 0 || r64(c + F_WHAT) != W_FLOW || !K.swap32(0, 1, c) { return LONG }
+    // the program's pages first, as in `take_near`
+    let most = std.num.min(n, less(r64(c + F_KEY), r64(c + F_INO)))
+    let k: u64 = 0
+    while k < most { if va + k >= LIMIT || spot_near(page + S_KEEP, s, va + k, true) == 0 { let _ = K.swap32(1, 0, c); return LONG }; k += PG - (va + k) % PG }
+    let _ = K.swap32(0, 1, page + S_WRITES)
+    if r32(a + A_WROTE) == 0 { let _ = K.swap32(0, 1, a + A_WROTE) }
+    std.sync.fence(.SeqCst)
+    let rc = AGAIN
+    if r32(a + A_HELD) == 0 || r64(page + S_CTEASE) == 31 {
+        // a turn that is over by now may have changed all that was read up to here
+        let same = r64(page + S_CALLS) == who && r64(page + S_RING_ON) != 0 && r64(page + S_RING_AT) == to && r64(page + S_RING_SA) + i % (PG / 64) * 64 == q && r32(to) == sh && still(page, b, e, c) && r64(c + F_WHAT) == W_FLOW
+        rc = if same { enter_take(page, to, sh, e & 0xffffffff, c, s, va, n, x[4]) } else { LONG }
+    }
+    std.sync.fence(.Release)
+    w32(page + S_WRITES, 0)
+    let _ = K.swap32(1, 0, c)
+    rc
+}
+@overflow(wrap) fn enter_take(page: u64, to: u64, sh: u32, f: u64, c: u64, s: u64, va: u64, n: u64, data: u64) -> i64 needs { K, std.Unsafe } {
+    let cq = r64(page + S_RING_CQ)
+    let ct = r32(to + 12)
+    if (ct - r32(to + 8)).to_u64() >= cq && r64(page + S_CTEASE) != 36 { return LONG }
+    let at_ = RING_HEAD + (ct.to_u64() & (cq - 1)) * 16
+    if at_ / PG != r64(page + S_RING_CI) { return LONG }
+    let left = r64(c + F_KEY) - r64(c + F_INO)
+    let more = r64(c + F_MORE)
+    let rc: i64 = -11; let told: u32 = 0
+    if left == 0 { if more & M_EMPTY == 0 { return LONG } } else {
+        // whether more waits behind this: at the end of a connection only the long way knows
+        if n < left || more & M_BEHIND != 0 { told = 4 } else if more & M_EMPTY == 0 { return LONG }
+        rc = card_take(page, f, c, s, va, n)
+        if rc == LONG { return LONG }
+    }
+    let h = r64(page + S_RING_CA) + at_ % PG
+    w64(h, data); w32(h + 8, (rc.to_u64() & 0xffffffff).to_u32()); w32(h + 12, told)
+    std.sync.fence(.SeqCst)
+    w32(to + 12, ct + 1)
+    w32(to, sh + 1)
+    w64(page + S_RING_N, r64(page + S_RING_N) + 1)
+    1
+}

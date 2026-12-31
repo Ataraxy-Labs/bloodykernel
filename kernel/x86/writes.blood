@@ -58,12 +58,13 @@ fn writes_wait(mut w: World) needs { K, std.Unsafe } {
     w32(w.cards + A_WROTE, 0)
     std.sync.fence(.SeqCst)
     if w.calls_tease != 14 { for k in 0..w.seats.len() { while r32(w.seats[k].page + S_WRITES) != 0 { let _ = K.add(0, w.seats[k].page + S_WRITES) } } }
-    for k in 0..w.seats.len() { writes_home(mut w, k); takes_home(mut w, k) }
+    for k in 0..w.seats.len() { writes_home(mut w, k); takes_home(mut w, k); rings_home(mut w, k) }
 }
 /// The last thing.
 @inline fn writes_go(mut w: World) needs { K, std.Unsafe } {
     if w.cards == 0 { return }
     takes_say(mut w)
+    rings_say(mut w)
     // while files grow `beat_was` is NEVER after each turn, so that every other turn has only this one thing to look at
     if w.beat_was != w.disks.next { w.beat_was = w.disks.next; w64(w.cards + A_BEAT, w.disks.next); if w.grow_live != 0 { grows_say(mut w) } }
     std.sync.fence(.Release)
