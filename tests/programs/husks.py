@@ -45,7 +45,7 @@ def status(pid):
 
 def others(pid):
     out = ["task=%d" % len(os.listdir("/proc/%d/task" % pid)) if os.path.isdir("/proc/%d/task" % pid) else "task=none"]
-    for n in ("cmdline", "maps", "statm", "wchan", "comm", "limits", "environ", "auxv", "io"):
+    for n in ("cmdline", "maps", "statm", "wchan", "comm", "limits", "environ", "auxv", "mem", "smaps_rollup", "pagemap", "io"):
         s = read("/proc/%d/%s" % (pid, n))
         out.append("%s=%s" % (n, s.strip() if n in ("statm", "wchan") or re.fullmatch(r"E\d+", s) else ("some" if s else "empty")))
     for n in ("exe", "cwd", "root"):

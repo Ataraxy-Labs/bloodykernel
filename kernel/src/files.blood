@@ -427,6 +427,7 @@ fn open_node(mut w: World, ino0: u32, flags: u32) -> i64 needs { K, std.Unsafe }
     if ino & PROC != 0 && pr_what(ino) >= P_TEXT && pr_what(ino) < P_INFO && TEXTS[(pr_what(ino) - P_TEXT).to_u64()].1 == "mem" {
         if w.rec_on { never(mut w, "it read another program's memory") }
         let .Some(i) = proc_index(w, pid_whole(w, pr_pid(ino))) else { return -2 }
+        if w.procs[i].state != 0 { return -3 }
         if !may_watch(w, i, false) { return -13 }
         let f = file_new(mut w, F_MEM, ino, keep)
         w.files[f].a = pid_whole(w, pr_pid(ino)).to_u64(); w.files[f].b = w.procs[i].life

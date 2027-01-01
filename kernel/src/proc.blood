@@ -234,7 +234,7 @@ fn proc_shut(w: World, ino: u32) -> i64 {
     let calls = name == "syscall" || name == "personality"
     if !calls && name != "environ" && name != "auxv" && name != "maps" && name != "smaps" && name != "smaps_rollup" && name != "numa_maps" && name != "pagemap" && name != "io" && name != "fdinfo" { return 0 }
     let .Some(i) = proc_index(w, pid_whole(w, pr_pid(ino))) else { return 0 }
-    if w.procs[i].state != 0 && (name == "environ" || name == "auxv") { return -3 } // they read memory, and that is gone
+    if w.procs[i].state != 0 && (name == "environ" || name == "auxv" || name == "smaps_rollup" || name == "pagemap") { return -3 } // they read memory, and that is gone
     if may_watch(w, i, false) { 0 } else if calls { -1 } else { -13 }
 }
 fn proc_link(mut w: World, ino: u32) -> Vec<u8> needs { K, std.Unsafe } {
