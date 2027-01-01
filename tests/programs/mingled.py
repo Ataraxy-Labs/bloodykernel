@@ -1,5 +1,6 @@
 # Pieces of every length around those where a stream is copied another way (8, 16, 32 and 64 KB), read in other pieces than they were written in: every byte once, in order, whoever sends and reads meanwhile
-import fcntl, hashlib, mmap, os, random, resource, signal, socket, struct, threading
+import fcntl, hashlib, mmap, os, random, resource, signal, socket, struct, threading, warnings
+warnings.simplefilter("ignore") # of a fork beside threads, which are over by then
 x = socket.socket(); fcntl.ioctl(x, 0x8914, struct.pack('16sh14x', b'lo', 0x49)); x.close()
 K = 1024; EDGES = [1, 100, 4 * K - 1, 4 * K, 4 * K + 1] + [n * K + d for n in (8, 12, 16, 24, 32, 64, 128) for d in (-1, 0, 1)]
 BLOCK = random.Random(1).randbytes(1 << 20)
