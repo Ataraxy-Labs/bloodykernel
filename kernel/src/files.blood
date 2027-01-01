@@ -1373,6 +1373,7 @@ fn sys_readlink(mut w: World, dir: u64, va: u64, out: u64, room: u64) -> i64 nee
     let t = link_text(mut w, ino, n)
     if t.len() == 0 { return -2 }
     { let m = w.at_m; glanced(mut w, ino, m, 0) }
+    if ino & PROC != 0 && t.len() >= 4096 { return -36 } // a page for the path and its zero, as on Linux
     let k = std.num.min(room, t.len())
     if put_bytes(mut w, out, t[..k]) { k.to_i64() } else { -14 }
 }

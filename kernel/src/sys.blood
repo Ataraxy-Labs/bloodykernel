@@ -340,6 +340,7 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
             let s = path_of(w, cwd)
             if w.mounted { let whole = true; s = place_path(w, w.procs[p].own.cwd_m, cwd, top_mnt(w), top(w), mut whole); if !whole { let q = b"(unreachable)".to_vec(); q.push_bytes(s); s = q } } else if cwd & PROC == 0 && top(w) != w.root && !holds_dir(w, top(w), cwd) { let q = b"(unreachable)".to_vec(); q.push_bytes(s); s = q }
             s.push(0)
+            if s.len() > 4096 { return -36 }
             if s.len() > b { return -34 }
             if put_bytes(mut w, a, s) { s.len().to_i64() } else { -14 }
         }
