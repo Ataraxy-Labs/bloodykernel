@@ -652,15 +652,20 @@ fn seat_told(mut w: World, t: u64, k: u64) needs { K, std.Unsafe } {
     let _ = put32(mut w, va, k.to_u32()); let _ = put32(mut w, va + 4, k.to_u32())
     if w.tasks[t].rs_len >= 24 { let _ = put32(mut w, va + 20, k.to_u32()) }
 }
-fn needs_alarm(mut w: World) -> bool needs { K } {
+fn needs_alarm(mut w: World) -> bool needs { K, std.Unsafe } { somebody_waits(mut w) || time_comes(w) }
+/// The first half of it: somebody waits for a processor, or something has to be looked at again and again.
+fn somebody_waits(mut w: World) -> bool needs { K, std.Unsafe } {
     if w.cpu_on || w.capped || w.sampling || w.disks.flight != 0 || w.disks.landing > 0 && w.disks.hold_n > 0 { return true }
     let now = turn_clock(w)
     if w.tasks.len() > 16 { near_look(mut w, now) }
     let few = near_holds(w, 0)
-    for k in 0..(if few { w.near.len() } else { w.tasks.len() }) { let i = if few { w.near[k].to_u64() } else { k }; if w.tasks[i].on == 0 && !w.tasks[i].frozen && may_run(w, i, w.who) && (w.tasks[i].state == 0 || (w.tasks[i].state == 1 && stirred(w, i, 0))) && !sync_kept(w, i, now) { return true } }
+    for k in 0..(if few { w.near.len() } else { w.tasks.len() }) { let i = if few { w.near[k].to_u64() } else { k }; if w.tasks[i].on == 0 && !w.tasks[i].frozen && may_run(w, i, w.who) && (w.tasks[i].state == 0 || (w.tasks[i].state == 1 && stirred(w, i, 0) && !(w.place_on && sleeps_on(mut w, i, now)))) && !sync_kept(w, i, now) { return true } }
+    w.poller == 0 && (w.wants || (w.ops.len() > 0 && (w.ops_soon != 0 || ops_due(w))))
+}
+/// The second: no seat sleeps that would keep the time, and somebody's comes.
+fn time_comes(w: World) -> bool {
     if w.poller != 0 { return false }
-    if w.wants || (w.ops.len() > 0 && (w.ops_soon != 0 || ops_due(w))) { return true }
-    if few { if w.near_next != 0 { return true }; for x in w.near { let i = x.to_u64(); if w.tasks[i].state == 1 && w.tasks[i].deadline != 0 { return true } } }
+    if near_holds(w, 0) { if w.near_next != 0 { return true }; for x in w.near { let i = x.to_u64(); if w.tasks[i].state == 1 && w.tasks[i].deadline != 0 { return true } } }
     else { for i in 0..w.tasks.len() { if w.tasks[i].state == 1 && w.tasks[i].deadline != 0 { return true } } }
     if w.timed_on { for p in w.procs { if p.state != 0 { continue }; if p.alarm != 0 { return true }; for x in p.timers { if x.at != 0 && !is_cpu(x.clock) { return true } } } }
     false
@@ -675,7 +680,7 @@ fn own_timer(w: World) -> u64 needs { K } {
     if next > now { std.num.min(next - now, 1000000000) + 1000 } else { 1000 }
 }
 /// The program set a timer of its own: the alarm of its seat may be too late for that. Its turn gets no longer by it.
-fn alarm_anew(mut w: World) { if w.many && w.timer_on { w.seats[w.who].again = true; w.timer_on = false } }
+fn alarm_anew(mut w: World) { w.timer_first = 0; if w.many && w.timer_on { w.seats[w.who].again = true; w.timer_on = false } }
 /// The alarm rang for a timer of the program itself, and its turn is not over: that timer goes off here, and nobody else gets the processor for it.
 fn own_rang(mut w: World, k: u64) -> bool needs { K, std.Unsafe } {
     if !w.timed_on || !w.loaded || w.ranks || w.capped || w.fixed || w.tasks[w.cur].state != 0 || w.tasks[w.cur].frozen || w.seats[k].ends <= K.ticks() + 240 { return false }
@@ -688,10 +693,11 @@ fn own_rang(mut w: World, k: u64) -> bool needs { K, std.Unsafe } {
 /// alarm, that ends the program's turn. Whoever becomes ready later has the alarm of the seat that woke it; when that rings and somebody still waits, `rouse` calls such a seat, too.
 const FAR_MOST: u64 = 50000000
 fn far_off(mut w: World) -> u64 needs { K } {
-    if !w.lean_alarm || w.cpu_on || w.capped || w.sampling || w.ranks || w.weighs || w.pinned || w.wants || w.fixed || ops_call(w) || w.held != 0 || w.holding > 0 || w.wgs.len() > 0 || w.blocks3 || timed(mut w) { return 0 }
+    if !w.lean_alarm || w.cpu_on || w.capped || w.sampling || w.ranks || w.weighs || w.pinned || w.wants || w.fixed || ops_call(w) || w.held != 0 || w.holding > 0 || w.wgs.len() > 0 || w.blocks3 { return 0 }
     let now = turn_clock(w)
     if !near_holds(w, now) { return 0 }
-    let next = if w.ops.len() > 0 { first_of(w.near_next, w.ops_soon) } else { w.near_next }
+    let next = first_of(w.near_next, first_timer(mut w, now))
+    if w.ops.len() > 0 { next = first_of(next, w.ops_soon) }
     for x in w.near {
         let i = x.to_u64()
         if i == w.cur || w.tasks[i].on != 0 || w.tasks[i].frozen || w.tasks[i].state == 2 { continue }

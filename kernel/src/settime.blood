@@ -23,6 +23,7 @@ fn clock_jump(mut w: World, d: i64) needs { K, std.Unsafe } {
         w.tasks[i].limit = moved(ends, d); if wakes != 0 { w.tasks[i].deadline = moved(wakes, d) }
     }
     for i in 0..w.procs.len() { for k in 0..w.procs[i].timers.len() { let x = w.procs[i].timers[k]; if x.used && x.wall && x.at != 0 { w.procs[i].timers[k].at = moved(x.at, d) } } }
+    w.timer_first = 0
     for f in 1..w.files.len() { if w.files[f].refs > 0 && w.files[f].kind == F_TIMER && w.files[f].want & 1 != 0 {
         if w.files[f].a != 0 { w.files[f].a = moved(w.files[f].a, d) }
         if w.files[f].want & 2 != 0 { w.files[f].want = w.files[f].want | 4 }

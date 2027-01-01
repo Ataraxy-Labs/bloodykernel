@@ -523,7 +523,8 @@ pub struct World {
     /// When input was last looked for between two short sleeps, in ticks.
     heard_at: u64 = 0
     /// An alarm or a timer may be set somewhere.
-    timed_on: bool = true
+    /// `timer_first`: none of them goes off before this, 0: not worked out (first_timer).
+    timed_on: bool = true, timer_first: u64 = 0
     timer_masked: bool = false
     /// When the processor's own alarm rings, 0: it does not. See `arm`.
     alarm_at: u64 = 0

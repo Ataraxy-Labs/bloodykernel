@@ -454,7 +454,7 @@ fn seat_steps(mut w: World, k: u64, t: u64, f: u64, r: u64) -> u64 needs { K, st
     0
 }
 /// Without an alarm, news may be for somebody who needs one now. Mostly there is nobody, as when a program writes to itself: then what `seat_turn` would find is found here.
-fn news_odd(mut w: World) -> bool needs { K, std.Unsafe } { w.seats[w.who].spared || owe_may(w) || own_timer(w) != 0 || needs_alarm(mut w) }
+fn news_odd(mut w: World) -> bool needs { K, std.Unsafe } { w.seats[w.who].spared || owe_may(w) || (if w.seats[w.who].far { somebody_waits(mut w) } else { own_timer(w) != 0 || needs_alarm(mut w) }) }
 /// Whether the answered call of task `t` leaves anything that only the whole turn sees to. Whoever was woken may need an alarm; without one, that is set there.
 @inline fn seat_odd(mut w: World, t: u64, f: u64) -> bool needs { K, std.Unsafe } {
     w.stir != w.still_stir || w.poke || w.repoll || w.yielded || r64(f + F_DO) & 14 != 0 || w.tasks[t].frozen || w.tasks[t].restart || w.tasks[t].trap || w.tasks[t].pending | w.procs[w.tasks[t].proc].pending != 0 || net_first(w) || w.disks.flight != 0 || w.disks.landing != 0 || (!w.timer_on && w.events + w.wakes != w.still_at && news_odd(mut w))

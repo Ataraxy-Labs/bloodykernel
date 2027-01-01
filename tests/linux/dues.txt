@@ -1,0 +1,11 @@
+own timer, computing ok
+own timer, asleep ok
+sleeper ok
+repeats ok
+taken back ok
+nearer ok
+alarm(1) ok
+timeout 0.5 ok
+shares ok
+woken soon ok
+end
