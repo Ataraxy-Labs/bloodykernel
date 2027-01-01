@@ -1,0 +1,38 @@
+fresh epoll a new one slept [1] at once
+fresh epoll set anew slept [1] at once
+fresh epoll a pipe written later slept [1] at once
+fresh poll a new one slept [1] at once
+fresh poll set anew slept [1] at once
+fresh poll a pipe written later slept [1] at once
+fresh select a new one slept 1 at once
+fresh select set anew slept 1 at once
+fresh select a pipe written later slept 1 at once
+fresh nested a new one slept [1] at once
+fresh nested set anew slept [1] at once
+fresh nested a pipe written later slept [1] at once
+asked before by the one who changes it epoll a new one slept [1] at once
+asked before by the one who changes it epoll set anew slept [1] at once
+asked before by the one who changes it epoll a pipe written later slept [1] at once
+asked before by the one who changes it poll a new one slept [1] at once
+asked before by the one who changes it poll set anew slept [1] at once
+asked before by the one who changes it poll a pipe written later slept [1] at once
+asked before by the one who changes it select a new one slept 1 at once
+asked before by the one who changes it select set anew slept 1 at once
+asked before by the one who changes it select a pipe written later slept 1 at once
+asked before by the one who changes it nested a new one slept [1] at once
+asked before by the one who changes it nested set anew slept [1] at once
+asked before by the one who changes it nested a pipe written later slept [1] at once
+asked before by both epoll a new one slept [1] at once
+asked before by both epoll set anew slept [1] at once
+asked before by both epoll a pipe written later slept [1] at once
+asked before by both poll a new one slept [1] at once
+asked before by both poll set anew slept [1] at once
+asked before by both poll a pipe written later slept [1] at once
+asked before by both select a new one slept 1 at once
+asked before by both select set anew slept 1 at once
+asked before by both select a pipe written later slept 1 at once
+asked before by both nested a new one slept [1] at once
+asked before by both nested set anew slept [1] at once
+asked before by both nested a pipe written later slept [1] at once
+by a child [1] at once
+alone 5 4 5 4

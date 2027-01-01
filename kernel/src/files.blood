@@ -188,8 +188,8 @@ fn file_gone(mut w: World, f: u64) needs { K, std.Unsafe } {
     if kind == F_LREC { lr_closed(mut w) }
     if kind == F_LOOP { loop_closed(mut w, a) }
     if w.listen { if kind == F_EARS || kind == F_DIR { ears_closed(mut w, f) }; if b != QUIET && (kind == F_REG || kind == F_DIR) { let was = w.at_m; w.at_m = w.files[f].m; tell(mut w, ino, if w.files[f].flags & 3 != 0 { 8 } else { 0x10 }); w.at_m = was
-        // the last one who had it open, and no name: now it is gone
-        if kind == F_REG && ino & PROC == 0 && w.nodes.get(ino.to_u64()).nlink == 0 && !w.files.any({ x => x.refs > 0 && x.ino == ino }) { tell_gone(mut w, ino); w.ghosts.retain({ g => g.0 != ino }) } } }
+        // the last one who had it open, and no name: now it is gone. Its own listeners hear that where it is let go (release_ino)
+        if ino & PROC == 0 && w.nodes.get(ino.to_u64()).nlink == 0 && !w.files.any({ x => x.refs > 0 && x.ino == ino }) { w.ghosts.retain({ g => g.0 != ino }); if w.fans.len() > 0 && kind == F_REG && heard_by(mut w, ino) == 0 { tell_gone(mut w, ino) } } } }
     w.files[f].ino = 0
     w.files[f].text = []
     w.files[f].list = []
@@ -652,7 +652,7 @@ fn read_file(mut w: World, f: u64, va: u64, want: u64, at_pos: Option<u64>) -> i
     }
     if kind == F_TIMER {
         if n < 8 { return -22 }
-        if w.files[f].want & 4 != 0 { w.files[f].want = w.files[f].want & 3; return -125 } // the clock was set, and it asked to be told
+        if w.files[f].want & 4 != 0 { w.files[f].want = w.files[f].want & ~4u32; return -125 } // the clock was set, and it asked to be told
         let c = timer_count(mut w, f)
         if c == 0 { if wait { return -11 }; let t = w.cur; w.tasks[t].deadline = w.files[f].a; return BLOCK }
         return if put64(mut w, va, c) { 8 } else { -14 }
@@ -903,8 +903,10 @@ fn text_anew(mut w: World, f: u64) -> i64 needs { K, std.Unsafe } {
 /// What locks go by: the file, or a number of its own for what has no name.
 const ODD: u32 = 0x40000000
 fn lock_no(w: World, f: u64) -> u32 { if w.files[f].ino != 0 { w.files[f].ino } else { ODD | (odd_no(w, f) & 0x3fffffff).to_u32() } }
-/// The number of something without a name.
-fn odd_no(w: World, f: u64) -> u64 { let k = w.files[f].kind; let a = w.files[f].a; if k == F_READ_END || k == F_WRITE_END || k == F_PAIR { a + 1005000 } else if k == F_SO || k == F_NET { a + 5000 } else if k == F_HOST { a + 9000 } else { f + 2009000 } }
+/// What has no file at all: to Linux they are all one file, so they have one number.
+fn no_file(k: u8) -> bool { k == F_COUNT || k == F_EPOLL || k == F_TIMER || k == F_SIGNAL || k == F_EARS || k == F_FAN || k == F_PERF || k == F_LOCK || k == F_CODE || k == F_PROG || k == F_TABLE || k == F_DRAFT }
+/// The number of something without a name. Two handles of one program have that program's.
+fn odd_no(w: World, f: u64) -> u64 { let k = w.files[f].kind; let a = w.files[f].a; if k == F_READ_END || k == F_WRITE_END || k == F_PAIR { a + 1005000 } else if k == F_SO || k == F_NET { a + 5000 } else if k == F_HOST { a + 9000 } else if no_file(k) { 2009000 } else if k == F_PIDFD { a + 0x10000000 } else { f + 2009000 } }
 fn kind_bits(k: u8) -> u32 { if k == N_NONE { 0 } else if k == N_DIR { 0x4000 } else if k == N_LINK { 0xa000 } else if k == N_CHAR { 0x2000 } else if k == N_BLOCK { 0x6000 } else if k == N_FIFO { 0x1000 } else if k == N_SOCK { 0xc000 } else { 0x8000 } }
 /// The number a program sees for a file. For files of the host it comes from the name, so it doesn't depend on who looked first.
 fn ino_of(w: World, ino: u32, n: Node) -> u64 needs { std.Unsafe } {
@@ -939,7 +941,12 @@ fn describe(mut w: World, f: u64, ino: u32) -> Node needs { K, std.Unsafe } {
     odd_of(w, f, Node { kind: if k == F_PAIR || k == F_SO || k == F_NET { N_SOCK } else if k == F_READ_END || k == F_WRITE_END || k == F_HOST { N_FIFO } else if k == F_PERF || k == F_URING || k == F_UFFD || k == F_FAN || k == F_LOCK || k == F_CAGE || k == F_PIDFD || k == F_COUNT || k == F_EPOLL || k == F_TIMER || k == F_SIGNAL || k == F_EARS { N_NONE } else { N_FILE }, mode: if k == F_PAIR || k == F_SO { 0x1ff } else { 0x180 }, uid: if own_ { w.files[f].by.uid } else { 0 }, gid: if own_ { w.files[f].by.gid } else { 0 }, mtime: t, atime: t, ctime: t })
 }
 /// The number of the file system the last path led into.
-fn dev_number(w: World) -> u64 { if !w.mounted { 37 + (if w.at_m == 0 { 0 } else { w.at_m - 1 }).to_u64() } else if w.at_m != 0 { let x = w.sbs[w.mnts[w.at_m.to_u64()].sb.to_u64()].minor.to_u64(); if x >> 20 != 0 { x >> 20 << 8 | x & 0xff } else { x } } else { 37 } }
+fn dev_number(w: World) -> u64 { dev_at(w, w.at_m) }
+fn dev_at(w: World, m: u32) -> u64 { if !w.mounted { 37 + (if m == 0 { 0 } else { m - 1 }).to_u64() } else if m != 0 { let x = w.sbs[w.mnts[m.to_u64()].sb.to_u64()].minor.to_u64(); if x >> 20 != 0 { x >> 20 << 8 | x & 0xff } else { x } } else { 37 } }
+/// The mount that says a file's number when nothing was mounted yet: /proc and /sys are their own.
+fn mount_told(w: World, m: u32, ino: u32) -> u32 { if w.mounted { m } else if ino & PROC == 0 { 0 } else if pr_what(ino) == P_SYS { 4 } else { 2 } }
+/// The same number as /proc writes it: the first above bit 20 of the second.
+fn dev_hex(w: World, m: u32, ino: u32) -> str { let d = dev_at(w, mount_told(w, m, ino)); hex_small((d >> 8 & 0xfff) << 20 | d & 0xff) }
 /// Only a disk has a first number: 254. In the table of file systems it lies above bit 20 of the second.
 fn dev_major(w: World) -> u32 { (dev_number(w) >> 8 & 0xfff).to_u32() }
 /// How much Linux says to read at once: little in /proc.
@@ -986,7 +993,7 @@ fn sys_stat(mut w: World, dir: u64, va: u64, flags: u64, out: u64, x: bool) -> i
         if rc < 0 { return rc }
         if flags & 0x100 == 0 && ino & PROC != 0 && pr_what(ino) == P_FD { if proc_index(w, pid_whole(w, pr_pid(ino))) is .Some(i) { let g = fd_seen(w, i, pr_fd(ino).to_u64()); if g != 0 { f = g; w.at_m = w.files[g].m; ino = w.files[g].ino } } }
     }
-    if !w.mounted { w.at_m = if ino & PROC == 0 { 0 } else if pr_what(ino) == P_SYS { 4 } else { 2 } }
+    w.at_m = mount_told(w, w.at_m, ino)
     let fresh_ = user_fresh(mut w, ino)
     if fresh_ < 0 { return fresh_ }
     let n = describe(mut w, f, ino)
@@ -1250,7 +1257,7 @@ fn sys_unlink(mut w: World, dir: u64, va: u64, flags: u64) -> i64 needs { K, std
         m.nlink = 0
         if m.sb != 0 { tm_gone(mut w, m.sb); m.sb = 0 }
         w.set_node(t.ino, m)
-        if w.listen { tell_gone(mut w, t.ino); w.fan_kid = t.ino; tell_in(mut w, t.dir, t.name, 0x40000200, 0); w.fan_kid = 0 }
+        if w.listen { name_lost(mut w, t.ino, t.dir, t.name, 0); w.fan_kid = t.ino; tell_in(mut w, t.dir, t.name, 0x40000200, 0); w.fan_kid = 0 }
         return 0
     }
     unlink_at(mut w, t)
@@ -1269,7 +1276,7 @@ fn unlink_at(mut w: World, t: Walked) -> i64 needs { K, std.Unsafe } {
     let below = w.overs.len() > 0 && ov_lower(mut w, t.dir, t.name, t.ino)
     let now = wall_clock(w)
     leave_at(mut w, t.dir, t.name, now)
-    if w.listen { tell_in(mut w, t.ino, [], 4, 0); if w.node(t.ino).nlink == 1 { ghost(mut w, t.ino, t.dir, t.name); if !w.files.any({ f => f.refs > 0 && f.ino == t.ino }) { tell_gone(mut w, t.ino) } }; w.fan_kid = t.ino; tell_in(mut w, t.dir, t.name, 0x200, 0); w.fan_kid = 0 }
+    if w.listen { tell_in(mut w, t.ino, [], 4, 0); if w.node(t.ino).nlink == 1 { name_lost(mut w, t.ino, t.dir, t.name, 0) }; w.fan_kid = t.ino; tell_in(mut w, t.dir, t.name, 0x200, 0); w.fan_kid = 0 }
     if !below { unlink_ino(mut w, t.ino) }
     0
 }
@@ -1347,6 +1354,7 @@ fn sys_rename(mut w: World, dir: u64, va: u64, dir2: u64, va2: u64, flags: u64) 
         enter_at(mut w, a.dir, a.name, b.ino, now)
         if w.lr.on { lr_moved(mut w, a.dir, a.name, b.dir, b.name, true) }
         for x in [a.ino, b.ino] { let m = w.node(x); m.ctime = now; w.set_node(x, m) }
+        if w.listen { moved_told(mut w, a, b, a.ino, 0); moved_told(mut w, b, a, b.ino, 0) }
         return 0
     }
     if b.slash && n.kind != N_DIR { return -20 }
@@ -1372,6 +1380,10 @@ fn sys_rename(mut w: World, dir: u64, va: u64, dir2: u64, va2: u64, flags: u64) 
     if n.kind == N_DIR && b.ino == 0 && a.dir != b.dir && dir_most(w, b.dir) { return -31 }
     let kept = save_rename(mut w, a, b, false)
     if kept < 0 { return kept }
+    // who listens hears of the one that had this name after all else
+    let over = if w.listen { b.ino } else { 0 }
+    let last = false
+    if over != 0 { hold_ino(mut w, over); let o = w.node(over); last = o.kind == N_DIR || o.nlink == 1 }
     if b.ino != 0 {
         let old = w.node(b.ino)
         let below = w.overs.len() > 0 && ov_lower(mut w, b.dir, b.name, b.ino)
@@ -1386,8 +1398,8 @@ fn sys_rename(mut w: World, dir: u64, va: u64, dir2: u64, va2: u64, flags: u64) 
     if flags & 4 != 0 { let _ = make_node(mut w, a.dir, a.name, N_CHAR, 0) }
     if w.lr.on { lr_moved(mut w, a.dir, a.name, b.dir, b.name, false) }
     let m = w.node(a.ino); m.ctime = now; w.set_node(a.ino, m)
-    if w.fans.len() > 0 { fan_renamed(mut w, a.dir, a.name, b.dir, b.name, a.ino); w.fan_kid = a.ino }
-    if w.listen { w.ear_cookie += 1; let c = w.ear_cookie; let d: u32 = if n.kind == N_DIR { 0x40000000 } else { 0 }; tell_in(mut w, a.dir, a.name, 0x40 | d, c); tell_in(mut w, b.dir, b.name, 0x80 | d, c); w.fan_kid = 0; tell_in(mut w, a.ino, [], 0x800, 0); if a.dir == b.dir { ears_in(mut w, a.dir, a.name, 0x10000000, 0) } }
+    if w.listen { moved_told(mut w, a, b, a.ino, over) }
+    if over != 0 { if last { name_lost(mut w, over, b.dir, b.name, 1) }; release_ino(mut w, over) }
     0
 }
 fn sys_readlink(mut w: World, dir: u64, va: u64, out: u64, room: u64) -> i64 needs { K, std.Unsafe } {
@@ -1805,6 +1817,7 @@ fn ready_rest(mut w: World, f: u64) -> u32 needs { K, std.Unsafe } {
 }
 /// Several epolls may watch the same one, and so on five deep: it is asked once for all of them, or there would be as many questions as there are ways to it.
 fn epoll_ready(mut w: World, f: u64) -> u32 needs { K, std.Unsafe } {
+    asked_by(mut w, f)
     if w.ask_deep == 0 { w.ask_no += 1 } else if w.files[f].idle == w.ask_no { return 0 }
     w.ask_deep += 1
     let r = epoll_any(mut w, f)
@@ -1979,6 +1992,10 @@ fn epoll_above(w: World, e: u64) -> u64 {
     }
     99
 }
+/// Somebody asks epoll `e` what is ready in it, in whatever call. The first thread that does is written down, and from the second on that there are several, for good: a thread that sleeps is never the one that calls.
+@inline fn asked_by(mut w: World, e: u64) { let t = w.cur.to_u32() + 1; if w.files[e].asker != t { w.files[e].asker = if w.files[e].asker == 0 { t } else { MANY_ASK } } }
+const MANY_ASK: u32 = 0xffffffff
+fn asks_alone(w: World, e: u64) -> bool { let a = w.files[e].asker; (a == 0 || a == w.cur.to_u32() + 1) && w.tasks[w.cur].state != 1 }
 fn sys_epoll_ctl(mut w: World, ep: u64, op: u64, fd: u64, va: u64) -> i64 needs { K, std.Unsafe } {
     let events: u32 = 0; let data: u64 = 0
     if op & 0xffffffff != 2 {
@@ -2008,7 +2025,8 @@ fn sys_epoll_ctl(mut w: World, ep: u64, op: u64, fd: u64, va: u64) -> i64 needs 
     eyes_net(mut w, e)
     w.arrived += 1
     let x = Watch { file: f.to_u32(), fd: fd.to_u32(), events: events & ~0x08000000u32 | 24 | (if w.files[f].kind == F_TEXT { 0x08000000 } else { 0 }), last: 0, data, told: w.arrived }
-    aside(mut w)
+    // who sleeps for this epoll has to look, and nobody else: when none but this very thread ever asked it, nobody does
+    if !asks_alone(w, e) || w.ops.len() > 0 || inner || w.files[f].kind == F_NET { aside(mut w); w.stir += 1 }
     // who is ready already stands in line from now on
     let now_ = if op == 1 && there { 0 } else { asked_of(w, f, ready_for(mut w, f, events & 0x304 != 0), x.events) }
     if now_ != 0 { x.seat = w.arrived } else if op == 1 && !there { came_forget(mut w, f) } // what came before does not count
@@ -2139,6 +2157,7 @@ fn epoll_wait_(mut w: World, ep: u64, va: u64, most: u64, wait: Option<u64>) -> 
     if most == 0 || most > 0x7fffffff / 12 { return -22 }
     if e == 0 { return if could_be(w, va, most * 12) { -9 } else { -14 } }
     if w.files[e].kind != F_EPOLL { return -22 }
+    asked_by(mut w, e)
     let timer: u64 = 0
     let gone = false
     eyes_net(mut w, e) // before those left over from last time are told: what came meanwhile stands behind them, but before the next

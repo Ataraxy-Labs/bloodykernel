@@ -369,6 +369,7 @@ pub struct World {
     split: bool = false
     spent: u64 = 0
     spent_sys: u64 = 0
+    own_told: u64 = 0 // the programs' own part when it was last told (time_told)
     /// echoes on their way outside: the number the Mac knows them by, whose they are, their own number, and since when; and the Mac's socket for them
     echoes: Vec<Echo>
     tuns: Vec<Tun>
@@ -738,6 +739,7 @@ pub struct Task {
     /// processor time used; a sleep on it: until when, and whose
     cpu: u64 = 0
     sys: u64 = 0 // the part of it that went into calls
+    own_told: u64 = 0 // the rest, when it was last told (time_told)
     cpu_until: u64 = 0
     cpu_who: u64 = 0
     /// 1 waits for a lock that knows its owner, 2 waits to be moved to one
@@ -850,6 +852,7 @@ pub struct Proc {
     syscw: u64 = 0
     cpu: u64 = 0
     sys: u64 = 0 // the part of it that went into calls
+    own_told: u64 = 0 // the rest, when it was last told (time_told)
     cpu_kids: u64 = 0
     /// page faults, waits, and how often it was sent away though it wanted to run: its own and those of the children it has waited for
     had: [u64; 3] = [0, 0, 0], had_kids: [u64; 3] = [0, 0, 0]
@@ -874,6 +877,7 @@ pub struct Proc {
 pub struct File { again: bool = false, watched: bool = false, turns: u32 = 0,
     refs: u32
     idle: u64 = 0 // an epoll: the question (ask_no) for which nothing was ready in it
+    asker: u32 = 0 // an epoll: the one thread that ever asked it, or that there were several (asked_by)
     flight: u32 = 0 // how many of these are messages nobody has read yet
     kind: u8
     /// what a landlock wall forbade when it was opened: 1 to cut it, 2 to ask a device

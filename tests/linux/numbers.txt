@@ -1,0 +1,74 @@
+fifo: events 1d data is the number True pos 0 inode as stat True device as stat True
+pipe_read: events 19 data is the number True pos 0 inode as stat True device as stat True
+pipe_write: events 1c data is the number True pos 0 inode as stat True device as stat True
+pair: events 19 data is the number True pos 0 inode as stat True device as stat True
+tcp: events 19 data is the number True pos 0 inode as stat True device as stat True
+event: events 19 data is the number True pos 0 inode as stat True device as stat True
+timer: events 19 data is the number True pos 0 inode as stat True device as stat True
+inotify: events 19 data is the number True pos 0 inode as stat True device as stat True
+epoll: events 19 data is the number True pos 0 inode as stat True device as stat True
+signal: events 19 data is the number True pos 0 inode as stat True device as stat True
+pidfd: events 19 data is the number True pos 0 inode as stat True device as stat True
+unix: events 19 data is the number True pos 0 inode as stat True device as stat True
+udp: events 19 data is the number True pos 0 inode as stat True device as stat True
+netlink: events 19 data is the number True pos 0 inode as stat True device as stat True
+master: events 19 data is the number True pos 0 inode as stat True device as stat True
+slave: events 19 data is the number True pos 0 inode as stat True device as stat True
+all there True
+first lines ['pos', 'flags', 'mnt_id', 'ino']
+another program's True
+once 40000019
+edge 80000019
+nothing 18
+once, and it was told ['40000000']
+event ['pos:\t0', 'flags:\t02000002', 'mnt_id:\t#', 'ino:\t#', 'eventfd-count:                0', 'eventfd-id: #', 'eventfd-semaphore: 0']
+timer ['pos:\t0', 'flags:\t02', 'mnt_id:\t#', 'ino:\t#', 'clockid: 1', 'ticks: 0', 'settime flags: 00', 'it_value: (0, 0)', 'it_interval: (0, 0)']
+inotify ['pos:\t#', 'flags:\t#', 'mnt_id:\t#', 'ino:\t#']
+signal ['pos:\t0', 'flags:\t02', 'mnt_id:\t#', 'ino:\t#', 'sigmask:\t0000000000000000']
+pidfd ['pos:\t#', 'flags:\t#', 'mnt_id:\t#', 'ino:\t#', 'Pid:\t#', 'NSpid:\t#']
+pipe ['pos:\t0', 'flags:\t02000000', 'mnt_id:\t#', 'ino:\t#']
+socket ['pos:\t0', 'flags:\t02000002', 'mnt_id:\t#', 'ino:\t#', 'scm_fds: 0']
+fifo ['pos:\t0', 'flags:\t02104002', 'mnt_id:\t#', 'ino:\t#']
+null ['pos:\t0', 'flags:\t02100000', 'mnt_id:\t#', 'ino:\t#']
+inodes of pipes, both ends one True ; of nameless things one True
+clock 0 new {'clockid': '0', 'ticks': '0', 'settime flags': '00', 'it_value': 'none', 'it_interval': '(0, 0)'}
+ in 50 s 0 {'clockid': '0', 'ticks': '0', 'settime flags': '00', 'it_value': 'about 50', 'it_interval': '(0, 0)'}
+ every 7.25 s from 50 0 {'clockid': '0', 'ticks': '0', 'settime flags': '00', 'it_value': 'about 50', 'it_interval': '(7, 250000000)'}
+ at a time 30 s on 0 {'clockid': '0', 'ticks': '0', 'settime flags': '01', 'it_value': 'about 30', 'it_interval': '(0, 0)'}
+ that and told of a set clock 0 {'clockid': '0', 'ticks': '0', 'settime flags': '03', 'it_value': 'about 30', 'it_interval': '(2, 0)'}
+ rang once {'clockid': '0', 'ticks': '1', 'settime flags': '00', 'it_value': 'none', 'it_interval': '(0, 0)'}
+ and was read {'clockid': '0', 'ticks': '0', 'settime flags': '00', 'it_value': 'none', 'it_interval': '(0, 0)'}
+ rang and rings on {'clockid': '0', 'ticks': '1', 'settime flags': '00', 'it_value': 'none', 'it_interval': '(0, 30000000)'}
+ and was read True 0 (0, 30000000)
+ stopped 0 {'clockid': '0', 'ticks': '0', 'settime flags': '00', 'it_value': 'none', 'it_interval': '(0, 0)'}
+clock 1 new {'clockid': '1', 'ticks': '0', 'settime flags': '00', 'it_value': 'none', 'it_interval': '(0, 0)'}
+ in 50 s 0 {'clockid': '1', 'ticks': '0', 'settime flags': '00', 'it_value': 'about 50', 'it_interval': '(0, 0)'}
+ every 7.25 s from 50 0 {'clockid': '1', 'ticks': '0', 'settime flags': '00', 'it_value': 'about 50', 'it_interval': '(7, 250000000)'}
+ at a time 30 s on 0 {'clockid': '1', 'ticks': '0', 'settime flags': '01', 'it_value': 'about 30', 'it_interval': '(0, 0)'}
+ that and told of a set clock 0 {'clockid': '1', 'ticks': '0', 'settime flags': '03', 'it_value': 'about 30', 'it_interval': '(2, 0)'}
+ rang once {'clockid': '1', 'ticks': '1', 'settime flags': '00', 'it_value': 'none', 'it_interval': '(0, 0)'}
+ and was read {'clockid': '1', 'ticks': '0', 'settime flags': '00', 'it_value': 'none', 'it_interval': '(0, 0)'}
+ rang and rings on {'clockid': '1', 'ticks': '1', 'settime flags': '00', 'it_value': 'none', 'it_interval': '(0, 30000000)'}
+ and was read True 0 (0, 30000000)
+ stopped 0 {'clockid': '1', 'ticks': '0', 'settime flags': '00', 'it_value': 'none', 'it_interval': '(0, 0)'}
+clock 7 new {'clockid': '7', 'ticks': '0', 'settime flags': '00', 'it_value': 'none', 'it_interval': '(0, 0)'}
+ in 50 s 0 {'clockid': '7', 'ticks': '0', 'settime flags': '00', 'it_value': 'about 50', 'it_interval': '(0, 0)'}
+ every 7.25 s from 50 0 {'clockid': '7', 'ticks': '0', 'settime flags': '00', 'it_value': 'about 50', 'it_interval': '(7, 250000000)'}
+ at a time 30 s on 0 {'clockid': '7', 'ticks': '0', 'settime flags': '01', 'it_value': 'about 30', 'it_interval': '(0, 0)'}
+ that and told of a set clock 0 {'clockid': '7', 'ticks': '0', 'settime flags': '03', 'it_value': 'about 30', 'it_interval': '(2, 0)'}
+ rang once {'clockid': '7', 'ticks': '1', 'settime flags': '00', 'it_value': 'none', 'it_interval': '(0, 0)'}
+ and was read {'clockid': '7', 'ticks': '0', 'settime flags': '00', 'it_value': 'none', 'it_interval': '(0, 0)'}
+ rang and rings on {'clockid': '7', 'ticks': '1', 'settime flags': '00', 'it_value': 'none', 'it_interval': '(0, 30000000)'}
+ and was read True 0 (0, 30000000)
+ stopped 0 {'clockid': '7', 'ticks': '0', 'settime flags': '00', 'it_value': 'none', 'it_interval': '(0, 0)'}
+pair 1 ['scm_fds: 0', 'scm_fds: 0'] ['scm_fds: 0', 'scm_fds: 3'] 2 ['scm_fds: 0', 'scm_fds: 1'] ['scm_fds: 0', 'scm_fds: 0']
+pair 2 ['scm_fds: 0', 'scm_fds: 0'] ['scm_fds: 0', 'scm_fds: 3'] 2 ['scm_fds: 0', 'scm_fds: 1'] ['scm_fds: 0', 'scm_fds: 0']
+pair 5 ['scm_fds: 0', 'scm_fds: 0'] ['scm_fds: 0', 'scm_fds: 3'] 2 ['scm_fds: 0', 'scm_fds: 1'] ['scm_fds: 0', 'scm_fds: 0']
+listens, one waits with two {'scm_fds': '2'} {'scm_fds': '0'}
+taken {'scm_fds': '0'} {'scm_fds': '2'}
+read {'scm_fds': '0'}
+others say none [{}, {}, {}] {}
+two of one program True of another False two counters True a counter and a program False
+/proc/self/status wd 3 True True 1 fhandle-bytes:c fhandle-type:81 f_handle False
+. wd 2 True True 100 fhandle-bytes:c fhandle-type:1 f_handle False
+seen wd 1 True True 2 fhandle-bytes:c fhandle-type:1 f_handle False

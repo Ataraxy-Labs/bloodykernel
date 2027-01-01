@@ -723,9 +723,11 @@ fn drop_node(mut w: World, ino: u32) needs { K, std.Unsafe } {
 fn release_ino(mut w: World, ino: u32) needs { K, std.Unsafe } {
     if ino == 0 || ino & PROC != 0 { return }
     let n = w.node(ino)
-    if n.nlink == 0 && n.opens == 1 { opens_all(mut w); n = w.node(ino) }
+    if n.nlink == 0 && (n.opens == 1 || w.listen) { opens_all(mut w); n = w.node(ino) }
     if n.opens > 0 { n.opens -= 1 }
     w.set_opens(ino, n)
+    // held by nobody but those who listen to it: that it is gone is the last they hear
+    if w.listen && n.nlink == 0 && n.opens > 0 && n.opens == heard_by(mut w, ino) { tell_gone(mut w, ino); n = w.node(ino) }
     if n.opens == 0 && n.nlink == 0 { drop_node(mut w, ino) }
 }
 fn unlink_ino(mut w: World, ino: u32) needs { K, std.Unsafe } {

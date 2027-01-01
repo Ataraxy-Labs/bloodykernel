@@ -205,6 +205,13 @@ fn deliver_one(mut w: World) -> bool needs { K, std.Unsafe } {
         exit_proc(mut w, p, how)
         return false
     }
+    handler_runs(mut w, t, s, x)
+}
+/// Task `t`, whose turn it is, goes on in its program's handler for signal `s`. True if there may be another signal to deliver on top of it.
+fn handler_runs(mut w: World, t: u64, s: u32, x: Info) -> bool needs { K, std.Unsafe } {
+    let p = w.tasks[t].proc
+    let f = w.c.frame
+    let a = w.procs[p].acts[s.to_u64()]
     uncut_late(mut w, t)
     if w.tasks[t].back != 0 { settle_call(mut w, t, a.flags) }
     if w.tasks[t].restart {
@@ -306,7 +313,7 @@ fn sys_clone(mut w: World, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u6
         if rest & 0x80000000 != 0 && w.procs[p].io_with == 0 { let n = share_name(mut w); w.procs[p].io_with = n }
         new.undo_with = if rest & 0x40000 != 0 { w.procs[p].undo_with } else { 0 }
         new.io_with = if rest & 0x80000000 != 0 { w.procs[p].io_with } else { 0 }
-        new.cpu = 0; new.cpu_kids = 0; new.had = [0, 0, 0]; new.had_kids = [0, 0, 0]; new.most = 0; new.most_kids = 0; new.sys = 0; new.sys_kids = 0; new.cpu_told = 0; new.cpu_alarm = [0; 4]; new.rchar = 0; new.wchar = 0; new.syscr = 0; new.syscw = 0
+        new.cpu = 0; new.cpu_kids = 0; new.had = [0, 0, 0]; new.had_kids = [0, 0, 0]; new.most = 0; new.most_kids = 0; new.sys = 0; new.own_told = 0; new.sys_kids = 0; new.cpu_told = 0; new.cpu_alarm = [0; 4]; new.rchar = 0; new.wchar = 0; new.syscr = 0; new.syscw = 0
         let exe = new.exe
         hold_ino(mut w, exe)
         if rest & 0x4000 != 0 { new.vfork_by = w.tasks[t].tid; w.tasks[t].vfork = true }

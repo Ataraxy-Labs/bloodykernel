@@ -13,8 +13,14 @@ fn split_time(mut w: World) { if !w.split { w.stir += 1 }; w.split = true }
 fn was_ours(mut w: World, t: u64, n: u64) {
     if n == 0 || t >= w.tasks.len() { return }
     let p = w.tasks[t].proc
-    let d = std.num.min(n, w.tasks[t].cpu.saturating_sub(w.tasks[t].sys))
-    w.tasks[t].sys += d; w.procs[p].sys += std.num.min(d, w.procs[p].cpu.saturating_sub(w.procs[p].sys)); w.spent_sys += d
+    let d = std.num.min(n, w.tasks[t].cpu.saturating_sub(w.tasks[t].sys + w.tasks[t].own_told))
+    w.tasks[t].sys += d; w.procs[p].sys += std.num.min(d, w.procs[p].cpu.saturating_sub(w.procs[p].sys + w.procs[p].own_told)); w.spent_sys += std.num.min(d, w.spent.saturating_sub(w.spent_sys + w.own_told))
+}
+/// All the time of thread `one`, or else of program `i`, and the kernel's part of it, for somebody who asks. The program's own part that was told once stays its own (was_ours): neither number ever gets smaller.
+fn time_told(mut w: World, one: Option<u64>, i: u64) -> (u64, u64) {
+    if one is .Some(t) { w.tasks[t].own_told = w.tasks[t].cpu - w.tasks[t].sys; return (w.tasks[t].cpu, w.tasks[t].sys) }
+    w.procs[i].own_told = w.procs[i].cpu - w.procs[i].sys
+    (w.procs[i].cpu, w.procs[i].sys)
 }
 fn user_split(mut w: World) needs { K, std.Unsafe } {
     let me_ = w.who
@@ -44,14 +50,15 @@ fn user_split(mut w: World) needs { K, std.Unsafe } {
 @inline fn call_done(mut w: World) needs { K } { if w.split { charge(mut w) } }
 fn ticks_row(mut w: World, one: Option<u64>, i: u64) -> str needs { K } {
     split_time(mut w); charge_all(mut w)
-    let (all, sys) = if one is .Some(t) { (w.tasks[t].cpu, w.tasks[t].sys) } else { (w.procs[i].cpu, w.procs[i].sys) }
+    let (all, sys) = time_told(mut w, one, i)
     "${(all - sys) / 10000000} ${sys / 10000000} ${(w.procs[i].cpu_kids - w.procs[i].sys_kids) / 10000000} ${w.procs[i].sys_kids / 10000000}"
 }
 /// The first rows of /proc/stat: ours, the kernel's and what was left over. Which processor did it isn't written down, so each gets its share.
 fn stat_rows(mut w: World, up: u64) -> str needs { K } {
     split_time(mut w); charge_all(mut w)
     let n = cpus(w)
-    let u = (w.spent - w.spent_sys) / 10000000; let s = w.spent_sys / 10000000
+    w.own_told = w.spent - w.spent_sys
+    let u = w.own_told / 10000000; let s = w.spent_sys / 10000000
     let idle = (up * n).saturating_sub(u + s)
     let o = "cpu  $u 0 $s $idle 0 0 0 0 0 0\n"
     for k in 0..n { o.push("cpu$k ${u / n} 0 ${s / n} ${idle / n} 0 0 0 0 0 0\n") }

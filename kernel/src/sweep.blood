@@ -396,7 +396,7 @@ fn cpu_itimer(mut w: World, which: u64, new: u64, old: u64) -> i64 needs { K, st
     let p = me(w)
     split_time(mut w)
     let now = cpu_time(mut w)
-    if which == 1 { now -= w.procs[p].sys }
+    if which == 1 { let x = time_told(mut w, .None, p); now = x.0 - x.1 }
     let k = (which - 1) * 2
     if old != 0 {
         let at_ = w.procs[p].cpu_alarm[k]; let every = w.procs[p].cpu_alarm[k + 1]

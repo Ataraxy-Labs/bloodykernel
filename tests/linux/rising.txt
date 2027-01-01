@@ -1,0 +1,10 @@
+alone, the program went back 0 times
+alone, the thread went back 0 times
+alone, times went back 0 times
+with three more, the program went back 0 times
+with three more, the thread went back 0 times
+with three more, times went back 0 times
+one that works went back 0 times
+one that calls went back 0 times
+one that sleeps went back 0 times
+those that ended went back 0 times

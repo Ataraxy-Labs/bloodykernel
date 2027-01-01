@@ -1,0 +1,56 @@
+a takes the name of b, which nobody else has; b is watched: b:attrib b:selfgone b:ignored
+a takes the name of b, which nobody else has; all are watched: .:from:a#1 .:to:b#1 b:attrib a:selfmoved b:selfgone b:ignored
+a takes the name of b, which another name has; b is watched: b:attrib
+a takes the name of b, which another name has; all are watched: .:from:a#1 .:to:b#1 b:attrib a:selfmoved
+a takes the name of b, which an open file has; b is watched: b:attrib
+  and once the last who held it lets go: b:shut b:selfgone b:ignored
+a takes the name of b, which an open file has; all are watched: .:from:a#1 .:to:b#1 b:attrib a:selfmoved
+  and once the last who held it lets go: .:shut:b b:shut b:selfgone b:ignored
+a takes the name of b, which a path only has; b is watched: b:attrib
+  and once the last who held it lets go: b:selfgone b:ignored
+a takes the name of b, which a path only has; all are watched: .:from:a#1 .:to:b#1 b:attrib a:selfmoved
+  and once the last who held it lets go: b:selfgone b:ignored
+a takes the name of its own other link: -
+two files trade names: .:from:a#1 .:to:b#1 a:selfmoved .:from:b#2 .:to:a#2 b:selfmoved
+a name that is taken, not to be taken over: - (EEXIST)
+a folder takes the name of an empty one: .:from+folder:d#1 .:to+folder:e#1 e:attrib+folder d:selfmoved e:selfgone e:ignored
+a folder takes the name of an empty one that is open: .:from+folder:d#1 .:to+folder:e#1 e:attrib+folder d:selfmoved
+  and once the last who held it lets go: .:shut+folder:e e:shut+folder e:selfgone e:ignored
+a file and a folder trade names: .:from:a#1 .:to:b#1 a:selfmoved .:from+folder:b#2 .:to+folder:a#2 b:selfmoved
+into another folder, over a file with another name: d:from:a#1 e:to:b#1 e/b:attrib d/a:selfmoved
+into another folder, over it, and the other name is watched: c:attrib
+over a symbolic link: .:from:a#1 .:to:b#1
+a second name is made: a:attrib .:made:b
+one of two names goes: b:attrib .:gone:c
+the watched one of two names goes: b:attrib .:gone:b
+the only name goes: b:attrib b:selfgone b:ignored .:gone:b
+the only name of an open file goes: b:attrib .:gone:b
+  and once the last who held it lets go: .:shut:b b:shut b:selfgone b:ignored
+an empty folder goes: e:selfgone e:ignored .:gone+folder:e
+an open empty folder goes: .:gone+folder:e
+  and once the last who held it lets go: .:shut+folder:e e:shut+folder e:selfgone e:ignored
+b is mapped: .:from:a#1 .:to:b#1 b:attrib
+  and then no more: .:closed:b b:closed b:selfgone b:ignored
+b is mapped: b:attrib .:gone:b
+  and then no more: .:closed:b b:closed b:selfgone b:ignored
+somebody is in e: .:from+folder:d#1 .:to+folder:e#1 e:attrib+folder
+  and leaves: e:selfgone e:ignored
+somebody is in e: .:gone+folder:e
+  and leaves: e:selfgone e:ignored
+one event only: b:attrib b:ignored ; the other: b:attrib b:selfgone b:ignored
+one event only, that it is gone: b:selfgone b:ignored ; the other: b:attrib b:selfgone b:ignored
+three thousand times: wrong 0
+root: d000=yes d001=yes d002=yes d004=yes d007=yes d040=yes d400=yes f000=yes f001=yes f002=yes f004=yes f007=yes f040=yes f400=yes l0=yes l4=yes pass=yes see=yes shut=yes shut/in=yes see/in=yes pass/in=yes none=ENOENT .=yes
+a user: d000=EACCES d001=EACCES d002=EACCES d004=yes d007=yes d040=EACCES d400=EACCES f000=EACCES f001=EACCES f002=EACCES f004=yes f007=yes f040=EACCES f400=EACCES l0=EACCES l4=yes pass=EACCES see=yes shut=EACCES shut/in=EACCES see/in=EACCES pass/in=yes none=ENOENT .=yes
+a user, the links themselves: l0=yes l4=yes
+a user, folders only: f000=ENOTDIR f004=ENOTDIR d000=EACCES d004=yes
+a user who watches it already: yes yes
+no events: EINVAL
+no events, no such listener: EINVAL
+no such listener: EBADF
+not a listener: EINVAL
+add and only-new together: EINVAL
+the same, no such listener: EBADF
+the same, not a listener: EINVAL
+no such file: ENOENT
+only if new, and it is not: EEXIST ; only if new, and it is: yes

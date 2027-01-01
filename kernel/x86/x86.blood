@@ -238,7 +238,7 @@ fn any_call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } { if w.sp.any 
 /// Calls of NEAR and STILL that need nothing but `call`; not fcntl, and none that often wait (those would be asked twice).
 /// read, write, pread and pwrite (63, 64, 67, 68) are here as far as light_io lets them.
 /// Calls 63 to 68 only when `light_io` says so.
-const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040, 0x20000c730c0, 0x800400000]
+const SHORT: [u64; 5] = [0xea01000001e00000, 0x100600040001c019, 0x7f20902000040, 0x20000c730c0, 0x800400000]
 /// Runs the program, and answers its SHORT calls on the way. When a whole round found nothing rare going on for this task, and since then neither `stir` nor `events`
 /// has moved, the next such call has no need of the round: whatever turns something rare on moves one of the two (see ears.blood and STILL in sys.blood).
 /// Answers what `run` does; 2 when the round has to begin anew; 3 for a call whose asking may have left notes in F_DO, which must stay.
@@ -282,6 +282,15 @@ const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040
             if on {
                 w64(f + F_DO, 0)
                 w.calls += 1
+                // a signal to oneself that a handler takes: it need not lie anywhere first, and concerns nobody else
+                if x == 62 && w.tasks[t].pending | w.procs[p].pending == 0 && w.procs[p].acts[six.b & 31].handler > 1 {
+                    w.procs[p].sigs = w.procs[p].sigs.wrapping_add(1)
+                    w64(f, 0)
+                    regs_ready(w)
+                    let _ = handler_runs(mut w, t, six.b.to_u32(), Info { sig: six.b.to_u32(), code: 0, pid: w.procs[p].pid, value: 0, addr: 0, uid: w.procs[p].uid })
+                    if w.split { charge(mut w) }
+                    return if w.tasks[t].state != 0 || w.stir != w.still_stir || w.events + w.wakes != w.still_at { 2 } else { 0 }
+                }
                 if x == 15 { let _ = sys_sigreturn(mut w); if w.tasks[t].pending | w.procs[p].pending != 0 { if w.split { charge(mut w) }; return 2 } } else {
                     let rc: i64 = if x == 13 { if six.d != 8 { -22 } else { sys_sigaction(mut w, six.a & 0xffffffff, six.b, six.c) } } else if x == 14 { sys_sigmask(mut w, t, six.a & 0xffffffff, six.b, six.c, six.d) } else if x == 202 { futex_plain(mut w, six.a, six.c, six.b & 128 != 0) } else if x == 24 { 0 } else { signal_proc(mut w, p, Info { sig: six.b.to_u32(), code: 0, pid: w.procs[p].pid, value: 0, addr: 0, uid: w.procs[p].uid }); 0 }
                     w64(f, rc.to_u64())
