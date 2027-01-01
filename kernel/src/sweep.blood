@@ -160,7 +160,7 @@ fn fcntl_more(mut w: World, f: u64, fd: u64, cmd: u64, v: u64) -> i64 needs { K,
         if k != F_DIR { return -20 }
         if ino & PROC != 0 { return 0 }
         let i: u64 = w.ears.len()
-        while i > 0 { i -= 1; if w.ears[i].file.to_u64() == f { let _ = w.ears.try_remove(i); release_ino(mut w, ino) } }
+        while i > 0 { i -= 1; if w.ears[i].file.to_u64() == f { ear_out(mut w, i); release_ino(mut w, ino) } }
         ears_weigh(mut w)
         let m = v.to_u32()
         if m & 63 == 0 { return 0 }
@@ -170,9 +170,8 @@ fn fcntl_more(mut w: World, f: u64, fd: u64, cmd: u64, v: u64) -> i64 needs { K,
         w.asyncs[a].fd = fd.to_u32()
         if w.asyncs[a].id == 0 { w.asyncs[a].kind = 1; w.asyncs[a].id = me_ }
         hold_ino(mut w, ino)
-        ear_noted(mut w, ino)
         writes_void(w)
-        w.ears.push(Ear { file: f.to_u32(), wd: m, ino, mask })
+        ear_add(mut w, Ear { file: f.to_u32(), wd: m, ino, mask })
         ears_weigh(mut w)
         return 0
     }
@@ -194,7 +193,7 @@ fn dir_told(mut w: World, f: u64) needs { K, std.Unsafe } {
     let i = async_at(mut w, f)
     async_fire(mut w, i, 1)
     let k: u64 = w.ears.len()
-    while k > 0 { k -= 1; if w.ears[k].file.to_u64() == f && w.ears[k].wd & 0x80000000 == 0 { let ino = w.ears[k].ino; let _ = w.ears.try_remove(k); release_ino(mut w, ino) } }
+    while k > 0 { k -= 1; if w.ears[k].file.to_u64() == f && w.ears[k].wd & 0x80000000 == 0 { let ino = w.ears[k].ino; ear_out(mut w, k); release_ino(mut w, ino) } }
     ears_weigh(mut w)
 }
 

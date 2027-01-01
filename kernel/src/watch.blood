@@ -41,9 +41,8 @@ fn tell_in(mut w: World, dir: u32, name: [u8], mask: u32, cookie: u32) needs { K
     ears_in(mut w, dir, name, mask, cookie)
 }
 fn ears_in(mut w: World, dir: u32, name: [u8], mask: u32, cookie: u32) needs { K, std.Unsafe } {
-    if !ear_near(w, dir) { return }
     let once = false
-    for e in w.ears.clone() { if e.ino == dir && e.mask & mask & 0x10000fff != 0 && (mask & 0x10000000 == 0 || w.files[e.file.to_u64()].kind != F_EARS) { ear_push(mut w, e.file.to_u64(), e.wd, mask, cookie, name); if e.mask & 0x80000000 != 0 { once = true } } }
+    for k in ear_places(mut w, dir) { let e = w.ears[k]; if e.mask & mask & 0x10000fff != 0 && (mask & 0x10000000 == 0 || w.files[e.file.to_u64()].kind != F_EARS) { ear_push(mut w, e.file.to_u64(), e.wd, mask, cookie, name); if e.mask & 0x80000000 != 0 { once = true } } }
     // who asked for one event only has had it
     if once { let k: u64 = w.ears.len(); while k > 0 { k -= 1; if k < w.ears.len() { let e = w.ears[k]; if e.ino == dir && e.mask & 0x80000000 != 0 && e.mask & mask & 0xfff != 0 && w.files[e.file.to_u64()].kind == F_EARS { ear_drop(mut w, k, true) } } } }
 }
@@ -64,27 +63,24 @@ fn tell(mut w: World, ino: u32, mask: u32) needs { K, std.Unsafe } {
 }
 fn ear_drop(mut w: World, k: u64, say: bool) needs { K, std.Unsafe } {
     let e = w.ears[k]
-    let _ = w.ears.try_remove(k)
+    ear_out(mut w, k)
     if w.ears.len() == 0 || e.mask & 0x39 != 0 { ears_weigh(mut w) }
     if say { ear_push(mut w, e.file.to_u64(), e.wd, 0x8000, 0, []) }
     release_ino(mut w, e.ino)
 }
 /// A name was taken away while the file is still open: what happens to it goes on being told to the folder, except to who asked not to hear it.
 fn ears_named(mut w: World, dir: u32, name: [u8], bits: u32) needs { K, std.Unsafe } {
-    if !ear_near(w, dir) { return }
-    for e in w.ears.clone() { if e.ino == dir && e.mask & bits & 0xfff != 0 && e.mask & 0x4000000 == 0 { ear_push(mut w, e.file.to_u64(), e.wd, bits, 0, name) } }
+    for k in ear_places(mut w, dir) { let e = w.ears[k]; if e.mask & bits & 0xfff != 0 && e.mask & 0x4000000 == 0 { ear_push(mut w, e.file.to_u64(), e.wd, bits, 0, name) } }
 }
 fn ghost(mut w: World, ino: u32, dir: u32, name: [u8]) {
-    if !w.ears.any({ e => e.ino == dir }) || !w.files.any({ f => f.refs > 0 && f.ino == ino && f.kind == F_REG }) { return }
+    if ear_places(mut w, dir).len() == 0 || !w.files.any({ f => f.refs > 0 && f.ino == ino && f.kind == F_REG }) { return }
     if w.ghosts.len() > 255 { let _ = w.ghosts.try_remove(0) }
     w.ghosts.push((ino, dir, name.to_vec()))
 }
 /// The file itself is gone.
 fn tell_gone(mut w: World, ino: u32) needs { K, std.Unsafe } {
     tell_in(mut w, ino, [], 0x400, 0)
-    if !ear_near(w, ino) { return }
-    let k: u64 = w.ears.len()
-    while k > 0 { k -= 1; if k < w.ears.len() && w.ears[k].ino == ino { ear_drop(mut w, k, true) } }
+    while true { let v = ear_places(mut w, ino); if v.len() == 0 { break }; ear_drop(mut w, v[v.len() - 1], true) }
 }
 fn ears_closed(mut w: World, f: u64) needs { K, std.Unsafe } { let k: u64 = w.ears.len(); while k > 0 { k -= 1; if w.ears[k].file.to_u64() == f { ear_drop(mut w, k, false) } }; ears_weigh(mut w) }
 fn sys_inotify(mut w: World, nr: u64, a: u64, b: u64, c: u64) -> i64 needs { K, std.Unsafe } {
@@ -107,19 +103,18 @@ fn sys_inotify(mut w: World, nr: u64, a: u64, b: u64, c: u64) -> i64 needs { K, 
     if rc < 0 { return rc }
     if t.ino == 0 { return -2 }
     if mask & 0x1000000 != 0 && w.node(t.ino).kind != N_DIR { return -20 }
-    if ear_near(w, t.ino) { for k in 0..w.ears.len() { if w.ears[k].file.to_u64() == f && w.ears[k].ino == t.ino {
+    for k in ear_places(mut w, t.ino) { if w.ears[k].file.to_u64() == f {
         if mask & 0x10000000 != 0 { return -17 }
         w.ears[k].mask = if mask & 0x20000000 != 0 { w.ears[k].mask | mask } else { mask }
         ears_weigh(mut w)
         return w.ears[k].wd.to_i64()
-    } } }
+    } }
     if most_full(w, K_WATCHES, w.files[f].by.user, w.files[f].o_uid) { return -28 }
     w.files[f].b += 1
     let wd = w.files[f].b.to_u32()
     hold_ino(mut w, t.ino)
-    ear_noted(mut w, t.ino)
     writes_void(w)
-    w.ears.push(Ear { file: f.to_u32(), wd, ino: t.ino, mask })
+    ear_add(mut w, Ear { file: f.to_u32(), wd, ino: t.ino, mask })
     // one more changes only what its own mask says; the whole list is looked at when one goes
     if !w.listen || (mask & 0x39 != 0 && !w.ears_use) { ears_weigh(mut w) }
     wd.to_i64()

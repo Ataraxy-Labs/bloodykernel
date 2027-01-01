@@ -292,19 +292,50 @@ fn children_text(w: World, tid: u32) -> str {
 }
 
 // ---- who listens where: with a hundred thousand folders watched, a change must not go through the list of them all
-/// A bit for every number of a file that has a listener. Bits are not taken away, only made anew when the table grows or nobody listens; one too many costs a look at the list.
-fn ear_noted(mut w: World, ino: u32) {
-    if w.ears.len() == 0 || w.ear_bits.len() * 8 < w.ears.len() + 1 {
-        let n: u64 = 64
-        while n * 4 < w.ears.len() + 1 { n *= 2 }
-        w.ear_bits = Vec.filled(n, 0)
-        for k in 0..w.ears.len() { let i = w.ears[k].ino.to_u64() & (n * 64 - 1); w.ear_bits[i / 64] = w.ear_bits[i / 64] | 1u64 << (i % 64) }
-    }
-    let i = ino.to_u64() & (w.ear_bits.len() * 64 - 1)
-    w.ear_bits[i / 64] = w.ear_bits[i / 64] | 1u64 << (i % 64)
+/// Listeners stand in rows by the number of their file: `ear_head` has the first of a row and `ear_next` who comes after each, both plus one. No heads at all: to be made anew, by the next who asks.
+fn ear_rows(mut w: World) {
+    let n: u64 = 64
+    while n < w.ears.len() * 2 { n *= 2 }
+    w.ear_head = Vec.filled(n, 0); w.ear_next = Vec.filled(w.ears.len(), 0)
+    let k = w.ears.len()
+    while k > 0 { k -= 1; let i = w.ears[k].ino.to_u64() & (n - 1); w.ear_next[k] = w.ear_head[i]; w.ear_head[i] = (k + 1).to_u32() }
 }
+fn ear_add(mut w: World, e: Ear) {
+    w.ears.push(e)
+    if w.ear_head.len() == 0 { return }
+    if w.ears.len() > w.ear_head.len() { w.ear_head = []; return }
+    w.ear_next.push(0)
+    let i = e.ino.to_u64() & (w.ear_head.len() - 1)
+    let me_ = w.ears.len().to_u32()
+    let k = w.ear_head[i]
+    if k == 0 { w.ear_head[i] = me_; return }
+    while w.ear_next[k.to_u64() - 1] != 0 { k = w.ear_next[k.to_u64() - 1] }
+    w.ear_next[k.to_u64() - 1] = me_
+}
+/// Takes one away. The last of all is also the last of its row; any other moves those behind it.
+fn ear_out(mut w: World, k: u64) {
+    if w.ear_head.len() > 0 && k + 1 == w.ears.len() {
+        let i = w.ears[k].ino.to_u64() & (w.ear_head.len() - 1)
+        let x = w.ear_head[i]
+        if x.to_u64() == k + 1 { w.ear_head[i] = 0 } else {
+            while w.ear_next[x.to_u64() - 1].to_u64() != k + 1 { x = w.ear_next[x.to_u64() - 1] }
+            w.ear_next[x.to_u64() - 1] = 0
+        }
+        let _ = w.ear_next.try_pop()
+    } else { w.ear_head = [] }
+    let _ = w.ears.try_remove(k)
+}
+/// Whether somebody may listen to this file: also yes while the rows are to be made anew.
 @inline fn ear_near(w: World, ino: u32) -> bool {
-    if w.ears.len() == 0 || w.ear_bits.len() == 0 { return false }
-    let i = ino.to_u64() & (w.ear_bits.len() * 64 - 1)
-    w.ear_bits[i / 64] >> (i % 64) & 1 != 0
+    if w.ears.len() == 0 { return false }
+    w.ear_head.len() == 0 || w.ear_head[ino.to_u64() & (w.ear_head.len() - 1)] != 0
+}
+/// The places of those who listen to this file, in order.
+fn ear_places(mut w: World, ino: u32) -> Vec<u64> {
+    let v: Vec<u64> = []
+    if !ear_near(w, ino) { return v }
+    if w.ear_head.len() == 0 { ear_rows(mut w) }
+    let k = w.ear_head[ino.to_u64() & (w.ear_head.len() - 1)]
+    while k != 0 { if w.ears[k.to_u64() - 1].ino == ino { v.push(k.to_u64() - 1) }; k = w.ear_next[k.to_u64() - 1] }
+    v
 }
