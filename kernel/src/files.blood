@@ -457,6 +457,7 @@ fn open_node(mut w: World, ino0: u32, flags: u32) -> i64 needs { K, std.Unsafe }
 /// Bytes waiting in a pipe.
 @inline fn waiting(w: World, p: u64) -> u64 needs { std.Unsafe } { if pipe_out_now(w, p) is .Some(n) { n } else { w.pipes[p].data.len() - w.pipes[p].from_ + w.pipes[p].tubbed } }
 fn pipe_read(mut w: World, p: u64, va: u64, n: u64, nonblock: bool, peek: bool) -> i64 needs { K, std.Unsafe } {
+    if !peek { let k = pipe_there(mut w, p, va, n, false); if k > 0 { return k.to_i64() } }
     pipe_shut(mut w, p)
     let have = waiting(w, p)
     if n == 0 { return 0 }
@@ -506,6 +507,7 @@ fn pipe_fits(free: u64, left: u64, first: u64) -> u64 { if free >= left { left }
 /// `apart`: whoever writes keeps his writes apart.
 fn pipe_write(mut w: World, p: u64, va: u64, n: u64, nonblock: bool, apart: bool) -> i64 needs { K, std.Unsafe } {
     let t = w.cur
+    if w.tasks[t].done == 0 && !apart { let k = pipe_there(mut w, p, va, n, true); if k > 0 { return k.to_i64() }; if pipe_full(mut w, p, n) { return if nonblock { -11 } else { BLOCK } } }
     pipe_shut(mut w, p)
     if w.pipes[p].readers == 0 { if w.tasks[t].done > 0 { return w.tasks[t].done.to_i64() }; signal_task(mut w, t, 13, 0); return -32 }
     if n == 0 { return 0 }

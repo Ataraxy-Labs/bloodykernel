@@ -400,12 +400,14 @@ fn tagged(w: World, va: u64) -> u64 { if !TAGS || pr_get(w, w.tasks[w.cur].proc,
 @inline fn could_be(w: World, va: u64, n: u64) -> bool { (va <= LIMIT && n <= LIMIT - va) || past_reach(w, va, n) }
 fn past_reach(w: World, va: u64, n: u64) -> bool { let v = tagged(w, va); v != 0 && n <= LIMIT - v }
 /// The host address behind a guest address, faulted in and allowed for reading or writing; 0 if the program may not.
-@overflow(wrap) fn user(mut w: World, va: u64, write: bool) -> u64 needs { K, std.Unsafe } {
+fn user(mut w: World, va: u64, write: bool) -> u64 needs { K, std.Unsafe } { let h = user_there(w, va, write); if h != 0 { h } else { user_late(mut w, va, write) } }
+/// The same, but only if it is there and the program may touch it now: nothing is brought in, and nothing of World changes.
+@overflow(wrap) @inline fn user_there(w: World, va: u64, write: bool) -> u64 needs { K, std.Unsafe } {
     if va < LIMIT {
         let e = leaf_at(w, w.procs[w.tasks[w.cur].proc].mm, va)
         if e & 1 != 0 && e & E_MET != 0 && e & E_USER != 0 && !(write && is_ro(e)) && !pkey_shut(w, e, write) { return behind(w, e, va) }
     }
-    user_late(mut w, va, write)
+    0
 }
 fn user_late(mut w: World, va: u64, write: bool) -> u64 needs { K, std.Unsafe } {
     if va >= LIMIT { let v = tagged(w, va); return if v == 0 { 0 } else { user(mut w, v, write) } }

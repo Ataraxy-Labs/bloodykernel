@@ -1,0 +1,34 @@
+4 KB: every byte once and in order [True, True, True, True, True, True]
+16 KB: every byte once and in order [True, True, True, True, True, True]
+small: every byte once and in order [True, True, True, True, True, True]
+all: every byte once and in order [True, True, True, True, True, True]
+slow reader: every byte once and in order [True, True, True, True, True, True]
+slow writer: every byte once and in order [True, True, True, True, True, True]
+polled writer: every byte once and in order [True, True, True, True, True, True]
+polled reader: every byte once and in order [True, True, True, True, True, True]
+both polled: every byte once and in order [True, True, True, True, True, True]
+four writers: torn or out of order 0 came [1500, 1500, 1500, 1500] [None, None, None, None]
+full of 4096 65536 waiting 65536 may write [] may read [1]
+ after 4095 bytes []
+ after one more [4] 61440
+full of 2048 65536 waiting 65536 may write [] may read [1]
+ after 4095 bytes []
+ after one more [4] 61440
+full of 512 65536 waiting 65536 may write [] may read [1]
+ after 4095 bytes []
+ after one more [4] 61440
+1 more over a full one, then it is read: (1, True) all came 65537 and the end b''
+1 more, then nobody reads: ('EPIPE', True)
+1 more, then the writer is killed: ended by 9
+ the rest and the end 65536
+4096 more over a full one, then it is read: (4096, True) all came 69632 and the end b''
+4096 more, then nobody reads: ('EPIPE', True)
+4096 more, then the writer is killed: ended by 9
+ the rest and the end 65536
+10240 more over a full one, then it is read: (10240, True) all came 75776 and the end b''
+10240 more, then nobody reads: ('EPIPE', True)
+10240 more, then the writer is killed: ended by 9
+ the rest and the end 65536
+before []
+after ['epoll', 'poll', 'write']
+told late [False, False, False, False, False]

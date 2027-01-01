@@ -8,13 +8,14 @@
 ///
 /// Locks, in the order they may be taken: 1. the one lock. 2. a space's lock (near.blood). 3. the lock of an open file's card or of a pipe's. 4. the readers' count of a file's pages.
 /// - Without the one lock nobody ever waits with something in hand: what is taken is only tried, and who doesn't get it goes the long way. So whoever has the one lock may wait for any of them.
+///   One exception: for the other end of a pipe, who has its lock only while he copies and waits for nobody, a seat with its space's lock waits a moment, and then gives up as well (pipe_near).
 /// - With the one lock 3 and 4 are taken for a few instructions and given back at once, never two together, and none is held at the end of a turn.
 ///
 /// How a descriptor stays what it is while it is used: whoever closes it first empties its place on the board and then takes the card back. The other way round here: first the
 /// card's lock, then the board is read again. One of the two sees the other.
 /// Broken rules for tests (calls_tease=N): 1 the board is not read again, 2 a file that changes keeps its card, 3 the place moves without the card's lock,
 /// 4 a pipe goes out though somebody sleeps over it, 5 a card is taken back without waiting; 9 breaks nothing and counts,
-/// 11 the table of a long file is read without asking whether that part of it exists: the kernel stops.
+/// 11 the table of a long file is read without asking whether that part of it exists: the kernel stops, 36 who sleeps over a full pipe is not told when it is read, 37 the roads may use it although he sleeps.
 /// What it takes is noted as the kernel's time, as in near.blood. The four sums of /proc/PID/io are added at the seat's next turn.
 namespace kern
 
@@ -181,6 +182,51 @@ fn pipe_shut(mut w: World, p: u64) needs { K, std.Unsafe } {
     card_free(w, c)
     // who sleeps over it hears of it now (owe.blood)
     if owed && tail != r64(c + Q_FIRST) { pipe_came(mut w, p); touched(mut w, p) }
+}
+/// A read or a write that came the long way finds the pipe out, and all it wants is there: it is done where the bytes lie, with one copy, and the pipe stays out. How many bytes; 0: the long way.
+/// When two programs fill and empty a pipe at once, the one always stands before the one lock already when the other's turn puts it out. Taking it in then, unused, meant that no call ever found it out.
+fn pipe_there(mut w: World, p: u64, va: u64, n: u64, writes: bool) -> u64 needs { K, std.Unsafe } {
+    if w.cards == 0 || p >= C_PIPES { return 0 }
+    let c = card_pipe(w.cards, p)
+    let waits = r64(c + Q_OWE) == WAITS
+    if r64(c + C_OUT) == 0 || (r64(c + Q_OWE) != 0 && !waits) || n > RING || va >= LIMIT || calls_odd(w) { return 0 }
+    // what a fault does may take the pipe in, so the pages come first. With the card's lock they are only looked up
+    let most = if writes { n } else { std.num.min(n, waiting(w, p)) }
+    let i: u64 = 0
+    while i < most { if user(mut w, va + i, !writes) == 0 { return 0 }; i += PG - (va + i) % PG }
+    if most == 0 || r64(c + C_OUT) == 0 { return 0 }
+    // how often there was room again is asked for later, also when nobody sleeps over it
+    if !writes { pipe_opens(mut w, p) } else if waits { pipe_came(mut w, p) }
+    card_lock(w, c)
+    let head = r64(c + Q_HEAD); let tail = r64(c + Q_TAIL)
+    let k = if r64(c + C_OUT) == 0 || r64(c + Q_OWE) != (if waits { WAITS } else { 0 }) { 0 } else if writes { if n <= RING - (tail - head) { n } else { 0 } } else { std.num.min(most, tail - head) }
+    let from_ = if writes { tail } else { head }
+    let done: u64 = 0
+    while done < k {
+        let h = user_there(w, va + done, !writes)
+        if h == 0 { k = 0; break }
+        let m = std.num.min(std.num.min(k - done, PG - (va + done) % PG), RING - (from_ + done) % RING)
+        let at_ = r64(c + Q_AT) + (from_ + done) % RING
+        let _ = if writes { K.copy(at_, h, m) } else { K.copy(h, at_, m) }
+        done += m
+    }
+    if k > 0 { w64(c + (if writes { Q_TAIL } else { Q_HEAD }), from_ + k) }
+    card_free(w, c)
+    if k > 0 && waits && w.calls_tease != 36 { touched(mut w, p) }
+    k
+}
+/// Somebody sleeps over a pipe that stays out: no road goes there, and who comes the long way tells him (pipe_there).
+const WAITS: u64 = 1 << 32
+/// A write of at most a page finds no room. The pipe need not come in for that: the writer lies down over it as it is.
+fn pipe_full(mut w: World, p: u64, n: u64) -> bool needs { K, std.Unsafe } {
+    if w.cards == 0 || p >= C_PIPES || n == 0 || n > PG { return false }
+    let c = card_pipe(w.cards, p)
+    if r64(c + C_OUT) == 0 || calls_odd(w) { return false }
+    card_lock(w, c)
+    let full = r64(c + C_OUT) != 0 && (r64(c + Q_OWE) == 0 || r64(c + Q_OWE) == WAITS) && RING - (r64(c + Q_TAIL) - r64(c + Q_HEAD)) < n
+    if full && w.calls_tease != 37 { w64(c + Q_OWE, WAITS) }
+    card_free(w, c)
+    full
 }
 /// Memory is short: the rings go back. A card that is not out is read by nobody: the roads take its lock and look at C_OUT before they look where the ring lies.
 fn rings_back(mut w: World) needs { K, std.Unsafe } {
@@ -372,10 +418,13 @@ fn card_put(w: World, c: u64, what: u64, pos: u64, key: u64, ino: u64) needs { K
     w64(c + F_WHAT, what); w64(c + F_POS, pos); w64(c + F_KEY, key); w64(c + F_INO, ino); w64(c + C_OUT, 1)
     card_free(w, c)
 }
-/// Puts the bytes of a pipe out, when they are few: what is copied here is copied once more than on the long way.
+/// Puts the bytes of a pipe out, when it is at most half full: what is copied here is copied once more than on the long way, and one that is nearly full would be back at once.
 fn pipe_tell(mut w: World, p: u64) -> bool needs { K, std.Unsafe } {
     let c = card_pipe(w.cards, p)
-    if r64(c + C_OUT) != 0 { return r64(c + Q_OWE) == 0 }
+    if r64(c + C_OUT) != 0 {
+        if r64(c + Q_OWE) == WAITS && pipe_lonely(mut w, p) { card_lock(w, c); w64(c + Q_OWE, 0); card_free(w, c) }
+        return r64(c + Q_OWE) == 0
+    }
     if w.pipes[p].stays > 0 { w.pipes[p].stays -= 1; return false }
     pipe_goes(mut w, p, 0)
 }
@@ -385,7 +434,7 @@ fn pipe_goes(mut w: World, p: u64, owe: u64) -> bool needs { K, std.Unsafe } {
     let n = w.pipes[p].data.len() - w.pipes[p].from_
     // an epoll tells of pipes in the order the bytes came, which nobody writes down here
     // nor does an entry of a ring that waits for one sleep where `pipe_lonely` looks
-    if w.pipes[p].ringed || (w.listen && w.pipes[p].named) || w.pipes[p].packet || w.pipes[p].heard || w.pipes[p].readers == 0 || w.pipes[p].writers == 0 || w.pipes[p].room != RING || n > PG || w.pipes[p].gifts.len() > 0 || w.pipes[p].lent.len() > 0 || w.pipes[p].tubs.len() > 0 || pipe_lonely(mut w, p) != (owe == 0) { return false }
+    if w.pipes[p].ringed || (w.listen && w.pipes[p].named) || w.pipes[p].packet || w.pipes[p].heard || w.pipes[p].readers == 0 || w.pipes[p].writers == 0 || w.pipes[p].room != RING || n > RING / 2 || w.pipes[p].gifts.len() > 0 || w.pipes[p].lent.len() > 0 || w.pipes[p].tubs.len() > 0 || pipe_lonely(mut w, p) != (owe == 0) { return false }
     if r64(c + Q_AT) == 0 { if room_near(w) { return false }; let m = if w.calls_tease == 10 { K.pages(RING) } else { K.pages_if(RING) }; if m == 0 { return false }; w64(c + Q_AT, m) }
     let a = w.pipes[p].from_
     card_lock(w, c)
@@ -743,7 +792,10 @@ fn pipe_near(page: u64, a: u64, b: u64, e: u64, c: u64, s: u64, va: u64, n: u64,
     if p >= C_PIPES { return LONG }
     let q = card_pipe(a, p)
     // whoever closes an end takes the pipe back, so its lock stands for the open file's too
-    if !K.swap32(0, 1, q) { return LONG }
+    // the other end is copying, which it does without waiting for anybody: whoever gave up here took the pipe in, and then both stood before the one lock for each piece
+    let mine = false
+    for _ in 0..2000u64 { if K.swap32(0, 1, q) { mine = true; break }; let _ = K.add(0, q + 56) }
+    if !mine { return LONG }
     let rc = LONG
     if still(page, b, e, c) && r64(c + F_KEY) == p && r64(c + F_WHAT) == (if writes { 3 } else { 2 }) && r64(q + C_OUT) != 0 {
         // somebody sleeps over it: only the seat that will tell him
