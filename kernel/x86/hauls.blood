@@ -66,7 +66,7 @@ fn haul_in(mut w: World, f: u64, parts: [(u64, u64)], done: u64, most: u64) -> b
     // a small rest goes by itself
     if n > TUB && n % TUB < LONG_LEAST { n -= n % TUB }
     let k = w.who; let left = n
-    while left > 0 { let c = std.num.min(left, TUB); let v = tub(mut w); w.seats[k].haul.push(Msg { data: move v, at: TUB - c, name: [], gifts: [] }); left -= c }
+    while left > 0 { let c = std.num.min(left, TUB); let v = tub(mut w, c); let at_ = v.len() - c; w.seats[k].haul.push(Msg { data: move v, at: at_, name: [], gifts: [] }); left -= c }
     haul_goes(mut w, f, n, false)
     true
 }

@@ -297,7 +297,7 @@ fn so_push(mut w: World, o: u64, move m: Msg) {
     let n = m.data.len() - m.at
     w.socks[o].have += n
     sock_pays(mut w, o)
-    if n < LONG_LEAST && m.gifts.len() == 0 && so_joins(w, o, m.who) { let k = w.socks[o].list.len() - 1; so_wide(mut w, o, k, n); w.socks[o].list[k].data.push_bytes(m.data[m.at..]); so_stir(mut w, o); return }
+    if n < TUB_LEAST && m.gifts.len() == 0 && so_joins(w, o, m.who) { let k = w.socks[o].list.len() - 1; so_wide(mut w, o, k, n); w.socks[o].list[k].data.push_bytes(m.data[m.at..]); tub_back(mut w, move m.data); so_stir(mut w, o); return }
     if m.gifts.len() > 0 { m.by = w.procs[me(w)].uid; gifts_fly(mut w, m.gifts, m.by) }
     w.socks[o].list.push(move m)
     so_stir(mut w, o)
@@ -663,16 +663,27 @@ fn to_here(w: World, ns: u32, mut a: Ad, mut src: Ad) -> i64 { if is_any(a) { a 
 fn near(a: Ad) -> Ad { if is_v4(a) { Ad { lo: V4 | 0x7f000001 } } else { Ad { lo: 1 } } }
 fn said_by(w: World, s: u64, q: u64, cred: Option<Cred>) -> Cred { if cred is .Some(c) { return c }; if w.socks[s].fam == UNIX && (w.socks[s].pass || w.socks[q].pass) { my_who(w) } else { Cred {} } }
 /// A long piece of a stream goes in one copy from the program to where the other one takes it: into a tub, a list of 64 KB that is used again and again, whose last bytes it becomes (`from_`: where they
-/// begin; Msg.at). A list that grows byte by byte into place was three copies.
+/// begin; Msg.at). A list that grows byte by byte into place was three copies. Most servers write 16 KB at a time: there are tubs of 16 and 32 KB too, so that what waits takes less than twice its room.
 const TUB: u64 = 65536
-const LONG_LEAST: u64 = 32768
+const TUB_MID: u64 = 32768
+const TUB_LOW: u64 = 16384
+/// From here on a piece is worth a tub, and from there on a turn of its own for the copy, with the lock open (x86/hauls.blood).
+const TUB_LEAST: u64 = 8192
+const LONG_LEAST: u64 = 16384
 const TUBS_MOST: u64 = 16
-fn tub(mut w: World) -> Vec<u8> { if w.tubs.try_pop() is .Some(v) { v } else { Vec.filled(TUB, 0) } }
-fn tub_back(mut w: World, move v: Vec<u8>) { if v.len() <= TUB && v.len() + PG > TUB && w.tubs.len() < TUBS_MOST { v.resize_u8(TUB, 0); w.tubs.push(move v) } }
+/// The smallest tub that holds `n` bytes. Less than the smallest gets a list of its own size, which nobody keeps.
+fn tub(mut w: World, n: u64) -> Vec<u8> {
+    if n < TUB_LOW { Vec.filled(n, 0) } else if n == TUB_LOW { if w.tubs_low.try_pop() is .Some(v) { v } else { Vec.filled(TUB_LOW, 0) } } else if n <= TUB_MID { if w.tubs_mid.try_pop() is .Some(v) { v } else { Vec.filled(TUB_MID, 0) } } else if w.tubs.try_pop() is .Some(v) { v } else { Vec.filled(TUB, 0) }
+}
+/// Takes back what may have been a tub: others are given up, like lists that are not full any more or have grown.
+fn tub_back(mut w: World, move v: Vec<u8>) {
+    let n = v.len()
+    if n <= TUB && n + PG > TUB { if w.tubs.len() < TUBS_MOST { v.resize_u8(TUB, 0); w.tubs.push(move v) } } else if n <= TUB_MID && n + PG > TUB_MID { if w.tubs_mid.len() < TUBS_MOST { v.resize_u8(TUB_MID, 0); w.tubs_mid.push(move v) } } else if n <= TUB_LOW && n + PG > TUB_LOW && w.tubs_low.len() < TUBS_MOST { v.resize_u8(TUB_LOW, 0); w.tubs_low.push(move v) }
+}
 fn so_long(mut w: World, parts: [(u64, u64)], own: Option<Vec<u8>>, skip: u64, n: u64, mut from_: u64) -> Option<Vec<u8>> needs { K, std.Unsafe } {
-    if own.is_some() || n < LONG_LEAST { return so_bytes(mut w, parts, own, skip, n) }
-    let v = tub(mut w)
-    from_ = TUB - n
+    if own.is_some() || n < TUB_LEAST { return so_bytes(mut w, parts, own, skip, n) }
+    let v = tub(mut w, n)
+    from_ = v.len() - n
     let to = bytes_at(mut v) + from_
     if parts_move(mut w, parts, skip, n, to, false) != n.to_i64() { from_ = 0; tub_back(mut w, move v); return .None }
     .Some(v)
@@ -788,7 +799,7 @@ fn so_take(mut w: World, f: u64, parts: [(u64, u64)], most_own: u64, mut own: Ve
             let gave = gifts_out(mut w, s, i, peek, mut got)
             if peek { if a + k == w.socks[s].list[i].data.len() { i += 1 } else { return so_done(mut w) } } else {
                 w.socks[s].have -= k; w.socks[s].taken += k; sock_pays(mut w, s)
-                if a + k == w.socks[s].list[i].data.len() { if w.socks[s].list.try_remove(i) is .Some(m) { if m.data.len() + PG > TUB { tub_back(mut w, move m.data) } } } else { w.socks[s].list[i].at = a + k }
+                if a + k == w.socks[s].list[i].data.len() { if w.socks[s].list.try_remove(i) is .Some(m) { tub_back(mut w, move m.data) } } else { w.socks[s].list[i].at = a + k }
                 let o = w.socks[s].peer
                 if fam == VSOCK { vs_ate(mut w, s) }
                 if o != 0 { so_eased(mut w, o - 1) } else if w.socks[s].lent { w.events += 1 } // nobody waits for room at an end that is gone

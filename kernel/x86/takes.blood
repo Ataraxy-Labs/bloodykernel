@@ -90,7 +90,7 @@ fn takes_home(mut w: World, k: u64) needs { K, std.Unsafe } {
         let s = w.files[f].a
         w.socks[s].have -= n; w.socks[s].taken += n
         let to = w.socks[s].list[0].at + n
-        if to == w.socks[s].list[0].data.len() { if w.socks[s].list.try_remove(0) is .Some(x) { if x.data.len() + PG > TUB { tub_back(mut w, move x.data) } } } else { w.socks[s].list[0].at = to }
+        if to == w.socks[s].list[0].data.len() { if w.socks[s].list.try_remove(0) is .Some(x) { tub_back(mut w, move x.data) } } else { w.socks[s].list[0].at = to }
         let o = w.socks[s].peer
         if o != 0 { so_eased(mut w, o - 1) }
     }

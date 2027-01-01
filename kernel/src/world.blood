@@ -235,7 +235,7 @@ pub struct World {
     /// bytes of a connection go straight between the program and its ring; a long send is copied with the gate open: whether this call may, whether it does, whether that brought nothing (x86/pour.blood)
     straight: bool = true, pours: bool = true, may_pour: bool = false, pour_: bool = false, pour_dry: bool = false
     /// lists of 64 KB for long pieces of a stream (sock.blood)
-    tubs: Vec<Vec<u8>> = []
+    tubs: Vec<Vec<u8>> = [], tubs_mid: Vec<Vec<u8>> = [], tubs_low: Vec<Vec<u8>> = []
     /// long pieces between two programs are copied with the lock open: whether at all, whether this call may (x86/hauls.blood)
     hauls: bool = true, may_haul: bool = false, hauls_tease: u64 = 0
     /// how many seats go through a fork's pages without the lock; the memory one of them made, plus one, for the call it was made for (x86/forks.blood)
