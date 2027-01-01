@@ -569,6 +569,7 @@ fn read_file(mut w: World, f: u64, va: u64, want: u64, at_pos: Option<u64>) -> i
         if w.listen { w.hush = w.files[f].b == QUIET; w.at_m = w.files[f].m; if w.fans.len() > 0 { let r = fan_ask(mut w, ino, 0x20000); if r != 0 { return r } } }
         let k = file_read(mut w, ino, pos, va, n)
         w.hush = false
+        if (k >= 0 || k == -14) && !w.disk_held && (n > 0 || w.nodes.get(ino.to_u64()).disk == 0) { let m = w.files[f].m; glanced(mut w, ino, m, flags) }
         if k > 0 && at_pos.is_none() { w.pos_to(f, pos + k.to_u64()) }
         return k
     }
@@ -1006,6 +1007,7 @@ fn sys_getdents(mut w: World, fd: u64, va: u64, room: u64) -> i64 needs { K, std
     let pos = w.pos_of(f)
     let up = parent_of(w, dir)
     if pos == ALL_SEEN { return if w.node(dir).nlink == 0 { -2 } else { 0 } }
+    { let m = w.files[f].m; let flags = w.files[f].flags; glanced(mut w, dir, m, flags) }
     let self_n = w.node(dir)
     let up_n = w.node(up)
     if self_n.nlink == 0 { return -2 }
@@ -1370,6 +1372,7 @@ fn sys_readlink(mut w: World, dir: u64, va: u64, out: u64, room: u64) -> i64 nee
     if ino & PROC != 0 && !link_open(w, ino) { return -13 }
     let t = link_text(mut w, ino, n)
     if t.len() == 0 { return -2 }
+    { let m = w.at_m; glanced(mut w, ino, m, 0) }
     let k = std.num.min(room, t.len())
     if put_bytes(mut w, out, t[..k]) { k.to_i64() } else { -14 }
 }
@@ -1627,6 +1630,7 @@ fn copy_piece(mut w: World, from_: u64, to: u64, off_in: u64, off_out: u64, most
     let straight = kind == F_REG && w.files[a].kind == F_REG && src & PROC == 0 && w.files[b].ino & PROC == 0 && src != w.files[b].ino && w.node(src).kind == N_FILE && w.node(w.files[b].ino).kind == N_FILE && !w.rec_on
     let part: Vec<u8> = if straight { [] } else { part_of(mut w, a, pos, n) }
     let long = if straight { std.num.min(n, less(w.node(src).size, pos)) } else { part.len() }
+    if straight && !w.disk_held { let m = w.files[a].m; let flags = w.files[a].flags; glanced(mut w, src, m, flags) }
     if long == 0 { return if n > 0 && part_bad(w, a, pos) { -5 } else { 0 } }
     let k: i64 = 0
     if kind == F_REG {

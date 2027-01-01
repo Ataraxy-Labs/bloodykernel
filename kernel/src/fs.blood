@@ -865,6 +865,7 @@ fn walk_own(mut w: World, start: u32, move path: Vec<u8>, follow: bool, mut out:
             if target.len() == 0 { return -2 }
             if w.rules & 8 != 0 && target[0] == '/' { return -18 }
             if w.mounted && nm != 0 && w.mnts[nm.to_u64()].flags & M_NOLINKS != 0 { return -40 }
+            glanced(mut w, ino, nm, 0)
             if target[0] == '/' { cur = up; m = up_m }
             tail = std.num.min(tail, rest.len() - p)
             let new: Vec<u8> = target

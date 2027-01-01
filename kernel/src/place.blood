@@ -195,6 +195,7 @@ fn copy_tree(mut w: World, m: u32, root: u32, deep: bool, space: u64, skip_singl
         hold_ino(mut w, r)
         if a != 0 { hold_ino(mut w, a) }
         let k = mnt_room(mut w, 0xffffffff, 1)
+        glances_void(w, n.flags)
         w.mnts[k] = move n
         all.push((x, k.to_u32()))
     }
@@ -203,6 +204,7 @@ fn copy_tree(mut w: World, m: u32, root: u32, deep: bool, space: u64, skip_singl
 fn mnt_new(mut w: World, sb: u32, root: u32, flags: u32) -> u32 needs { K, std.Unsafe } {
     hold_ino(mut w, root)
     let k = mnt_room(mut w, 0xffffffff, 1)
+    glances_void(w, flags)
     // the place may have been another mount's that somebody listened to
     if w.fans.len() > 0 { for i in 0..w.fans.len() { w.fans[i].marks.retain({ x => x.kind != 0x10 || x.at.to_u64() != k }) } }
     w.mnts[k] = Mnt { space: 0xffffffff, root, sb, flags, loose: true }
@@ -436,10 +438,12 @@ fn remount(mut w: World, t: Walked, flags: u32, only: bool, data: u64) -> i64 ne
         if (w.sbs[s].kind == "tmpfs" || w.sbs[s].kind == "devtmpfs") && data != 0 { let o = ""; let e = mount_word(mut w, data, true, mut o); if e < 0 { return e }; let rc = tm_again(mut w, s, o); if rc < 0 { return rc } }
         w.sbs[s].ro = flags & M_RO != 0
         w.mnts[i].flags = flags & ~M_RO
+        glances_void(w, flags)
         return 0
     }
     if flags & M_RO != 0 && w.mnts[i].flags & M_RO == 0 { for f in w.files { if f.refs > 0 && f.m == t.m && f.kind == F_REG && f.flags & 3 != 0 { return -16 } } }
     w.mnts[i].flags = flags
+    glances_void(w, flags)
     0
 }
 /// Whether changes are passed on to other views.
@@ -599,6 +603,7 @@ fn new_view(mut w: World, p: u64, owner: u32) needs { K, std.Unsafe } {
     let many: u64 = 0
     for q in w.mnts { if q.live && !q.loose && q.space == s { many += 1 } }
     let slot_ = mnt_room(mut w, n, many)
+    glances_void(w, 0)
     for i in 1..end {
         if !w.mnts[i].live || w.mnts[i].loose || w.mnts[i].space != s { continue }
         let x = Mnt { space: n, up: w.mnts[i].up, at: w.mnts[i].at, root: w.mnts[i].root, flags: w.mnts[i].flags, sb: w.mnts[i].sb, stuck: w.mnts[i].stuck, locked: w.mnts[i].locked, peer: w.mnts[i].peer, master: w.mnts[i].master, single: w.mnts[i].single, ids: w.mnts[i].ids }
@@ -784,6 +789,7 @@ fn attr_on(mut w: World, t: Walked, deep: bool, x: [u64; 4]) -> i64 needs { K, s
     for q in all { let k = q.to_u64(); if w.mnts[k].stuck & ~(w.mnts[k].flags & ~clear | set) & 15 != 0 { return -1 } }
     if ids != 0 { for q in all { let k = q.to_u64(); let sb = w.mnts[k].sb.to_u64(); if from_space == w.sbs[sb].user { return -22 }; if !one_of(w.sbs[sb].kind, "ext4 squashfs tmpfs") { return -22 }; if w.mnts[k].ids != 0 { return -1 }; if !right_in(w, w.sbs[sb].user, 21) { return -1 }; if !w.mnts[k].loose && w.mnts[k].space != 0xffffffff { return -22 } } }
     for q in all { let k = q.to_u64(); if ids != 0 { w.mnts[k].ids = ids }; w.mnts[k].flags = w.mnts[k].flags & ~clear | set; if x[2] != 0 { spread_one(mut w, k, x[2]) } }
+    glances_void(w, set)
     0
 }
 fn draft_of(w: World, fd: u64) -> i64 { let f = open_of(w, fd); if f == 0 { return -9 }; if w.files[f].kind != F_DRAFT { return -22 }; w.files[f].a.to_i64() }

@@ -15,7 +15,7 @@ fn part_bad(w: World, f: u64, pos: u64) -> bool needs { std.Unsafe } {
 }
 fn part_of(mut w: World, f: u64, pos: u64, most: u64) -> Vec<u8> needs { K, std.Unsafe } {
     let k = w.files[f].kind
-    if k == F_REG { return read_bytes(mut w, w.files[f].ino, pos, most) }
+    if k == F_REG { let i = w.files[f].ino; let m = w.files[f].m; let flags = w.files[f].flags; let b = read_bytes(mut w, i, pos, most); if !w.disk_held { glanced(mut w, i, m, flags) }; return b }
     if k == F_LOOP { return loop_out(mut w, f, pos, most) }
     if k == F_TEXT {
         if w.files[f].ino & PROC == 0 && group_over(w, w.files[f].ino) { return [] }

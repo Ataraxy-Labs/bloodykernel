@@ -114,7 +114,7 @@ fn plate_put(mut w: World, dir: u32, d: u32, m: u32) -> bool needs { K, std.Unsa
         let key = bytes_key(n, e.ino)
         let c = card_pages(w.cards, key)
         if r64(c + P_KEY) != key { bytes_tell(mut w, e.ino, n, key); c = card_pages(w.cards, key) }
-        if r64(c + P_FACTS) == 0 { facts_free(w, c); let _ = K.copy(facts_at(w.cards, c), q + PL_FACTS, STAT_BYTES); std.sync.fence(.Release); w64(c + P_FACTS, 1) }
+        if r32(c + P_FACTS) == 0 { facts_free(w, c); let _ = K.copy(facts_at(w.cards, c), q + PL_FACTS, STAT_BYTES); std.sync.fence(.Release); w32(c + P_FACTS, 1) }
     }
     true
 }

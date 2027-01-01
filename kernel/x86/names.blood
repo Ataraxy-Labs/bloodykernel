@@ -62,7 +62,7 @@ fn names_room(mut w: World) -> u64 needs { K } { if w.notes_n == 0 { w.notes_n =
 /// Calls that change who a program is, or where it is.
 @inline fn who_moves(nr: u64) -> bool { nr == 49 || nr == 50 || nr == 51 || nr == 91 || nr >= 143 && nr <= 152 || nr == 159 || nr == 167 || nr == 221 || nr == 281 }
 fn who_void(mut w: World) needs { std.Unsafe } { if w.calls_tease == 7 { return }; let p = w.tasks[w.cur].proc; w.procs[p].who = 0; for i in 0..w.seats.len() { if i == w.who || w.seats[i].loaded && w.seats[i].cur < w.tasks.len() && w.tasks[w.seats[i].cur].proc == p { w64(w.seats[i].page + S_WHO, 0) } } }
-fn names_void(mut w: World) needs { K, std.Unsafe } { if w.names == 0 { return }; whos_void(mut w); opens_all(mut w) }
+fn names_void(mut w: World) needs { K, std.Unsafe } { glances_void(w, 0); if w.names == 0 { return }; whos_void(mut w); opens_all(mut w) }
 /// No number of anybody means anything any more: a view or a user space got a place that was another one's, or its users got names.
 fn whos_void(mut w: World) needs { std.Unsafe } { if w.names == 0 { return }; w.whos.clear(); w.who_turn += 1; for i in 0..w.seats.len() { w64(w.seats[i].page + S_WHO, 0) } }
 /// The number of everything about the program of this turn that an answer may stand on.

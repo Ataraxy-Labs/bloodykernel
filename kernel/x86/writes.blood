@@ -59,6 +59,7 @@ fn writes_wait(mut w: World) needs { K, std.Unsafe } {
     std.sync.fence(.SeqCst)
     if w.calls_tease != 14 { for k in 0..w.seats.len() { while r32(w.seats[k].page + S_WRITES) != 0 { let _ = K.add(0, w.seats[k].page + S_WRITES) } } }
     for k in 0..w.seats.len() { writes_home(mut w, k); takes_home(mut w, k); rings_home(mut w, k) }
+    for k in 0..w.seats.len() { looks_home(mut w, k) }
 }
 /// The last thing.
 @inline fn writes_go(mut w: World) needs { K, std.Unsafe } {
@@ -244,7 +245,7 @@ fn write_near(page: u64, who: u64, b: u64, e: u64, c: u64, s: u64, va: u64, n: u
         let m = r64(page + S_NEWS)
         if m >= NEWS_MOST { return LONG }
         w64(page + S_NEWS_AT + m * 8, q); w64(page + S_NEWS, m + 1)
-        w64(q + P_FACTS, 0)
+        w32(q + P_FACTS, 0)
         let g = r64(page + S_NAMES)
         if g != 0 { let x = g + gen_node(r64(q + P_INO).to_u32()) * 8; w64(x, r64(x) + 1); let y = g + gen_table(table) * 8; w64(y, r64(y) + 1) }
         std.sync.fence(.Release)
@@ -253,6 +254,7 @@ fn write_near(page: u64, who: u64, b: u64, e: u64, c: u64, s: u64, va: u64, n: u
     if new == end && pos / PG + 1 == end { let to = host + g * PG + pos % PG; if n == first { let _ = K.copy(to, from_, n) } else { let _ = user_near(page, s, va, 0, to, n, false) } } else { pages_write(page, table, room, s, va, n, from_, first, pos, new) }
     // the new length last: whoever reads up to there finds the bytes
     if pos + n > size { std.sync.fence(.Release); w64(q + P_SIZE, pos + n) }
+    if r32(q + P_DUE) == 0 { w32(q + P_DUE, 1) }
     if at_ == AT_PLACE { w64(c + F_POS, pos + n) }
     n.to_i64()
 }

@@ -70,6 +70,7 @@ fn list_near(page: u64, c: u64, s: u64, va: u64, room: u64) -> i64 needs { K, st
     // read to its end: nothing more, as long as it is there
     if r64(c + F_POS) == ALL_SEEN { return if r64(c + V_GEN) == g { 0 } else { LONG } }
     if r64(c + F_POS) != 0 || r64(page + S_LISTS) == 0 { return LONG }
+    if r32(r64(page + S_CARDS) + A_STRICT) != 0 { let how = look_says(r64(page + S_CARDS), c); if how == 0 || how == LOOK_ALL { return LONG } } // a list is made by a look that counted, so after it only a mount that counts all has anything to note
     let l = list_at(r64(page + S_LISTS), dir)
     let rc = LONG
     if K.add(1, l) < GOING.to_i64() {

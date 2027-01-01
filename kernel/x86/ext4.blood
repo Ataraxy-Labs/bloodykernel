@@ -8,7 +8,7 @@ namespace kern
 /// A stretch of a file: blocks `at` to `at + n` of it lie at `to` on the disk. `raw`: they were set aside and hold nothing yet.
 @derive(Copy) pub struct Ext { at: u64, n: u64, to: u64, raw: bool }
 /// What is remembered about a file or folder that belongs to a disk.
-pub struct Kept { fs: u64, node: u32, ino: u32, hot: bool, up: u32, known: bool, exts: Vec<Ext>, tree: Vec<u64>, dirty: Vec<Strip>, ndirty: u64, listed: Vec<Strip>, attrs: Vec<Attr>, attrs_known: bool, attrs_hot: bool, sectors: u64 = 0, gone_: Vec<Strip> = [], holes: Vec<(u64, u64)> = [], fat: Vec<u8> = [], links: u32 = 0, asked: Vec<(u64, u64)> = [], shifted: bool = false, bare: bool = false, read: bool = false } // read: it was on the disk before anybody here saw it (disk_no). asked: blocks from, to of the file that are to have a place though nothing was written there (fallocate). links: what a folder of ext4 says, itself, its dot and the ".." of each folder in it; 1 is too many to count, 0 not known. holes: blocks of the disk it no longer has, given back with the next update
+pub struct Kept { fs: u64, node: u32, ino: u32, hot: bool, looked: bool = false, up: u32, known: bool, exts: Vec<Ext>, tree: Vec<u64>, dirty: Vec<Strip>, ndirty: u64, listed: Vec<Strip>, attrs: Vec<Attr>, attrs_known: bool, attrs_hot: bool, sectors: u64 = 0, gone_: Vec<Strip> = [], holes: Vec<(u64, u64)> = [], fat: Vec<u8> = [], links: u32 = 0, asked: Vec<(u64, u64)> = [], shifted: bool = false, bare: bool = false, read: bool = false } // looked: it waits for the disk only because somebody looked at it (looks.blood). read: it was on the disk before anybody here saw it (disk_no). asked: blocks from, to of the file that are to have a place though nothing was written there (fallocate). links: what a folder of ext4 says, itself, its dot and the ".." of each folder in it; 1 is too many to count, 0 not known. holes: blocks of the disk it no longer has, given back with the next update
 pub struct Disk {
     few: bool = false, // no more than 65000 links for a folder: this disk has no word for "too many"
     k: i32, on: bool, raw: bool, fixed: bool, bs: u64, blocks: u64, groups: u64, per: u64, iper: u64, isz: u64, first: u64, dsz: u64, sbb: u64, sbo: u64, sums: bool, gsum: bool, seed: u32
@@ -1242,8 +1242,9 @@ fn update_room(e: Disk) -> u64 {
     std.num.max(if maps < all / 2 { (all - maps) / 2 } else { all / 4 }, 8)
 }
 fn disk_hot(mut w: World, s: u64) {
-    if w.disks.kept[s].hot { return }
-    w.disks.kept[s].hot = true
+    // what was only looked at stands in the row a second time now, for its weight: who takes the row apart takes it once
+    if w.disks.kept[s].hot && !w.disks.kept[s].looked { return }
+    w.disks.kept[s].hot = true; w.disks.kept[s].looked = false
     w.disks.hot.push(s.to_u32())
 }
 /// Whether file `f` lies on a real disk, or is one.
@@ -1273,6 +1274,7 @@ fn disk_weigh(mut w: World) needs { K, std.Unsafe } {
         w.disks.weighed += 1
         let d = w.disks.kept[s].fs
         if !w.disks.all[d].on || w.disks.all[d].raw || w.disks.all[d].us != 0 { continue }
+        if w.disks.kept[s].looked { w.disks.all[d].nhot += 1; if w.disks.all[d].nhot > w.disks.all[d].most { w.disks.over = d + 1 }; continue }
         // its inode, and a block of attributes it may share with others
         let n: u64 = 2
         if w.disks.kept[s].ino != 0 {
@@ -1289,12 +1291,13 @@ fn disk_weigh(mut w: World) needs { K, std.Unsafe } {
 fn dir_room(w: World, up: Node) -> u64 { if up.disk == 0 { return 4096 }; let d = w.disks.kept[up.disk.to_u64() - 1].fs; if w.disks.all[d].bs == 0 { 4096 } else if w.disks.all[d].fat != 0 { w.disks.fats[vf_of(w, d)].shape.spc * 512 } else { w.disks.all[d].bs } }
 fn disk_note(mut w: World, ino: u32, n: Node) needs { std.Unsafe } {
     let s = n.disk.to_u64() - 1
-    if w.disks.kept[s].hot || w.disks.all[w.disks.kept[s].fs].busy { return }
+    if (w.disks.kept[s].hot && !w.disks.kept[s].looked) || w.disks.all[w.disks.kept[s].fs].busy { return }
     // nothing is ever written to a disk that is only read: a mark there would never go again and would hold the file, and all it leads to, when the disk is gone
     let on_ = w.disks.kept[s].fs
     if w.disks.all[on_].fixed || !w.disks.all[on_].on { return }
     let o = w.nodes.get(ino.to_u64())
     if o.disk != 0 && (o.opens != n.opens || o.loaded != n.loaded || o.kind != N_DIR && o.mode == n.mode && o.uid == n.uid && o.gid == n.gid && o.nlink == n.nlink && o.size == n.size && o.mtime == n.mtime && o.ctime == n.ctime && o.atime == n.atime && o.marks == n.marks) { return }
+    if o.disk != 0 && o.atime != n.atime && o.opens == n.opens && o.loaded == n.loaded && o.first == n.first && o.mode == n.mode && o.uid == n.uid && o.gid == n.gid && o.nlink == n.nlink && o.size == n.size && o.mtime == n.mtime && o.ctime == n.ctime && o.marks == n.marks && o.acl == n.acl && o.dacl == n.dacl { disk_looked(mut w, s); return }
     disk_hot(mut w, s)
 }
 /// Something new in a folder of a disk (`up` is that folder's word for it) belongs to the disk too.
@@ -1764,7 +1767,7 @@ fn hot_of(mut w: World, d: u64) -> Vec<u64> {
     let list: Vec<u64> = []; let rest: Vec<u32> = []; let seen: u64 = 0
     for i in 0..w.disks.hot.len() {
         let s = w.disks.hot[i]
-        if w.disks.kept[s.to_u64()].fs == d { list.push(s.to_u64()) } else { rest.push(s); if i < w.disks.weighed { seen += 1 } }
+        if w.disks.kept[s.to_u64()].fs == d { if w.disks.kept[s.to_u64()].hot { w.disks.kept[s.to_u64()].hot = false; list.push(s.to_u64()) } } else { rest.push(s); if i < w.disks.weighed { seen += 1 } }
     }
     w.disks.hot = rest
     w.disks.weighed = seen
@@ -1789,7 +1792,7 @@ fn disk_sync_of(mut w: World, d: u64, only0: Vec<u64>, light: bool) -> i64 needs
     if only.len() == 0 { open_look(mut w, d) }
     let list = if only.len() == 0 { hot_of(mut w, d) } else { hot_some(mut w, d, only) }
     if list.len() == 0 { return 0 }
-    let later: Vec<u64> = []
+    let later: Vec<u64> = []; let seen: Vec<u64> = []
     w.disks.all[d].busy = true
     let fine = true
     let flat = w.disks.all[d].fat != 0
@@ -1813,11 +1816,12 @@ fn disk_sync_of(mut w: World, d: u64, only0: Vec<u64>, light: bool) -> i64 needs
             if n.kind == N_FILE && n.pages != 0 { let x: u64 = 0; let last = std.num.min(n.room, pages_in(n.size)); while true { x = pg_next(n, x, last); if x >= last { break }; if only_read(w, s, x, pg(n, x)) { page_cold(n, x) } else { page_hot(mut w, s, x) }; x += 1 } }
         }
     }
-    if fine { for s in list { let n = w.nodes.get(w.disks.kept[s].node.to_u64()); if n.kind == N_DIR && n.nlink > 0 && w.disks.kept[s].ino != 0 && !dir_out(mut w, s) { fine = false; break } } }
+    if fine { for s in list { let n = w.nodes.get(w.disks.kept[s].node.to_u64()); if n.kind == N_DIR && !w.disks.kept[s].looked && n.nlink > 0 && w.disks.kept[s].ino != 0 && !dir_out(mut w, s) { fine = false; break } } }
     if fine {
         for s in list {
             let i = w.disks.kept[s].node
             let n = w.nodes.get(i.to_u64())
+            if w.disks.kept[s].looked { if light && only.len() > 0 { seen.push(s) } else { w.disks.kept[s].looked = false; look_out(mut w, s) }; continue }
             if w.disks.kept[s].ino == 0 { w.disks.all[d].dirties = less(w.disks.all[d].dirties, w.disks.kept[s].ndirty); w.disks.kept[s].dirty = []; w.disks.kept[s].ndirty = 0; continue }
             let open_ = still_open(w, s)
             if open_ { open_note(mut w, s) }
@@ -1840,6 +1844,7 @@ fn disk_sync_of(mut w: World, d: u64, only0: Vec<u64>, light: bool) -> i64 needs
     if fine && !flat { fine = d_commit(mut w, d) }
     w.disks.all[d].busy = false
     for s in later { disk_hot(mut w, s) }
+    for s in seen { disk_looked(mut w, s) }
     if !fine {
         // the disk stays as the last finished update left it
         let why = if w.disks.all[d].late { "it is full" } else { "it is damaged or does not answer" }

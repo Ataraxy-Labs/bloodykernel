@@ -918,6 +918,7 @@ fn exec(mut w: World, first: u32, path: Vec<u8>, move args0: Vec<Vec<u8>>, env: 
             continue
         } }
         if h.len() >= 2 && h[0] == '#' && h[1] == '!' {
+            glanced(mut w, ino, exe_m, 0)
             depth += 1
             if depth > 5 { return -40 }
             let end: u64 = 2
@@ -956,6 +957,7 @@ fn exec(mut w: World, first: u32, path: Vec<u8>, move args0: Vec<Vec<u8>>, env: 
             continue
         }
         elf = read_elf(mut w, ino)
+        glanced(mut w, ino, exe_m, 0)
         break
     }
     let .Some(e) = elf else { return -8 }
@@ -976,6 +978,7 @@ fn exec(mut w: World, first: u32, path: Vec<u8>, move args0: Vec<Vec<u8>>, env: 
         if w.may_hold && file_waits(mut w, ld_ino) { return -11 }
         ld = read_elf(mut w, ld_ino)
         if ld.is_none() { return -80 }
+        glanced(mut w, ld_ino, t.m, 0)
     }
     let gives: Option<(u64, u64, bool)> = if set_ids { cap_file(mut w, if whose.0 != 0 { whose.0 } else { ino }) } else { .None }
     // a file that counts on a right nobody here can have is not started at all

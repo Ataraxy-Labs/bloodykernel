@@ -1,0 +1,165 @@
+/// When a file, a folder or a link was last looked at, by the rule Linux calls relatime: the time moves when it is not later than that of the last change, or a day old. So the first look after a change costs
+/// something, and all after it nothing. A mount may say never (noatime, or one that is only read), not for folders (nodiratime), or always (strictatime); and so may an open file (O_NOATIME) and a file (chattr +A).
+///
+/// A read without the one lock (cards.blood) has to know whether its look counts. The card of a file's pages says so (P_DUE), and a byte for each mount what that one says (A_LOOK). A look that counts is noted on
+/// the seat's page under the same signs as a write on that road (S_WRITES, A_WROTE, A_HELD: writes.blood), and the next turn brings it home. First the word goes, then the clock is read: a write
+/// that comes between sets the word again, so no look is ever older than a change it takes back.
+///
+/// On a disk a look changes the time in the inode and nothing else (`look_out`): a folder that was only listed is not gone through name by name.
+namespace kern
+
+/// Of the card of a file's pages, behind P_FACTS: whether the next look moves the time.
+const P_DUE: u64 = 44
+/// A byte for each mount: 0 nobody asked yet, so all go the long way; else one of these.
+const A_LOOK: u64 = A_SAID + 1024
+const LOOK_MOUNTS: u64 = 2048
+/// Not 0 once any mount was told to count every look (strictatime). Until then a look that is not due needs no more questions.
+const A_STRICT: u64 = A_LOOK + LOOK_MOUNTS
+const LOOK_FIRST: u8 = 1
+const LOOK_NEVER: u8 = 2
+const LOOK_ALL: u8 = 3
+const LOOK_ASK: u8 = 4 // an overlay: what lies in a layer that is only read has no time of its own, and only the long way knows which that is
+/// Words of a seat's page: how many looks the next turn has to bring home, and for each the file and the time.
+const S_LOOKS: u64 = 83520
+const S_LOOKS_AT: u64 = 83528
+const LOOKS_MOST: u64 = 16
+/// Of an open file's card (F_MORE): it was opened with O_NOATIME.
+const M_UNSEEN: u64 = 64
+const O_UNSEEN: u32 = 0x40000
+const A_DAY: u64 = 86400000000000
+
+// ---- with the one lock
+
+@inline fn look_late(n: Node) -> bool { n.atime <= n.mtime || n.atime <= n.ctime }
+fn look_due(n: Node, now: u64) -> bool { look_late(n) || now.saturating_sub(n.atime) >= A_DAY }
+fn look_rule(w: World, m: u32) -> u8 {
+    if !w.mounted || m == 0 { return LOOK_FIRST }
+    let flags = w.mnts[m.to_u64()].flags
+    if flags & M_NOATIME != 0 || read_only(w, m) { return LOOK_NEVER }
+    if flags & M_STRICT != 0 { return LOOK_ALL }
+    if ov_of(w, m) != 0 { LOOK_ASK } else { LOOK_FIRST }
+}
+/// What is mounted is about to change, or a mount gets a number another one had, or these flags.
+fn glances_void(w: World, flags: u32) needs { K, std.Unsafe } { if w.cards != 0 { if flags & M_STRICT != 0 { w32(w.cards + A_STRICT, 1) }; let _ = K.fill(w.cards + A_LOOK, 0, LOOK_MOUNTS) } }
+/// Whether a file an overlay shows lies in one of the layers below.
+fn look_low(w: World, m: u32, ino: u32, n: Node) -> bool needs { std.Unsafe } {
+    if n.ov != 0 { return w.folds[n.ov.to_u64() - 1].up == 0 }
+    let d = w.overs[ov_of(w, m).to_u64() - 1].inns.lookup(ino) ?? 0
+    if d == 0 || n.dent == 0 { return false } // without a name there, it was made or copied here
+    let k = w.nodes.get(w.dents.get(d.to_u64()).parent.to_u64()).ov
+    k != 0 && w.dents.get(n.dent.to_u64()).parent != w.folds[k.to_u64() - 1].up
+}
+/// The common case, before anything else is asked: this look moves nothing. Three words of the node and no look at the clock, for a day is not measured by the microsecond: when this turn began will do.
+fn look_idle(w: World, ino: u32, m: u32) -> bool needs { K, std.Unsafe } {
+    if w.cards != 0 && m.to_u64() < LOOK_MOUNTS {
+        let how = r8(w.cards + A_LOOK + m.to_u64())
+        if how == LOOK_NEVER { return true }
+        if how == 0 || how == LOOK_ALL { return false }
+    } else if w.mounted && m != 0 && w.mnts[m.to_u64()].flags & M_STRICT != 0 { return false }
+    let i = ino.to_u64()
+    let at = w.nodes.get(i).atime
+    if at <= w.nodes.get(i).mtime || at <= w.nodes.get(i).ctime { return false }
+    let now = if w.quick && !w.fixed { (w.base_wall + ns(w.turn_from.saturating_sub(w.base_tick))).wrapping_add(w.shift.to_u64()) } else { wall_clock(w) }
+    now.saturating_sub(at) < A_DAY
+}
+/// Somebody looks at file, folder or link `ino` through mount `m`, as an open file with these flags or 0.
+fn glanced(mut w: World, ino: u32, m: u32, flags: u32) needs { K, std.Unsafe } {
+    if ino == 0 || ino & PROC != 0 || look_idle(w, ino, m) { return }
+    let rule = look_rule(w, m)
+    if w.cards != 0 && m.to_u64() < LOOK_MOUNTS { w8(w.cards + A_LOOK + m.to_u64(), if rule == LOOK_ALL && ov_of(w, m) != 0 { 0 } else { rule }) }
+    if rule == LOOK_NEVER || flags & O_UNSEEN != 0 { return }
+    let n = w.nodes.get(ino.to_u64())
+    if !n.known || n.pipe != 0 || n.marks & 0x80 != 0 || (n.kind != N_FILE && n.kind != N_DIR && n.kind != N_LINK) { return }
+    if rule != LOOK_ALL && !look_late(n) && wall_clock(w).saturating_sub(n.atime) < A_DAY { return }
+    if (n.kind == N_DIR && mnt_has(w, m, M_NODIR)) || (n.disk != 0 && !look_lasts(w, n)) || (m != 0 && ov_of(w, m) != 0 && look_low(w, m, ino, n)) { look_off(w, n, ino); return }
+    let now = wall_clock(w)
+    if n.atime == now { return }
+    n.atime = now
+    w.set_node(ino, n)
+}
+/// Whether the file system such a file lies on keeps the time of a look.
+fn look_lasts(w: World, n: Node) -> bool { let d = w.disks.kept[n.disk.to_u64() - 1].fs; w.disks.all[d].on && !w.disks.all[d].fixed && !w.disks.all[d].raw && !w.disks.all[d].broken && w.disks.all[d].sq == 0 && w.disks.all[d].us == 0 && w.disks.all[d].fat == 0 }
+/// The time of this file never moves: until something about it changes, the roads need not ask again.
+fn look_off(w: World, n: Node, ino: u32) needs { std.Unsafe } { if w.cards != 0 && n.kind == N_FILE { let q = card_pages(w.cards, bytes_key(n, ino)); if r64(q + P_KEY) == bytes_key(n, ino) { w32(q + P_DUE, 0) } } }
+/// The node of a file is now `n`, and the card of its pages stays out.
+fn look_told(w: World, n: Node, ino: u32) needs { std.Unsafe } { let q = card_pages(w.cards, bytes_key(n, ino)); if r64(q + P_KEY) == bytes_key(n, ino) { w32(q + P_DUE, if look_late(n) { 1 } else { 0 }) } }
+/// What seat `k` noted, after all that was written (`writes_home`).
+fn looks_home(mut w: World, k: u64) needs { K, std.Unsafe } {
+    let page = w.seats[k].page
+    let m = r64(page + S_LOOKS)
+    if m == 0 { return }
+    w64(page + S_LOOKS, 0)
+    for i in 0..m {
+        let ino = r64(page + S_LOOKS_AT + i * 16).to_u32()
+        let n = w.nodes.get(ino.to_u64())
+        n.atime = r64(page + S_LOOKS_AT + i * 16 + 8) // also when it was later: somebody may have set it so
+        if n.disk != 0 { disk_note(mut w, ino, n) }
+        w.nodes.put(mut w.heap, ino.to_u64(), n)
+        look_told(w, n, ino)
+    }
+}
+/// A look is all that is new about this file of a disk.
+fn disk_looked(mut w: World, s: u64) {
+    if w.disks.kept[s].hot { return }
+    if w.disks.kept[s].ino == 0 { disk_hot(mut w, s); return }
+    w.disks.kept[s].hot = true
+    w.disks.kept[s].looked = true
+    w.disks.hot.push(s.to_u32())
+}
+fn look_out(mut w: World, s: u64) needs { K, std.Unsafe } {
+    let d = w.disks.kept[s].fs
+    let ino = w.disks.kept[s].ino
+    let b: u64 = 0
+    let p = d_inode(mut w, d, ino, mut b)
+    let t = w.nodes.get(w.disks.kept[s].node.to_u64()).atime
+    time_out(p, 8, if w.disks.all[d].isz > 128 && r16(p + 128) >= 16 { 0x8c } else { 0 }, t)
+    d_seal_inode(mut w, d, ino)
+}
+
+// ---- without the one lock from here on
+
+/// What the mount says through which the open file of card `c` was opened.
+@inline fn look_says(a: u64, c: u64) -> u8 needs { std.Unsafe } { let m = r64(c + F_MORE) >> 8; if m < LOOK_MOUNTS { r8(a + A_LOOK + m) } else { 0 } }
+/// Bytes were read through the open card `c`, whose lock is held, and the card `q` of the file's pages, which this seat uses. False: only the long way can note it, and nothing has happened yet.
+@inline fn look_near(page: u64, a: u64, c: u64, q: u64) -> bool needs { K, std.Unsafe } {
+    if r32(q + P_DUE) | r32(a + A_STRICT) == 0 { return true }
+    look_counts(page, a, c, q)
+}
+fn look_counts(page: u64, a: u64, c: u64, q: u64) -> bool needs { K, std.Unsafe } {
+    let how = look_says(a, c)
+    if (how == LOOK_FIRST || how == LOOK_ASK) && r32(q + P_DUE) == 0 { return true }
+    if how == LOOK_NEVER || r64(c + F_MORE) & M_UNSEEN != 0 { return true }
+    if how == 0 || how == LOOK_ASK { return false }
+    look_note(page, a, q)
+}
+fn look_note(page: u64, a: u64, q: u64) -> bool needs { K, std.Unsafe } {
+    let _ = K.swap32(0, 1, page + S_WRITES)
+    if r32(a + A_WROTE) == 0 { let _ = K.swap32(0, 1, a + A_WROTE) }
+    std.sync.fence(.SeqCst)
+    let fine = false
+    if r32(a + A_HELD) == 0 {
+        let ino = r64(q + P_INO)
+        let n = r64(page + S_LOOKS)
+        let i: u64 = 0
+        while i < n && r64(page + S_LOOKS_AT + i * 16) != ino { i += 1 }
+        let was = r32(q + P_DUE)
+        w32(q + P_DUE, 0)
+        std.sync.fence(.SeqCst)
+        let t = if i < LOOKS_MOST { day_near(page, K.ticks()) } else { 0 }
+        if t == 0 { if was != 0 { w32(q + P_DUE, 1) } } else {
+            if i == n {
+                // the first since the last turn: what a stat says of the file is over, as after a write
+                w32(q + P_FACTS, 0)
+                let g = r64(page + S_NAMES)
+                if g != 0 { let x = g + gen_node(ino.to_u32()) * 8; w64(x, r64(x) + 1); let y = g + gen_table(r64(q + P_KEY)) * 8; w64(y, r64(y) + 1) }
+                std.sync.fence(.Release)
+                w64(page + S_LOOKS_AT + i * 16, ino); w64(page + S_LOOKS, n + 1)
+            }
+            w64(page + S_LOOKS_AT + i * 16 + 8, t)
+            fine = true
+        }
+    }
+    std.sync.fence(.Release)
+    w32(page + S_WRITES, 0)
+    fine
+}

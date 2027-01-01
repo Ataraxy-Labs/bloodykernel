@@ -1,0 +1,155 @@
+-- plain
+read moved 
+read, looked at later than changed still 
+read, a day old moved 
+read of nothing asked moved 
+read at the end moved 
+read past the end moved 
+read of an empty file moved 
+read to nowhere moved 
+pread moved 
+readv moved 
+preadv moved 
+read unseen still 
+open alone still 
+seek still 
+map moved 
+map and touch moved 
+map unseen still 
+sendfile moved 
+splice moved 
+copy_file_range moved 
+write still and ctime
+list a folder moved 
+pass through a folder still 
+read a link moved 
+follow a link moved 
+run moved 
+four looks after each change [[1, 0, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0]]
+a look after each write [1, 1, 1]
+-- noatime
+read still 
+read, looked at later than changed still 
+read, a day old still 
+read of nothing asked still 
+read at the end still 
+read past the end still 
+read of an empty file still 
+read to nowhere still 
+pread still 
+readv still 
+preadv still 
+read unseen still 
+open alone still 
+seek still 
+map still 
+map and touch still 
+map unseen still 
+sendfile still 
+splice still 
+copy_file_range still 
+write still and ctime
+list a folder still 
+pass through a folder still 
+read a link still 
+follow a link still 
+run still 
+four looks after each change [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]
+a look after each write [0, 0, 0]
+-- strictatime
+read moved 
+read, looked at later than changed moved 
+read, a day old moved 
+read of nothing asked moved 
+read at the end moved 
+read past the end moved 
+read of an empty file moved 
+read to nowhere moved 
+pread moved 
+readv moved 
+preadv moved 
+read unseen still 
+open alone still 
+seek still 
+map moved 
+map and touch moved 
+map unseen still 
+sendfile moved 
+splice moved 
+copy_file_range moved 
+write still and ctime
+list a folder moved 
+pass through a folder still 
+read a link moved 
+follow a link moved 
+run moved 
+four looks after each change [[1, 1, 1, 1], [1, 1, 1, 1], [1, 1, 1, 1]]
+a look after each write [1, 1, 1]
+-- nodiratime
+read moved 
+read, looked at later than changed still 
+read, a day old moved 
+read of nothing asked moved 
+read at the end moved 
+read past the end moved 
+read of an empty file moved 
+read to nowhere moved 
+pread moved 
+readv moved 
+preadv moved 
+read unseen still 
+open alone still 
+seek still 
+map moved 
+map and touch moved 
+map unseen still 
+sendfile moved 
+splice moved 
+copy_file_range moved 
+write still and ctime
+list a folder still 
+pass through a folder still 
+read a link moved 
+follow a link moved 
+run moved 
+four looks after each change [[1, 0, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0]]
+a look after each write [1, 1, 1]
+-- strictatime, nodiratime
+read moved 
+read, looked at later than changed moved 
+read, a day old moved 
+read of nothing asked moved 
+read at the end moved 
+read past the end moved 
+read of an empty file moved 
+read to nowhere moved 
+pread moved 
+readv moved 
+preadv moved 
+read unseen still 
+open alone still 
+seek still 
+map moved 
+map and touch moved 
+map unseen still 
+sendfile moved 
+splice moved 
+copy_file_range moved 
+write still and ctime
+list a folder still 
+pass through a folder still 
+read a link moved 
+follow a link moved 
+run moved 
+four looks after each change [[1, 1, 1, 1], [1, 1, 1, 1], [1, 1, 1, 1]]
+a look after each write [1, 1, 1]
+-- read only
+[0, 0, 0]
+-- overlay
+read below [0, 0]
+read below [0, 0]
+list below [0, 0]
+read a link below [0, 0]
+follow a link below [0, 0]
+read a copy on top [1, 0]
+read a new one moved 

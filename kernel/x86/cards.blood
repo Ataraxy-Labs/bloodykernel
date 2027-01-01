@@ -56,7 +56,7 @@ const P_KEY: u64 = 8 // the table the card is about; 0 none
 const P_INO: u64 = 16
 const P_SIZE: u64 = 24
 const P_ROOM: u64 = 32
-const P_FACTS: u64 = 40 // whether the 144 bytes are right
+const P_FACTS: u64 = 40 // 4 bytes: whether the 144 bytes are right. Behind them P_DUE (looks.blood)
 const Q_HEAD: u64 = 16
 const Q_TAIL: u64 = 24
 const Q_FIRST: u64 = 32 // the tail when it went out
@@ -135,7 +135,7 @@ fn pages_shut(w: World, table: u64) needs { K, std.Unsafe } {
     let _ = K.swap32(GOING, 0, c)
 }
 /// Nobody reads through this card any more, and nobody begins to until its word is 0.
-fn pages_out(w: World, c: u64) needs { K, std.Unsafe } { readers_out(w, c); w64(c + P_KEY, 0); w64(c + P_FACTS, 0); w64(c + P_WRITE, 0) }
+fn pages_out(w: World, c: u64) needs { K, std.Unsafe } { readers_out(w, c); w64(c + P_KEY, 0); w64(c + P_FACTS, 0); w64(c + P_WRITE, 0) } // P_DUE too
 fn readers_out(w: World, c: u64) needs { K, std.Unsafe } {
     while true { let v = r32(c); if K.swap32(v, v | GOING, c) { break } }
     if w.calls_tease != 5 { let no = (c - w.cards) / CARD_BYTES + 1; for k in 0..w.seats.len() { let p = w.seats[k].page + S_READS; if r64(p) == no { while K.add(0, p).to_u64() == no {} } } } else { w32(c, GOING) }
@@ -146,16 +146,16 @@ fn facts_off(w: World, table: u64) needs { K, std.Unsafe } {
     let c = card_pages(w.cards, table)
     if r64(c + P_KEY) != table { return }
     w64(c + P_WRITE, 0)
-    if r64(c + P_FACTS) == 0 { return }
+    if r32(c + P_FACTS) == 0 { return }
     // whoever copies them now is waited for: new ones are written to the same place
     readers_out(w, c)
-    w64(c + P_FACTS, 0)
+    w32(c + P_FACTS, 0)
     let _ = K.swap32(GOING, 0, c)
 }
 /// A file's node is about to become `n`. Times, rights and links are only told; all that `file_tell` looks at must be as it was for its card to stay out.
 fn node_moves(w: World, ino: u32, n: Node) needs { K, std.Unsafe } {
     let o = w.nodes.get(ino.to_u64())
-    if o.pages != 0 && o.pages == n.pages && o.room == n.room && o.size == n.size && o.kind == n.kind && o.known == n.known && o.host == n.host && o.pipe == n.pipe && o.by == n.by { facts_off(w, o.pages) } else { bytes_shut(w, ino) }
+    if o.pages != 0 && o.pages == n.pages && o.room == n.room && o.size == n.size && o.kind == n.kind && o.known == n.known && o.host == n.host && o.pipe == n.pipe && o.by == n.by { facts_off(w, o.pages); look_told(w, n, ino) } else { bytes_shut(w, ino) }
 }
 /// The bytes of a pipe are back in World, in one row, and stay there for the rest of the turn.
 fn pipe_shut(mut w: World, p: u64) needs { K, std.Unsafe } {
@@ -368,12 +368,12 @@ fn facts_tell(mut w: World, i: u64) needs { K, std.Unsafe } {
     let ino = w.files[i].ino
     let n = w.nodes.get(ino.to_u64())
     let q = card_pages(w.cards, bytes_key(n, ino))
-    if r64(q + P_FACTS) != 0 || r64(q + P_KEY) != bytes_key(n, ino) { return }
+    if r32(q + P_FACTS) != 0 || r64(q + P_KEY) != bytes_key(n, ino) { return }
     w.at_m = if w.mounted { w.files[i].m } else { 0 }
     facts_free(w, q)
     stat_words(mut w, facts_at(w.cards, q), n, ino_of(w, ino, n), ino)
     std.sync.fence(.Release)
-    w64(q + P_FACTS, 1)
+    w32(q + P_FACTS, 1)
 }
 fn file_tell(mut w: World, i: u64) -> bool needs { K, std.Unsafe } {
     let kind = w.files[i].kind
@@ -401,7 +401,7 @@ fn file_tell(mut w: World, i: u64) -> bool needs { K, std.Unsafe } {
     // another file's card may lie here: it goes
     if r64(card_pages(w.cards, key) + P_KEY) != key { bytes_tell(mut w, ino, n, key) }
     if r64(c + C_OUT) != 0 && r64(c + F_KEY) != key { file_shut(mut w, i) }
-    if r64(c + C_OUT) == 0 { card_put(w, c, if w.files[i].flags & 3 == 1 { 4 } else { 1 }, w.files[i].pos, key, ino.to_u64()); w64(c + F_MORE, (if w.files[i].flags & 3 == 0 { 1 } else if w.files[i].flags & 0x101000 == 0 { M_WRITE } else { 0 }) | (if w.files[i].flags & O_APPEND != 0 { M_APPEND } else { 0 }) | w.files[i].m.to_u64() << 8) }
+    if r64(c + C_OUT) == 0 { card_put(w, c, if w.files[i].flags & 3 == 1 { 4 } else { 1 }, w.files[i].pos, key, ino.to_u64()); w64(c + F_MORE, (if w.files[i].flags & 3 == 0 { 1 } else if w.files[i].flags & 0x101000 == 0 { M_WRITE } else { 0 }) | (if w.files[i].flags & O_APPEND != 0 { M_APPEND } else { 0 }) | (if w.files[i].flags & O_UNSEEN != 0 { M_UNSEEN } else { 0 }) | w.files[i].m.to_u64() << 8) }
     true
 }
 /// Puts out the card of a file's pages, which has none yet: in a free place, or in that of one of two others by turns.
@@ -410,7 +410,7 @@ fn bytes_tell(mut w: World, ino: u32, n: Node, key: u64) needs { K, std.Unsafe }
     let q = w.cards + A_PAGES + i * CARD_BYTES
     if r64(q + P_KEY) != 0 { let o = w.cards + A_PAGES + (i ^ 1) * CARD_BYTES; w.plate_odd = !w.plate_odd; if r64(o + P_KEY) == 0 || w.plate_odd { q = o } }
     pages_out(w, q)
-    w64(q + P_INO, ino.to_u64()); w64(q + P_SIZE, n.size); w64(q + P_ROOM, n.room); w64(q + P_KEY, key)
+    w64(q + P_INO, ino.to_u64()); w64(q + P_SIZE, n.size); w64(q + P_ROOM, n.room); w32(q + P_DUE, if look_due(n, wall_clock(w)) { 1 } else { 0 }); w64(q + P_KEY, key)
     let _ = K.swap32(GOING, 0, q)
 }
 fn card_put(w: World, c: u64, what: u64, pos: u64, key: u64, ino: u64) needs { K, std.Unsafe } {
@@ -674,6 +674,7 @@ fn file_near(page: u64, a: u64, b: u64, e: u64, c: u64, s: u64, va: u64, n: u64,
         if pages_in_use(page, a, q, key, r64(c + F_INO)) {
             let pos = if at_ == AT_PLACE { r64(c + F_POS) } else { at_ }
             rc = if pieces { pieces_copy(page, s, key, r64(q + P_SIZE), r64(q + P_ROOM), pos, va, n) } else { file_copy(page, s, key, r64(q + P_SIZE), r64(q + P_ROOM), pos, va, n) }
+            if rc != LONG && !look_near(page, a, c, q) { rc = LONG }
             pages_left_be(page)
             if rc > 0 && at_ == AT_PLACE { w64(c + F_POS, pos + rc.to_u64()) }
         }
@@ -712,7 +713,7 @@ fn facts_near(page: u64, a: u64, b: u64, e: u64, c: u64, s: u64, va: u64) -> i64
         let key = r64(c + F_KEY)
         let q = card_pages(a, key)
         if pages_in_use(page, a, q, key, r64(c + F_INO)) {
-            if r64(q + P_FACTS) != 0 { std.sync.fence(.Acquire); if user_near(page, s, va, 0, facts_at(a, q), STAT_BYTES, true) { rc = 0 } }
+            if r32(q + P_FACTS) != 0 { std.sync.fence(.Acquire); if user_near(page, s, va, 0, facts_at(a, q), STAT_BYTES, true) { rc = 0 } }
             pages_left_be(page)
         }
     }
