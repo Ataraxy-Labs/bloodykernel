@@ -31,7 +31,7 @@ fn takes_fit(w: World, f: u64) -> bool {
     let s = w.files[f].a
     if w.socks[s].typ != 1 || w.socks[s].st != 2 || w.socks[s].peer == 0 || !(w.socks[s].fam == UNIX || fam_ip(w.socks[s].fam)) { return false }
     let o = w.socks[s].peer - 1
-    if w.socks[s].err != 0 || w.socks[s].silent != 0 || w.socks[s].fresh || w.socks[s].lent || w.socks[s].pass || w.socks[s].lost || w.socks[s].tls.len() > 0 || w.socks[s].outer.len() > 0 || w.socks[s].paid != 0 { return false }
+    if w.socks[s].err != 0 || w.socks[s].silent != 0 || w.socks[s].fresh || w.socks[s].lent || w.socks[s].pass || w.socks[s].lost || w.socks[s].tls.len() > 0 || w.socks[s].outer.len() > 0 || w.socks[s].paid != 0 || w.socks[s].mark.is_some() { return false }
     if w.socks[s].have > RING || w.socks[s].rcv != 0 || w.socks[o].snd != 0 { return false }
     w.socks[s].list.len() == 0 || w.socks[s].list[0].gifts.len() == 0
 }

@@ -175,10 +175,11 @@ fn tubs_in(mut w: World, x: u64, q: u64, n: u64) -> u64 needs { K, std.Unsafe } 
     let s = w.files[x].a
     if !w.hauls || w.socks[s].typ != 1 || w.socks[s].fam == VSOCK || w.socks[s].st != 2 || w.socks[s].tls.len() > 0 || w.pipes[q].packet { return 0 }
     if w.pipes[q].tubs.len() == 0 { pipe_shut(mut w, q); if waiting(w, q) > 0 { return 0 } }
+    let most = if w.socks[s].mark is .Some(m) { std.num.min(n, m.0.saturating_sub(w.socks[s].taken)) } else { n }
     let got: u64 = 0
-    while got < n && w.socks[s].list.len() > 0 && w.pipes[q].tubs.len() < 64 && w.socks[s].list[0].gifts.len() == 0 {
+    while got < most && w.socks[s].list.len() > 0 && w.pipes[q].tubs.len() < 64 && w.socks[s].list[0].gifts.len() == 0 {
         let a = w.socks[s].list[0].at
-        let k = std.num.min(w.socks[s].list[0].data.len() - a, n - got)
+        let k = std.num.min(w.socks[s].list[0].data.len() - a, most - got)
         if a + k == w.socks[s].list[0].data.len() {
             if w.socks[s].list.try_remove(0) is .Some(m) { w.pipes[q].tubs.push(Tub { data: move m.data, at: a }) }
         } else {

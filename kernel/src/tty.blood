@@ -128,6 +128,11 @@ fn tty_door(mut w: World, t: Walked) -> u32 needs { K, std.Unsafe } {
     for x in w.pts { if x.dir == to { return x.mx } }
     0
 }
+/// The mount terminal `y` is seen through by who has its ptmx from mount `m`: the devpts mounted in there, or `m` itself.
+fn pts_beside(w: World, y: u64, m: u32) -> u32 {
+    if m != 0 { for k in 1..w.mnts.len() { if w.mnts[k].live && w.mnts[k].up == m && w.mnts[k].root == w.ttys[y].dir { return k.to_u32() } } }
+    m
+}
 fn tty_open_master(mut w: World, ino: u32, keep: u32, cloexec: bool) -> i64 needs { K, std.Unsafe } {
     let mx = if w.door != 0 { w.door } else { ino }
     w.door = 0
@@ -420,7 +425,7 @@ fn tty_ioctl(mut w: World, f: u64, c: u64, v: u64, fd: u64) -> i64 needs { K, st
             0x80045430 => return if put32(mut w, v, w.ttys[y].num) { 0 } else { -14 },
             0x40045431 => { let .Some(x) = get32(mut w, v) else { return -14 }; w.ttys[y].locked = x != 0; return 0 }
             0x80045439 => return if put32(mut w, v, if w.ttys[y].locked { 1 } else { 0 }) { 0 } else { -14 },
-            0x5441 => { let i = w.ttys[y].ino; let was = w.ttys[y].locked; w.ttys[y].locked = false; hold_ino(mut w, i); let rc = tty_open(mut w, y, i, v.to_u32(), v.to_u32() & 3 | v.to_u32() & O_NONBLOCK | 0x20000); release_ino(mut w, i); w.ttys[y].locked = was; if rc >= 0 { let n = open_of(w, rc.to_u64()); w.files[n].m = w.files[f].m }; return rc }
+            0x5441 => { let i = w.ttys[y].ino; let was = w.ttys[y].locked; w.ttys[y].locked = false; hold_ino(mut w, i); let rc = tty_open(mut w, y, i, v.to_u32(), v.to_u32() & 3 | v.to_u32() & O_NONBLOCK | 0x20000); release_ino(mut w, i); w.ttys[y].locked = was; if rc >= 0 { let n = open_of(w, rc.to_u64()); w.files[n].m = pts_beside(w, y, w.files[f].m) }; return rc }
             0x5420 => { let .Some(x) = get32(mut w, v) else { return -14 }; w.ttys[y].packet = x != 0; return 0 }
             _ => {}
         }

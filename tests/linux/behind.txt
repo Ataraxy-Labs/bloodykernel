@@ -1,0 +1,9 @@
+at first True
+ten megabytes, read by the kilobyte: few calls True
+one byte behind them goes at once 1
+all came True b'y'
+full: edge True
+a little read: False True
+all read: True 1 0
+exactly full, one byte more: 1
+and it does end

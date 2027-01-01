@@ -1,0 +1,42 @@
+== apart
+nothing ('poll', 0, 'mark', 0, 'waiting', 0) EINVAL
+hello ('poll', 67, 'mark', 0, 'waiting', 4) b'hell' ('poll', 2, 'mark', 1, 'waiting', 0)
+ urgent b'o' b'o' EINVAL ('poll', 0, 'mark', 1, 'waiting', 0) EAGAIN ('poll', 0, 'mark', 0, 'waiting', 0)
+ more ('poll', 65, 'mark', 0, 'waiting', 4) b'more' ('poll', 0, 'mark', 0, 'waiting', 0)
+three ('poll', 67, 'mark', 0, 'waiting', 6) peek b'onetwo' read b'onetwo' ('poll', 67, 'mark', 1, 'waiting', 0) peek b'three' read b'th' ('poll', 65, 'mark', 0, 'waiting', 3) EINVAL b'ree'
+alone ('poll', 67, 'mark', 0, 'waiting', 3) b'on' ('poll', 67, 'mark', 0, 'waiting', 1) b'e' ('poll', 2, 'mark', 1, 'waiting', 0) EAGAIN
+ behind EINVAL ('poll', 0, 'mark', 0, 'waiting', 0)
+only that ('poll', 2, 'mark', 1, 'waiting', 0) EAGAIN ('poll', 0, 'mark', 0, 'waiting', 0) EINVAL ('poll', 0, 'mark', 0, 'waiting', 0)
+urgent first b'!' ('poll', 65, 'mark', 0, 'waiting', 2) b'ab' ('poll', 65, 'mark', 1, 'waiting', 0) b'cd' ('poll', 0, 'mark', 0, 'waiting', 0)
+not taken b'ab' b'cd' ('poll', 0, 'mark', 0, 'waiting', 0) EINVAL
+all of it b'ab' ('poll', 67, 'mark', 1, 'waiting', 0) b'cd'
+ end b'' EINVAL
+waits for all b'ab' b'cd' b''
+long 140000 never over the mark True
+by readv [6, 5, 'EAGAIN'] recvmsg ('poll', 0, 'mark', 0, 'waiting', 0)
+by splice [6] ('poll', 67, 'mark', 1, 'waiting', 0)
+two of them ('poll', 67, 'mark', 0, 'waiting', 7) b'B' b'oneAtwo' ('poll', 67, 'mark', 1, 'waiting', 0) b'three'
+ the first one taken b'A' ('poll', 67, 'mark', 0, 'waiting', 7) b'oneAtwo' b'B' EAGAIN
+ the reader right before it b'one' ('poll', 67, 'mark', 0, 'waiting', 3) b'two' b'B' EAGAIN
+epoll [1] [3] []
+== among the others
+nothing ('poll', 0, 'mark', 0, 'waiting', 0) EINVAL
+hello ('poll', 67, 'mark', 0, 'waiting', 5) b'hell' ('poll', 67, 'mark', 1, 'waiting', 1)
+ urgent EINVAL EINVAL EINVAL ('poll', 67, 'mark', 1, 'waiting', 1) b'o' ('poll', 0, 'mark', 0, 'waiting', 0)
+ more ('poll', 65, 'mark', 0, 'waiting', 4) b'more' ('poll', 0, 'mark', 0, 'waiting', 0)
+three ('poll', 67, 'mark', 0, 'waiting', 12) peek b'onetwo' read b'onetwo' ('poll', 67, 'mark', 1, 'waiting', 6) peek b'!three' read b'!t' ('poll', 65, 'mark', 0, 'waiting', 4) EINVAL b'hree'
+alone ('poll', 67, 'mark', 0, 'waiting', 4) b'on' ('poll', 67, 'mark', 0, 'waiting', 2) b'e' ('poll', 67, 'mark', 1, 'waiting', 1) b'!'
+ behind EINVAL ('poll', 0, 'mark', 0, 'waiting', 0)
+only that ('poll', 67, 'mark', 1, 'waiting', 1) b'!' ('poll', 0, 'mark', 0, 'waiting', 0) EINVAL ('poll', 0, 'mark', 0, 'waiting', 0)
+urgent first EINVAL ('poll', 67, 'mark', 0, 'waiting', 5) b'ab' ('poll', 67, 'mark', 1, 'waiting', 3) b'!cd' ('poll', 0, 'mark', 0, 'waiting', 0)
+not taken b'ab' b'!cd' ('poll', 0, 'mark', 0, 'waiting', 0) EINVAL
+all of it b'ab' ('poll', 67, 'mark', 1, 'waiting', 3) b'!c'
+ end b'd' EINVAL
+waits for all b'ab' b'!cd' b''
+long 140001 never over the mark True
+by readv [6, 6, 'EAGAIN'] recvmsg ('poll', 0, 'mark', 0, 'waiting', 0)
+by splice [6] ('poll', 67, 'mark', 1, 'waiting', 6)
+two of them ('poll', 67, 'mark', 0, 'waiting', 13) EINVAL b'oneAtwo' ('poll', 67, 'mark', 1, 'waiting', 6) b'Bthree'
+ the first one taken EINVAL ('poll', 67, 'mark', 0, 'waiting', 8) b'oneAtwo' EINVAL b'B'
+ the reader right before it b'one' ('poll', 67, 'mark', 0, 'waiting', 5) b'Atwo' EINVAL b'B'
+epoll [1] [3] []

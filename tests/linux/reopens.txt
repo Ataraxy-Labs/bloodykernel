@@ -1,0 +1,14 @@
+user 0 number of the master True of the slave ENOTTY
+ owner True
+ lock seen from the slave ENOTTY packets ENOTTY
+ again opened
+ says b'hi\r\n'
+ slave file True True True
+user 1000 number of the master True of the slave ENOTTY
+ owner True
+ lock seen from the slave ENOTTY packets ENOTTY
+ again opened
+ says b'hi\r\n'
+ slave file True True True
+through /ptmx 0o20620 named /tmp/dev/pts/0 there True ttyname /tmp/dev/pts/0
+through /pts/ptmx 0o20620 named /tmp/dev/pts/1 there True ttyname /tmp/dev/pts/1
