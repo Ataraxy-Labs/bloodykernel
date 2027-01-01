@@ -14,7 +14,7 @@ fn sig_read(mut w: World, f: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe 
         let x = take_signal(mut w, t, s)
         let q = w.small + 1024
         let _ = K.fill(q, 0, 128)
-        w32(q, s); w32(q + 8, x.code.to_u32()); w32(q + 12, info_pid(w, x)); w32(q + 40, x.value.to_u32()); w32(q + 44, x.value.to_u32()); w64(q + 48, x.value)
+        w32(q, s); w32(q + 8, x.code.to_u32()); w32(q + 12, info_pid(w, x)); w32(q + 16, info_uid(w, x)); w32(q + 40, x.value.to_u32()); w32(q + 44, x.value.to_u32()); w64(q + 48, x.value)
         if !to_user(mut w, va.wrapping_add(done), q, 128) { return -14 }
         done += 128
     }

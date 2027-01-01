@@ -19,7 +19,7 @@ fn watcher_told(mut w: World, by: u32, code: i32, pid: u32, value: u32) {
     w.events += 1
     if proc_index(w, by) is .Some(q) {
         let a = w.procs[q].acts[17]
-        if a.handler != 1 && (a.flags & 1 == 0 || code < 4) { signal_proc(mut w, q, Info { sig: 17, code, pid, value: value.to_u64(), addr: 0 }) }
+        if a.handler != 1 && (a.flags & 1 == 0 || code < 4) { let uid = if proc_with(w, pid) is .Some(i) { w.procs[i].uid } else { 0 }; signal_proc(mut w, q, Info { sig: 17, code, pid, value: value.to_u64(), addr: 0, uid }) }
     }
 }
 /// Stops a watched task here. False when nobody watches.
@@ -40,7 +40,7 @@ fn event(mut w: World, t: u64, kind: u32, msg: u64, phase: u8) -> bool {
     if w.tasks[t].by == 0 { return false }
     w.tasks[t].msg = msg
     let pid = w.tasks[t].tid
-    park(mut w, t, 5 | kind << 8, phase, .Some(Info { sig: 5, code: (5 | kind << 8).to_i32(), pid, value: 0, addr: 0 }))
+    park(mut w, t, 5 | kind << 8, phase, .Some(Info { sig: 5, code: (5 | kind << 8).to_i32(), pid, value: 0, addr: 0, uid: w.procs[w.tasks[t].proc].uid }))
 }
 fn wants(w: World, t: u64, kind: u32) -> bool { w.tasks[t].by != 0 && w.tasks[t].opts >> kind & 1 != 0 }
 fn call_stop(mut w: World, enter: bool) needs { K, std.Unsafe } {
@@ -50,7 +50,7 @@ fn call_stop(mut w: World, enter: bool) needs { K, std.Unsafe } {
     let code: u32 = if w.tasks[t].opts & 1 != 0 { 0x85 } else { 5 }
     let pid = w.tasks[t].tid
     w.tasks[t].msg = if enter { 1 } else { 2 }
-    let _ = park(mut w, t, code, if enter { PH_ENTER } else { PH_LEAVE }, .Some(Info { sig: 5, code: code.to_i32(), pid, value: 0, addr: 0 }))
+    let _ = park(mut w, t, code, if enter { PH_ENTER } else { PH_LEAVE }, .Some(Info { sig: 5, code: code.to_i32(), pid, value: 0, addr: 0, uid: w.procs[w.tasks[t].proc].uid }))
 }
 
 /// A watched task is about to go on. True when the main loop has to look again.
@@ -106,7 +106,7 @@ fn trace_trap(mut w: World) -> bool needs { K, std.Unsafe } {
         let s = if h == 0 { 5 } else { h }
         let pid = w.tasks[t].tid
         w.tasks[t].msg = 0
-        return park(mut w, t, s | 128 << 8, PH_PLAIN, .Some(Info { sig: s, code: (s | 128 << 8).to_i32(), pid, value: 0, addr: 0 }))
+        return park(mut w, t, s | 128 << 8, PH_PLAIN, .Some(Info { sig: s, code: (s | 128 << 8).to_i32(), pid, value: 0, addr: 0, uid: w.procs[w.tasks[t].proc].uid }))
     }
     if h == 0 { return false }
     park(mut w, t, h, PH_PLAIN, .None)
@@ -381,7 +381,7 @@ fn info_fill(mut w: World, x: Info) needs { K, std.Unsafe } {
     let s = w.small + 1024
     let _ = K.fill(s, 0, 128)
     w32(s, x.sig); w32(s + 8, x.code.to_u32())
-    if x.addr != 0 || ((x.sig == 11 || x.sig == 7) && x.code > 0 && x.code < 128) { w64(s + 16, x.addr) } else { w32(s + 16, x.pid); if x.sig == 17 || x.code < 0 { w64(s + 24, x.value) } }
+    if x.addr != 0 || ((x.sig == 11 || x.sig == 7) && x.code > 0 && x.code < 128) { w64(s + 16, x.addr) } else { w32(s + 16, x.pid); w32(s + 20, info_uid(w, x)); if x.sig == 17 || x.code < 0 { w64(s + 24, x.value) } }
     if x.sig == 31 && x.code > 0 { trap_told(s, x.value) }
 }
 fn info_out(mut w: World, va: u64, x: Info) -> bool needs { K, std.Unsafe } { info_fill(mut w, x); to_user(mut w, va, w.small + 1024, 128) }
@@ -472,7 +472,7 @@ fn sys_ptrace(mut w: World, op: u64, id: u64, addr: u64, data: u64) -> i64 needs
             let code = r32(s + 8).to_i32()
             let sig = r32(s)
             let faulty = code > 0 && code < 128 && (sig == 11 || sig == 7 || sig == 5 || sig == 4 || sig == 8)
-            w.tasks[i].said = .Some(Info { sig, code, pid: if faulty { 0 } else { r32(s + 16) }, value: if faulty { 0 } else { r64(s + 24) }, addr: if faulty { r64(s + 16) } else { 0 } })
+            w.tasks[i].said = .Some(Info { sig, code, pid: if faulty { 0 } else { r32(s + 16) }, uid: if faulty { 0 } else { uid_real(w, r32(s + 20)) }, value: if faulty { 0 } else { r64(s + 24) }, addr: if faulty { r64(s + 16) } else { 0 } })
             0
         }
         0x4209 => {

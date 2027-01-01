@@ -152,7 +152,7 @@ fn ip_here(mut w: World, ns: u32, src: Ad, dst: Ad, proto: u32, head: Vec<u8>, d
         if n < 8 || n > d.len() { return }
         let from_ = Ad { port: be(d, 0, 2).to_u32(), ..src }; let to = Ad { port: be(d, 2, 2).to_u32(), ..dst }
         if vx_take(mut w, ns, from_, to, d[8..n]) { return }
-        if who_hears(w, ns, 2, to, from_) is .Some(q) { give_packet(mut w, q, from_, to, d[8..n].to_vec()) } else { unreachable(mut w, ns, src, dst, 3, head, d) }
+        if who_hears(w, ns, 2, to, from_) is .Some(q) { let m = d[8..n].to_vec(); give_packet(mut w, steered(w, q, m), from_, to, m) } else { unreachable(mut w, ns, src, dst, 3, head, d) }
         return
     }
     if !heard && proto != 6 { unreachable(mut w, ns, src, dst, 2, head, d) }

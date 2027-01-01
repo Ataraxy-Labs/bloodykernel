@@ -263,7 +263,7 @@ fn sys_sigtimedwait(mut w: World, set: u64, info: u64, time: u64) -> i64 needs {
         if info != 0 {
             let b = w.small + 512
             let _ = K.fill(b, 0, 128)
-            w32(b, s); w32(b + 8, x.code.to_u32()); if s == 31 && x.code == 1 { w64(b + 16, x.addr); trap_told(b, x.value) } else { w32(b + 16, info_pid(w, x)); w64(b + 24, x.value) }
+            w32(b, s); w32(b + 8, x.code.to_u32()); if s == 31 && x.code == 1 { w64(b + 16, x.addr); trap_told(b, x.value) } else { w32(b + 16, info_pid(w, x)); w32(b + 20, info_uid(w, x)); w64(b + 24, x.value) }
             if !to_user(mut w, info, b, 128) { return -14 }
         }
         return s.to_i64()
@@ -588,12 +588,12 @@ fn call(mut w: World, nr: u64) -> i64 needs { K, std.Unsafe } {
                 if !may_signal(w, w.tasks[i].proc, s) { return -1 }
                 if shielded(w, w.tasks[i].proc, s) { return 0 }
                 if s >= 32 && queue_full(w, w.tasks[i].proc) { return -11 }
-                if s != 0 { let mine = w.procs[p].pid; signal_with(mut w, i, Info { sig: s, code: -6, pid: mine, value: 0, addr: 0 }); give_way(mut w) }
+                if s != 0 { let mine = w.procs[p].pid; signal_with(mut w, i, Info { sig: s, code: -6, pid: mine, value: 0, addr: 0, uid: w.procs[p].uid }); give_way(mut w) }
                 return 0
             }
             if proc_index(w, id).is_some() { 0 } else { -3 }
         }
-        138 => { let .Some(code) = get32(mut w, c.wrapping_add(8)) else { return -14 }; let .Some(v) = get64(mut w, c.wrapping_add(24)) else { return -14 }; if (code.to_i32() >= 0 || code.to_i32() == -6) && a.to_u32() != w.procs[p].pid { return -1 }; if proc_with(w, a.to_u32()) is .Some(i) { if b > 64 { return -22 }; if !may_signal(w, i, b.to_u32()) { return -1 }; let mine = w.procs[p].pid; if b != 0 && !shielded(w, i, b.to_u32()) { if b >= 32 && queue_full(w, i) { return -11 }; signal_proc(mut w, i, Info { sig: b.to_u32(), code: code.to_i32(), pid: mine, value: v, addr: 0 }) }; 0 } else { -3 } }
+        138 => { let .Some(code) = get32(mut w, c.wrapping_add(8)) else { return -14 }; let .Some(by) = get32(mut w, c.wrapping_add(20)) else { return -14 }; let .Some(v) = get64(mut w, c.wrapping_add(24)) else { return -14 }; if (code.to_i32() >= 0 || code.to_i32() == -6) && a.to_u32() != w.procs[p].pid { return -1 }; if proc_with(w, a.to_u32()) is .Some(i) { if b > 64 { return -22 }; if !may_signal(w, i, b.to_u32()) { return -1 }; let mine = w.procs[p].pid; if b != 0 && !shielded(w, i, b.to_u32()) { if b >= 32 && queue_full(w, i) { return -11 }; signal_proc(mut w, i, Info { sig: b.to_u32(), code: code.to_i32(), pid: mine, value: v, addr: 0, uid: uid_real(w, by) }) }; 0 } else { -3 } }
         132 => {
             let sp = r64(w.c.frame + F_SP)
             let on = w.tasks[t].alt_flags & 0x80000002 == 0 && sp > w.tasks[t].alt && sp - w.tasks[t].alt <= w.tasks[t].alt_size

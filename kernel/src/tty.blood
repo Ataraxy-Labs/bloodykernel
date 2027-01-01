@@ -20,7 +20,7 @@ fn stops(s: u32) -> bool { s >= 19 && s <= 22 }
 fn tell_parent(mut w: World, p: u64, code: i32, value: u32) {
     let up = w.procs[p].ppid
     if up == 0 { return }
-    if proc_index(w, up) is .Some(q) { if q == 0 { return }; let a = w.procs[q].acts[17]; let pid = w.procs[p].pid; w.events += 1; if a.flags & 1 == 0 && a.handler != 1 { signal_proc(mut w, q, Info { sig: 17, code, pid, value: value.to_u64(), addr: 0 }) } }
+    if proc_index(w, up) is .Some(q) { if q == 0 { return }; let a = w.procs[q].acts[17]; let pid = w.procs[p].pid; w.events += 1; if a.flags & 1 == 0 && a.handler != 1 { signal_proc(mut w, q, Info { sig: 17, code, pid, value: value.to_u64(), addr: 0, uid: w.procs[p].uid }) } }
 }
 fn hold_proc(mut w: World, p: u64, s: u32) {
     w.poke = true

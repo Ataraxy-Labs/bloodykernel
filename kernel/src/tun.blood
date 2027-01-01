@@ -306,7 +306,7 @@ fn packet_in(mut w: World, n: u64, ix: u32, p: Vec<u8>) needs { K, std.Unsafe } 
     if proto == 17 && ports {
         // an answer to something that went out with another address
         if flow_back(w, n.to_u32(), Ad { port: be(d, 2, 2).to_u32(), ..dst }, Ad { port: be(d, 0, 2).to_u32(), ..src }) is .Some(x) {
-            if !same_ad(x.from_, Ad { port: be(d, 2, 2).to_u32(), ..dst }) { if who_hears(w, x.net, 2, x.from_, x.to) is .Some(q) { let m = be(d, 4, 2); if m >= 8 && m <= d.len() { give_packet(mut w, q, x.to, x.from_, d[8..m].to_vec()) } }; return }
+            if !same_ad(x.from_, Ad { port: be(d, 2, 2).to_u32(), ..dst }) { if who_hears(w, x.net, 2, x.from_, x.to) is .Some(q) { let m = be(d, 4, 2); if m >= 8 && m <= d.len() { let b = d[8..m].to_vec(); give_packet(mut w, steered(w, q, b), x.to, x.from_, b) } }; return }
         }
     }
     let q = Pkt { proto, src: Ad { port: if ports { be(d, 0, 2).to_u32() } else { 0 }, ..src }, dst: Ad { port: if ports { be(d, 2, 2).to_u32() } else { 0 }, ..dst } }

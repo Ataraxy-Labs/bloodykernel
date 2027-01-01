@@ -338,7 +338,7 @@ fn mq_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64
         w.events += 1
         if first && w.posts[q].tell != 0 {
             let to = w.posts[q].tell; let s = w.posts[q].tell_sig; let v = w.posts[q].tell_value; w.posts[q].tell = 0; post_word(mut w, q, 1)
-            if s != 0 { if proc_index(w, to) is .Some(i2) { let mine = w.procs[p].pid; signal_proc(mut w, i2, Info { sig: s, code: -3, pid: mine, value: v, addr: 0 }) } }
+            if s != 0 { if proc_index(w, to) is .Some(i2) { let mine = w.procs[p].pid; signal_proc(mut w, i2, Info { sig: s, code: -3, pid: mine, value: v, addr: 0, uid: w.procs[p].uid }) } }
         }
         return 0
     }
@@ -490,14 +490,15 @@ fn late_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u
             } else { let rc = pidfd_proc(w, a, mut i); if rc < 0 { return rc } }
             if b > 64 { return -22 }
             if w.procs[i].state == 2 { return -3 }
-            let x = Info { sig: b.to_u32(), code: 0, pid: w.procs[p].pid, value: 0, addr: 0 }
+            let x = Info { sig: b.to_u32(), code: 0, pid: w.procs[p].pid, value: 0, addr: 0, uid: w.procs[p].uid }
             if c != 0 {
                 let .Some(s) = get32(mut w, c) else { return -14 }
                 let .Some(code) = get32(mut w, c.wrapping_add(8)) else { return -14 }
                 let .Some(v) = get64(mut w, c.wrapping_add(24)) else { return -14 }
                 if s != x.sig { return -22 }
                 if i != p && (code.to_i32() >= 0 || code.to_i32() == -6) { return -1 }
-                x.code = code.to_i32(); x.value = v
+                let .Some(by) = get32(mut w, c.wrapping_add(20)) else { return -14 }
+                x.code = code.to_i32(); x.value = v; x.uid = uid_real(w, by)
             }
             if !may_signal(w, i, x.sig) { return -1 }
             if b != 0 { signal_proc(mut w, i, x) }
@@ -523,13 +524,14 @@ fn late_call(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u
         162 => set_name(mut w, a, b, true),
         240 => {
             let .Some(code) = get32(mut w, d.wrapping_add(8)) else { return -14 }
+            let .Some(by) = get32(mut w, d.wrapping_add(20)) else { return -14 }
             let .Some(v) = get64(mut w, d.wrapping_add(24)) else { return -14 }
             if c > 64 || a.to_i32() <= 0 || b.to_i32() <= 0 { return -22 }
             if a.to_u32() != w.procs[p].pid && (code.to_i32() >= 0 || code.to_i32() == -6) { return -1 }
             for i in 0..w.tasks.len() { if w.tasks[i].tid == b.to_u32() && w.tasks[i].state != 2 && w.procs[w.tasks[i].proc].pid == a.to_u32() {
                 if !may_signal(w, w.tasks[i].proc, c.to_u32()) { return -1 }
                 if c >= 32 && queue_full(w, w.tasks[i].proc) { return -11 }
-                if c != 0 { let mine = w.procs[p].pid; signal_with(mut w, i, Info { sig: c.to_u32(), code: code.to_i32(), pid: mine, value: v, addr: 0 }) }
+                if c != 0 { let mine = w.procs[p].pid; signal_with(mut w, i, Info { sig: c.to_u32(), code: code.to_i32(), pid: mine, value: v, addr: 0, uid: uid_real(w, by) }) }
                 return 0
             } }
             -3

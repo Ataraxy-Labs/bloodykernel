@@ -524,7 +524,7 @@ fn udp_heads(w: World, s: u64, from_: Ad, to: Ad, n: u64) -> (Vec<u8>, Vec<u8>) 
     put_be(mut own, word_sum(ends, 17 + n + 8), 2)
     (front, own)
 }
-/// SO_ATTACH_FILTER and SO_DETACH_FILTER.
+/// SO_ATTACH_FILTER and SO_DETACH_FILTER, and SO_ATTACH_REUSEPORT_CBPF.
 fn sieve_set(mut w: World, s: u64, name: u64, va: u64, n: u64) -> i64 needs { K, std.Unsafe } {
     if name == 27 { if opt_on(w, s, 1, 44) { return -1 }; if w.socks[s].filter.len() == 0 && w.socks[s].prog == 0 { return -2 }; w.socks[s].filter = []; w.socks[s].prog = 0; return 0 }
     if name == 50 {
@@ -547,6 +547,7 @@ fn sieve_set(mut w: World, s: u64, name: u64, va: u64, n: u64) -> i64 needs { K,
     let code: Vec<u64> = []
     for i in 0..many { let .Some(v) = get64(mut w, at_.wrapping_add(i * 8)) else { return -14 }; code.push(v) }
     if !sieve_ok(code) { return -22 }
+    if name == 51 { if !w.socks[s].reuse_port || w.socks[s].bound && w.socks[s].asked & 4 == 0 { return -22 }; team_steer(mut w, s, code); return 0 }
     w.socks[s].filter = move code
     w.socks[s].prog = 0
     0

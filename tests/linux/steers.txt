@@ -1,0 +1,69 @@
+udp not shared, not bound EINVAL
+udp shared, not bound ok
+udp not shared, bound EINVAL
+udp shared after bound EINVAL
+udp bound, not listening ok
+udp bad code EINVAL no end EINVAL empty EINVAL short EINVAL
+udp nothing to take away ENOENT
+tcp not shared, not bound EINVAL
+tcp shared, not bound ok
+tcp not shared, bound EINVAL
+tcp shared after bound EINVAL
+tcp bound, not listening ok
+tcp bad code EINVAL no end EINVAL empty EINVAL short EINVAL
+tcp nothing to take away ENOENT
+unix EINVAL
+udp always 0 ok [12, 0, 0, 0]
+udp always 1 ok [0, 12, 0, 0]
+udp always 2 ok [0, 0, 12, 0]
+udp always 3 ok [0, 0, 0, 12]
+udp beyond the last ok 60
+udp always 1 ok [0, 0, 5]
+udp one more [0, 0, 5, 0] ok [0, 0, 0, 5]
+udp taken away ok 90 True
+udp first byte ok
+2 [0, 0, 3, 0]
+0 [3, 0, 0, 0]
+3 [0, 0, 0, 3]
+1 [0, 3, 0, 0]
+udp length ok
+[[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+udp nothing to read ok
+[2, 0, 0, 0]
+udp processor ok
+[4, 0, 0, 0]
+tcp always 0 ok [12, 0, 0, 0]
+tcp always 1 ok [0, 12, 0, 0]
+tcp always 2 ok [0, 0, 12, 0]
+tcp always 3 ok [0, 0, 0, 12]
+tcp beyond the last ok 60
+tcp always 1 ok [0, 0, 5]
+tcp one more [0, 0, 5, 0] ok [0, 0, 0, 5]
+tcp taken away ok 90 True
+udp6 always 0 ok [12, 0, 0, 0]
+udp6 always 1 ok [0, 12, 0, 0]
+udp6 always 2 ok [0, 0, 12, 0]
+udp6 always 3 ok [0, 0, 0, 12]
+udp6 beyond the last ok 60
+udp6 always 1 ok [0, 0, 5]
+udp6 one more [0, 0, 5, 0] ok [0, 0, 0, 5]
+udp6 taken away ok 90 True
+udp6 first byte ok
+2 [0, 0, 3, 0]
+0 [3, 0, 0, 0]
+3 [0, 0, 0, 3]
+1 [0, 3, 0, 0]
+udp6 length ok
+[[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+udp6 nothing to read ok
+[2, 0, 0, 0]
+udp6 processor ok
+[4, 0, 0, 0]
+tcp6 always 0 ok [12, 0, 0, 0]
+tcp6 always 1 ok [0, 12, 0, 0]
+tcp6 always 2 ok [0, 0, 12, 0]
+tcp6 always 3 ok [0, 0, 0, 12]
+tcp6 beyond the last ok 60
+tcp6 always 1 ok [0, 0, 5]
+tcp6 one more [0, 0, 5, 0] ok [0, 0, 0, 5]
+tcp6 taken away ok 90 True

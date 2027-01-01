@@ -37,12 +37,14 @@ pub struct Sock {
     fresh: bool = false
     /// a connect that found the listener's queue full: the listener, and what the two ends are called there
     knocks: Option<(u64, Ad, Ad)> = .None
-    /// asked: what bind named itself, 1 the port and 2 the address; the rest is given up when the socket lets go of its other end
+    /// asked: what bind named itself, 1 the port and 2 the address; the rest is given up when the socket lets go of its other end. 4: it shared its port (SO_REUSEPORT) by then
     /// bytes that wait for more (MSG_MORE, TCP_CORK, UDP_CORK): until when, and where a datagram is to go
     held: Vec<u8>, held_until: u64 = 0, held_on: bool = false, held_to: Vec<u8>
     asked: u8 = 0, bound: bool = false, me: Ad = Ad {}, to: Ad = Ad {}
     name: Vec<u8>, peer_name: Vec<u8>, ino: u32 = 0
     v6only: bool = false, reuse: bool = false, reuse_port: bool = false, pass: bool = false, urgent: Option<u8> = .None
+    /// its place among those that share its port, from 1, and the filter all of them have that says who gets what (SO_ATTACH_REUSEPORT_CBPF)
+    place: u32 = 0, steer: Vec<u64>
     /// where the urgent byte was among all that ever came (`taken` counts the same way), and the byte: known until something behind it is read, also once the byte itself is taken
     mark: Option<(u64, u8)> = .None
     opts: Vec<(u64, u64, u64)> // which, value, second value
@@ -72,7 +74,7 @@ pub struct Got { any: bool = false, ad: Ad = Ad {}, dst: Ad = Ad {}, name: Vec<u
 fn got_none() -> Got { Got { name: [], gifts: [] } }
 
 fn so_new(mut w: World, fam: u32, typ: u32, proto: u32) -> u64 {
-    let s = Sock { fam, typ, proto, list: [], held: [], held_to: [], name: [], peer_name: [], opts: [], came: [], outer: [], filter: [], tls: [], me: any_of(fam), uid: w.procs[me(w)].euid, gid: w.procs[me(w)].egid, ns: my_net(w), by: w.procs[me(w)].pid, home: w.procs[me(w)].own.group }
+    let s = Sock { fam, typ, proto, list: [], held: [], held_to: [], name: [], peer_name: [], opts: [], came: [], outer: [], filter: [], steer: [], tls: [], me: any_of(fam), uid: w.procs[me(w)].euid, gid: w.procs[me(w)].egid, ns: my_net(w), by: w.procs[me(w)].pid, home: w.procs[me(w)].own.group }
     if w.lr.on { s.lrun = w.tasks[w.cur].lrun; s.ltid = w.tasks[w.cur].tid }
     for i in 0..w.socks.len() { if !w.socks[i].live { let t = w.socks[i].total; let had = w.socks[i].taken; w.socks[i] = move s; w.socks[i].total = t + 1; w.socks[i].taken = had + (1 << 32); return i } }
     w.socks.push(move s)
@@ -93,6 +95,7 @@ fn my_who(w: World) -> Cred { let p = me(w); Cred { pid: w.procs[p].pid, uid: w.
 
 /// The last descriptor of a socket was closed, or a connection nobody took is given up.
 fn so_close(mut w: World, s: u64) needs { K, std.Unsafe } {
+    team_leave(mut w, s)
     if w.socks[s].fam == VSOCK { vs_close(mut w, s) }
     if w.socks[s].outer.len() > 0 { vx_closed(mut w, s) }
     w.socks[s].tls = [] // a record that waited for more (MSG_MORE) goes with it, as on Linux
@@ -229,6 +232,38 @@ fn who_hears(w: World, ns: u32, typ: u32, to: Ad, from_: Ad) -> Option<u64> {
     let h = (from_.lo ^ from_.hi ^ from_.port.to_u64() << 32 ^ to.port.to_u64()).wrapping_mul(0x9e3779b97f4a7c15)
     h = (h ^ h >> 32).wrapping_mul(0x9e3779b97f4a7c15)
     .Some(all[(h >> 32) % all.len()])
+}
+
+/// Whether socket `i` is one of those that share the port of `s`, itself too.
+fn team_mate(w: World, s: u64, i: u64) -> bool {
+    let (a, b) = (w.socks[s].me, w.socks[i].me)
+    w.socks[i].live && w.socks[i].place != 0 && w.socks[i].ns == w.socks[s].ns && w.socks[i].typ == w.socks[s].typ && w.socks[i].fam == w.socks[s].fam && w.socks[i].uid == w.socks[s].uid && w.socks[i].v6only == w.socks[s].v6only && a.hi == b.hi && a.lo == b.lo && a.port == b.port
+}
+/// Comes last among those that share its port, and has their filter.
+fn team_join(mut w: World, s: u64) {
+    if !w.socks[s].reuse_port || w.socks[s].place != 0 || !fam_ip(w.socks[s].fam) { return }
+    let last: u32 = 0
+    for i in 0..w.socks.len() { if i != s && team_mate(w, s, i) && w.socks[i].place > last { if last == 0 { w.socks[s].steer = w.socks[i].steer.clone() }; last = w.socks[i].place } }
+    w.socks[s].place = last + 1
+}
+/// The last of them takes the place of one that goes, as on Linux.
+fn team_leave(mut w: World, s: u64) {
+    let was = w.socks[s].place
+    if was == 0 { return }
+    let last = s
+    for i in 0..w.socks.len() { if team_mate(w, s, i) && w.socks[i].place > w.socks[last].place { last = i } }
+    w.socks[last].place = was
+    w.socks[s].place = 0
+}
+fn team_steer(mut w: World, s: u64, code: Vec<u64>) { w.socks[s].steer = code.clone(); if w.socks[s].place != 0 { for i in 0..w.socks.len() { if team_mate(w, s, i) { w.socks[i].steer = code.clone() } } } }
+/// What came for `q` goes to the one its filter names by place. One that names nobody leaves it where it is.
+fn steered(w: World, q: u64, d: Vec<u8>) -> u64 {
+    if w.socks[q].steer.len() == 0 || w.socks[q].st == 2 { return q }
+    let code = w.socks[q].steer.clone()
+    for i in 0..code.len() { if code[i] & 0xffff == 0x20 && code[i] >> 32 == 0xfffff024 { code[i] = w.who << 32 } } // the number of the processor
+    let k = sieve(code, d, 0, (0, 0, 0, 0), 0).to_u64() + 1
+    for i in 0..w.socks.len() { if w.socks[i].place.to_u64() == k && team_mate(w, q, i) { return i } }
+    q
 }
 
 // ---- sending
@@ -482,7 +517,8 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
     let from_ = if !is_any(w.say.from_) { Ad { port: w.socks[s].me.port, ..w.say.from_ } } else if is_any(w.socks[s].me) { Ad { port: w.socks[s].me.port, ..src } } else { w.socks[s].me }
     if is_v4(from_) != is_v4(to) { return -101 }
     let .Some(d) = so_bytes(mut w, parts, own, 0, sum) else { return -14 }
-    if who_hears(w, ns, 2, to, from_) is .Some(q) {
+    if who_hears(w, ns, 2, to, from_) is .Some(q0) {
+        let q = steered(w, q0, d)
         let most: u64 = if w.socks[q].rcv != 0 { w.socks[q].rcv } else { SOCK_ROOM }
         if w.socks[q].rd || w.socks[q].have + w.socks[q].list.len() * 768 + sum > most { return sum.to_i64() } // lost, as it happens to UDP
         if w.socks[q].filter.len() > 0 || w.socks[q].prog != 0 { let h = udp_heads(w, s, from_, to, sum); if !sift(mut w, q, h.0, h.1, mut d, (if is_v4(to) { 0x800 } else { 0x86dd }, 0, 1, 772), 0) { return sum.to_i64() } }
@@ -657,7 +693,8 @@ fn udp_far(mut w: World, s: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, sum:
     }
     let .Some(d) = so_bytes(mut w, parts, own, 0, sum) else { return -14 }
     if w.vxs.len() + w.wgs.len() > 0 { w.pk_left = 4096; if vx_take(mut w, there.to_u32(), from_, dst, d) { return sum.to_i64() } }
-    if who_hears(w, there.to_u32(), 2, dst, from_) is .Some(q) {
+    if who_hears(w, there.to_u32(), 2, dst, from_) is .Some(q0) {
+        let q = steered(w, q0, d)
         let most: u64 = if w.socks[q].rcv != 0 { w.socks[q].rcv } else { SOCK_ROOM }
         if w.socks[q].rd || w.socks[q].have + w.socks[q].list.len() * 768 + sum > most { return sum.to_i64() }
         let h = hops_of(w, s, dst)
@@ -991,11 +1028,12 @@ fn so_bind(mut w: World, f: u64, s: u64, b: [u8], va: u64) -> i64 needs { K, std
     if !is_any(a) && !bare && !is_here(w, w.socks[s].ns, a) { return -99 }
     if a.port != 0 && !is_ping(w, s) && a.port.to_u64() < low_ports(w, net) && !right_in(w, w.sp.nets[net].owner, 10) { return -13 }
     if walled_in(w) && w.socks[s].typ == 1 && !wall_port(w, a.port.to_u64(), 1) { return -13 }
-    let asked: u8 = (if a.port != 0 { 1 } else { 0 }) | (if is_any(a) { 0 } else { 2 })
+    let asked: u8 = (if a.port != 0 { 1 } else { 0 }) | (if is_any(a) { 0 } else { 2 }) | (if w.socks[s].reuse_port { 4 } else { 0 })
     if a.port == 0 { a.port = any_port(mut w, s, a) } else if !is_ping(w, s) && (!port_free(w, s, a) || w.socks[s].typ == 2 && wg_has(w, w.socks[s].ns, a.port, NO_NET.to_u64())) { return -98 }
     w.socks[s].me = a
     w.socks[s].asked = asked
     w.socks[s].bound = true
+    if w.socks[s].typ == 2 { team_join(mut w, s) }
     0
 }
 /// The first port anybody may take. A container's own network lets everybody have all, a new one has Linux's 1024.
@@ -1149,7 +1187,8 @@ fn so_connect(mut w: World, f: u64, b: [u8], nb: bool) -> i64 needs { K, std.Uns
     if k != net.to_i64() && wg_behind(w, k.to_u32(), if far { p.src } else { from_ }) { return if nb { so_unheard(mut w, s, a, from_.port) } else { -110 } }
     let l = if far { who_hears(w, k.to_u32(), 1, p.dst, p.src) } else { who_hears(w, k.to_u32(), 1, a, from_) }
     if l.is_none() && w.net && k == 0 && net != 0 { return OUTSIDE } // the first network's own sockets are the Mac's
-    if l is .Some(q) {
+    if l is .Some(q0) {
+        let q = steered(w, q0, [])
         let full = w.socks[q].came.len() > w.socks[q].backlog
         if full && !nb {
             // Linux does not answer who finds the queue full, and he asks again until there is room or his time is over
@@ -1249,11 +1288,12 @@ fn so_set(mut w: World, s: u64, level: u64, name: u64, va: u64, n: u64) -> i64 n
             let n_ = w.socks[s].ns.to_u64()
             return so_tie(mut w, s, if name_ == "" { 0 } else if name_ == "lo" { 1 } else if link_named(w, n_, name_) is .Some(i) { w.sp.nets[n_].links[i].ix } else { return -19 })
         }
-        if name == 26 || name == 27 || name == 50 { return sieve_set(mut w, s, name, va, n) }
+        if name == 26 || name == 27 || name == 50 || name == 51 { return sieve_set(mut w, s, name, va, n) }
         if name == 44 && n >= 4 && opt_on(w, s, 1, 44) { let .Some(v) = get32(mut w, va) else { return -14 }; if v == 0 { return -1 } }
         if n < 4 { return -22 }
         let .Some(v) = get32(mut w, va) else { return -14 }
         if name == 62 { return so_tie(mut w, s, v) }
+        if name == 68 { if !w.socks[s].reuse_port { return -22 }; if w.socks[s].steer.len() == 0 { return -2 }; team_steer(mut w, s, []); return 0 }
         let of_net = w.sp.nets[w.socks[s].ns.to_u64()].owner
         if name == 1 && v != 0 && !right_in(w, 0, 12) { return -13 }
         if (name == 32 || name == 33) && !right_in(w, 0, 12) { return -1 }
@@ -1655,6 +1695,7 @@ fn so_call2(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u6
             if !w.socks[s].bound { let any = any_of(fam); let p = any_port(mut w, s, any); w.socks[s].me = Ad { port: p, ..any }; w.socks[s].bound = true }
             else if fam != UNIX { for i in 0..w.socks.len() { if i != s && w.socks[i].live && w.socks[i].ns == w.socks[s].ns && w.socks[i].st == 1 && w.socks[i].fam != UNIX && w.socks[i].me.port == w.socks[s].me.port && clash(w, s, w.socks[s].me, i) && !(w.socks[s].reuse_port && w.socks[i].reuse_port) { return -98 } } }
             w.socks[s].st = 1; w.socks[s].backlog = std.num.min(b & 0xffffffff, 4096); w.socks[s].other = my_who(w)
+            team_join(mut w, s)
             so_knocked(mut w, s)
             0
         }

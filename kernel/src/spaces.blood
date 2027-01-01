@@ -982,6 +982,8 @@ fn special_write(mut w: World, f: u64, b: [u8], n: u64) -> Option<i64> needs { K
 }
 
 @inline fn info_pid(w: World, x: Info) -> u32 { if x.code == -2 { x.pid } else { pid_seen(w, x.pid) } }
+/// The number of the user it is from, as the current program knows it. One from the kernel is from nobody: 0.
+@inline fn info_uid(w: World, x: Info) -> u32 { if x.code == -2 || x.pid == 0 { 0 } else { uid_seen(w, x.uid) } }
 fn cap_prctl(mut w: World, a: u64, b: u64, c: u64) -> i64 {
     let p = me(w)
     match a {

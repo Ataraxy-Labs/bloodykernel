@@ -1,0 +1,29 @@
+0 ended: told (17, 1, 0) waited (0, 1, 0, True)
+0 killed: told (17, 2, 0) waited (0, 2, 0, True)
+0 stopped: told (17, 5, 0) waited (0, 5, 0, True)
+0 goes on: told (17, 6, 0) waited (0, 6, 0, True)
+0 then ends (17, 2, 0) 15
+1234 ended: told (17, 1, 1234) waited (0, 1, 1234, True)
+1234 killed: told (17, 2, 1234) waited (0, 2, 1234, True)
+1234 stopped: told (17, 5, 1234) waited (0, 5, 1234, True)
+1234 goes on: told (17, 6, 1234) waited (0, 6, 1234, True)
+1234 then ends (17, 2, 1234) 15
+(1234, 1300, 1400) ended: told (17, 1, 1234) waited (0, 1, 1234, True)
+(1234, 1300, 1400) killed: told (17, 2, 1234) waited (0, 2, 1234, True)
+(1234, 1300, 1400) stopped: told (17, 5, 1234) waited (0, 5, 1234, True)
+(1234, 1300, 1400) goes on: told (17, 6, 1234) waited (0, 6, 1234, True)
+(1234, 1300, 1400) then ends (17, 2, 1234) 15
+0 kill (10, 0, 0)
+0 tgkill (10, -6, 0)
+0 pidfd (10, 0, 0)
+0 rt_sigqueueinfo (40, -1, 4321)
+0 rt_tgsigqueueinfo (40, -1, 4321)
+0 signalfd 10 0
+77 kill (10, 0, 77)
+77 tgkill (10, -6, 77)
+77 pidfd (10, 0, 77)
+77 rt_sigqueueinfo (40, -1, 4321)
+77 rt_tgsigqueueinfo (40, -1, 4321)
+77 signalfd 10 77
+handler [(12, 77)]
+handler [(17, 1234)]

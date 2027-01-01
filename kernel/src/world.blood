@@ -765,7 +765,7 @@ pub struct Task {
     cwd: u32 = 0
     umask: u32 = 0
 }
-@derive(Copy) pub struct Info { sig: u32, code: i32, pid: u32, value: u64, addr: u64 }
+@derive(Copy) pub struct Info { sig: u32, code: i32, pid: u32, value: u64, addr: u64, uid: u32 = 0 }
 /// In the order in which a program hands it over.
 @derive(Copy) pub struct Act { handler: u64 = 0, flags: u64 = 0, restorer: u64 = 0, mask: u64 = 0 }
 @derive(Copy) pub struct Fd { file: u32 = 0, cloexec: bool = false }
