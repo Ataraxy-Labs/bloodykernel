@@ -9,7 +9,7 @@ const STACK: u32 = 2
 
 /// One mapped range. `ino` 0 is private zeroed memory; otherwise the file (or hidden file, for shared memory) behind it. `pol`: numa.blood.
 @derive(Copy) pub struct Range { start: u64, end: u64, prot: u32, flags: u32, ino: u32, off: u64, pol: u64 = 0 }
-pub struct Mm { root: u64, asid: u64, maps: Vec<Range>, most: u64 = 0, going: u64 = 0, forked_: bool = false, brk0: u64 = 0, brk: u64 = 0, users: u32 = 1, card: u64 = 0, threads: bool = false, base: u64 = 0, origin: u32 = 0, row: u64 = 0, run_: u64 = 0, later: u32 = 0, full: u64 = MMAP_TOP, barriers: u32 = 0, keys: u32 = 1, run_key: u32 = 0, top: u64 = MMAP_TOP, stack: u64 = STACK_TOP, vdso: u64 = TRAMP, tables: Vec<u32> = [] } // `tables`: every table below the root that is this program's own, so that nobody has to look for them at its end; mmap looks for room from `top` downwards; nothing is free from `full` up to it
+pub struct Mm { root: u64, asid: u64, maps: Vec<Range>, most: u64 = 0, going: u64 = 0, forked_: bool = false, brk0: u64 = 0, brk: u64 = 0, users: u32 = 1, card: u64 = 0, threads: bool = false, base: u64 = 0, origin: u32 = 0, row: u64 = 0, run_: u64 = 0, later: u32 = 0, tight: [u64; 12] = [MMAP_TOP; 12], barriers: u32 = 0, keys: u32 = 1, run_key: u32 = 0, top: u64 = MMAP_TOP, stack: u64 = STACK_TOP, vdso: u64 = TRAMP, tables: Vec<u32> = [] } // `tables`: every table below the root that is this program's own, so that nobody has to look for them at its end; mmap looks for room from `top` downwards; from `tight[c]` up to it no hole has (4 KB << c) or more
 
 
 @inline fn frame_of(e: u64) -> u64 { ((e & 0xfffffffff000) - RAM) / PG }
@@ -581,12 +581,12 @@ fn cut(mut w: World, m: u64, a: u64, b: u64) needs { K, std.Unsafe } {
     let i = range_from(w, m, a)
     let n = w.mms[m].maps.len()
     if i == n || w.mms[m].maps[i].start >= b { return }
-    if b > w.mms[m].full { w.mms[m].full = std.num.min(b, w.mms[m].top) }
     let v = w.mms[m].maps[i]
     if v.start < a && v.end > b {
         w.mms[m].maps[i].end = a
         w.mms[m].maps.insert_copy(i + 1, Range { start: b, off: v.off + (b - v.start), ..v }) ?? ()
         hold_ino(mut w, v.ino)
+        opened(mut w, m, a)
         return
     }
     if v.start < a { w.mms[m].maps[i].end = a; i += 1 }
@@ -598,7 +598,17 @@ fn cut(mut w: World, m: u64, a: u64, b: u64) needs { K, std.Unsafe } {
         if j < n { w.mms[m].maps.copy_within(i, j, n - j) }
         w.mms[m].maps.truncate(n - (j - i))
     }
+    opened(mut w, m, a)
     for x in gone { release_ino(mut w, x) }
+}
+/// Something at `a` has gone: a search for no more than the whole hole there begins above it again.
+fn opened(mut w: World, m: u64, a: u64) {
+    let i = range_from(w, m, a)
+    let top = w.mms[m].top
+    let end = if i < w.mms[m].maps.len() { std.num.min(w.mms[m].maps[i].start, top) } else { top }
+    let low = if i > 0 { w.mms[m].maps[i - 1].end } else { 0 }
+    let c: u64 = 0
+    while c < 12 && end >= low + (PG << c) { if end > w.mms[m].tight[c] { w.mms[m].tight[c] = end }; c += 1 }
 }
 /// The first range that ends above `a`, or how many there are. They lie in order and never over each other.
 fn range_from(w: World, m: u64, a: u64) -> u64 {
@@ -634,21 +644,26 @@ fn add(mut w: World, m: u64, v: Range) needs { K, std.Unsafe } {
     near_add(mut w, m, r)
 }
 
-/// The highest free gap of `n` bytes, or 0.
+/// The highest free gap of `n` bytes, or 0. A program with a thousand ranges has small holes near the top: what was passed once for a size is not passed again.
 fn gap(mut w: World, m: u64, n: u64) -> u64 {
-    let top = w.mms[m].full
+    let c: u64 = 0
+    let top = w.mms[m].tight[0]
+    while c < 11 && n >= PG << c + 1 { c += 1; top = std.num.min(top, w.mms[m].tight[c]) }
     let i = range_from(w, m, top - 1)
     if i < w.mms[m].maps.len() && w.mms[m].maps[i].start < top { i += 1 }
-    while i > 0 && w.mms[m].maps[i - 1].end == top { i -= 1; top = w.mms[m].maps[i].start }
-    w.mms[m].full = top
+    let small = true // no hole of this size so far
     while i > 0 {
         let v = w.mms[m].maps[i - 1]
         if v.start < w.mms[m].top {
-            if v.end <= top && top - v.end >= n { return top - n }
+            if v.end <= top {
+                if small && top - v.end >= PG << c { small = false; w.mms[m].tight[c] = top }
+                if top - v.end >= n { return top - n }
+            }
             top = std.num.min(top, v.start)
         }
         i -= 1
     }
+    if small { w.mms[m].tight[c] = top }
     if top >= n + 0x10000 { top - n } else { 0 }
 }
 fn unmap(mut w: World, m: u64, a: u64, b: u64) needs { K, std.Unsafe } { if w.uf_ranges.len() > 0 { uf_cut(mut w, m, a, b) }; let was_ = w.giving; w.giving = 2; zap(mut w, m, a, b); w.giving = was_; if WIDE && b > a && b - a >= TRIM { tables_back(mut w, m, a, b) }; cut(mut w, m, a, b) }
@@ -753,7 +768,7 @@ fn mm_copy(mut w: World, m: u64, out: u64) -> u64 needs { K, std.Unsafe } {
     w.mms[n].base = w.mms[m].base
     w.mms[n].origin = w.mms[m].origin
     pkeys_fork(mut w, m, n)
-    w.mms[n].top = w.mms[m].top; w.mms[n].full = w.mms[m].top; w.mms[n].stack = w.mms[m].stack; w.mms[n].vdso = w.mms[m].vdso
+    w.mms[n].top = w.mms[m].top; w.mms[n].tight = [w.mms[m].top; 12]; w.mms[n].stack = w.mms[m].stack; w.mms[n].vdso = w.mms[m].vdso
     w.mms[n].barriers = w.mms[m].barriers
     for i in 0..w.mms[n].maps.len() { let ino = w.mms[n].maps[i].ino; hold_ino(mut w, ino); w.mms[n].maps[i].flags = w.mms[n].maps[i].flags & ~(LOCKED | LOCK_LATER) }
     if w.child_on { near_child(mut w, m, n) }
@@ -924,7 +939,7 @@ fn mm_drop(mut w: World, m: u64) needs { K, std.Unsafe } {
     for f in tables { drop_frame(mut w, f.to_u64()) }
     drop_frame(mut w, w.mms[m].root)
     let old = w.mms[m].maps.clone()
-    w.mms[m].full = MMAP_TOP
+    w.mms[m].tight = [MMAP_TOP; 12]
     w.mms[m].maps = []
     w.shown_now = true
     for v in old { if v.ino != 0 { release_ino(mut w, v.ino) } }

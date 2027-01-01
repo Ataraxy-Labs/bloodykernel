@@ -1018,7 +1018,7 @@ fn exec(mut w: World, first: u32, path: Vec<u8>, move args0: Vec<Vec<u8>>, env: 
         // below the lowest place a stack can have, with the room it may grow into
         let room = std.num.min(std.num.max(limit_of(w, p, 3).0, 128 << 20), LIMIT / 6 * 5) / PG * PG + STACK_RND * PG + 256 * PG
         w.mms[m].top = std.num.max(STACK_TOP.saturating_sub(room + (random_word(mut w) & (1 << bits) - 1) * PG), 1 << 32)
-        w.mms[m].full = w.mms[m].top
+        w.mms[m].tight = [w.mms[m].top; 12]
         if e.pie { base = PIE + (random_word(mut w) & (1 << bits) - 1) * PG }
     }
     if e.pie { base = base & ~(e.align - 1) }
