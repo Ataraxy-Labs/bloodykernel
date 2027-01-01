@@ -260,7 +260,7 @@ fn arp_clock(now: u64) needs { K, Nic, std.Unsafe } {
         soon(r64(e + 24) + 1000000000)
     }
 }
-fn nobody_there(q: u64, n: u64) needs { K, Nic, std.Unsafe } { if n >= 28 { trouble(q, n, 65) } }
+fn nobody_there(q: u64, n: u64) needs { K, Nic, std.Unsafe } { if n >= 28 { trouble(q, n, 3, 1, 0, said(nb32(q + 12))) } }
 
 // ---- coming in
 fn frame_in(f: u64, n: u64) needs { K, Nic, std.Unsafe } {
@@ -380,11 +380,13 @@ fn icmp_in(q0: u64, p: u64, n: u64, from_: u64, to: u64, inside: bool) needs { K
         return
     }
     if kind == 0 || kind == 3 || kind == 11 { echo_heard(q0, p, n, from_) }
-    if kind != 3 || n < 36 { return }
+    if (kind != 3 && kind != 11 && kind != 12) || n < 36 { return }
     let code = r8(p + 1)
     let q = p + 8
     if r8(q) >> 4 != 4 || (r8(q) & 15).to_u64() * 4 + 8 > n - 8 { return }
-    if code == 4 { too_big(q, n - 8, nb16(p + 6)) } else { trouble(q, n - 8, if code == 3 || code == 2 { 61 } else { 65 }) }
+    if kind == 3 && code == 4 { too_big(q, n - 8, nb16(p + 6)) }
+    // Linux looks at the first 576 bytes of such a message
+    trouble(q, std.num.min(n - 8, 548), kind, code, if kind == 12 { r8(p + 4).to_u64() } else if kind == 3 && code == 4 { nb16(p + 6) } else { 0 }, from_)
 }
 /// An answer to an echo, or word of one that got lost: the packet as it came, head and all, for whoever has a socket for echoes.
 fn echo_heard(q: u64, p: u64, n: u64, from_: u64) needs { K, Nic, std.Unsafe } {
@@ -427,8 +429,14 @@ fn echo_out(s: Plug, dl: u64, from_: u64, n: u64) -> u64 needs { K, Nic, std.Uns
     }
     0
 }
-/// A packet of ours (its first bytes are at `q`) did not arrive: the socket that sent it hears of it.
-fn trouble(q: u64, n: u64, err: u64) needs { K, Nic, std.Unsafe } {
+/// Linux's error for what ICMP says, and 1000 more where a socket that did not ask hears of it too: the others may pass.
+fn word_of(kind: u8, code: u8) -> u64 {
+    if kind == 12 { return 1071 }
+    if kind == 11 { return 113 }
+    match code { 0 | 11 => 101, 1 | 12 => 113, 2 => 1092, 3 => 1111, 4 => 1090, 5 => 95, 6 | 9 => 1101, 7 => 1112, 8 => 1064, _ => 1113 }
+}
+/// A packet of ours (its first bytes are at `q`) did not arrive: the socket that sent it hears of it. `by` says so, by an ICMP message of this kind and code.
+fn trouble(q: u64, n: u64, kind: u8, code: u8, more: u64, by: u64) needs { K, Nic, std.Unsafe } {
     let six = r8(q) >> 4 == 6
     let head: u64 = if six { 40 } else { (r8(q) & 15).to_u64() * 4 }
     if six || head < 20 || head + 8 > n { return }
@@ -436,12 +444,49 @@ fn trouble(q: u64, n: u64, err: u64) needs { K, Nic, std.Unsafe } {
     let p = q + head
     let sl = said(nb32(q + 12))
     let dl = said(nb32(q + 16))
-    let i = if proto == 6 { pair_find(sl, nb16(p), 0, dl, nb16(p + 2)) } else if proto == 17 { udp_find(0, sl, nb16(p), 0, dl, nb16(p + 2), true) } else { 0 }
+    let i = if proto == 6 { pair_find(sl, nb16(p), 0, dl, nb16(p + 2)) } else if proto == 17 { udp_find(0, sl, nb16(p), 0, dl, nb16(p + 2), false) } else { 0 }
     if i == 0 { return }
     let s = so(i)
-    if proto == 17 { s.err = err; tc_put(i, s); return }
+    let err = word_of(kind, code)
+    if proto == 17 { if s.asks { word_kept(mut s, err % 1000, 2, kind, code, more, 0, by, 0, dl, nb16(p + 2), p + 8, n - head - 8) } else if s.pport == 0 || err < 1000 { return }; s.err = LINUX + err % 1000; tc_put(i, s); return }
     // only a connection that is still being made is given up; a running one tries on
-    if s.state == T_SYN_SENT && nb32(p + 4) == s.una & 0xffffffff { s.err = err; tcp_end(i, mut s); tc_put(i, s) }
+    if s.state == T_SYN_SENT && nb32(p + 4) == s.una & 0xffffffff && (kind != 3 || code != 4) { s.err = LINUX + err % 1000; tcp_end(i, mut s); tc_put(i, s) }
+}
+/// In Plug.err a number of Linux's stands so much higher than one of macOS's (host_error).
+const LINUX: u64 = 1000
+const WORD_AT: u64 = 72
+/// Puts word of a message that did not arrive behind the others: next, length, where it went, who says so, the error, by what (2 ICMP, 3 ICMPv6), its kind and code, more about it; then the message's first bytes.
+fn word_kept(mut s: Plug, err: u64, from_: u8, kind: u8, code: u8, more: u64, bh: u64, bl: u64, dh: u64, dl: u64, dport: u64, data: u64, n: u64) needs { K, Nic, std.Unsafe } {
+    let k = n + WORD_AT
+    if s.held + k > s.rlim || nw(N_HELD) > nw(N_MOST) { count(3); return }
+    let b = Nic.get(k)
+    w64(b, 0); w64(b + 8, n); w64(b + 16, dh); w64(b + 24, dl); w64(b + 32, dport); w64(b + 40, bh); w64(b + 48, bl)
+    w32(b + 56, err.to_u32()); w8(b + 60, from_); w8(b + 61, kind); w8(b + 62, code); w8(b + 63, 0); w64(b + 64, more)
+    let _ = K.copy(b + WORD_AT, data, n)
+    if s.bad_last == 0 { s.bad = b } else { w64(s.bad_last, b) }
+    s.bad_last = b
+    s.held += k
+    nset(N_HELD, nw(N_HELD) + k)
+}
+fn word_drop(mut s: Plug) needs { Nic, std.Unsafe } {
+    let b = s.bad; let k = r64(b + 8) + WORD_AT
+    s.bad = r64(b); if s.bad == 0 { s.bad_last = 0 }
+    s.held -= k; nset(N_HELD, less(nw(N_HELD), k)); Nic.give(b)
+}
+fn words_gone(mut s: Plug) needs { Nic, std.Unsafe } { while s.bad != 0 { word_drop(mut s) } }
+/// The first of them, at `to`: 16 bytes as Linux's sock_extended_err, at 32 the address of who said so, from 64 on the message's bytes, so many as this returns. The socket's error is then the next one's.
+fn word_take(i: u64, mut s: Plug, to: u64, at_: u64, room_at: u64) -> i64 needs { K, Nic, std.Unsafe } {
+    let b = s.bad
+    if b == 0 { return no(35).to_i64() }
+    let n = r64(b + 8)
+    let _ = K.copy(to, b + 56, 8); w32(to + 8, r64(b + 64).to_u32()); w32(to + 12, 0)
+    addr_write(to + 32, room_at, s.fam, r64(b + 40), r64(b + 48), 0)
+    addr_write(at_, room_at, s.fam, r64(b + 16), r64(b + 24), r64(b + 32))
+    let _ = K.copy(to + 64, b + WORD_AT, n)
+    word_drop(mut s)
+    s.err = if s.bad != 0 { LINUX + r32(s.bad + 56).to_u64() } else { 0 }
+    tc_put(i, s)
+    n.to_i64()
 }
 
 // ---- UDP: every message waits whole in a chain: next, length, sender's address, port
@@ -472,7 +517,7 @@ fn udp_in(q: u64, p: u64, n: u64, sh: u64, sl: u64, dh: u64, dl: u64, inside: bo
     if k < 8 || k > n || (r16(p + 6) != 0 && nw(N_VOUCH) != p && ip_fold(add_up(p, k, ends_sum_of(sh, sl, dh, dl, 17, k))) != 0xffff) { count(2); return }
     if r16(p + 6) == 0 && !is4(dh, dl) { return }
     let i = udp_find(dh, dl, nb16(p + 2), sh, sl, nb16(p), false)
-    if i == 0 { if is4(dh, dl) { complain(q, 3, sl, inside) } else { udp_six_refused(sh, sl, nb16(p), nb16(p + 2)) }; return }
+    if i == 0 { if is4(dh, dl) { complain(q, 3, sl, inside) } else { udp_six_refused(sh, sl, dh, dl, p, k) }; return }
     let s = so(i)
     if s.held + k + 64 > s.rlim || s.shut & 1 != 0 || nw(N_HELD) > nw(N_MOST) { count(3); return }
     let b = Nic.get(40 + k)
@@ -485,7 +530,14 @@ fn udp_in(q: u64, p: u64, n: u64, sh: u64, sl: u64, dh: u64, dl: u64, inside: bo
     tc_put(i, s)
 }
 /// Inside, over IPv6, the sender is told directly.
-fn udp_six_refused(h: u64, l: u64, port: u64, from_: u64) needs { K, Nic, std.Unsafe } { let i = udp_find(h, l, port, h, l, from_, true); if i != 0 { let s = so(i); s.err = 61; tc_put(i, s) } }
+fn udp_six_refused(sh: u64, sl: u64, dh: u64, dl: u64, p: u64, n: u64) needs { K, Nic, std.Unsafe } {
+    let i = udp_find(sh, sl, nb16(p), dh, dl, nb16(p + 2), false)
+    if i == 0 { return }
+    let s = so(i)
+    if s.asks6 { word_kept(mut s, 111, 3, 1, 4, 0, dh, dl, dh, dl, nb16(p + 2), p + 8, std.num.min(n - 8, 1184)) } else if s.pport == 0 { return }
+    s.err = 61
+    tc_put(i, s)
+}
 /// The part of a checksum that stands for who sends to whom.
 fn ends_sum_of(sh: u64, sl: u64, dh: u64, dl: u64, proto: u64, n: u64) -> u64 needs { Nic, std.Unsafe } {
     let t = swap16(proto) + swap16(n)

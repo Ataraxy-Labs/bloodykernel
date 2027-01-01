@@ -175,7 +175,7 @@ fn tc_ready(i: u64) -> i32 needs { Nic, std.Unsafe } {
     let s = so(i)
     let r: i32 = 0
     if s.err != 0 { r = 13 }
-    if s.kind >= 2 { return r | (if s.first != 0 || s.shut & 1 != 0 { 1 } else { 0 }) | 4 }
+    if s.kind >= 2 { return (if s.err != 0 || s.bad != 0 { 8 } else { 0 }) | (if s.first != 0 || s.shut & 1 != 0 { 1 } else { 0 }) | 4 }
     if s.state == T_LISTEN { return if s.queued > 0 { 1 } else { 0 } }
     if s.state == T_SYN_SENT || s.state == T_SYN_GOT { return 0 }
     if s.state == T_CLOSED { return r | (if s.pport != 0 { 0x415 } else { 20 }) }
@@ -231,6 +231,7 @@ fn tc_take(i: u64, to: u64, n: u64, flags: i32, at_: u64, room_at: u64) -> i64 n
     let s = so(i)
     let peek = flags & 2 != 0
     if s.kind >= 2 {
+        if flags & 0x2000 != 0 { return word_take(i, mut s, to, at_, room_at) }
         if s.err != 0 { let e = s.err; s.err = 0; tc_put(i, s); return no(e).to_i64() }
         let b = s.first
         if b == 0 { return if s.shut & 1 != 0 { 0 } else { no(35).to_i64() } }
@@ -318,6 +319,7 @@ fn tc_set(i: u64, level: i32, name: i32, at_: u64, n: u32) -> i32 needs { K, Nic
         else if name == 0x7001 { s.via = v } else if name == 0x7003 { s.row = v }
         // its way leads into a tunnel, and it does not go through one: it does not go on in the clear
         else if name == 0x7004 { if s.kind == 1 && !by_wg(s.pl) { if s.state >= T_SYN_SENT { s.err = 65; tcp_end(i, mut s); tc_put(i, s) }; return no(65) } } else if name == 0x7002 { s.want = v }
+        else if name == 0x7005 { s.asks = on; if !on { words_gone(mut s) } } else if name == 0x7006 { s.asks6 = on; if !on { words_gone(mut s) } }
         else if name == 0x1022 || name == 0x10 || name == 0x100 || name == 0x1004 { } else { return no(42) }
     } else if level == 6 {
         if s.kind != 1 { return no(42) }
@@ -366,7 +368,7 @@ fn tc_get(i: u64, level: i32, name: i32, at_: u64, room_at: u64) -> i32 needs { 
     let v: u64 = 0
     if level == 6 && name == 0x10b { if s.kind != 1 { return no(42) }; tc_info(s, at_); w32(room_at, 232); return 0 }
     if level == 0xffff {
-        if name == 0x1007 { v = s.err; s.err = 0; tc_put(i, s) } else if name == 4 { v = one_if(s.reuse) } else if name == 0x200 { v = one_if(s.reuse_port) } else if name == 8 { v = one_if(s.keep) } else if name == 0x20 { v = one_if(s.wide) }
+        if name == 0x1007 { v = s.err; s.err = 0; tc_put(i, s) } else if name == 4 { v = one_if(s.reuse) } else if name == 0x200 { v = one_if(s.reuse_port) } else if name == 8 { v = one_if(s.keep) } else if name == 0x20 { v = one_if(s.wide) } else if name == 0x7005 { v = one_if(s.asks) } else if name == 0x7006 { v = one_if(s.asks6) }
         else if name == 2 { v = one_if(s.state == T_LISTEN) } else if name == 0x1008 { v = s.kind.to_u64() }
         else if name == 0x1001 { v = if s.kind == 1 && !s.fixed_ && s.state < T_OPEN { 16384 } else { s.slim } } else if name == 0x1002 { v = if s.kind == 1 && !s.fixed_ && s.state < T_OPEN { 131072 } else { s.rlim } }
         else if name == 0x1080 { w32(at_, if s.linger >= 0 { 1 } else { 0 }); w32(at_ + 4, std.num.max(s.linger, 0).to_u32()); w32(room_at, 8); return 0 }

@@ -75,6 +75,8 @@ const HAS_MOST: u64 = 48
     gone_at: u64 = 0, fixed_: bool = false
     // messages of UDP
     first: u64 = 0, last: u64 = 0, held: u64 = 0
+    /// word that a message did not arrive, kept for who asked for it (IP_RECVERR, IPV6_RECVERR): a chain as above, see word_kept
+    bad: u64 = 0, bad_last: u64 = 0, asks: bool = false, asks6: bool = false
 }
 
 // ---- sockets by number
@@ -117,8 +119,7 @@ fn tc_drop(i: u64) needs { K, Nic, std.Unsafe } {
     ports_out(i)
     pairs_out(i)
     tcp_empty(mut s)
-    let b = s.first
-    while b != 0 { let n = r64(b); Nic.give(b); b = n }
+    for a in [s.first, s.bad] { let b = a; while b != 0 { let n = r64(b); Nic.give(b); b = n } }
     nset(N_HELD, less(nw(N_HELD), s.held + SO_ROOM))
     Nic.give(tc_at(i))
     w64(nw(N_TAB) + i * 8, nw(N_FREE) << 1 | 1)
