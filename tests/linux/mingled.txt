@@ -6,6 +6,14 @@ ends in memory nobody may read, 8192 what came is right True as many as were sai
 ends in memory nobody may read, 16384 what came is right True as many as were said True an error or fewer True
 ends in memory nobody may read, 24576 what came is right True as many as were said True an error or fewer True
 ends in memory nobody may read, 40960 what came is right True as many as were said True an error or fewer True
+unix 1000 behind a piece that waits: an error or fewer True 14 all in order True
+unix 2048 behind a piece that waits: an error or fewer True 14 all in order True
+unix 3000 behind a piece that waits: an error or fewer True 14 all in order True
+unix 6000 behind a piece that waits: an error or fewer True 14 all in order True
+tcp 1000 behind a piece that waits: an error or fewer True 14 all in order True
+tcp 2048 behind a piece that waits: an error or fewer True 14 all in order True
+tcp 3000 behind a piece that waits: an error or fewer True 14 all in order True
+tcp 6000 behind a piece that waits: an error or fewer True 14 all in order True
 300 sockets with 64 KB each in pieces of 8192 take less than half as much again True
 and hold it True
 300 sockets with 64 KB each in pieces of 16384 take less than half as much again True

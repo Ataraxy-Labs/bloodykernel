@@ -2,7 +2,7 @@
 import fcntl, hashlib, mmap, os, random, resource, signal, socket, struct, threading, warnings
 warnings.simplefilter("ignore") # of a fork beside threads, which are over by then
 x = socket.socket(); fcntl.ioctl(x, 0x8914, struct.pack('16sh14x', b'lo', 0x49)); x.close()
-K = 1024; EDGES = [1, 100, 4 * K - 1, 4 * K, 4 * K + 1] + [n * K + d for n in (8, 12, 16, 24, 32, 64, 128) for d in (-1, 0, 1)]
+K = 1024; EDGES = [1, 100, 2 * K - 1, 2 * K, 2 * K + 1, 4 * K - 1, 4 * K, 4 * K + 1] + [n * K + d for n in (8, 12, 16, 24, 32, 64, 128) for d in (-1, 0, 1)]
 BLOCK = random.Random(1).randbytes(1 << 20)
 def pair(kind):
     if kind == 'unix': return socket.socketpair()
@@ -52,6 +52,14 @@ for n in (8 * K, 16 * K, 24 * K, 40 * K):
     ok = C.send(b.fileno(), c(at + 32 * K - n + 4 * K if n < 32 * K else at), z(n), 0); e = __import__('ctypes').get_errno() if ok < 0 else 0
     b.close(); d = b''.join(iter(lambda: a.recv(65536), b'')); s = 32 * K - n + 4 * K if n < 32 * K else 0
     print('ends in memory nobody may read,', n, 'what came is right', d == BLOCK[s:s + len(d)], 'as many as were said', len(d) == max(ok, 0), 'an error or fewer', ok < n); C.mprotect(c(at + 32 * K), z(32 * K), 3)
+# the same behind a piece that waits: that one stays whole, and what is sent next follows it
+for kind in ('unix', 'tcp'):
+    for n in (1000, 2 * K, 3000, 6000):
+        T = __import__('ctypes'); a, b = pair(kind); C = T.CDLL(None, use_errno=True); m = mmap.mmap(-1, 32 * K); m[:] = BLOCK[:32 * K]; at = T.addressof(T.c_char.from_buffer(m)); C.send.restype = T.c_ssize_t
+        C.mprotect(T.c_void_p(at + 16 * K), T.c_size_t(16 * K), 0); b.sendall(b'first' * 100)
+        ok = C.send(b.fileno(), T.c_void_p(at + 16 * K - n // 2), T.c_size_t(n), 0); e = T.get_errno() if ok < 0 else 0
+        b.sendall(b'last' * 100); b.close(); d = b''.join(iter(lambda: a.recv(65536), b'')); s = 16 * K - n // 2
+        print(kind, n, 'behind a piece that waits: an error or fewer', ok < n, e, 'all in order', d == b'first' * 100 + BLOCK[s:s + max(ok, 0)] + b'last' * 100); C.mprotect(T.c_void_p(at + 16 * K), T.c_size_t(16 * K), 3)
 # what waits unread takes room, but not many times its own
 def free(): return int([l for l in open('/proc/meminfo') if l.startswith('MemFree')][0].split()[1]) / 1024
 resource.setrlimit(resource.RLIMIT_NOFILE, (4096, 4096))

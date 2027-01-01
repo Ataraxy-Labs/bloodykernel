@@ -254,14 +254,21 @@ fn so_joins(w: World, o: u64, who: Cred) -> bool {
 }
 /// Before a piece grows: from 8 KB on it gets room for all it may become, for with each doubling everything is copied once more.
 @inline fn so_wide(mut w: World, o: u64, k: u64, n: u64) { let have_ = w.socks[o].list[k].data.len(); if have_ + n > 8192 && have_ < TUB { w.socks[o].list[k].data.reserve_u8(std.num.max(TUB - have_, n)) } }
-/// Up to a page goes straight behind the last piece. False: they need a piece of their own, or something is wrong with them, and nothing happened.
+/// Less than a tub's worth goes straight behind the last piece, in one copy. False: they need a piece of their own, or something is wrong with them, and nothing happened.
 fn so_behind(mut w: World, o: u64, parts: [(u64, u64)], skip: u64, n: u64, who: Cred) -> bool needs { K, std.Unsafe } {
     if !so_joins(w, o, who) { return false }
-    let to = bytes_at(mut w.page)
-    if parts_move(mut w, parts, skip, n, to, false) != n.to_i64() { return false }
     let k = w.socks[o].list.len() - 1
     so_wide(mut w, o, k, n)
-    w.socks[o].list[k].data.push_bytes(w.page[0..n])
+    if n <= PG / 2 { // so few are quicker by way of the page
+        let to = bytes_at(mut w.page)
+        if parts_move(mut w, parts, skip, n, to, false) != n.to_i64() { return false }
+        w.socks[o].list[k].data.push_bytes(w.page[0..n])
+    } else {
+        let had = w.socks[o].list[k].data.len()
+        w.socks[o].list[k].data.resize_u8(had + n, 0)
+        let to = bytes_at(mut w.socks[o].list[k].data) + had
+        if parts_move(mut w, parts, skip, n, to, false) != n.to_i64() { w.socks[o].list[k].data.truncate(had); return false }
+    }
     w.socks[o].have += n
     sock_pays(mut w, o)
     so_stir(mut w, o)
@@ -384,7 +391,7 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
             // where little fits, all of it in one piece would leave the reader nothing to do until it is there, and then this end nothing until he is done
             let piece = if room < HAUL_MOST { std.num.min(room, TUB) } else { room }
             if sum - done >= LONG_LEAST && room >= LONG_LEAST && own.is_none() && fam != VSOCK && flags & 1 == 0 && cred.is_none() && (done > 0 || gifts.len() == 0) && haul_in(mut w, f, parts, done, std.num.min(piece, sum - done)) { return BLOCK }
-            if w.socks[q].have > 0 && sum - done <= PG && sum - done <= room && own.is_none() && flags & 1 == 0 && gifts.len() == 0 { let who = said_by(w, s, q, cred); if so_behind(mut w, q, parts, done, sum - done, who) { w.tasks[t].done = sum; continue } }
+            if w.socks[q].have > 0 && sum - done < TUB_LEAST && sum - done <= room && own.is_none() && flags & 1 == 0 && gifts.len() == 0 { let who = said_by(w, s, q, cred); if so_behind(mut w, q, parts, done, sum - done, who) { w.tasks[t].done = sum; continue } }
             let from_: u64 = 0
             let .Some(d) = so_long(mut w, parts, own, done, std.num.min(std.num.min(room, TUB), sum - done), mut from_) else { return if done > 0 { done.to_i64() } else { -14 } }
             let n = d.len() - from_
