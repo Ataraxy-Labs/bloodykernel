@@ -36,6 +36,8 @@ const E_DIRTY: u64 = 0x40
 const E_SHARED: u64 = 0x100000000000000
 /// Without this bit the first touch would be written down; nothing is on this machine, so every entry has it.
 const E_MET: u64 = 0x200
+/// Memory without a file that shows the page of zeros (nought_put): in view, but not held. Never set in an entry without a page: kern_here counts on that.
+const E_NOUGHT: u64 = 0x800
 const E_TABLE: u64 = 0x27
 const E_WRITE: u64 = 2
 /// The processor sets it when it finds the page: whoever takes it away learns whether the page is still used.

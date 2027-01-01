@@ -316,7 +316,7 @@ fn reach(mut w: World, m: u64, va: u64, write: bool) -> u64 needs { K, std.Unsaf
     if q == 0 { return 0 }
     let e = r64(q)
     let q = slot(mut w, m, va)
-    w64(q, entry(frame_of(e), v.prot, !is_ro(e), v.flags & SHARED != 0) & ~E_MET | e & E_MET)
+    w64(q, entry(frame_of(e), v.prot, !is_ro(e), v.flags & SHARED != 0) & ~E_MET | e & (E_MET | E_NOUGHT))
     forget(w, m, va / PG * PG)
     at(w, frame_of(e)) + va % PG
 }

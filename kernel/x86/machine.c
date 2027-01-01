@@ -662,8 +662,8 @@ static int heard(void) { if (no_line) return con_more(); U n = dev_count; u t = 
 u kern_since(void) { return since(); }
 // for count.blood: 0 bytes in rows that are in use, 1 bytes given back and waiting, 2 pages of lazy stretches that are there
 u kern_lives(int k) { if (k == 2) return lazy_live; u all = 0; for (int r = 0; r < 256; r++) for (u *p = spare[r]; p; p = (u *)p[2]) all += row_size(r); for (struct run *r = runs; r; r = r->next) all += r->n; all += lazy_spares * 4096; return k ? all : used - all; }
-// how many of n table entries have a page, two at a time
-u kern_here(const u *q, u n) { v16 s = {0, 0}, one = {1, 1}; u i = 0; for (; i + 2 <= n; i += 2) s += *(const v16 *)(q + i) & one; u all = s[0] + s[1]; if (i < n) all += q[i] & 1; return all; }
+// how many of n table entries (512 at most) have a page, two at a time. Not those marked with 0x800 (E_NOUGHT), which only show the page of zeros: both bits are added up in one sum, the marks from its bit 11 on
+u kern_here(const u *q, u n) { v16 s = {0, 0}, both = {0x801, 0x801}; u i = 0; for (; i + 2 <= n; i += 2) s += *(const v16 *)(q + i) & both; u all = s[0] + s[1]; if (i < n) all += q[i] & 0x801; return (all & 0x7ff) - (all >> 11); }
 // the 512 counts of a wide page, four at a time: n more each, or one less each if none of them is on its last. Whether that was done
 typedef U v4u __attribute__((vector_size(16), aligned(1), may_alias));
 // one count of a page's users, in one piece; what it is then. And all of a wide page's so

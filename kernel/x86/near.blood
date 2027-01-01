@@ -68,6 +68,8 @@ const K_ONE: u64 = 2776
 const K_MORE: u64 = 2784
 const K_SHOWN: u64 = 2792
 const K_NOLIST: u64 = 2800 // faults that met a part of a file's list of pages that does not exist yet
+/// A page that is only looked at is not given here: it shows the page of zeros (nought_put).
+const K_NOUGHT: u64 = 2808
 const K_VAS: u64 = 4096
 /// In that list: every processor has forgotten this page already.
 const V_TOLD: u64 = 0xffffffffffffffff
@@ -273,6 +275,7 @@ fn near_open(mut w: World, k: u64) needs { K, std.Unsafe } {
     w64(page + S_WASH + W_TELL, if w.tell_first { 1 } else { 0 })
     w64(q + K_ROWS, if w.row_near { 16 } else { 0 })
     w64(q + K_LEAN, if w.lean { 1 } else { w.touch_n })
+    w64(q + K_NOUGHT, if w.noughts_on { 1 } else { 0 })
     w64(q + K_LENT, if w.lend_on { w.lents } else { 0 }); w64(q + K_ONE, if w.again_on { 0 } else { 1 })
     w64(q + K_GRANT, if w.grant_on { 1 } else { 0 })
     w64(q + K_COPY, if w.copy_near && w.late && w.near_tease != 3 { 1 } else { 0 })
@@ -381,6 +384,7 @@ fn near_fault(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
     if e == 0 {
         // the last pages of a piece of 2 MB go the long way, where such a piece may be made one page
         if how >> 32 & 1 == 0 { return near_first(q, c, v, va, s, write) }
+        if !write && prot & X == 0 && r64(q + K_NOUGHT) != 0 { return long_way(q, 7) }
         // What was here may just have been taken away by another thread, and a third may still see it. Nobody may have the new page before that is over; the long way waits for it (DO_OTHERS)
         if r64(c + C_SOLO) == 0 { let owed: u64 = 0; let _ = K.get_sys(0xfff8, 7, mut owed); if owed != 0 { return long_way(q, 13) } }
         if n < 4 { return long_way(q, 8) }

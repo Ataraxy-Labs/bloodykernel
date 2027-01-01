@@ -319,7 +319,7 @@ fn weight(w: World, m: u64) -> u64 needs { std.Unsafe } {
             n += 1
             if is_wide(b) { n += 512; continue }
             let l3 = at(w, frame_of(b))
-            for k in 0..512u64 { let e = r64(l3 + k * 8); if e & 1 != 0 { n += 1 } }
+            for k in 0..512u64 { let e = r64(l3 + k * 8); if e & 1 != 0 && frame_of(e) != w.zeros { n += 1 } }
         }
     }
     n

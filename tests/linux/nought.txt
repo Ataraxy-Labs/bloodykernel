@@ -1,0 +1,19 @@
+looked at 128 MB: sum 0 holds about 0 MB, free memory less by about 0
+read by the kernel 134217728 holds about 0
+wrote to every other page of 64 MB: right True sum behind 0 zeros still zeros True
+now it holds about 32 smaps {'Rss:': 'about 32', 'Anonymous:': 'about 32'}
+looked at 128 MB: sum 0 holds about 0 MB, free memory less by about 0
+read by the kernel 134217728 holds about 0
+wrote to every other page of 64 MB: right True sum behind 0 zeros still zeros True
+the kernel writes 6 b'\x00kernel\x00' True
+child 0 parent sees none of it True True
+read only 0 True 0
+5 0 True
+given back 0 0 0
+locked 0 holds about 32
+read only: holds about 0 again for writing about 0 moved True about 0 zeros True
+child: zeros True holds about 0 after writing half about 16
+parent: holds about 0 zeros True
+after writing half about 16 right True
+a reader that missed a write 0 True
+four threads: wrong 0 all right True True

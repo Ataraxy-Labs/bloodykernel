@@ -361,8 +361,9 @@ fn in_range(w: World, m: u64, v: Range) -> u64 needs { K, std.Unsafe } {
         if WIDE && w.wides > 0 { let p = wide_at(w, m, va); if p != 0 && is_wide(r64(p)) { n += (stop - va + PG - 1) / PG; va = stop; continue } }
         let q = look(w, m, va)
         if q == 0 { va = past_empty(w, m, va); continue }
-        if w.sums_on { n += here_in(q, (stop - va + PG - 1) / PG); va = stop; continue }
-        if q != 0 { let k = (stop - va + PG - 1) / PG; for i in 0..k { n += r64(q + i * 8) & 1 } }
+        let most = (stop - va + PG - 1) / PG
+        if w.sums_on { n += here_in(q, most); va = stop; continue }
+        for i in 0..most { let e = r64(q + i * 8); if e & (1 | E_NOUGHT) == 1 { n += 1 } }
         va = stop
     }
     n

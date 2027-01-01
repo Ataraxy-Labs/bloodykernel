@@ -162,6 +162,7 @@ fn fault(mut w: World, m: u64, va: u64, access: u64) -> i64 needs { K, std.Unsaf
     }
     if w.uf_ranges.len() > 0 || r64(s) & 1 == 0 && r64(s) != 0 { let r = uf_fault(mut w, m, va, access, s, v); if r >= 0 { return r } }
     let e = r64(s)
+    if access == 0 && e == 0 && nought_fit(w, v) { nought_put(mut w, m, v, page, s); return 0 }
     if w.counting && ((e & 1 == 0 && (v.ino == 0 || (access == 1 && !shared))) || (e & 1 != 0 && access == 1 && is_ro(e) && !shared)) {
         let r = afford(mut w, 1, w.in_uf)
         if r == 1 { return if w.in_uf { 0 } else { SEGV } }
@@ -238,8 +239,9 @@ fn fault(mut w: World, m: u64, va: u64, access: u64) -> i64 needs { K, std.Unsaf
             }
         } else if own(w, f) && users(w, f) == 1 { w64(s, entry(f, v.prot, true, false)) } else {
             if w.many { nobody_writes(mut w) }
-            let new = frame_dirty(mut w); pay(mut w, new, false)
-            let _ = K.copy(at(w, new), at(w, f), PG)
+            let new = if f == w.zeros { frame(mut w) } else { frame_dirty(mut w) }
+            pay(mut w, new, false)
+            if f != w.zeros { let _ = K.copy(at(w, new), at(w, f), PG) }
             if v.prot & X != 0 { K.code_changed(at(w, new), PG) }
             if w.many { page_away(mut w, m, page, s) }
             drop_frame(mut w, f)
@@ -248,7 +250,7 @@ fn fault(mut w: World, m: u64, va: u64, access: u64) -> i64 needs { K, std.Unsaf
         }
     } else {
         if v.prot & X != 0 { show_code(w, f) }
-        w64(s, entry(f, v.prot, !is_ro(e), shared))
+        w64(s, entry(f, v.prot, !is_ro(e), shared) | e & E_NOUGHT)
     }
     if !only_more(w, e, r64(s)) { forget(w, m, page) }
     0
@@ -701,7 +703,7 @@ fn protect(mut w: World, m: u64, a: u64, b: u64, prot: u32) -> i64 needs { K, st
             if q == 0 { va = past_empty(w, m, va); continue }
             let e = r64(q)
             if e & 1 != 0 {
-                let new = entry(frame_of(e), v.prot, !is_ro(e), e & E_SHARED != 0) & ~E_MET | e & (E_MET | E_GUARD)
+                let new = entry(frame_of(e), v.prot, !is_ro(e), e & E_SHARED != 0) & ~E_MET | e & (E_MET | E_GUARD | E_NOUGHT)
                 if new != e {
                     if prot & X != 0 { show_code(w, frame_of(e)); if !is_ro(e) { K.code_changed(at(w, frame_of(e)), PG) } }
                     let mine = slot(mut w, m, va)

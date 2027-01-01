@@ -63,6 +63,7 @@ fn smap(w: World, m: u64, v: Range) -> str needs { std.Unsafe } {
         let e = r64(q)
         if e & 1 != 0 {
             let f = frame_of(e)
+            if ino == 0 && f == w.zeros { va += PG; continue }
             // the file itself holds its page, too
             let files = ino != 0 && ino & PROC == 0 && f == page_ready(w, ino, (v.off + va - start) / PG)
             let n = if own(w, f) { std.num.max(users(w, f).to_u64().saturating_sub(if files { 1 } else { 0 }), 1) } else { 2 }

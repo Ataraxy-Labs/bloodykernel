@@ -380,8 +380,23 @@ fn hole_in(w: World, ino: u32, i: u64) -> bool needs { std.Unsafe } {
 /// The page of zeros, for a place that shows a hole of `ino`. Whoever puts a page into that file calls `holes_away` first. One use of it is ours, so it is never anybody's own.
 fn zeros_for(mut w: World, ino: u32) -> u64 needs { K, std.Unsafe } {
     if !w.holed.contains(ino) { w.holed.push(ino) }
+    zero_page(mut w)
+}
+fn zero_page(mut w: World) -> u64 needs { K, std.Unsafe } {
     if w.zeros == 0 { let f = file_frame(mut w); if w.was_dirty { let _ = K.fill(at(w, f), 0, PG) }; w.zeros = f }
     w.zeros
+}
+/// Whether memory without a file that is only looked at shows the page of zeros, so that it costs nothing until somebody writes: a write to it is one to a page that others have too, as after a fork.
+fn nought_fit(w: World, v: Range) -> bool { w.noughts_on && v.ino == 0 && v.flags & (SHARED | GUARDED) == 0 && v.prot & X == 0 && !w.rec_on && !w.lean && !w.fixed && w.uf_ranges.len() == 0 }
+/// That page at `page`, whose entry is at `s`. Who goes through its memory in a row gets twice as many each time, to the end of the 2 MB at most; who looks here and there gets no more than it asked for, since each would be copied by a write of its own.
+fn nought_put(mut w: World, m: u64, v: Range, page: u64, s: u64) needs { K, std.Unsafe } {
+    let z = zero_page(mut w)
+    let k: u64 = if page == w.mms[m].row { std.num.min(w.mms[m].run_ * 2, 512) } else { 1 }
+    let to = std.num.min(std.num.min(page + k * PG, v.end), (page >> 21) + 1 << 21)
+    let n: u64 = 0
+    while page + n * PG < to && r64(s + n * 8) == 0 { hold(w, z); w64(s + n * 8, entry(z, v.prot, false, false) | E_NOUGHT); n += 1 }
+    w.mms[m].row = page + n * PG; w.mms[m].run_ = std.num.max(n, k / 2)
+    if w.loaded && w.cur < w.tasks.len() && w.procs[w.tasks[w.cur].proc].mm == m { let t = w.cur; had_faults(mut w, t, if w.in_uf { n - 1 } else { n }) }
 }
 /// Pages `a` to `b` of a file are no hole any more, or are past its end: every place that shows zeros for them must fault again.
 fn holes_away(mut w: World, ino: u32, a: u64, b: u64) needs { K, std.Unsafe } {
