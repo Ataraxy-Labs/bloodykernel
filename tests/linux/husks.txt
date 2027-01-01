@@ -1,0 +1,32 @@
+exit
+  stat   state=Z tpgid=-1 minflt+=some nice=0 threads=1 itreal=0 vsize=0 rss=0 code=0 stack=0 esp=0 eip=0 wchan=1 exitsig=17 exitcode=768
+  task   ['Z', '1']
+  status State=Z (zombie) Uid FDSize=0 Groups Threads=1 SigQ SigPnd=0000000000000000
+  others task=1 cmdline=empty maps=empty statm=0 0 0 0 0 0 0 wchan=0 comm=some limits=some environ=E3 auxv=E3 io=some exe=E2 cwd=E2 root=E2 fd=0
+  waited 768 then ['E2']
+killed
+  stat   state=Z tpgid=-1 minflt+=some nice=0 threads=1 itreal=0 vsize=0 rss=0 code=0 stack=0 esp=0 eip=0 wchan=1 exitsig=17 exitcode=9
+  task   ['Z', '1']
+  status State=Z (zombie) Uid FDSize=0 Groups Threads=1 SigQ SigPnd=0000000000000000
+  others task=1 cmdline=empty maps=empty statm=0 0 0 0 0 0 0 wchan=0 comm=some limits=some environ=E3 auxv=E3 io=some exe=E2 cwd=E2 root=E2 fd=0
+  waited 9 then ['E2']
+exit with 3 more threads
+  stat   state=Z tpgid=-1 minflt+=some nice=0 threads=1 itreal=0 vsize=0 rss=0 code=0 stack=0 esp=0 eip=0 wchan=1 exitsig=17 exitcode=1024
+  task   ['Z', '1']
+  status State=Z (zombie) Uid FDSize=0 Groups Threads=1 SigQ SigPnd=0000000000000000
+  others task=1 cmdline=empty maps=empty statm=0 0 0 0 0 0 0 wchan=0 comm=some limits=some environ=E3 auxv=E3 io=some exe=E2 cwd=E2 root=E2 fd=0
+  waited 1024 then ['E2']
+killed with 3 more threads
+  stat   state=Z tpgid=-1 minflt+=some nice=0 threads=1 itreal=0 vsize=0 rss=0 code=0 stack=0 esp=0 eip=0 wchan=1 exitsig=17 exitcode=9
+  task   ['Z', '1']
+  status State=Z (zombie) Uid FDSize=0 Groups Threads=1 SigQ SigPnd=0000000000000000
+  others task=1 cmdline=empty maps=empty statm=0 0 0 0 0 0 0 wchan=0 comm=some limits=some environ=E3 auxv=E3 io=some exe=E2 cwd=E2 root=E2 fd=0
+  waited 9 then ['E2']
+asleep with 0 more threads: whole S 1 one ['S 1'] code 0
+asleep with 3 more threads: whole S 0 one ['S 1', 'S 1', 'S 1', 'S 1'] code 0
+this one: whole R 0
+first thread gone, one lives: state Z threads 2 task 2
+  can be waited for: False
+  when that one ends: state Z threads 1
+  waited 0
+DONE
