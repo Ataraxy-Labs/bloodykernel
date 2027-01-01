@@ -252,8 +252,8 @@ fn so_joins(w: World, o: u64, who: Cred) -> bool {
     let l = w.socks[o].list[k - 1].who
     l.pid == who.pid && l.uid == who.uid && l.gid == who.gid
 }
-/// Before a piece grows: from 8 KB on it gets room for all it may become, for with each doubling everything is copied once more.
-@inline fn so_wide(mut w: World, o: u64, k: u64, n: u64) { let have_ = w.socks[o].list[k].data.len(); if have_ + n > 8192 && have_ < TUB { w.socks[o].list[k].data.reserve_u8(std.num.max(TUB - have_, n)) } }
+/// Before a piece grows: from 8 KB on it gets room for all it may become, for with each doubling everything is copied once more. The last message that joins may end behind a tub's worth, by less than TUB_LEAST.
+@inline fn so_wide(mut w: World, o: u64, k: u64, n: u64) { let have_ = w.socks[o].list[k].data.len(); if have_ + n > 8192 && have_ < TUB { w.socks[o].list[k].data.reserve_u8(std.num.max(TUB + TUB_LEAST - have_, n)) } }
 /// Less than a tub's worth goes straight behind the last piece, in one copy. False: they need a piece of their own, or something is wrong with them, and nothing happened.
 fn so_behind(mut w: World, o: u64, parts: [(u64, u64)], skip: u64, n: u64, who: Cred) -> bool needs { K, std.Unsafe } {
     if !so_joins(w, o, who) { return false }
