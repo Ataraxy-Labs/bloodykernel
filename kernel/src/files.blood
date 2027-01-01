@@ -1003,8 +1003,6 @@ fn sys_getdents(mut w: World, fd: u64, va: u64, room: u64) -> i64 needs { K, std
     if w.files[f].kind != F_DIR { return if w.files[f].kind == F_PATH { -9 } else { -20 } }
     let dir = w.files[f].ino
     if dir & PROC != 0 { opens_all(mut w) }
-    let whole = false
-    let list: Vec<(Vec<u8>, u64, u64, u8)> = [] // name, number, position after it, kind
     let pos = w.pos_of(f)
     let up = parent_of(w, dir)
     if pos == ALL_SEEN { return if w.node(dir).nlink == 0 { -2 } else { 0 } }
@@ -1016,41 +1014,75 @@ fn sys_getdents(mut w: World, fd: u64, va: u64, room: u64) -> i64 needs { K, std
     if w.mounted { look_through(mut w, w.files[f].m) }
     if w.listen { w.hush = w.files[f].b == QUIET; w.at_m = w.files[f].m; tell(mut w, dir, 1); w.hush = false }
     if pos == 0 { let n = list_told(mut w, dir, va, room); if n != 0 { w.pos_to(f, ALL_SEEN); return n.to_i64() } }
+    if dir & PROC == 0 { return names_out(mut w, f, dir, up, va, room, pos) }
+    let list: Vec<(Vec<u8>, u64, u64, u8)> = [] // name, number, position after it, kind
     if pos < 1 { list.push((std.bytes.of_str("."), ino_of(w, dir, self_n), 1, 4)) }
     if pos < 2 { list.push((std.bytes.of_str(".."), ino_of(w, up, up_n), 2, 4)) }
-    if dir & PROC != 0 {
-        let all = proc_list(mut w, dir)
-        // descriptors, processes and threads come and go between two reads: their place is their number, so that nobody is left out
-        let byno = pr_what(dir) == P_TABLE && table_at(dir).0 == "/proc/#/fdinfo" || pr_what(dir) == P_FDS || pr_what(dir) == P_ROOT || pr_what(dir) == P_TASKS
-        for i in 0..all.len() { let at_ = if byno { number_of(all[i].0, (1 << 32) + i) } else { i }; if at_ + 2 >= pos { let n = w.node(all[i].1); list.push((std.bytes.of_str(all[i].0), all[i].1.to_u64(), at_ + 3, dtype(n.kind))) } }
-    } else {
-        if w.rec_on && pos == 0 { note_list(mut w, dir) }
-        if !self_n.loaded { load_dir(mut w, dir) }
-        let d = w.nodes.get(dir.to_u64()).first
-        let sum: u64 = 0
-        while d != 0 && sum < room {
-            let e = w.dents.get(d.to_u64())
-            if e.seq.to_u64() + 2 > pos {
-                let n = if e.ino & PROC != 0 { w.node(e.ino) } else { w.nodes.get(e.ino.to_u64()) }
-                list.push((raw_bytes(e.name, e.len.to_u64()), ino_of(w, e.ino, n), e.seq.to_u64() + 2, dtype(n.kind)))
-                sum += 24 + e.len.to_u64()
-            }
-            d = e.sib
-        }
-        whole = d == 0 && group_at(w, dir).is_none()
-    }
+    let all = proc_list(mut w, dir)
+    // descriptors, processes and threads come and go between two reads: their place is their number, so that nobody is left out
+    let byno = pr_what(dir) == P_TABLE && table_at(dir).0 == "/proc/#/fdinfo" || pr_what(dir) == P_FDS || pr_what(dir) == P_ROOT || pr_what(dir) == P_TASKS
+    for i in 0..all.len() { let at_ = if byno { number_of(all[i].0, (1 << 32) + i) } else { i }; if at_ + 2 >= pos { let n = w.node(all[i].1); list.push((std.bytes.of_str(all[i].0), all[i].1.to_u64(), at_ + 3, dtype(n.kind))) } }
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     for x in list {
-        let size = (19 + x.0.len() + 1 + 7) / 8 * 8
-        if b.len() + size > room { if b.len() == 0 { return -22 }; whole = false; break }
+        let size = dent_size(x.0.len())
+        if b.len() + size > room { if b.len() == 0 { return -22 }; break }
         let start = b.len()
         b.push_u64_le(x.1); b.push_u64_le(x.2); b.push_u16_le(size.to_u16()); b.push_byte(x.3); b.push_bytes(x.0)
         while b.len() < start + size { b.push_byte(0) }
         w.pos_to(f, x.2)
     }
     if !put_bytes(mut w, va, b.view_of()) { w.pos_to(f, pos); return -14 }
-    if whole { if pos == 0 { list_put(mut w, dir, b.view_of()) }; w.pos_to(f, ALL_SEEN) }
     b.len().to_i64()
+}
+@inline fn dent_size(len: u64) -> u64 { (19 + len + 1 + 7) / 8 * 8 }
+/// The `k` bytes of names at `b` go to the program, and its place in the folder behind the last that did. How many went: where its memory ends, only whole names.
+fn names_in(mut w: World, f: u64, va: u64, b: u64, k: u64) -> u64 needs { K, std.Unsafe } {
+    let all = k == 0 || to_user(mut w, va, b, k)
+    let done: u64 = 0
+    while done < k {
+        let size = r32(b + done + 16).to_u64() & 0xffff
+        if !all && !to_user(mut w, va + done, b + done, size) { break }
+        if !all || done + size == k { w.pos_to(f, r64(b + done + 8)) }
+        done += size
+    }
+    done
+}
+/// A folder of files as getdents says it, from `pos` on: each name goes once from where it lies to `bounce`, and from there to the program.
+fn names_out(mut w: World, f: u64, dir: u32, up: u32, va: u64, room: u64, pos: u64) -> i64 needs { K, std.Unsafe } {
+    let b = w.bounce
+    let sent: u64 = 0; let k: u64 = 0 // what the program has, and what lies in `b` behind that
+    let full = false
+    for i in pos..2 {
+        let x = if i == 0 { dir } else { up }
+        if k + 24 > room { full = true; break }
+        let n = w.node(x)
+        w64(b + k, ino_of(w, x, n)); w64(b + k + 8, i + 1); w64(b + k + 16, 24 | 4 << 16 | 46 << 24 | i * 46 << 32)
+        k += 24
+    }
+    if w.rec_on && pos == 0 { note_list(mut w, dir) }
+    if !w.nodes.get(dir.to_u64()).loaded { load_dir(mut w, dir) }
+    let d = if full { 0 } else { w.nodes.get(dir.to_u64()).first }
+    while d != 0 {
+        let e = w.dents.get(d.to_u64())
+        let next = e.seq.to_u64() + 2
+        if next > pos {
+            let size = dent_size(e.len.to_u64())
+            if sent + k + size > room { full = true; break }
+            if k + size > 65536 { let got = names_in(mut w, f, va + sent, b, k); sent += got; if got < k { return if sent == 0 { -14 } else { sent.to_i64() } }; k = 0 }
+            let n = if e.ino & PROC != 0 { w.node(e.ino) } else { w.nodes.get(e.ino.to_u64()) }
+            let at_ = b + k
+            w64(at_ + size - 8, 0) // behind the name
+            w64(at_, ino_of(w, e.ino, n)); w64(at_ + 8, next); w16(at_ + 16, size.to_u16()); w8(at_ + 18, dtype(n.kind))
+            let _ = K.copy(at_ + 19, e.name, e.len.to_u64())
+            k += size
+        }
+        d = e.sib
+    }
+    if full && sent + k == 0 { return -22 }
+    let got = names_in(mut w, f, va + sent, b, k)
+    if got < k { return if sent + got == 0 { -14 } else { (sent + got).to_i64() } }
+    if !full && group_at(w, dir).is_none() { if pos == 0 && sent == 0 && w.names != 0 { let v = raw_bytes(b, k); list_put(mut w, dir, v) }; w.pos_to(f, ALL_SEEN) }
+    (sent + k).to_i64()
 }
 /// The number a name is, or `other` when it is none.
 fn number_of(name: str, other: u64) -> u64 { let v: u64 = 0; for c in std.bytes.of_str(name) { if c < 48 || c > 57 { return other }; v = v * 10 + (c - 48).to_u64() }; v }

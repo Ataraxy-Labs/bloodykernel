@@ -57,13 +57,78 @@ fn vectors_home(mut w: World) needs { K, std.Unsafe } {
 fn wide_show(w: World, f: u64, to: u64) needs { K, std.Unsafe } {
     let from_ = f + F_FP
     let on = r64(from_ + 512) & w.wide.mask
-    let _ = K.fill(to, 0, w.wide.bytes)
+    let head = wide_head(w)
+    let _ = K.fill(to + head, 0, w.wide.bytes - head)
+    wide_old(w, f, to, on)
+    for i in 3..9u64 { if on >> i & 1 != 0 { let _ = K.copy(to + w.wide.at_[i], from_ + w.wide.at_[i], w.wide.n[i]) } }
+    if w.wide.keys { let v = r64(f + F_PKRU); w64(to + w.wide.at_[9], v); if v != 0 { w64(to + 512, on | 0x200) } }
+}
+/// Up to where the parts lie that nearly every program has in use: the old registers and AVX.
+@inline fn wide_head(w: World) -> u64 { if w.wide.mask & 4 != 0 { 832 } else { 576 } }
+/// Those alone, and what the state says is in use.
+fn wide_old(w: World, f: u64, to: u64, on: u64) needs { K, std.Unsafe } {
+    let from_ = f + F_FP
     let _ = K.copy(to, from_, 416)
+    let _ = K.fill(to + 416, 0, 160)
     if on & 1 == 0 { let _ = K.fill(to, 0, 24); let _ = K.fill(to + 32, 0, 128); w16(to, 0x37f) }
     if on & 2 == 0 { let _ = K.fill(to + 160, 0, 256) }
-    for i in 2..9u64 { if on >> i & 1 != 0 { let _ = K.copy(to + w.wide.at_[i], from_ + w.wide.at_[i], w.wide.n[i]) } }
-    if w.wide.keys { let v = r64(f + F_PKRU); w64(to + w.wide.at_[9], v); if v != 0 { on = on | 0x200 } }
+    if w.wide.mask & 4 != 0 { if on & 4 != 0 { let _ = K.copy(to + 576, from_ + 576, 256) } else { let _ = K.fill(to + 576, 0, 256) } }
     w64(to + 512, on)
+}
+/// The state for a handler, straight into the program's memory at `fp`, by way of `v` only what nearly every program uses. Where no part lies nothing is written, as the
+/// processor does it. False when the program has no such memory.
+fn wide_tell(mut w: World, f: u64, fp: u64, v: u64) -> bool needs { K, std.Unsafe } {
+    let from_ = f + F_FP
+    let on = r64(from_ + 512) & w.wide.mask
+    let keys = if w.wide.keys { r64(f + F_PKRU) } else { 0 }
+    w64(f + F_PKRU, 0) // it is written whatever the program shut itself out of
+    wide_old(w, f, v, on)
+    let n = w.wide.bytes
+    w64(v + 512, on | 3 | (if keys != 0 { 0x200 } else { 0 }))
+    w32(v + 464, 0x46505853); w32(v + 468, n.to_u32() + 4); w64(v + 472, w.wide.mask); w32(v + 480, n.to_u32())
+    if !to_user(mut w, fp, v, wide_head(w)) { return false }
+    for i in 3..9u64 {
+        if w.wide.mask >> i & 1 == 0 { continue }
+        let at_ = w.wide.at_[i]; let k = w.wide.n[i]
+        if on >> i & 1 != 0 { if !to_user(mut w, fp + at_, from_ + at_, k) { return false } } else if !user_empty(mut w, fp + at_, k) { return false }
+    }
+    if w.wide.keys && !put64(mut w, fp + w.wide.at_[9], keys) { return false }
+    put32(mut w, fp + n, 0x46505845)
+}
+fn user_empty(mut w: World, va: u64, n: u64) -> bool needs { K, std.Unsafe } {
+    let done: u64 = 0
+    while done < n {
+        let h = user(mut w, va + done, true)
+        if h == 0 { return false }
+        let k = std.num.min(n - done, PG - (va + done) % PG)
+        let _ = K.fill(h, 0, k)
+        done += k
+    }
+    true
+}
+/// The way back from a handler: what the program left at `fp`, by way of `v`. Of the parts only those are read that it says are in use. One that a program made itself may
+/// be shorter, or end where its memory does. False when it says more than it has.
+fn wide_regain(mut w: World, f: u64, fp: u64, v: u64) -> bool needs { K, std.Unsafe } {
+    let head = wide_head(w)
+    let near = from_user(mut w, v, fp, head)
+    if !near && !from_user(mut w, v, fp, 512) { return false }
+    let n = r32(v + 480).to_u64()
+    let whole = r32(v + 464) == 0x46505853 && n >= 576 && n <= w.wide.bytes
+    if whole {
+        if !near && !from_user(mut w, v + 512, fp + 512, std.num.min(n, head) - 512) { return false }
+        let end: u32 = match get32(mut w, fp + n) { .Some(x) => x, .None => { return false } }
+        if end != 0x46505845 { whole = false } else {
+            if n < head { let _ = K.fill(v + n, 0, head - n) }
+            let on = r64(v + 512) & w.wide.mask
+            for i in 3..WIDE_PARTS {
+                if on >> i & 1 == 0 { continue }
+                let at_ = w.wide.at_[i]; let k = w.wide.n[i]
+                if at_ + k > n { let _ = K.fill(v + at_, 0, k) } else if !from_user(mut w, v + at_, fp + at_, k) { return false }
+            }
+        }
+    }
+    wide_take(w, f, v, whole)
+    true
 }
 /// The other way: a state a program wrote itself, only what the processor will take without a trap.
 fn wide_take(w: World, f: u64, v: u64, whole: bool) needs { K, std.Unsafe } {

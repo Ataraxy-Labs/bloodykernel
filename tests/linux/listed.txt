@@ -1,0 +1,31 @@
+room 0 ends -22 good False True again -22 from the start -22 none
+room 20 ends -22 good False True again -22 from the start -22 none
+room 23 ends -22 good False True again -22 from the start -22 none
+room 24 ends -22 good False True again -22 from the start True more
+room 100 ends -22 good False True again -22 from the start True more
+room 300 ends 0 good True True again 0 from the start True more
+room 1000 ends 0 good True True again 0 from the start True more
+room 4096 ends 0 good True True again 0 from the start True more
+room 32768 ends 0 good True True again 0 from the start True more
+room 65535 ends 0 good True True again 0 from the start True more
+room 65536 ends 0 good True True again 0 from the start True more
+room 65537 ends 0 good True True again 0 from the start True more
+room 100000 ends 0 good True True again 0 from the start True one call
+room 300000 ends 0 good True True again 0 from the start True one call
+from the middle True
+ends after 0 an error
+ and then True
+ends after 8 an error
+ and then True
+ends after 24 some
+ and then True
+ends after 4096 some
+ and then True
+ends after 70000 some
+ and then True
+nothing left, nowhere to put it 0
+after a change True True
+empty ['.', '..'] 0
+removed -2
+proc ['.', '..', '0', '1', '2'] 0
+proc -22 2 1 0

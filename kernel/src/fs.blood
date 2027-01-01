@@ -575,13 +575,14 @@ fn file_read(mut w: World, ino: u32, pos: u64, va: u64, want: u64) -> i64 needs 
 fn file_write(mut w: World, ino: u32, pos: u64, va: u64, n0: u64) -> i64 needs { K, std.Unsafe } {
     if n0 == 0 { return 0 }
     if pos.saturating_add(n0) >> 63 != 0 { return -22 }
-    let most = std.num.min(w.procs[me(w)].fsize, far_end(w.node(ino)))
-    if pos >= far_end(w.node(ino)) { return -27 }
+    let x = w.node(ino) // once: it is long
+    let most = std.num.min(w.procs[me(w)].fsize, far_end(x))
+    if pos >= far_end(x) { return -27 }
     if pos >= most { return past_limit(mut w) }
     let n = std.num.min(n0, most - pos)
-    if w.node(ino).seals & 24 != 0 || (w.node(ino).seals & 4 != 0 && pos + n > w.node(ino).size) { return -1 }
+    if x.seals & 24 != 0 || (x.seals & 4 != 0 && pos + n > x.size) { return -1 }
     // all of it must be readable before the file grows
-    let had = w.node(ino).size
+    let had = x.size
     let done: u64 = 0
     while done < n {
         let k = std.num.min(n - done, PG - (pos + done) % PG)
@@ -594,7 +595,7 @@ fn file_write(mut w: World, ino: u32, pos: u64, va: u64, n0: u64) -> i64 needs {
         let second: u64 = 0
         if whole && first < PG { second = user(mut w, va + done + first, false); whole = second != 0 && user(mut w, va + done, false) == from_ }
         let put = if whole { PG } else { first }
-        let before = w.node(ino).size
+        let before = if done == 0 { had } else { w.node(ino).size }
         if pos + done + put > before { let m = w.node(ino); m.size = pos + done + put; w.set_node(ino, m) }
         disk_part(mut w, ino, (pos + done) / PG, (pos + done) % PG, (pos + done) % PG + put)
         w.whole = whole; w.whole_a = from_; w.whole_b = second; w.whole_n = first

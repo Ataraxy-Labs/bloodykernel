@@ -1,0 +1,12 @@
+turns
+woken b'3'
+all of it b' 4000'
+pipe while the other computes b'1' True
+pair while the other computes b'1' True
+epoll while the other computes b'1' True
+poll while the other computes b'1' True
+select while the other computes b'1' True
+room 262144 64
+alarms True
+naps 20 True
+EPIPE 1

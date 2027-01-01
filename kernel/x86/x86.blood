@@ -283,7 +283,7 @@ const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040
                 w64(f + F_DO, 0)
                 w.calls += 1
                 if x == 15 { let _ = sys_sigreturn(mut w); if w.tasks[t].pending | w.procs[p].pending != 0 { if w.split { charge(mut w) }; return 2 } } else {
-                    let rc: i64 = if x == 13 { if six.d != 8 { -22 } else { sys_sigaction(mut w, six.a & 0xffffffff, six.b, six.c) } } else if x == 14 { sys_sigmask(mut w, t, six.a & 0xffffffff, six.b, six.c, six.d) } else if x == 202 { futex_plain(mut w, six.a, six.c, six.b & 128 != 0) } else if x == 24 { 0 } else { signal_proc(mut w, p, Info { sig: six.b.to_u32(), code: 0, pid: w.procs[p].pid, value: 0, addr: 0 }); 0 }
+                    let rc: i64 = if x == 13 { if six.d != 8 { -22 } else { sys_sigaction(mut w, six.a & 0xffffffff, six.b, six.c) } } else if x == 14 { sys_sigmask(mut w, t, six.a & 0xffffffff, six.b, six.c, six.d) } else if x == 202 { futex_plain(mut w, six.a, six.c, six.b & 128 != 0) } else if x == 24 { 0 } else { signal_proc(mut w, p, Info { sig: six.b.to_u32(), code: 0, pid: w.procs[p].pid, value: 0, addr: 0, uid: w.procs[p].uid }); 0 }
                     w64(f, rc.to_u64())
                 }
                 if w.split { charge(mut w) }
@@ -293,8 +293,8 @@ const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040
             }
         }
         if x >= 470 { return 1 }
-        // three old calls that `asked` turns into others: stat, lstat, access
-        let n = if x == 4 || x == 6 { 79u64 } else if x == 21 { 48u64 } else { CALLS86[x].to_u64() }
+        // four old calls that `asked` turns into others: stat, lstat, access, epoll_wait
+        let n = if x == 4 || x == 6 { 79u64 } else if x == 21 { 48u64 } else if x == 232 { 22u64 } else { CALLS86[x].to_u64() }
         let io = n >= 63 && n <= 68; let rights = n == 52 || n == 55 // fchmod, fchown
         if !rights && (n >= 320 || SHORT[n / 64] >> n % 64 & 1 == 0) { return 1 }
         let g = if io { light_io(mut w, n) } else if rights { light_rights(w) } else { 0 }
@@ -314,13 +314,19 @@ const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040
         let rc: i64 = match n {
             63 => { calm_ = w.files[g].kind == F_REG || w.files[g].kind == F_NULL || w.files[g].kind == F_ZERO; let rc = read_file(mut w, g, b, c, .None); let p = w.tasks[t].proc; w.procs[p].syscr += 1; if rc > 0 { w.procs[p].rchar += rc.to_u64() }; rc }
             64 => { calm_ = w.files[g].kind == F_REG || w.files[g].kind == F_NULL || w.files[g].kind == F_ZERO; let rc = write_file(mut w, g, b, c, .None); let p = w.tasks[t].proc; w.procs[p].syscw += 1; if rc > 0 { w.procs[p].wchar += rc.to_u64() }; rc }
+            67 | 68 if six.d >> 63 == 0 && !w.seals_on => {
+                calm_ = w.files[g].kind == F_REG || w.files[g].kind == F_NULL || w.files[g].kind == F_ZERO
+                let rc = if n == 67 { read_file(mut w, g, b, c, .Some(six.d)) } else { write_file(mut w, g, b, c, .Some(six.d)) }
+                count_io(mut w, t, n, rc)
+                rc
+            }
             80 => stat_open(mut w, a, b),
             52 => { w.at_m = w.files[g].m; sys_chmod(mut w, w.files[g].ino, b.to_u32()) }
             55 => { w.at_m = w.files[g].m; sys_chown(mut w, w.files[g].ino, b.to_u32(), c.to_u32()) }
             22 => {
                 let d = six.d & 0xffffffff
                 let rc = sys_epoll_wait(mut w, a, b, c & 0xffffffff, if d >> 31 != 0 { .None } else { .Some(d * 1000000) })
-                calm_ = rc > 0
+                calm_ = rc > 0 || d == 0 // one that does not wait writes nothing down
                 rc
             }
             _ => { calm_ = false; w.in_call = true; let nr = asked(mut w); w.may_hold = may_hold(w, nr); let rc = call(mut w, nr); w.may_hold = false; if w.disk_held { w.disk_held = false; if rc < 0 { rc = BLOCK } }; if nr >= 63 && nr <= 71 && rc != BLOCK { count_io(mut w, t, nr, rc) }; w.in_call = false; rc }
@@ -333,7 +339,7 @@ const SHORT: [u64; 5] = [0xea01000001c00000, 0x100600040001c019, 0x7f20902000040
         // nobody else is there to go on when the timer is not needed
         if w.yielded && !w.timer_on { w.yielded = false }
         // and whoever this call made ready needs the timer, for the program may only compute from here on
-        if w.stir != w.still_stir || w.events + w.wakes != w.still_at { return 2 }
+        if w.stir != w.still_stir || w.events + w.wakes != w.still_at { if !(io && rc > 0 && nobody_hears(w, t)) { return 2 }; w.still_at = w.events + w.wakes }
         if w.yielded { return 4 }
         0
 }
@@ -510,8 +516,15 @@ fn seat_short(mut w: World, k: u64) -> u64 needs { K, std.Unsafe } {
     tell_after(mut w, t, f)
     0
 }
-/// Whether a signal goes from the only thread it can be for to itself, and is an ordinary one: nobody else has to be looked at.
-@inline fn kill_near(w: World, t: u64, p: u64, pid: u64, s: u64) -> bool { s != 0 && s < 32 && 0x7c0201 >> s - 1 & 1 == 0 && pid & 0xffffffff == w.procs[p].pid.to_u64() && w.tasks[t].tid == w.procs[p].pid && w.tasks[t].mask >> s - 1 & 1 == 0 && !w.tracing }
+/// With one processor: a byte went into a pipe or came out, and none of those who sleep waits for that. Then the round would find what the last one found: nobody
+/// needed the timer before this call (it is off), and nothing but a bell has rung since.
+fn nobody_hears(w: World, t: u64) -> bool {
+    if w.many || w.timer_on || !near_holds(w, 0) || w.near.len() > 8 || w.ops.len() > 0 || w.tasks[t].pending | w.procs[w.tasks[t].proc].pending != 0 { return false }
+    for x in w.near { let i = x.to_u64(); if i != t && !w.tasks[i].frozen && (w.tasks[i].state == 0 || w.tasks[i].state == 1 && stirred(w, i, 0)) { return false } }
+    true
+}
+/// Whether a signal goes from the only thread it can be for to itself, and is an ordinary one (not 9, nor 18 to 22): nobody else has to be looked at.
+@inline fn kill_near(w: World, t: u64, p: u64, pid: u64, s: u64) -> bool { s != 0 && s < 32 && 0x3e0100 >> s - 1 & 1 == 0 && pid & 0xffffffff == w.procs[p].pid.to_u64() && w.tasks[t].tid == w.procs[p].pid && w.tasks[t].mask >> s - 1 & 1 == 0 && !w.tracing }
 @inline fn served_any(w: World) -> bool { w.disks.served.len() > 0 }
 /// Begins the wait of a call that found nothing, right here and as `step` would, so that it is not asked twice. Not when a signal is there: that is for `step`.
 fn waits_here(mut w: World, t: u64) -> bool needs { K, std.Unsafe } {
@@ -897,30 +910,23 @@ fn enter_handler(mut w: World, t: u64, s: u32, a: Act, x: Info, sp0: u64, on_alt
     let fp = (sp - w.wide.bytes - 4) / 64 * 64
     let to = (fp - 440) / 16 * 16 - 8
     let b = w.bounce + 4096
-    let _ = K.fill(b, 0, 440)
     w64(b, a.restorer)
     let uc = b + 8
-    w64(uc, 7)
-    w64(uc + 16, w.tasks[t].alt); w32(uc + 24, w.tasks[t].alt_flags | (if on_alt { 1 } else { 0 })); w64(uc + 32, w.tasks[t].alt_size)
+    w64(uc, 7); w64(uc + 8, 0)
+    w64(uc + 16, w.tasks[t].alt); w64(uc + 24, (w.tasks[t].alt_flags | (if on_alt { 1 } else { 0 })).to_u64()); w64(uc + 32, w.tasks[t].alt_size)
     let mc = uc + 40
     let g = frame_regs(f)
     regs_told(mc, Regs86 { r8_: g.r8_, r9: g.r9, r10: g.r10, r11: g.r11, r12: g.r12, r13: g.r13, r14: g.r14, r15: g.r15, di: g.di, si: g.si, bp: g.bp, bx: g.bx, dx: g.dx, ax: g.ax, cx: g.cx })
     w64(mc + 120, r64(f + F_SP)); w64(mc + 128, r64(f + F_PC)); w64(mc + 136, r64(f + F_PSTATE)); w64(mc + 144, 0x2b << 48 | 0x33)
-    if x.code > 0 { let e = r64(f + F_ESR); w64(mc + 152, r64(f + F_WHY)); w64(mc + 160, if e >> 26 & 63 == 0x3f { e & 255 } else { 14 }) }
+    if x.code > 0 { let e = r64(f + F_ESR); w64(mc + 152, r64(f + F_WHY)); w64(mc + 160, if e >> 26 & 63 == 0x3f { e & 255 } else { 14 }) } else { w64(mc + 152, 0); w64(mc + 160, 0) }
+    let _ = K.fill(mc + 192, 0, 64)
     w64(mc + 168, keep); w64(mc + 176, if x.code > 0 { x.addr } else { 0 }); w64(mc + 184, fp)
     w64(uc + 296, keep)
     if w.tasks[t].alt_flags & 0x80000000 != 0 { w.tasks[t].alt = 0; w.tasks[t].alt_size = 0; w.tasks[t].alt_flags = 2 }
     let _ = K.copy(b + 312, w.bounce, 128)
     if x.sig == 11 && x.code == 4 { w32(b + 312 + 32, x.value.to_u32()) }
     let v = b + 512
-    wide_show(w, f, v)
-    w64(f + F_PKRU, 0) // the frame is written whatever the program shut itself out of
-    if !to_user(mut w, to, b, 440) { return false }
-    let n = w.wide.bytes
-    w32(v + 464, 0x46505853); w32(v + 468, n.to_u32() + 4); w64(v + 472, w.wide.mask); w32(v + 480, n.to_u32())
-    w64(v + 512, r64(v + 512) | 3)
-    w32(v + n, 0x46505845)
-    if !to_user(mut w, fp, v, n + 4) { return false }
+    if !wide_tell(mut w, f, fp, v) || !to_user(mut w, to, b, 440) { return false }
     fp_fresh(f) // the handler starts with nothing in them
     w64(f + X_DI, s.to_u64()); w64(f + X_SI, to + 312); w64(f + X_DX, to + 8); w64(f + X_AX, 0)
     w64(f + F_SP, to); w64(f + F_PC, a.handler); w64(f + F_PSTATE, r64(f + F_PSTATE) & ~0x10500u64)
@@ -945,17 +951,7 @@ fn sys_sigreturn(mut w: World) -> i64 needs { K, std.Unsafe } {
     let v = b + 4096
     if fp != 0 {
         if fp % 64 != 0 { signal_task(mut w, t, 11, 128); return 0 }
-        // as long as ours are, in one go; one that a program made itself may be shorter, or end where its memory does
-        let all_ = w.wide.bytes + 4
-        let got = from_user(mut w, v, fp, all_)
-        if !got && !from_user(mut w, v, fp, 512) { signal_task(mut w, t, 11, 128); return 0 }
-        let n = r32(v + 480).to_u64()
-        let whole = r32(v + 464) == 0x46505853 && n >= 576 && n <= w.wide.bytes
-        if whole {
-            if !got && !from_user(mut w, v + 512, fp + 512, n - 508) { signal_task(mut w, t, 11, 128); return 0 }
-            if r32(v + n) != 0x46505845 { whole = false } else if n < w.wide.bytes { let _ = K.fill(v + n, 0, w.wide.bytes - n) }
-        }
-        wide_take(w, f, v, whole)
+        if !wide_regain(mut w, f, fp, v) { signal_task(mut w, t, 11, 128); return 0 }
     } else { fp_fresh(f) }
     let old: Vec<u64> = [r64(uc + 16), r64(uc + 24), r64(uc + 32)]
     if old[1] & 0x7ffffffc == 0 { w.tasks[t].alt = old[0]; w.tasks[t].alt_flags = (old[1] & 0x80000002).to_u32(); w.tasks[t].alt_size = old[2] }
