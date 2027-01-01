@@ -1,0 +1,29 @@
+plain untouched: ranges ok
+plain untouched: rights ok
+plain untouched: one again ok
+plain untouched: what lies there ok
+plain touched: ranges ok
+plain touched: rights ok
+plain touched: one again ok
+plain touched: what lies there ok
+private untouched: ranges ok
+private untouched: rights ok
+private untouched: one again ok
+private untouched: what lies there ok
+private touched: ranges ok
+private touched: rights ok
+private touched: one again ok
+private touched: what lies there ok
+shared untouched: ranges ok
+shared untouched: rights ok
+shared untouched: one again ok
+shared untouched: what lies there ok
+shared touched: ranges ok
+shared touched: rights ok
+shared touched: one again ok
+shared touched: what lies there ok
+read only: -1 13 [(2, 'rw-p'), (2, 'r--s'), (2, '---p')]
+a gap: -1 12 [(0, 3, 'rw-p')]
+parts 1024 then 1 kept True b'qqq'
+room back True
+end

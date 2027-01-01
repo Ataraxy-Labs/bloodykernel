@@ -699,39 +699,70 @@ fn tables_back(mut w: World, m: u64, a: u64, b: u64) needs { K, std.Unsafe } {
 /// Changes what a program may do with [a, b), which must be mapped in full. 0 or a negative error number.
 fn protect(mut w: World, m: u64, a: u64, b: u64, prot: u32) -> i64 needs { K, std.Unsafe } {
     let p = a
-    let parts: Vec<Range> = []
-    let rc: i64 = 0 // what stands before a gap, or before a file that may not be written, is changed all the same
     while p < b {
         let i = range_at(w, m, p)
-        if i == w.mms[m].maps.len() { rc = -12; break }
+        // what stands before a gap, or before a file that may not be written, is changed all the same
+        if i == w.mms[m].maps.len() { return -12 }
         let v = w.mms[m].maps[i]
-        if v.flags & SHARED != 0 && prot & W != 0 && v.ino != 0 && v.flags & NO_WRITE != 0 { rc = -13; break }
-        parts.push(Range { start: p, end: std.num.min(b, v.end), off: v.off + (p - v.start), prot: keyed(w, m, v.prot, prot), ..v })
-        p = v.end
+        if v.flags & SHARED != 0 && prot & W != 0 && v.ino != 0 && v.flags & NO_WRITE != 0 { return -13 }
+        let r = Range { start: p, end: std.num.min(b, v.end), off: v.off + (p - v.start), prot: keyed(w, m, v.prot, prot), ..v }
+        if r.prot != v.prot { part_anew(mut w, m, i, r) }
+        pages_anew(mut w, m, r, prot)
+        p = r.end
     }
-    for v in parts {
-        if v.ino != 0 { hold_ino(mut w, v.ino) }
-        cut(mut w, m, v.start, v.end)
-        add(mut w, m, v)
-        let va = v.start
-        while va < v.end {
-            if WIDE && va % 0x200000 == 0 && v.end - va >= 0x200000 && wide_protect(mut w, m, va, v.prot) { va += 0x200000; continue }
-            let q = look(w, m, va)
-            if q == 0 { va = past_empty(w, m, va); continue }
-            let e = r64(q)
-            if e & 1 != 0 {
-                let new = entry(frame_of(e), v.prot, !is_ro(e), e & E_SHARED != 0) & ~E_MET | e & (E_MET | E_GUARD | E_NOUGHT)
-                if new != e {
-                    if prot & X != 0 { show_code(w, frame_of(e)); if !is_ro(e) { K.code_changed(at(w, frame_of(e)), PG) } }
-                    let mine = slot(mut w, m, va)
-                    w64(mine, new)
-                    if !only_more(w, e, new) { forget(w, m, va) }
-                }
+    0
+}
+/// Whether `q`, which begins where `p` ends, is more of the same.
+fn goes_on(p: Range, q: Range) -> bool { p.end == q.start && p.prot == q.prot && p.flags == q.flags && p.pol == q.pol && p.ino == q.ino && (p.ino == 0 || p.off + (p.end - p.start) == q.off) }
+/// The part `r` of range `i` gets other rights: what is left of the range on both sides stays, and `r` is joined to a neighbour that is the same now. The ranges behind are moved once.
+fn part_anew(mut w: World, m: u64, i: u64, r: Range) needs { K, std.Unsafe } {
+    w.shown_now = true
+    near_cut(mut w, m, r.start, r.end)
+    let n = w.mms[m].maps.len()
+    let v = w.mms[m].maps[i]
+    let head = v.start < r.start; let tail = v.end > r.end
+    let before = !head && i > 0 && goes_on(w.mms[m].maps[i - 1], r)
+    let after = !tail && i + 1 < n && goes_on(r, w.mms[m].maps[i + 1])
+    let all = r
+    if before { let p = w.mms[m].maps[i - 1]; all.start = p.start; all.off = p.off }
+    if after { all.end = w.mms[m].maps[i + 1].end }
+    let at_ = if before { i - 1 } else { i } // the first place that changes
+    let had: u64 = 1 + (if before { 1 } else { 0 }) + (if after { 1 } else { 0 })
+    let has: u64 = 1 + (if head { 1 } else { 0 }) + (if tail { 1 } else { 0 })
+    let behind_ = n - at_ - had
+    if has > had {
+        for _ in had..has { w.mms[m].maps.push(v); if v.ino != 0 { hold_ino(mut w, v.ino) } }
+        if behind_ > 0 { w.mms[m].maps.copy_within(at_ + has, at_ + had, behind_) }
+    } else if has < had {
+        if behind_ > 0 { w.mms[m].maps.copy_within(at_ + has, at_ + had, behind_) }
+        w.mms[m].maps.truncate(n - (had - has))
+        for _ in has..had { if v.ino != 0 { release_ino(mut w, v.ino) } }
+    }
+    let k = at_
+    if head { w.mms[m].maps[k] = Range { end: r.start, ..v }; k += 1 }
+    w.mms[m].maps[k] = all
+    if tail { w.mms[m].maps[k + 1] = Range { start: r.end, off: v.off + (r.end - v.start), ..v } }
+    near_add(mut w, m, all)
+}
+/// The pages of `v` that are there get the rights it has now.
+fn pages_anew(mut w: World, m: u64, v: Range, prot: u32) needs { K, std.Unsafe } {
+    let va = v.start
+    while va < v.end {
+        if WIDE && va % 0x200000 == 0 && v.end - va >= 0x200000 && wide_protect(mut w, m, va, v.prot) { va += 0x200000; continue }
+        let q = look(w, m, va)
+        if q == 0 { va = past_empty(w, m, va); continue }
+        let e = r64(q)
+        if e & 1 != 0 {
+            let new = entry(frame_of(e), v.prot, !is_ro(e), e & E_SHARED != 0) & ~E_MET | e & (E_MET | E_GUARD | E_NOUGHT)
+            if new != e {
+                if prot & X != 0 { show_code(w, frame_of(e)); if !is_ro(e) { K.code_changed(at(w, frame_of(e)), PG) } }
+                let mine = slot(mut w, m, va)
+                w64(mine, new)
+                if !only_more(w, e, new) { forget(w, m, va) }
             }
-            va += PG
         }
+        va += PG
     }
-    rc
 }
 /// Set on a shared range of a file that was opened for reading only.
 const NO_WRITE: u32 = 4
