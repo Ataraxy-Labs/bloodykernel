@@ -68,8 +68,13 @@ const K_ONE: u64 = 2776
 const K_MORE: u64 = 2784
 const K_SHOWN: u64 = 2792
 const K_NOLIST: u64 = 2800 // faults that met a part of a file's list of pages that does not exist yet
-/// A page that is only looked at is not given here: it shows the page of zeros (nought_put).
+/// A page that is only looked at gets none of its own: it shows the page of zeros (near_nought; the first time of all nought_put).
 const K_NOUGHT: u64 = 2808
+/// That page, 0: not now. How often it was shown here and is not counted yet, where the last ones ended and how many they were.
+const K_ZERO: u64 = 2816
+const K_ZEROS: u64 = 2824
+const K_ZNEXT: u64 = 2832
+const K_ZRUN: u64 = 2840
 const K_VAS: u64 = 4096
 /// In that list: every processor has forgotten this page already.
 const V_TOLD: u64 = 0xffffffffffffffff
@@ -194,6 +199,7 @@ fn near_back(mut w: World, k: u64) needs { K, std.Unsafe } {
         w.cows += r64(q + K_COWS)
         w.near_n += n
         w64(q + K_FAULTS, 0); w64(q + K_COWS, 0)
+        if r64(q + K_ZEROS) != 0 { let _ = K.count(w.side.refs + w.zeros * 4, r64(q + K_ZEROS).to_i32()); w64(q + K_ZEROS, 0) }
         // the program may go on elsewhere from here on, and there the processor may still remember where the page was before
         let g = r64(q + K_DROPS)
         let whose = if w.own_only { r64(q + K_ASID) } else { 0 }
@@ -283,7 +289,7 @@ fn near_open(mut w: World, k: u64) needs { K, std.Unsafe } {
     w64(page + S_WASH + W_TELL, if w.tell_first { 1 } else { 0 })
     w64(q + K_ROWS, if w.row_near { 16 } else { 0 })
     w64(q + K_LEAN, if w.lean { 1 } else { w.touch_n })
-    w64(q + K_NOUGHT, if w.noughts_on { 1 } else { 0 })
+    w64(q + K_NOUGHT, if w.noughts_on { 1 } else { 0 }); w64(q + K_ZERO, if w.lean || w.nought_far { 0 } else { w.zeros })
     w64(q + K_LENT, if w.lend_on { w.lents } else { 0 }); w64(q + K_ONE, if w.again_on { 0 } else { 1 })
     w64(q + K_GRANT, if w.grant_on { 1 } else { 0 })
     w64(q + K_COPY, if w.copy_near && w.late && w.near_tease != 3 { 1 } else { 0 })
@@ -392,9 +398,11 @@ fn near_fault(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
     if e == 0 {
         // the last pages of a piece of 2 MB go the long way, where such a piece may be made one page
         if how >> 32 & 1 == 0 { return near_first(q, c, v, va, s, write) }
-        if !write && prot & X == 0 && r64(q + K_NOUGHT) != 0 { return long_way(q, 7) }
+        let nought = !write && prot & X == 0 && r64(q + K_NOUGHT) != 0
+        if nought && r64(q + K_ZERO) == 0 { return long_way(q, 7) }
         // What was here may just have been taken away by another thread, and a third may still see it. Nobody may have the new page before that is over; the long way waits for it (DO_OTHERS)
         if r64(c + C_SOLO) == 0 { let owed: u64 = 0; let _ = K.get_sys(0xfff8, 7, mut owed); if owed != 0 { return long_way(q, 13) } }
+        if nought { return near_nought(q, at_, s, end, prot) }
         if n < 4 { return long_way(q, 8) }
         if va >> 14 & 127 == 127 { return long_way(q, 9) }
         let b = std.num.max(r64(q + K_LEAN), 1) * PG // 1, 2 or 4 pages at once
@@ -457,6 +465,19 @@ fn near_fault(page: u64, f: u64) -> bool needs { K, std.Unsafe } {
         w64(q + K_COWS, r64(q + K_COWS) + 1)
     }
     w64(q + K_FAULTS, r64(q + K_FAULTS) + 1)
+    true
+}
+/// Memory that is only looked at shows the page of zeros, as in nought_put: who goes through it in a row gets twice as many each time, within these 2 MB. near_page has looked at everything.
+/// How many places show that page is counted by the seat's next turn. Somebody else may take one of them away before that, so for a moment the count is too low: it began so high that this changes nothing (zero_page).
+fn near_nought(q: u64, page: u64, s: u64, end: u64, prot: u32) -> bool needs { K, std.Unsafe } {
+    let k: u64 = if page == r64(q + K_ZNEXT) { std.num.min(r64(q + K_ZRUN) * 2, 512) } else { 1 }
+    let to = std.num.min(std.num.min(page + k * PG, end), (page >> 21) + 1 << 21)
+    let e = entry(r64(q + K_ZERO), prot, false, false) | E_NOUGHT
+    let n: u64 = 0
+    while page + n * PG < to && r64(s + n * 8) == 0 { w64(s + n * 8, e); n += 1 }
+    w64(q + K_ZNEXT, page + n * PG); w64(q + K_ZRUN, std.num.max(n, k / 2))
+    w64(q + K_ZEROS, r64(q + K_ZEROS) + n)
+    w64(q + K_FAULTS, r64(q + K_FAULTS) + n)
     true
 }
 /// The first write to a page of a program's own copy of a file: it gets a page of its own with what the file has there now. That is a read of the file, with the card of its pages in hand (cards.blood): nobody

@@ -382,8 +382,10 @@ fn zeros_for(mut w: World, ino: u32) -> u64 needs { K, std.Unsafe } {
     if !w.holed.contains(ino) { w.holed.push(ino) }
     zero_page(mut w)
 }
+/// Where its count begins: a seat that shows it without the one lock is counted later (near_nought).
+const NOUGHTS: u32 = 0x20000000
 fn zero_page(mut w: World) -> u64 needs { K, std.Unsafe } {
-    if w.zeros == 0 { let f = file_frame(mut w); if w.was_dirty { let _ = K.fill(at(w, f), 0, PG) }; w.zeros = f }
+    if w.zeros == 0 { let f = file_frame(mut w); if w.was_dirty { let _ = K.fill(at(w, f), 0, PG) }; w32(w.side.refs + f * 4, NOUGHTS); w.zeros = f }
     w.zeros
 }
 /// Whether memory without a file that is only looked at shows the page of zeros, so that it costs nothing until somebody writes: a write to it is one to a page that others have too, as after a fork.

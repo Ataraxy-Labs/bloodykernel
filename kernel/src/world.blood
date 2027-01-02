@@ -188,7 +188,7 @@ pub struct World {
     /// tidy.blood: pages of files in memory that were set aside and never written
     asides: Vec<Aside> = []
     /// the page of zeros that stands for holes in files seen through memory, and the files some place shows it for (tidy.blood)
-    zeros: u64 = 0, noughts_on: bool = true
+    zeros: u64 = 0, noughts_on: bool = true, nought_far: bool = false
     holed: Vec<u32> = []
     /// files whose disk went before all of them could be brought into memory: what is missing is an error there, never zeros
     lost: Vec<u32> = []
