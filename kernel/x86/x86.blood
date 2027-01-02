@@ -393,6 +393,7 @@ fn seat_waits(mut w: World, k: u64, t: u64, f: u64) -> u64 needs { K, std.Unsafe
     if !w.tasks[t].napping { w.tasks[t].napping = true; w.tasks[t].naps += 1; w.tasks[t].waits += 1; let q = w.tasks[t].proc; w.procs[q].had[1] += 1 }
     w.tasks[t].seen = w.events
     ears_open(mut w, t, nr)
+    near_leave(mut w, t)
     seat_hands(mut w, k, t, f)
 }
 /// Calls by which programs talk to each other, beside read and write: poll, sendto, recvfrom, sendmsg, recvmsg, futex, epoll_wait, epoll_pwait, io_uring_enter.
@@ -578,6 +579,7 @@ fn waits_here(mut w: World, t: u64) -> bool needs { K, std.Unsafe } {
     w.tasks[t].state = 1
     w.tasks[t].seen = w.events
     ears_open(mut w, t, nr)
+    near_leave(mut w, t)
     true
 }
 /// Writes the card of a processor that runs task `t`: who it is, so that asking for that needs none of us (on_call in boot.S). What it says holds as long as `stir`

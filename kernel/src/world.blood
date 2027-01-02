@@ -513,9 +513,10 @@ pub struct World {
     near_stir: u64 = 0
     near_wide: u64 = 0
     near_next: u64 = 0
-    /// Those outside `near` whose time comes, and when; the next one last, once `near_sorted`
+    /// Those outside `near` whose time comes, and when: once `near_sorted` a heap, none at k comes after those at 2k + 1 and 2k + 2. Who was woken before his time stays in it until then.
+    /// `near_slept`: how many fell asleep since `near` was made and are still in it.
     near_times: Vec<(u64, u32)> = []
-    near_sorted: bool = false
+    near_sorted: bool = false, near_slept: u64 = 0
     near_made: u64 = 0
     near_used: u64 = 0
     /// Somebody outside `near` waits for what is typed.

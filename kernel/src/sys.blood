@@ -900,6 +900,7 @@ fn step_ends(mut w: World, t: u64, id: u32, nr: u64, was: u8, rc: i64) needs { K
             if w.held != 0 && w.held_by == t { w.held = 0; w.poke = true }
             ears_open(mut w, t, nr)
             if w.asked_in { w.tasks[t].hears = true }
+            near_leave(mut w, t)
             return
         }
         if w.tasks[t].lin != 0 { let part = w.tasks[t].done; lr_exit(mut w, t, if part > 0 && (nr == 206 || nr == 211 || nr == 269) { part.to_i64() } else if never_again(nr) { -4 } else { -512 }) }
