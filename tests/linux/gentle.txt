@@ -1,0 +1,450 @@
+f              0  plain file  plain file
+f         400000  plain file  plain file
+f            400  plain file  plain file
+f           4000  plain file  plain file
+f         400400  plain file  plain file
+f         404000  plain file  plain file
+f         404400  plain file  plain file
+f        2400000  plain file  plain file
+f        2404400  plain file  plain file
+f         200000 ENOTDIR ENOTDIR
+f         600000 ENOTDIR ENOTDIR
+f         200400 ENOTDIR ENOTDIR
+f         604400 ENOTDIR ENOTDIR
+f        2604400 ENOTDIR ENOTDIR
+f              0 100000 1 02100000 plain file 100000 1 02100000 plain file
+f         400000 500000 1 02500000 plain file 100000 1 02100000 plain file
+f            400 100000 1 02100000 plain file 100000 1 02100000 plain file
+f           4000 104000 1 02104000 plain file 104000 1 02104000 plain file
+f         400400 500000 1 02500000 plain file 100000 1 02100000 plain file
+f         404000 504000 1 02504000 plain file 104000 1 02104000 plain file
+f         404400 504000 1 02504000 plain file 104000 1 02104000 plain file
+f        2400000 500000 1 02500000 plain file 100000 1 02100000 plain file
+f        2404400 504000 1 02504000 plain file 104000 1 02104000 plain file
+f         200000 ENOTDIR ENOTDIR
+f         600000 ENOTDIR ENOTDIR
+f         200400 ENOTDIR ENOTDIR
+f         604400 ENOTDIR ENOTDIR
+f        2604400 ENOTDIR ENOTDIR
+lf             0  plain file  plain file
+lf        400000 ELOOP  plain file
+lf           400  plain file  plain file
+lf          4000  plain file  plain file
+lf        400400 ELOOP  plain file
+lf        404000 ELOOP  plain file
+lf        404400 ELOOP  plain file
+lf       2400000 ELOOP  plain file
+lf       2404400 ELOOP  plain file
+lf        200000 ENOTDIR ENOTDIR
+lf        600000 ENOTDIR ENOTDIR
+lf        200400 ENOTDIR ENOTDIR
+lf        604400 ENOTDIR ENOTDIR
+lf       2604400 ENOTDIR ENOTDIR
+lf             0 100000 1 02100000 plain file 100000 1 02100000 plain file
+lf        400000 ELOOP 100000 1 02100000 plain file
+lf           400 100000 1 02100000 plain file 100000 1 02100000 plain file
+lf          4000 104000 1 02104000 plain file 104000 1 02104000 plain file
+lf        400400 ELOOP 100000 1 02100000 plain file
+lf        404000 ELOOP 104000 1 02104000 plain file
+lf        404400 ELOOP 104000 1 02104000 plain file
+lf       2400000 ELOOP 100000 1 02100000 plain file
+lf       2404400 ELOOP 104000 1 02104000 plain file
+lf        200000 ENOTDIR ENOTDIR
+lf        600000 ENOTDIR ENOTDIR
+lf        200400 ENOTDIR ENOTDIR
+lf        604400 ENOTDIR ENOTDIR
+lf       2604400 ENOTDIR ENOTDIR
+d              0  ['e', 'g']  ['e', 'g']
+d         400000  ['e', 'g']  ['e', 'g']
+d            400  ['e', 'g']  ['e', 'g']
+d           4000  ['e', 'g']  ['e', 'g']
+d         400400  ['e', 'g']  ['e', 'g']
+d         404000  ['e', 'g']  ['e', 'g']
+d         404400  ['e', 'g']  ['e', 'g']
+d        2400000  ['e', 'g']  ['e', 'g']
+d        2404400  ['e', 'g']  ['e', 'g']
+d         200000  ['e', 'g']  ['e', 'g']
+d         600000  ['e', 'g']  ['e', 'g']
+d         200400  ['e', 'g']  ['e', 'g']
+d         604400  ['e', 'g']  ['e', 'g']
+d        2604400  ['e', 'g']  ['e', 'g']
+d              0 100000 1 02100000 ['e', 'g'] 100000 1 02100000 ['e', 'g']
+d         400000 500000 1 02500000 ['e', 'g'] 100000 1 02100000 ['e', 'g']
+d            400 100000 1 02100000 ['e', 'g'] 100000 1 02100000 ['e', 'g']
+d           4000 104000 1 02104000 ['e', 'g'] 104000 1 02104000 ['e', 'g']
+d         400400 500000 1 02500000 ['e', 'g'] 100000 1 02100000 ['e', 'g']
+d         404000 504000 1 02504000 ['e', 'g'] 104000 1 02104000 ['e', 'g']
+d         404400 504000 1 02504000 ['e', 'g'] 104000 1 02104000 ['e', 'g']
+d        2400000 500000 1 02500000 ['e', 'g'] 100000 1 02100000 ['e', 'g']
+d        2404400 504000 1 02504000 ['e', 'g'] 104000 1 02104000 ['e', 'g']
+d         200000 300000 1 02300000 ['e', 'g'] 300000 1 02300000 ['e', 'g']
+d         600000 700000 1 02700000 ['e', 'g'] 300000 1 02300000 ['e', 'g']
+d         200400 300000 1 02300000 ['e', 'g'] 300000 1 02300000 ['e', 'g']
+d         604400 704000 1 02704000 ['e', 'g'] 304000 1 02304000 ['e', 'g']
+d        2604400 704000 1 02704000 ['e', 'g'] 304000 1 02304000 ['e', 'g']
+ld             0  ['e', 'g']  ['e', 'g']
+ld        400000 ELOOP  ['e', 'g']
+ld           400  ['e', 'g']  ['e', 'g']
+ld          4000  ['e', 'g']  ['e', 'g']
+ld        400400 ELOOP  ['e', 'g']
+ld        404000 ELOOP  ['e', 'g']
+ld        404400 ELOOP  ['e', 'g']
+ld       2400000 ELOOP  ['e', 'g']
+ld       2404400 ELOOP  ['e', 'g']
+ld        200000  ['e', 'g']  ['e', 'g']
+ld        600000 ENOTDIR  ['e', 'g']
+ld        200400  ['e', 'g']  ['e', 'g']
+ld        604400 ENOTDIR  ['e', 'g']
+ld       2604400 ENOTDIR  ['e', 'g']
+ld             0 100000 1 02100000 ['e', 'g'] 100000 1 02100000 ['e', 'g']
+ld        400000 ELOOP 100000 1 02100000 ['e', 'g']
+ld           400 100000 1 02100000 ['e', 'g'] 100000 1 02100000 ['e', 'g']
+ld          4000 104000 1 02104000 ['e', 'g'] 104000 1 02104000 ['e', 'g']
+ld        400400 ELOOP 100000 1 02100000 ['e', 'g']
+ld        404000 ELOOP 104000 1 02104000 ['e', 'g']
+ld        404400 ELOOP 104000 1 02104000 ['e', 'g']
+ld       2400000 ELOOP 100000 1 02100000 ['e', 'g']
+ld       2404400 ELOOP 104000 1 02104000 ['e', 'g']
+ld        200000 300000 1 02300000 ['e', 'g'] 300000 1 02300000 ['e', 'g']
+ld        600000 ENOTDIR 300000 1 02300000 ['e', 'g']
+ld        200400 300000 1 02300000 ['e', 'g'] 300000 1 02300000 ['e', 'g']
+ld        604400 ENOTDIR 304000 1 02304000 ['e', 'g']
+ld       2604400 ENOTDIR 304000 1 02304000 ['e', 'g']
+dead           0 ENOENT ENOENT
+dead      400000 ELOOP ENOENT
+dead         400 ENOENT ENOENT
+dead        4000 ENOENT ENOENT
+dead      400400 ELOOP ENOENT
+dead      404000 ELOOP ENOENT
+dead      404400 ELOOP ENOENT
+dead     2400000 ELOOP ENOENT
+dead     2404400 ELOOP ENOENT
+dead      200000 ENOENT ENOENT
+dead      600000 ENOTDIR ENOENT
+dead      200400 ENOENT ENOENT
+dead      604400 ENOTDIR ENOENT
+dead     2604400 ENOTDIR ENOENT
+dead           0 ENOENT ENOENT
+dead      400000 ELOOP ENOENT
+dead         400 ENOENT ENOENT
+dead        4000 ENOENT ENOENT
+dead      400400 ELOOP ENOENT
+dead      404000 ELOOP ENOENT
+dead      404400 ELOOP ENOENT
+dead     2400000 ELOOP ENOENT
+dead     2404400 ELOOP ENOENT
+dead      200000 ENOENT ENOENT
+dead      600000 ENOTDIR ENOENT
+dead      200400 ENOENT ENOENT
+dead      604400 ENOTDIR ENOENT
+dead     2604400 ENOTDIR ENOENT
+none           0 ENOENT ENOENT
+none      400000 ENOENT ENOENT
+none         400 ENOENT ENOENT
+none        4000 ENOENT ENOENT
+none      400400 ENOENT ENOENT
+none      404000 ENOENT ENOENT
+none      404400 ENOENT ENOENT
+none     2400000 ENOENT ENOENT
+none     2404400 ENOENT ENOENT
+none      200000 ENOENT ENOENT
+none      600000 ENOENT ENOENT
+none      200400 ENOENT ENOENT
+none      604400 ENOENT ENOENT
+none     2604400 ENOENT ENOENT
+none           0 ENOENT ENOENT
+none      400000 ENOENT ENOENT
+none         400 ENOENT ENOENT
+none        4000 ENOENT ENOENT
+none      400400 ENOENT ENOENT
+none      404000 ENOENT ENOENT
+none      404400 ENOENT ENOENT
+none     2400000 ENOENT ENOENT
+none     2404400 ENOENT ENOENT
+none      200000 ENOENT ENOENT
+none      600000 ENOENT ENOENT
+none      200400 ENOENT ENOENT
+none      604400 ENOENT ENOENT
+none     2604400 ENOENT ENOENT
+d/g            0  further down  further down
+d/g       400000  further down  further down
+d/g          400  further down  further down
+d/g         4000  further down  further down
+d/g       400400  further down  further down
+d/g       404000  further down  further down
+d/g       404400  further down  further down
+d/g      2400000  further down  further down
+d/g      2404400  further down  further down
+d/g       200000 ENOTDIR ENOTDIR
+d/g       600000 ENOTDIR ENOTDIR
+d/g       200400 ENOTDIR ENOTDIR
+d/g       604400 ENOTDIR ENOTDIR
+d/g      2604400 ENOTDIR ENOTDIR
+d/g            0 100000 1 02100000 further down 100000 1 02100000 further down
+d/g       400000 500000 1 02500000 further down 100000 1 02100000 further down
+d/g          400 100000 1 02100000 further down 100000 1 02100000 further down
+d/g         4000 104000 1 02104000 further down 104000 1 02104000 further down
+d/g       400400 500000 1 02500000 further down 100000 1 02100000 further down
+d/g       404000 504000 1 02504000 further down 104000 1 02104000 further down
+d/g       404400 504000 1 02504000 further down 104000 1 02104000 further down
+d/g      2400000 500000 1 02500000 further down 100000 1 02100000 further down
+d/g      2404400 504000 1 02504000 further down 104000 1 02104000 further down
+d/g       200000 ENOTDIR ENOTDIR
+d/g       600000 ENOTDIR ENOTDIR
+d/g       200400 ENOTDIR ENOTDIR
+d/g       604400 ENOTDIR ENOTDIR
+d/g      2604400 ENOTDIR ENOTDIR
+ld/g           0  further down  further down
+ld/g      400000  further down  further down
+ld/g         400  further down  further down
+ld/g        4000  further down  further down
+ld/g      400400  further down  further down
+ld/g      404000  further down  further down
+ld/g      404400  further down  further down
+ld/g     2400000  further down  further down
+ld/g     2404400  further down  further down
+ld/g      200000 ENOTDIR ENOTDIR
+ld/g      600000 ENOTDIR ENOTDIR
+ld/g      200400 ENOTDIR ENOTDIR
+ld/g      604400 ENOTDIR ENOTDIR
+ld/g     2604400 ENOTDIR ENOTDIR
+ld/g           0 100000 1 02100000 further down 100000 1 02100000 further down
+ld/g      400000 500000 1 02500000 further down 100000 1 02100000 further down
+ld/g         400 100000 1 02100000 further down 100000 1 02100000 further down
+ld/g        4000 104000 1 02104000 further down 104000 1 02104000 further down
+ld/g      400400 500000 1 02500000 further down 100000 1 02100000 further down
+ld/g      404000 504000 1 02504000 further down 104000 1 02104000 further down
+ld/g      404400 504000 1 02504000 further down 104000 1 02104000 further down
+ld/g     2400000 500000 1 02500000 further down 100000 1 02100000 further down
+ld/g     2404400 504000 1 02504000 further down 104000 1 02104000 further down
+ld/g      200000 ENOTDIR ENOTDIR
+ld/g      600000 ENOTDIR ENOTDIR
+ld/g      200400 ENOTDIR ENOTDIR
+ld/g      604400 ENOTDIR ENOTDIR
+ld/g     2604400 ENOTDIR ENOTDIR
+d/e            0  []  []
+d/e       400000  []  []
+d/e          400  []  []
+d/e         4000  []  []
+d/e       400400  []  []
+d/e       404000  []  []
+d/e       404400  []  []
+d/e      2400000  []  []
+d/e      2404400  []  []
+d/e       200000  []  []
+d/e       600000  []  []
+d/e       200400  []  []
+d/e       604400  []  []
+d/e      2604400  []  []
+d/e            0 100000 1 02100000 [] 100000 1 02100000 []
+d/e       400000 500000 1 02500000 [] 100000 1 02100000 []
+d/e          400 100000 1 02100000 [] 100000 1 02100000 []
+d/e         4000 104000 1 02104000 [] 104000 1 02104000 []
+d/e       400400 500000 1 02500000 [] 100000 1 02100000 []
+d/e       404000 504000 1 02504000 [] 104000 1 02104000 []
+d/e       404400 504000 1 02504000 [] 104000 1 02104000 []
+d/e      2400000 500000 1 02500000 [] 100000 1 02100000 []
+d/e      2404400 504000 1 02504000 [] 104000 1 02104000 []
+d/e       200000 300000 1 02300000 [] 300000 1 02300000 []
+d/e       600000 700000 1 02700000 [] 300000 1 02300000 []
+d/e       200400 300000 1 02300000 [] 300000 1 02300000 []
+d/e       604400 704000 1 02704000 [] 304000 1 02304000 []
+d/e      2604400 704000 1 02704000 [] 304000 1 02304000 []
+ld/e           0  []  []
+ld/e      400000  []  []
+ld/e         400  []  []
+ld/e        4000  []  []
+ld/e      400400  []  []
+ld/e      404000  []  []
+ld/e      404400  []  []
+ld/e     2400000  []  []
+ld/e     2404400  []  []
+ld/e      200000  []  []
+ld/e      600000  []  []
+ld/e      200400  []  []
+ld/e      604400  []  []
+ld/e     2604400  []  []
+ld/e           0 100000 1 02100000 [] 100000 1 02100000 []
+ld/e      400000 500000 1 02500000 [] 100000 1 02100000 []
+ld/e         400 100000 1 02100000 [] 100000 1 02100000 []
+ld/e        4000 104000 1 02104000 [] 104000 1 02104000 []
+ld/e      400400 500000 1 02500000 [] 100000 1 02100000 []
+ld/e      404000 504000 1 02504000 [] 104000 1 02104000 []
+ld/e      404400 504000 1 02504000 [] 104000 1 02104000 []
+ld/e     2400000 500000 1 02500000 [] 100000 1 02100000 []
+ld/e     2404400 504000 1 02504000 [] 104000 1 02104000 []
+ld/e      200000 300000 1 02300000 [] 300000 1 02300000 []
+ld/e      600000 700000 1 02700000 [] 300000 1 02300000 []
+ld/e      200400 300000 1 02300000 [] 300000 1 02300000 []
+ld/e      604400 704000 1 02704000 [] 304000 1 02304000 []
+ld/e     2604400 704000 1 02704000 [] 304000 1 02304000 []
+f/x            0 ENOTDIR ENOTDIR
+f/x       400000 ENOTDIR ENOTDIR
+f/x          400 ENOTDIR ENOTDIR
+f/x         4000 ENOTDIR ENOTDIR
+f/x       400400 ENOTDIR ENOTDIR
+f/x       404000 ENOTDIR ENOTDIR
+f/x       404400 ENOTDIR ENOTDIR
+f/x      2400000 ENOTDIR ENOTDIR
+f/x      2404400 ENOTDIR ENOTDIR
+f/x       200000 ENOTDIR ENOTDIR
+f/x       600000 ENOTDIR ENOTDIR
+f/x       200400 ENOTDIR ENOTDIR
+f/x       604400 ENOTDIR ENOTDIR
+f/x      2604400 ENOTDIR ENOTDIR
+f/x            0 ENOTDIR ENOTDIR
+f/x       400000 ENOTDIR ENOTDIR
+f/x          400 ENOTDIR ENOTDIR
+f/x         4000 ENOTDIR ENOTDIR
+f/x       400400 ENOTDIR ENOTDIR
+f/x       404000 ENOTDIR ENOTDIR
+f/x       404400 ENOTDIR ENOTDIR
+f/x      2400000 ENOTDIR ENOTDIR
+f/x      2404400 ENOTDIR ENOTDIR
+f/x       200000 ENOTDIR ENOTDIR
+f/x       600000 ENOTDIR ENOTDIR
+f/x       200400 ENOTDIR ENOTDIR
+f/x       604400 ENOTDIR ENOTDIR
+f/x      2604400 ENOTDIR ENOTDIR
+d/none         0 ENOENT ENOENT
+d/none    400000 ENOENT ENOENT
+d/none       400 ENOENT ENOENT
+d/none      4000 ENOENT ENOENT
+d/none    400400 ENOENT ENOENT
+d/none    404000 ENOENT ENOENT
+d/none    404400 ENOENT ENOENT
+d/none   2400000 ENOENT ENOENT
+d/none   2404400 ENOENT ENOENT
+d/none    200000 ENOENT ENOENT
+d/none    600000 ENOENT ENOENT
+d/none    200400 ENOENT ENOENT
+d/none    604400 ENOENT ENOENT
+d/none   2604400 ENOENT ENOENT
+d/none         0 ENOENT ENOENT
+d/none    400000 ENOENT ENOENT
+d/none       400 ENOENT ENOENT
+d/none      4000 ENOENT ENOENT
+d/none    400400 ENOENT ENOENT
+d/none    404000 ENOENT ENOENT
+d/none    404400 ENOENT ENOENT
+d/none   2400000 ENOENT ENOENT
+d/none   2404400 ENOENT ENOENT
+d/none    200000 ENOENT ENOENT
+d/none    600000 ENOENT ENOENT
+d/none    200400 ENOENT ENOENT
+d/none    604400 ENOENT ENOENT
+d/none   2604400 ENOENT ENOENT
+/tmp/gentle/f       0  plain file  plain file
+/tmp/gentle/f  400000  plain file  plain file
+/tmp/gentle/f     400  plain file  plain file
+/tmp/gentle/f    4000  plain file  plain file
+/tmp/gentle/f  400400  plain file  plain file
+/tmp/gentle/f  404000  plain file  plain file
+/tmp/gentle/f  404400  plain file  plain file
+/tmp/gentle/f 2400000  plain file  plain file
+/tmp/gentle/f 2404400  plain file  plain file
+/tmp/gentle/f  200000 ENOTDIR ENOTDIR
+/tmp/gentle/f  600000 ENOTDIR ENOTDIR
+/tmp/gentle/f  200400 ENOTDIR ENOTDIR
+/tmp/gentle/f  604400 ENOTDIR ENOTDIR
+/tmp/gentle/f 2604400 ENOTDIR ENOTDIR
+/tmp/gentle/f       0 100000 1 02100000 plain file 100000 1 02100000 plain file
+/tmp/gentle/f  400000 500000 1 02500000 plain file 100000 1 02100000 plain file
+/tmp/gentle/f     400 100000 1 02100000 plain file 100000 1 02100000 plain file
+/tmp/gentle/f    4000 104000 1 02104000 plain file 104000 1 02104000 plain file
+/tmp/gentle/f  400400 500000 1 02500000 plain file 100000 1 02100000 plain file
+/tmp/gentle/f  404000 504000 1 02504000 plain file 104000 1 02104000 plain file
+/tmp/gentle/f  404400 504000 1 02504000 plain file 104000 1 02104000 plain file
+/tmp/gentle/f 2400000 500000 1 02500000 plain file 100000 1 02100000 plain file
+/tmp/gentle/f 2404400 504000 1 02504000 plain file 104000 1 02104000 plain file
+/tmp/gentle/f  200000 ENOTDIR ENOTDIR
+/tmp/gentle/f  600000 ENOTDIR ENOTDIR
+/tmp/gentle/f  200400 ENOTDIR ENOTDIR
+/tmp/gentle/f  604400 ENOTDIR ENOTDIR
+/tmp/gentle/f 2604400 ENOTDIR ENOTDIR
+/tmp/gentle/lf       0  plain file  plain file
+/tmp/gentle/lf  400000 ELOOP  plain file
+/tmp/gentle/lf     400  plain file  plain file
+/tmp/gentle/lf    4000  plain file  plain file
+/tmp/gentle/lf  400400 ELOOP  plain file
+/tmp/gentle/lf  404000 ELOOP  plain file
+/tmp/gentle/lf  404400 ELOOP  plain file
+/tmp/gentle/lf 2400000 ELOOP  plain file
+/tmp/gentle/lf 2404400 ELOOP  plain file
+/tmp/gentle/lf  200000 ENOTDIR ENOTDIR
+/tmp/gentle/lf  600000 ENOTDIR ENOTDIR
+/tmp/gentle/lf  200400 ENOTDIR ENOTDIR
+/tmp/gentle/lf  604400 ENOTDIR ENOTDIR
+/tmp/gentle/lf 2604400 ENOTDIR ENOTDIR
+/tmp/gentle/lf       0 100000 1 02100000 plain file 100000 1 02100000 plain file
+/tmp/gentle/lf  400000 ELOOP 100000 1 02100000 plain file
+/tmp/gentle/lf     400 100000 1 02100000 plain file 100000 1 02100000 plain file
+/tmp/gentle/lf    4000 104000 1 02104000 plain file 104000 1 02104000 plain file
+/tmp/gentle/lf  400400 ELOOP 100000 1 02100000 plain file
+/tmp/gentle/lf  404000 ELOOP 104000 1 02104000 plain file
+/tmp/gentle/lf  404400 ELOOP 104000 1 02104000 plain file
+/tmp/gentle/lf 2400000 ELOOP 100000 1 02100000 plain file
+/tmp/gentle/lf 2404400 ELOOP 104000 1 02104000 plain file
+/tmp/gentle/lf  200000 ENOTDIR ENOTDIR
+/tmp/gentle/lf  600000 ENOTDIR ENOTDIR
+/tmp/gentle/lf  200400 ENOTDIR ENOTDIR
+/tmp/gentle/lf  604400 ENOTDIR ENOTDIR
+/tmp/gentle/lf 2604400 ENOTDIR ENOTDIR
+/tmp/gentle/d/g       0  further down  further down
+/tmp/gentle/d/g  400000  further down  further down
+/tmp/gentle/d/g     400  further down  further down
+/tmp/gentle/d/g    4000  further down  further down
+/tmp/gentle/d/g  400400  further down  further down
+/tmp/gentle/d/g  404000  further down  further down
+/tmp/gentle/d/g  404400  further down  further down
+/tmp/gentle/d/g 2400000  further down  further down
+/tmp/gentle/d/g 2404400  further down  further down
+/tmp/gentle/d/g  200000 ENOTDIR ENOTDIR
+/tmp/gentle/d/g  600000 ENOTDIR ENOTDIR
+/tmp/gentle/d/g  200400 ENOTDIR ENOTDIR
+/tmp/gentle/d/g  604400 ENOTDIR ENOTDIR
+/tmp/gentle/d/g 2604400 ENOTDIR ENOTDIR
+/tmp/gentle/d/g       0 100000 1 02100000 further down 100000 1 02100000 further down
+/tmp/gentle/d/g  400000 500000 1 02500000 further down 100000 1 02100000 further down
+/tmp/gentle/d/g     400 100000 1 02100000 further down 100000 1 02100000 further down
+/tmp/gentle/d/g    4000 104000 1 02104000 further down 104000 1 02104000 further down
+/tmp/gentle/d/g  400400 500000 1 02500000 further down 100000 1 02100000 further down
+/tmp/gentle/d/g  404000 504000 1 02504000 further down 104000 1 02104000 further down
+/tmp/gentle/d/g  404400 504000 1 02504000 further down 104000 1 02104000 further down
+/tmp/gentle/d/g 2400000 500000 1 02500000 further down 100000 1 02100000 further down
+/tmp/gentle/d/g 2404400 504000 1 02504000 further down 104000 1 02104000 further down
+/tmp/gentle/d/g  200000 ENOTDIR ENOTDIR
+/tmp/gentle/d/g  600000 ENOTDIR ENOTDIR
+/tmp/gentle/d/g  200400 ENOTDIR ENOTDIR
+/tmp/gentle/d/g  604400 ENOTDIR ENOTDIR
+/tmp/gentle/d/g 2604400 ENOTDIR ENOTDIR
+p           4000    
+p         404000    
+p         404400    
+p        2404400    
+p         200000 ENOTDIR ENOTDIR
+p         600000 ENOTDIR ENOTDIR
+p         200400 ENOTDIR ENOTDIR
+p         604400 ENOTDIR ENOTDIR
+p        2604400 ENOTDIR ENOTDIR
+p           4000 104000 1 02104000  104000 1 02104000 
+p         404000 504000 1 02504000  504000 1 02504000 
+p         404400 504000 1 02504000  504000 1 02504000 
+p        2404400 504000 1 02504000  504000 1 02504000 
+p         200000 ENOTDIR ENOTDIR
+p         600000 ENOTDIR ENOTDIR
+p         200400 ENOTDIR ENOTDIR
+p         604400 ENOTDIR ENOTDIR
+p        2604400 ENOTDIR ENOTDIR
+turned into a link and back 0
+the folder too 0
+504000
+500000
+500000
+child 504000 b'plain'
+parent b' file'
+user shut ['EACCES', 'EACCES', 'EACCES', 'EACCES', 'ENOTDIR']
+user f [' plain file', ' plain file', ' plain file', ' plain file', 'ENOTDIR']
+user lf [' plain file', 'ELOOP', 'ELOOP', 'ELOOP', 'ENOTDIR']
+user d [" ['e', 'g']", " ['e', 'g']", " ['e', 'g']", " ['e', 'g']", " ['e', 'g']"]
+done
