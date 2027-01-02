@@ -955,6 +955,7 @@ fn alarms(mut w: World) -> u64 needs { K, std.Unsafe } {
     let now = turn_clock(w)
     if w.held != 0 { if now >= w.held { w.held = 0; w.events += 1; w.poke = true } else { next = w.held } }
     if w.cpu_on { cpu_alarms(mut w) }
+    let soon: u64 = 0
     if timed(mut w) { for i in 1..w.procs.len() {
         let a = w.procs[i].alarm
         if a != 0 && w.procs[i].state == 0 && now >= a {
@@ -970,11 +971,14 @@ fn alarms(mut w: World) -> u64 needs { K, std.Unsafe } {
                 timer_due(mut w, i, k, x, if x.every == 0 { 0 } else { (now - x.at) / x.every })
             }
             let b = w.procs[i].timers[k].at
-            if b != 0 && (next == 0 || b < next) { next = b }
+            if b != 0 && (soon == 0 || b < soon) { soon = b }
         }
         let b = w.procs[i].alarm
-        if b != 0 && w.procs[i].state == 0 && (next == 0 || b < next) { next = b }
+        if b != 0 && w.procs[i].state == 0 && (soon == 0 || b < soon) { soon = b }
     } }
+    // all were looked at just now: until the first of them nobody has to look again, or with one timer set anywhere no turn would be handed on the short way (next_ready)
+    w.timer_first = soon
+    next = first_of(next, soon)
     if w.holding > 0 { next = first_of(next, held_look(mut w, now)) }
     if w.blocks3 { next = first_of(next, pk_look(mut w, now)) }
     if w.wgs.len() > 0 { next = first_of(next, wg_alarm(mut w, now)) }

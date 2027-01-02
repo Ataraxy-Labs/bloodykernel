@@ -1,0 +1,14 @@
+alone
+  again and again: True
+  from 5 s to 0.1 s: not early True, not late True, once True
+  from 0.2 s to 0.4 s: not early True, not late True, once True
+  asleep: not early True, not late True
+  alarm(1): not early True, not late True
+  taken back: 0 came
+with twelve that give way
+  again and again: True
+  from 5 s to 0.1 s: not early True, not late True, once True
+  from 0.2 s to 0.4 s: not early True, not late True, once True
+  asleep: not early True, not late True
+  alarm(1): not early True, not late True
+  taken back: 0 came
