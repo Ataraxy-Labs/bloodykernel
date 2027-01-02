@@ -103,6 +103,9 @@ fn nobody_writes(mut w: World) needs { K, std.Unsafe } { if w.late { settle(mut 
 fn elsewhere(w: World, m: u64) -> bool { for k in 0..w.seats.len() { if k != w.who && w.seats[k].loaded && w.procs[w.tasks[w.seats[k].cur].proc].mm == m { return true } }; false }
 /// A page is about to be shown in another frame: no processor may ever see both at once.
 fn page_away(mut w: World, m: u64, va: u64, s: u64) needs { K, std.Unsafe } { if elsewhere(w, m) { w64(s, 0); if w.late { settle(mut w, w.mms[m].asid) }; forget(w, m, va); forget_now(mut w) } }
+/// Before pages come into view where others may have been. As soon as they stand in the tables, every thread of the program can use them without asking; so while others of them run, all processors
+/// have to have forgotten first what lay there, whoever took it away. Else one thread writes to the new page and tells a third, and that one still reads the old.
+fn view_anew(mut w: World, m: u64) needs { K, std.Unsafe } { if w.many && (w.mms[m].threads || w.mms[m].users != 1) && elsewhere(w, m) { if w.late { settle(mut w, w.mms[m].asid) }; forget_now(mut w) } }
 /// Changes a word of the program unless somebody else did first. 1, 0, or -14.
 fn put_if(mut w: World, va: u64, old: u32, new: u32) -> i64 needs { K, std.Unsafe } {
     let h = user(mut w, va, true)

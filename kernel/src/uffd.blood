@@ -159,6 +159,7 @@ fn uf_ioctl(mut w: World, f: u64, c: u64, va: u64) -> i64 needs { K, std.Unsafe 
         if guard && watch.mode & 2 == 0 { rc = -22; break }
         let s = slot(mut w, m, p)
         if r64(s) != 0 { rc = -17; break }
+        view_anew(mut w, m)
         let index = (p - v.start + v.off) / PG
         if c == 0xc020aa08 { w64(s, E_GUARD); done += PG; continue }
         if c == 0xc020aa07 {
@@ -178,7 +179,7 @@ fn uf_ioctl(mut w: World, f: u64, c: u64, va: u64) -> i64 needs { K, std.Unsafe 
             let e = r64(g)
             if e & 1 == 0 { if mode & 2 == 0 { rc = -2; break }; done += PG; continue }
             if !own(w, frame_of(e)) || users(w, frame_of(e)) != 1 { rc = -16; break }
-            w64(g, 0); forget(w, m, from_ + done)
+            w64(g, 0); forget(w, m, from_ + done); view_anew(mut w, m)
             w64(slot(mut w, m, p), entry(frame_of(e), v.prot, true, false))
             done += PG
             continue

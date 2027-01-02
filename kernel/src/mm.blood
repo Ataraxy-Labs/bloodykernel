@@ -144,6 +144,7 @@ const SEGV: i64 = 11
 fn fault(mut w: World, m: u64, va: u64, access: u64) -> i64 needs { K, std.Unsafe } {
     w.faults += 1
     space_take(mut w, m)
+    view_anew(mut w, m)
     w.si_code = 1
     if va >= LIMIT { return SEGV }
     let i = range_at(w, m, va)
@@ -327,6 +328,7 @@ fn plain_pages(w: World) -> bool { w.many && !w.lean && !w.counting && !w.rec_on
 fn show_early(mut w: World, m: u64, v: Range, near_: u64) needs { K, std.Unsafe } {
     if !w.early_on || v.ino == 0 || v.ino & PROC != 0 || v.flags != 0 || v.pol != 0 || v.prot & (R | X) == 0 || w.around <= 65536 || !plain_pages(w) { return }
     if v.prot & W != 0 && v.end - v.start > 8 * PG { return }
+    view_anew(mut w, m)
     let a = v.start; let b = v.end
     if b - a > 2 * w.around { if near_ < a || near_ >= b { return }; a = std.num.max(a, near_ / w.around * w.around); b = std.num.min(b, near_ / w.around * w.around + w.around) }
     while a < b { let s = slot(mut w, m, a); show_piece(mut w, v, a, s, 1, w.around, false); a = (a / w.around + 1) * w.around }
@@ -769,6 +771,7 @@ const NO_WRITE: u32 = 4
 
 /// Moves the pages of [a, a+n) to `to`, where nothing is mapped.
 fn move_pages(mut w: World, m: u64, a: u64, n: u64, to: u64) needs { K, std.Unsafe } {
+    view_anew(mut w, m)
     let p: u64 = 0
     while p < n {
         let q = look(w, m, a + p)
