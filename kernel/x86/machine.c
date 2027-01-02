@@ -14,7 +14,10 @@ static __attribute__((always_inline)) inline void few(b *d, const b *s, u n) { /
   if (n >= 2) { u2_ a = *(u2_ *)s, e = *(u2_ *)(s + n - 2); *(u2_ *)d = a; *(u2_ *)(d + n - 2) = e; return; }
   if (n) *d = *s; }
 static int copy_on; static void copy_count(u n); // lock=say: how much each processor copies in pieces of more than 256 bytes
-static __attribute__((noinline)) void *many_bytes(void *d, const void *s, u n) { void *r = d; if (n > 1 << 19 && lazy_copy(d, s, n)) return r; if (copy_on) copy_count(n); __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n)::"memory"); return r; }
+static __attribute__((noinline)) void *many_bytes(void *d, const void *s, u n) { void *r = d; if (n > 1 << 19 && lazy_copy(d, s, n)) return r; if (copy_on) copy_count(n);
+  // Eight bytes at a time where both lie on eight: a processor is as fast either way, an emulator takes a step for each. Anywhere else a processor is up to eight times slower that way than byte by byte
+  if (!(((u)d | (u)s) & 7)) { u k = n >> 3; n &= 7; __asm__ volatile("rep movsq" : "+D"(d), "+S"(s), "+c"(k)::"memory"); few(d, s, n); return r; }
+  __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n)::"memory"); return r; }
 void *memcpy(void *d, const void *s, u n) { if (n <= 128) { few(d, s, n); return d; } if (n <= 256) { b *x = d; const b *y = s; few(x, y, 128); few(x + 128, y + 128, n - 128); return d; }
   if (n <= 2048 && !copy_on) { b *x = d; const b *y = s; v16 end = *(v16 *)(y + n - 16); u i = 0;
     for (; i + 64 <= n; i += 64) { v16 p = *(v16 *)(y + i), q = *(v16 *)(y + i + 16), v = *(v16 *)(y + i + 32), w = *(v16 *)(y + i + 48); __asm__ volatile("" : "+x"(p), "+x"(q), "+x"(v), "+x"(w)); *(v16 *)(x + i) = p; *(v16 *)(x + i + 16) = q; *(v16 *)(x + i + 32) = v; *(v16 *)(x + i + 48) = w; }
@@ -24,6 +27,7 @@ void *memset(void *d, int c, u n) { void *r = d;
   if (n <= 256) { b *x = d; u w = (b)c * 0x0101010101010101ul; v16 v = {w, w};
     if (n >= 16) { for (u i = 0; i + 16 < n; i += 16) *(v16 *)(x + i) = v; *(v16 *)(x + n - 16) = v; } else if (n >= 8) { *(u8_ *)x = w; *(u8_ *)(x + n - 8) = w; } else if (n >= 4) { *(u4_ *)x = w; *(u4_ *)(x + n - 4) = w; } else if (n >= 2) { *(u2_ *)x = w; *(u2_ *)(x + n - 2) = w; } else if (n) *x = w;
     return r; }
+  if (!((u)d & 7)) { u k = n >> 3; n &= 7; __asm__ volatile("rep stosq" : "+D"(d), "+c"(k) : "a"((b)c * 0x0101010101010101ul) : "memory"); } // as in many_bytes
   __asm__ volatile("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory"); return r; }
 void kern_words_at(b *d, u skip, const void *s, u n) { memcpy(d + skip, s, n); } void kern_words_from(void *d, const b *s, u skip, u n) { memcpy(d, s + skip, n); }
 void *memmove(void *d, const void *s, u n) { if (n <= 128) { few(d, s, n); return d; } if ((u)d - (u)s >= n) return memcpy(d, s, n); b *x = d; const b *y = s; while (n >= 16) { n -= 16; v16 v = *(v16 *)(y + n); *(v16 *)(x + n) = v; } while (n--) x[n] = y[n]; return d; }
@@ -71,7 +75,7 @@ extern u pml4[512]; static u lazy_next = LAZY; static u lazy_live; static b noth
 static void lazy_row(u, u); static int may_lazy(void); static u lazy_turn; static void lazy_changed(void);
 NOSSE static u *lazy_at(u at, int make) {
   u *t = pml4;
-  for (int s = 39; s > 12; s -= 9) { u *e = t + (at >> s & 511); if (!*e) { if (!make) return 0; b *q = take(4096, 4096); __asm__ volatile("rep stosb" : "+D"(q) : "a"(0), "c"(4096ul) : "memory"); *e = (u)(q - 4096) - 0xffff888000000000ul + 3; if (s == 39) lazy_row(at >> 39 & 511, *e); } t = (u *)((*e & -4096ul) + 0xffff888000000000ul); }
+  for (int s = 39; s > 12; s -= 9) { u *e = t + (at >> s & 511); if (!*e) { if (!make) return 0; b *q = take(4096, 4096); __asm__ volatile("rep stosq" : "+D"(q) : "a"(0), "c"(512ul) : "memory"); *e = (u)(q - 4096) - 0xffff888000000000ul + 3; if (s == 39) lazy_row(at >> 39 & 511, *e); } t = (u *)((*e & -4096ul) + 0xffff888000000000ul); }
   return t + (at >> 12 & 511);
 }
 NOSSE int lazy_page(u at, u code) {
