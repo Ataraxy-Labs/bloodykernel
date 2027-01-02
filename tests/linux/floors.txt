@@ -1,0 +1,8 @@
+apart by 2 MB wrong 0
+apart by 1 GB wrong 0
+apart by 512 GB wrong 0
+read, then written: wrong 0
+large ones come and go: wrong 0
+forks: wrong 0
+tables are told of: wrong 0
+all given back True
