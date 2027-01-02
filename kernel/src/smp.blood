@@ -42,6 +42,8 @@ pub struct Chair {
     favours: u64 = 0
     /// `events` and `stir` when it last looked whom its program had woken while no seat was free
     seen_ev: u64 = 0
+    seen_wide: u64 = 0 // `events` and `stir` at that look
+    woke: u64 = 0 // whom its program woke last by a futex, plus one, until a look
 }
 /// Words of a seat's page, each in a line of its own.
 const S_INSIDE: u64 = 0 // the program may be running
@@ -225,7 +227,7 @@ fn rouse(mut w: World) needs { K, std.Unsafe } {
     if w.poller != 0 && w.poller != w.who + 1 && (w.repoll || w.asked) { let k = w.poller - 1; if !w.seats[k].woken { ring(mut w, k); free = free & ~(1u64 << k) } }
     w.repoll = false
     if !w.timer_on && !w.pinned { calm = 0 } // this seat would have an alarm if anybody waited
-    if free | calm == 0 { sync_full(mut w); return }
+    if free | calm == 0 { sync_full(mut w, false); return }
     // when this seat looked last, nobody was ready, and since then nothing happened, nobody changed places, the same seats are free, and nobody's time has come: nobody is ready now
     let me_ = w.who
     let ev = w.events + w.stir + w.wakes + w.switches + w.loosed
@@ -272,7 +274,7 @@ fn rouse(mut w: World) needs { K, std.Unsafe } {
         if !found { for k in 0..w.seats.len() { if calm >> k & 1 != 0 && may_run(w, i, k) { w.seats[k].fresh = true; nudge(w, k); calm = calm & ~(1u64 << k); break } } }
         if free | calm == 0 { break }
     }
-    if tied { sync_full(mut w) } // not before: it may make `near` anew
+    if tied { sync_full(mut w, true) } // not before: it may make `near` anew
     if keeps { w.seats[me_].calm_ev = ev; w.seats[me_].calm_mask = mask; w.seats[me_].calm_until = first_of(until, w.near_next); w.none_ev = ev - w.tight; w.none_bells = ears; w.rang_bells = if w.events == began { 0 } else { NO_EARS }; w.none_mask = free | calm; w.none_until = first_of(until, w.near_next) }
 }
 /// How long who wakes another may still compute before it lies down itself, for the other to wait for this processor, in nanoseconds of the program's own time: the interrupt for
@@ -296,20 +298,28 @@ fn sync_hold(mut w: World, i: u64, now: u64) needs { std.Unsafe } {
     w.tasks[i].held_on = k.to_u32()
 }
 /// Every seat has work, so nobody is called; but whom this program woke still belongs here, or another seat takes him as soon as it lies down, and the pair is torn apart.
-fn sync_full(mut w: World) needs { K, std.Unsafe } {
+/// Where nothing happened since the last look but that futexes woke somebody, the seat knows whom its own program woke, and the others belong to those who woke them. `all`: one
+/// who may only run here is ready, whoever woke him.
+fn sync_full(mut w: World, all: bool) needs { K, std.Unsafe } {
     let k = w.who
-    let ev = w.events + w.stir + w.wakes
+    let wide = w.events + w.stir
+    let ev = wide + w.wakes
     if !w.sync_on || !w.loaded || !w.timer_on || w.ranks || w.seats[k].seen_ev == ev || w.tasks[w.cur].state != 0 { return }
-    w.seats[k].seen_ev = ev
+    let only = if all || w.seats[k].seen_wide != wide { ALL } else { w.seats[k].woke }
+    w.seats[k].seen_ev = ev; w.seats[k].seen_wide = wide; w.seats[k].woke = 0
+    if only == 0 { return }
     tick_take(mut w)
     let now = turn_clock(w)
+    if only != ALL { if only <= w.tasks.len() { let _ = sync_pair(mut w, only - 1, now) }; return }
     near_look(mut w, now)
-    for x in w.near {
-        let i = x.to_u64()
-        if w.tasks[i].state != 1 || w.tasks[i].on != 0 || w.tasks[i].frozen || w.tasks[i].held != 0 || w.tasks[i].passed || !may_run(w, i, k) || !stirred(w, i, now) { continue }
-        if sync_may(mut w) { sync_hold(mut w, i, now) } else { sync_woke(mut w, now); w.seats[k].partner = i + 1; turn_short(mut w) }
-        return
-    }
+    for x in w.near { if sync_pair(mut w, x.to_u64(), now) { return } }
+}
+/// Task `i` is to wait for this seat, if it can go on and nobody has it yet.
+fn sync_pair(mut w: World, i: u64, now: u64) -> bool needs { K, std.Unsafe } {
+    let k = w.who
+    if w.tasks[i].state != 1 || w.tasks[i].on != 0 || w.tasks[i].frozen || w.tasks[i].held != 0 || w.tasks[i].passed || !may_run(w, i, k) || !stirred(w, i, now) { return false }
+    if sync_may(mut w) { sync_hold(mut w, i, now) } else { sync_woke(mut w, now); w.seats[k].partner = i + 1; turn_short(mut w) }
+    true
 }
 /// Somebody who slept was woken, and no processor is free for him: the program here goes on, but only for what is left of its fair turn, as when a sleeper's time comes. Once in a turn, for then the alarm
 /// is set for that already. Not for a program that lies down soon after it woke somebody: he comes then anyway, and each touch of the alarm goes out to the host.

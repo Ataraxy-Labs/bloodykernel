@@ -256,6 +256,7 @@ fn woke_one(mut w: World, i: u64) {
     w.tasks[i].held = 0 // for whom he was kept the last time says nothing about this one
     if !w.lean_wakes { w.stir += 1; return }
     w.wakes += 1
+    if w.many { w.seats[w.who].woke = i + 1 }
     if w.near_stir != w.stir { return } // `near` is made anew anyway
     let n = w.near.len()
     near_join(mut w, i.to_u32())
