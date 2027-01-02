@@ -229,6 +229,15 @@ fn near_rest(mut w: World, k: u64) needs { K, std.Unsafe } {
         w64(q + K_REFS, w.side.refs); w64(q + K_OWNER, w.side.owner); w64(q + K_ID, w.id.to_u64()); w64(q + K_HOST, w.b.host)
     }
 }
+/// After a short way that gave the program new memory: it is touched next, so the seat's stocks are made full again, as at the end of a whole turn. False: where memory is short the whole turn sees to it.
+fn near_more_pages(mut w: World, k: u64) -> bool needs { K, std.Unsafe } {
+    if room_near(w) || w.lean { return false }
+    if r64(w.seats[k].page + S_SPACE) != 0 { near_fill(mut w, w.seats[k].page + S_KEEP) }
+    wash_open(mut w, k)
+    wide_open(mut w, k)
+    turn_told(mut w, true)
+    true
+}
 /// Before the program of this seat goes on: whether its faults may be answered without the lock, and what for.
 fn near_open(mut w: World, k: u64) needs { K, std.Unsafe } {
     let page = w.seats[k].page

@@ -410,6 +410,8 @@ fn talks(w: World, t: u64, f: u64) -> bool needs { std.Unsafe } {
 /// linkat, symlinkat, fchmodat, renameat2, fchmodat2. Mostly nobody is woken by them, so that no alarm has to be there. A name on a disk that has to be asked for takes the whole turn (`seat_odd`).
 const NAMES: [u64; 5] = [0x4, 0x7dfc0000, 0, 0, 0x1000000000001796]
 @inline fn names_nr(x: u64) -> bool { if x < 320 { NAMES[x / 64] >> x % 64 & 1 != 0 } else { x == 452 } }
+/// mmap: it changes the program's own memory and wakes nobody. One that leaves pages for other processors to forget takes the whole turn after its answer (`seat_odd`), as nearly every munmap and mprotect would.
+const N_MMAP: u64 = 9
 /// Such a call by a program about which nothing is rare: `step`, `front` and `disk_call` would look at what else a call can need, one after the other, and find that it is nothing. False: they have to.
 fn names_step(mut w: World, t: u64) -> bool needs { K, std.Unsafe } {
     if !w.lean_still || w.group_on || w.mine_n > 0 || w.tasks[t].fill_to != 0 || w.heap.wait.len() > 0 || w.swap_due.len() > 0 || w.swaps.len() > 0 || w.disks.fats.len() > 0 || w.disks.prompt || w.disks.lands.len() > 0 { return false }
@@ -450,7 +452,33 @@ fn seat_steps(mut w: World, k: u64, t: u64, f: u64, r: u64) -> u64 needs { K, st
     call_done(mut w)
     rouse(mut w)
     if r64(f + F_CARD) != w.stir { who_card(mut w, f, t) }
+    if r64(f + X_AX) & 0xffffffff == N_MMAP && (!w.late || !near_more_pages(mut w, k)) { return 2 }
     tell_after(mut w, t, f)
+    0
+}
+/// A page that no road had an answer for (near.blood): it is found as in a whole turn, and the program goes on when nothing else changed. What other seats took out of this space before is waited for on the way out (`turn_told`): a third thread may still see what was here.
+fn seat_fault(mut w: World, k: u64, t: u64, f: u64) -> u64 needs { K, std.Unsafe } {
+    let esr = r64(f + F_ESR)
+    let kind = esr >> 26 & 63
+    if r64(f + F_VEC) != 8 || kind != 0x24 && kind != 0x20 { return 1 }
+    if w.tasks[t].short_at != w.stir { if w.tasks[t].short_not != w.stir { rare_things(mut w, t) }; if w.tasks[t].short_at != w.stir { return 1 } }
+    if w.calls & 63 == 63 || w.made > w.sweep_at || net_first(w) || w.disks.flight != 0 || w.disks.landing != 0 { return 1 }
+    if !w.late || w.held != 0 || w.fixed || w.tracing || w.keeps || w.perfs.len() > 0 || w.yielded || w.swaps.len() > 0 || w.lean || room_near(w) || K.kern_short() != 0 || r64(w.seats[k].page + S_KEEP + K_DROPS) != 0 { return 1 }
+    w64(f + F_DO, 0)
+    near_back(mut w, k)
+    w.tick_ = 0
+    not_a_call(mut w, t)
+    page_missing(mut w, t, f, esr, kind)
+    w.tick_ = 0
+    if w.ended || w.stopped.len() > 0 || !w.loaded || w.cur != t || w.tasks[t].state != 0 || seat_odd(mut w, t, f) { return 2 }
+    call_done(mut w)
+    rouse(mut w)
+    turn_told(mut w, true)
+    if r64(f + F_CARD) != w.stir { who_card(mut w, f, t) }
+    near_open(mut w, k)
+    calls_tell(mut w)
+    wash_open(mut w, k)
+    wide_open(mut w, k)
     0
 }
 /// Without an alarm, news may be for somebody who needs one now. Mostly there is nobody, as when a program writes to itself: then what `seat_turn` would find is found here.
@@ -503,17 +531,18 @@ fn seat_short(mut w: World, k: u64) -> u64 needs { K, std.Unsafe } {
     let f = w.c.frame
     let t = w.cur
     // ranks and sampling stand in `rare_things`; whoever turns one on moves `stir`
-    if w.ended || w.stopped.len() > 0 || w.poke || w.repoll || !w.loaded || r64(f + X_CALL) == 0 || ops_call(w) { return 1 }
+    if w.ended || w.stopped.len() > 0 || w.poke || w.repoll || !w.loaded || ops_call(w) { return 1 }
     if w.tasks[t].state != 0 || w.tasks[t].frozen || w.tasks[t].trap || !may_run(w, t, k) || w.tasks[t].pending | w.procs[w.tasks[t].proc].pending != 0 { return 1 }
     if w.tasks[t].rs != 0 && w.tasks[t].rs_cpu != k.to_u32() + 1 { return 1 }
     w.still_stir = w.stir; w.still_at = w.events + w.wakes
     // once somebody has asked for processor time: up to here it was the program's own. What follows is charged as the kernel's where the call is answered. When the long way
     // has to do it after all, that says so once more, and finds next to nothing left
     user_done(mut w)
+    if r64(f + X_CALL) == 0 { return seat_fault(mut w, k, t, f) }
     let r = short_one(mut w, t, f)
     if r != 1 && r != 3 && w.ops.len() > 0 && ops_after(mut w) { r = 2 }
     if r == 1 && w.timer_on && r64(f + X_AX) & 0xffffffff == 0 { r = seat_waits(mut w, k, t, f); if r != 1 { return r } }
-    if (r == 1 || r == 3) && (talks(w, t, f) || names_nr(r64(f + X_AX) & 0xffffffff)) { return seat_steps(mut w, k, t, f, r) }
+    if (r == 1 || r == 3) && (names_nr(r64(f + X_AX) & 0xffffffff) || r64(f + X_AX) & 0xffffffff == N_MMAP || talks(w, t, f)) { return seat_steps(mut w, k, t, f, r) }
     if r == 2 && w.timer_on && w.tasks[t].state == 1 { let nr = r64(f + 64); watch_news(mut w, t, nr); return seat_hands(mut w, k, t, f) }
     if r == 4 { return if seat_passes(mut w, k, t, f) { 0 } else { 2 } }
     // all it did was wake somebody: he is called, and this program goes on. Its alarm is set, so whoever gets no processor now has his turn when that rings

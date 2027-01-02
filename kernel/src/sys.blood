@@ -1187,24 +1187,25 @@ fn go(mut w: World) needs { K, std.Unsafe } fails { Halt } {
         return
     }
     if w.uf_ranges.len() > 0 || kind != 0x24 && kind != 0x20 { w.stir += 1 }
-    if kind == 0x24 || kind == 0x20 {
-        let va = untag(r64(f + F_FAR))
-        let m = w.procs[w.tasks[t].proc].mm
-        let code = esr & 63
-        if room_short(mut w) { return }
-        if w.trace { w.log("fault ${hex8(va)} ${hex8(esr)} pc ${hex8(r64(f + F_PC))}") }
-        if pkey_early(mut w, m, va, esr) { return }
-        let s = if kind == 0x24 && code == 0x21 { w.si_code = 1; BUS } else { w.in_uf = true; fault(mut w, m, va, if kind == 0x20 { 2 } else if esr & 0x40 != 0 && esr & 0x100 == 0 { 1 } else { 0 }) }
-        w.in_uf = false
-        if w.wide_again { w.wide_again = false; w.faults -= 1; return } // it comes again at once, and then its 2 MB are ready
-        if s == HELD { w.tasks[t].paged = true; w.tasks[t].state = 1; return }
-        had_faults(mut w, t, 1)
-        if w.perfs.len() > 0 { perf_count(mut w, t, 2, va) }
-        if s != 0 { let c = w.si_code; force(mut w, s.to_u32(), if s == BUS { 2 } else { c.to_i32() }, va) }
-        return
-    }
+    if kind == 0x24 || kind == 0x20 { page_missing(mut w, t, f, esr, kind); return }
     if other_trap(mut w, esr, kind) { return }
     let _ = halt(mut w, "the program did something unknown: syndrome ${hex8(esr)} at ${hex8(r64(f + F_PC))}")
+}
+/// A page the program reached for is not there, or not for what it wanted (0x24), or not to be run (0x20).
+fn page_missing(mut w: World, t: u64, f: u64, esr: u64, kind: u64) needs { K, std.Unsafe } {
+    let va = untag(r64(f + F_FAR))
+    let m = w.procs[w.tasks[t].proc].mm
+    let code = esr & 63
+    if room_short(mut w) { return }
+    if w.trace { w.log("fault ${hex8(va)} ${hex8(esr)} pc ${hex8(r64(f + F_PC))}") }
+    if pkey_early(mut w, m, va, esr) { return }
+    let s = if kind == 0x24 && code == 0x21 { w.si_code = 1; BUS } else { w.in_uf = true; fault(mut w, m, va, if kind == 0x20 { 2 } else if esr & 0x40 != 0 && esr & 0x100 == 0 { 1 } else { 0 }) }
+    w.in_uf = false
+    if w.wide_again { w.wide_again = false; w.faults -= 1; return } // it comes again at once, and then its 2 MB are ready
+    if s == HELD { w.tasks[t].paged = true; w.tasks[t].state = 1; return }
+    had_faults(mut w, t, 1)
+    if w.perfs.len() > 0 { perf_count(mut w, t, 2, va) }
+    if s != 0 { let c = w.si_code; force(mut w, s.to_u32(), if s == BUS { 2 } else { c.to_i32() }, va) }
 }
 /// A signal the program can't put off: a blocked or ignored one ends it.
 fn must_take(mut w: World, t: u64, s: u32) {

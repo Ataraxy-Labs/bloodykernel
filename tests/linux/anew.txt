@@ -1,0 +1,25 @@
+no length: EINVAL
+neither shared nor private: EINVAL
+no such file: EBADF
+a pipe: ENODEV
+crooked offset: EINVAL
+crooked place: EINVAL
+shared writing, opened to read: EACCES
+private writing, opened to read: mapped
+taken already: EEXIST
+more than there is: ENOMEM
+reads nothing: SIGSEGV
+reads what is gone: SIGSEGV
+writes what is for reading: SIGSEGV
+reads what is for reading: 0
+reads past the file: SIGBUS
+writes past the file: SIGBUS
+reads the file: 0
+runs what is not to be run: SIGSEGV
+told where, and goes on ok
+mapped anew under a second thread ok
+written after a fork ok
+empty again ok
+the timer rang: True
+in the file ok
+end
