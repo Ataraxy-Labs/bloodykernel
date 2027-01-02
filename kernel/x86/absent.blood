@@ -21,8 +21,9 @@ const S_SIEVE: u64 = 79256
 const S_SIEVEM: u64 = 79264
 const S_PLEN: u64 = 79272 // how long the path at S_PATH is, 0: it was not read to its end
 const S_SHUTS: u64 = 79280 // a road may close what World has open (opens.blood)
-const S_DOORS: u64 = 80256 // the last eight places in that path where a name begins, and the hash up to there
+const S_DOORS: u64 = 80256 // the last eight places in that path where a name begins, and the hash up to there (note_find)
 const DOORS: u64 = 8
+const S_DOORN: u64 = 80384 // how many such places there were
 
 // ---- with the one lock
 
@@ -105,19 +106,14 @@ fn none_near(page: u64, a: u64, me_: u64, dir: u64) -> i64 needs { K, std.Unsafe
     let n = r64(page + S_PLEN)
     let t = page + S_PATH
     if sieve == 0 || n == 0 || n >= PATH_MOST || (r8(t) != '/' && dir != NO_DIR) { return LONG }
-    let h = note_hash(note_hash(0xcbf29ce484222325, me_), OP_DOOR)
-    let k: u64 = 0
-    for i in 0..n {
-        let c = r8(t + i)
-        if c != '/' && (i == 0 || r8(t + i - 1) == '/') { let q = page + S_DOORS + k % DOORS * 16; w64(q, i); w64(q + 8, h); k += 1 }
-        h = note_hash(h, c.to_u64())
-    }
+    let k = r64(page + S_DOORN)
     // the deepest first: most often it is the folder of the last name, or the one in which that folder is missing
     for j in 0..std.num.min(k, DOORS) {
         let q = page + S_DOORS + (k - 1 - j) % DOORS * 16
         let from_ = r64(q)
+        if from_ == n { continue } // behind a slash at the end no name begins
         let was: u64 = 0
-        let e = note_seek(page, a, me_, OP_DOOR, r64(q + 8), from_, mut was)
+        let e = note_seek(page, a, me_, OP_DOOR, note_hash(r64(q + 8), OP_DOOR), from_, mut was)
         if e == 0 { continue }
         let rc = plates_near(page, a, me_, e, was, from_, n)
         if rc == -2 { w64(page + S_NAMED, r64(page + S_NAMED) + 1) }
@@ -159,9 +155,9 @@ fn statx_near(page: u64, f: u64, who: u64, s: u64) -> i64 needs { K, std.Unsafe 
     if still(page, b, x, c) && (r64(c + F_WHAT) == 1 || r64(c + F_WHAT) == 4) {
         w64(t, r64(c + F_KEY)); w64(t + 8, r64(c + F_INO)); w64(t + 16, r64(c + F_MORE) >> 8)
         let op = STX_FD | mask
-        let h = note_hash(note_hash(0xcbf29ce484222325, me_), op)
+        let h = note_hash(0xcbf29ce484222325, me_)
         for i in 0..24u64 { h = note_hash(h, r8(t + i).to_u64()) }
-        let e = note_seek(page, a, me_, op, h, 24, mut was)
+        let e = note_seek(page, a, me_, op, note_hash(h, op), 24, mut was)
         if e != 0 && user_near(page, s, out, 0, e + N_FACTS, STATX_BYTES, true) { std.sync.fence(.SeqCst); if r64(e) == was { rc = 0; w64(page + S_NAMED, r64(page + S_NAMED) + 1) } }
     }
     let _ = K.swap32(1, 0, c)

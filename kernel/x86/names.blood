@@ -43,6 +43,7 @@ const NO_DIR: u64 = 0xffffff9c
 @inline fn gen_table(t: u64) -> u64 { N_NODES + ((t >> 4 ^ t >> 16) & 4095) }
 @inline fn gen_up(w: World, g: u64) needs { std.Unsafe } { if w.names != 0 { let p = w.names + g * 8; w64(p, r64(p) + 1); std.sync.fence(.SeqCst) } }
 @inline fn note_dep(mut w: World, ino: u32) { if w.noting && ino != 0 { if ino & PROC != 0 { w.noting = false } else { w.deps.push(gen_node(ino)) } } }
+/// An answer is found by who asks, the bytes of the path, and last what was asked: so one pass over a path serves every question about it and about the folders on its way.
 @overflow(wrap) @inline fn note_hash(h: u64, c: u64) -> u64 { (h ^ c) * 0x100000001b3 }
 /// Where the answer with this number lies; 0 when nothing was ever written near there. Behind the counters stands a word for every 64 answers: their 48 KB, made when the first
 /// of them is written (with the lock, cleared before the word says where) and never given back.
@@ -142,9 +143,9 @@ fn note_lay(mut w: World, op: u64, n: u64, rc: i64) -> u64 needs { K, std.Unsafe
     for d in w.deps { if !l.contains(d) { l.push(d) } }
     if l.len() > 20 { return 0 }
     let me_ = r64(w.seats[w.who].page + S_WHO)
-    let h = note_hash(note_hash(0xcbf29ce484222325, me_), op)
+    let h = note_hash(0xcbf29ce484222325, me_)
     for i in 0..n { h = note_hash(h, w.noted[i].to_u64()) }
-    let e = note_made(mut w, h)
+    let e = note_made(mut w, note_hash(h, op))
     if e == 0 { return 0 }
     let s = r64(e)
     w64(e, s | 1)
@@ -260,19 +261,30 @@ fn note_good(a: u64, e: u64) -> bool needs { std.Unsafe } { let k = r64(e + N_DE
 @overflow(wrap) fn note_find(page: u64, s: u64, a: u64, me_: u64, dir: u64, va: u64, op: u64, mut was: u64) -> u64 needs { K, std.Unsafe } {
     let t = page + S_PATH
     w64(page + S_PLEN, 0)
-    let h = note_hash(note_hash(0xcbf29ce484222325, me_), op)
+    let h = note_hash(0xcbf29ce484222325, me_)
     let n: u64 = 0
     let end = false
+    // where the last name begins, as far as we have come, and how many did
+    let door: u64 = 0
+    let k: u64 = 1
+    w64(page + S_DOORS, 0); w64(page + S_DOORS + 8, h)
     while !end {
         if n >= PATH_MOST { return 0 }
         let m = std.num.min(PATH_MOST - n, PG - (va + n) % PG)
         if !user_near(page, s, va + n, 0, t + n, m, false) { return 0 }
         let to = n + m
-        while n < to { let c = r8(t + n); if c == 0 { end = true; break }; h = note_hash(h, c.to_u64()); n += 1 }
+        while n < to {
+            let c = r8(t + n)
+            if c == 0 { end = true; break }
+            h = note_hash(h, c.to_u64())
+            n += 1
+            // of slashes that follow each other the last one counts
+            if c == '/' { if door != n - 1 { k += 1 }; door = n; let q = page + S_DOORS + (k - 1) % DOORS * 16; w64(q, n); w64(q + 8, h) }
+        }
     }
     if n == 0 || (r8(t) != '/' && dir != NO_DIR) { return 0 }
-    w64(page + S_PLEN, n)
-    note_seek(page, a, me_, op, h, n, mut was)
+    w64(page + S_PLEN, n); w64(page + S_DOORN, k)
+    note_seek(page, a, me_, op, note_hash(h, op), n, mut was)
 }
 /// The same for what lies at S_PATH already: its first `n` bytes, whose hash is `h`.
 fn note_seek(page: u64, a: u64, me_: u64, op: u64, h: u64, n: u64, mut was: u64) -> u64 needs { K, std.Unsafe } {
