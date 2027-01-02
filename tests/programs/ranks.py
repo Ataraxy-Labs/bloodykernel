@@ -78,7 +78,7 @@ s=three(F,long('a'),long('b')); print('fifo long',s); s=three(R,long('a'),long('
 # changing rank while others wait
 def change():
     ps=[gate(c,F,r) for c,r in (('A',10),('B',20),('C',30))]; pol(F,40,ps[0]); pol(O,0,ps[2]); over(ps); return logged()
-print('changed',change())
+time.sleep(1.1); print('changed',change()) # after a second of work by ranks an ordinary one is due for its share, on Linux too: rest first
 def lower():
     p=gate('A',F,40); log('1'); pol(F,30); log('2'); pol(F,50); over([p]); return logged()
 print('lowered',lower())

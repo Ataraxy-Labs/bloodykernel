@@ -8,7 +8,7 @@ late True True True
 yield babababa aaabbb bababa
 fifo long bbbbbbbbaaaaaaaa
 rr long True True
-changed CcAaBb
+changed AaBbCc
 lowered 1Aa2
 futex cfebad
 children of
