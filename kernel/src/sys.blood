@@ -933,6 +933,7 @@ fn calm(mut w: World, t: u64) {
     w.tasks[t].limit = 0
     w.tasks[t].lock_on = false
     w.tasks[t].done = 0
+    w.tasks[t].joined = 0
     w.tasks[t].copied = 0
     w.tasks[t].futex_bits = 0
     w.tasks[t].woken = false

@@ -375,12 +375,12 @@ fn so_send2(mut w: World, f: u64, parts: [(u64, u64)], own: Option<Vec<u8>>, fla
             if dest.len() > 0 { return if w.socks[s].st == 2 { -106 } else { -95 } }
             if w.socks[s].st != 2 { return -107 }
         } else {
-            if flags & WITH_CONNECT != 0 && w.tasks[t].done == 0 {
+            if flags & WITH_CONNECT != 0 && w.tasks[t].done == 0 && !(w.tasks[t].joined == s + 1 && w.socks[s].st == 2) {
                 // the connect is part of the call. Linux, too, keeps the bytes until it is answered, unless the other end gave it a cookie before; who does not wait has sent nothing
                 if dest.len() == 0 { return -22 }
                 let r = so_connect(mut w, f, dest, nb)
                 if r != 0 { return r }
-                w.tasks[t].limit = 0
+                w.tasks[t].limit = 0; w.tasks[t].joined = s + 1
             }
             if w.socks[s].err != 0 && w.tasks[t].done > 0 { return w.tasks[t].done.to_i64() } // what went before the connection broke counts; the error waits for the next call
             if w.socks[s].err != 0 { let e = so_error(mut w, s); return if e == -32 { pipe_broke(mut w, flags) } else { e } }
@@ -1740,7 +1740,7 @@ fn so_call2(mut w: World, nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u6
             let whole = w.socks[s].typ != 1
             let n = if whole { w.tasks[w.cur].done } else { 0 }
             while n < std.num.min(c & 0xffffffff, 1024) {
-                if whole || n > 0 { w.tasks[w.cur].done = 0 }
+                if whole || n > 0 { w.tasks[w.cur].done = 0; w.tasks[w.cur].joined = 0 }
                 let k = so_message(mut w, f, b.wrapping_add(n * 64), d & ~0x10000u64 | (if n > 0 && (!whole || d & 0x10000 != 0) { 0x40 } else { 0 }), nr == 269)
                 if k == BLOCK && whole { w.tasks[w.cur].done = n; return BLOCK }
                 if k < 0 { return if n > 0 { n.to_i64() } else { k } }

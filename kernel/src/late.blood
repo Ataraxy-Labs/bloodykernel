@@ -382,7 +382,7 @@ fn aio_one(mut w: World, r: u64, x: Vec<u64>) -> i64 needs { K, std.Unsafe } {
         if writes && how & 0x10 != 0 { w.files[f].flags = w.files[f].flags | O_APPEND }
         let z = uring_sys(mut w, if op == 0 { 67 } else if op == 1 { 68 } else if op == 7 { 69 } else { 70 }, fd, x[3], x[4], x[5], 0, 0)
         w.files[f].flags = was
-        if z != BLOCK { let t = w.cur; w.tasks[t].done = 0 }
+        if z != BLOCK { let t = w.cur; w.tasks[t].done = 0; w.tasks[t].joined = 0 }
         return z
     }
     // a disk is asked for room first, as at any other write

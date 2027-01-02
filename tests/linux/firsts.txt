@@ -1,0 +1,14 @@
+v4 touched sendto 3000000 again EISCONN came 3000000 right True
+v4 touched sendmsg 3000000 again EISCONN came 3000000 right True
+v4 untouched sendto 3000000 again EISCONN came 3000000 right True
+v4 untouched sendmsg 3000000 again EISCONN came 3000000 right True
+v4 a file sendto 3000000 again EISCONN came 3000000 right True
+v4 a file sendmsg 3000000 again EISCONN came 3000000 right True
+v6 touched sendto 3000000 again EISCONN came 3000000 right True
+v6 touched sendmsg 3000000 again EISCONN came 3000000 right True
+v6 untouched sendto 3000000 again EISCONN came 3000000 right True
+v6 untouched sendmsg 3000000 again EISCONN came 3000000 right True
+v6 a file sendto 3000000 again EISCONN came 3000000 right True
+v6 a file sendmsg 3000000 again EISCONN came 3000000 right True
+sendmmsg touched 1 None 300000 0 came 300000
+sendmmsg untouched 1 None 300000 0 came 300000

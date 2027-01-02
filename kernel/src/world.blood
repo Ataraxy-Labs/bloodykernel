@@ -671,6 +671,7 @@ pub struct Task {
     futex_mm: u64 = 0
     futex_bits: u32 = 0
     done: u64 = 0
+    joined: u64 = 0 // the socket this very send has connected, and 1: it may stop after that and be asked again
     vfork: bool = false
     frozen: bool = false
     /// watched by a debugger (trace.blood): whether to look at all, by whom, and how it goes on

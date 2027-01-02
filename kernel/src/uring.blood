@@ -519,7 +519,7 @@ fn op_run(mut w: World, k: u64) -> i64 needs { K, std.Unsafe } {
                 let was = w.op_flags
                 if !cqe_more(mut w, r, s[4], rc, was) { return rc }
                 w.op_flags = 0
-                w.tasks[w.cur].done = 0; w.tasks[w.cur].limit = 0
+                w.tasks[w.cur].done = 0; w.tasks[w.cur].joined = 0; w.tasks[w.cur].limit = 0
                 nr += 1
                 if nr > 4096 { return BLOCK }
             }
