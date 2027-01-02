@@ -59,7 +59,7 @@ fn list_told(mut w: World, dir: u32, va: u64, room: u64) -> u64 needs { K, std.U
     n
 }
 /// Folder `ino` is about to lose its name: before anything takes it for one that nobody has, the roads are asked. The counter first, then the cards.
-fn folder_goes(mut w: World, ino: u32) needs { K, std.Unsafe } { gen_up(w, gen_node(ino)); opens_all(mut w) }
+fn folder_goes(mut w: World, ino: u32) needs { K, std.Unsafe } { node_up(w, ino); opens_all(mut w) }
 
 // ---- without the one lock from here on
 

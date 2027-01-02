@@ -2,8 +2,10 @@
 /// the same question has the same answer. "No such file" is an answer like any other, and the one that is asked for most.
 ///
 /// What an answer stands on, and who may change it (always with the one lock):
-/// - Every folder, link and file the path went through (`note_dep`), and the pages of the file. Each has a counter, some share one. `set_node`, `node_new` and
-///   `pages_shut` move it before they change anything; a name that comes or goes changes its folder's node.
+/// - Every link the path went through and what it ends at (`note_dep`), and the pages of the file. Each has a counter, some share one. `set_node`, `node_new` and
+///   `pages_shut` move it before they change anything; a name that comes or goes changes its folder's node. So "there is no such name" stands on that of the folder.
+/// - Of a folder on the way only who may pass, where it lies and whether its names are known (`note_way`), and in it the one name that was taken (`note_bond`): both have counters of their own, so a
+///   path outlives whatever else comes and goes in the folders on its way.
 /// - Who asks: ids, rights, groups, the top and the current folder, the view of the mounts. All of that together has one number (`who_asks`), which lies in the seat's
 ///   page. A call that may change it takes the number from every seat of that program before it does anything (`who_void`).
 /// - The mounts: calls that change them make all numbers void (`names_void`).
@@ -19,7 +21,8 @@ const S_NAMED: u64 = 648 // answers given, for the count
 const S_PATH: u64 = 78848
 const PATH_MOST: u64 = 240
 const N_NODES: u64 = 32768 // counters for files and folders; behind them 4096 for tables
-const N_GENS: u64 = 36864
+const N_BONDS: u64 = 36864 // and 32768 for ways and names
+const N_GENS: u64 = 69632
 const NOTE: u64 = 896
 const S_NOTES: u64 = 79120 // how many answers there is room for
 const N_WHO: u64 = 8
@@ -27,7 +30,9 @@ const N_OP: u64 = 16
 const N_LEN: u64 = 24
 const N_RC: u64 = 32
 const N_DEPS: u64 = 40
-const N_LIST: u64 = 48 // counter, value; at most 20
+const N_LIST: u64 = 48 // which counter, and below bit 46 its value
+const DEPS_MOST: u64 = 40
+const DEP_VAL: u64 = 0x3fffffffffff
 const N_PATH: u64 = 384
 const N_FACTS: u64 = 624
 
@@ -41,8 +46,22 @@ const NO_DIR: u64 = 0xffffff9c
 
 @inline fn gen_node(ino: u32) -> u64 { (ino.to_u64() ^ ino.to_u64() >> 15) & 32767 }
 @inline fn gen_table(t: u64) -> u64 { N_NODES + ((t >> 4 ^ t >> 16) & 4095) }
+/// A folder as part of a way, and name `h` (sieve_h) in its folder.
+@overflow(wrap) @inline fn gen_way(ino: u32) -> u64 { N_BONDS + (ino.to_u64() * 0x9e3779b97f4a7c15 >> 49) }
+@inline fn gen_name(h: u64) -> u64 { N_BONDS + ((h ^ h >> 17 ^ h >> 34) & 32767) }
 @inline fn gen_up(w: World, g: u64) needs { std.Unsafe } { if w.names != 0 { let p = w.names + g * 8; w64(p, r64(p) + 1); std.sync.fence(.SeqCst) } }
 @inline fn note_dep(mut w: World, ino: u32) { if w.noting && ino != 0 { if ino & PROC != 0 { w.noting = false } else { w.deps.push(gen_node(ino)) } } }
+fn note_way(mut w: World, ino: u32) { if w.noting && ino != 0 { if ino & PROC != 0 { w.noting = false } else { w.deps.push(gen_way(ino)) } } }
+fn note_bond(mut w: World, dir: u32, name: [u8]) { if w.noting { w.deps.push(name_gen(w, dir, name)) } }
+/// The counter of a name. Where another spelling finds it too, or somebody else answers, that of the whole folder.
+fn name_gen(w: World, dir: u32, name: [u8]) -> u64 {
+    if w.disks.fats.len() > 0 || w.disks.served.len() > 0 { return gen_node(dir) }
+    let h = sieve_0(dir.to_u64())
+    for c in name { h = sieve_h(h, c.to_u64()) }
+    gen_name(h)
+}
+/// All that stands on node `ino`, as a file or as a part of a way.
+fn node_up(w: World, ino: u32) needs { std.Unsafe } { gen_up(w, gen_way(ino)); gen_up(w, gen_node(ino)) }
 /// An answer is found by who asks, the bytes of the path, and last what was asked: so one pass over a path serves every question about it and about the folders on its way.
 @overflow(wrap) @inline fn note_hash(h: u64, c: u64) -> u64 { (h ^ c) * 0x100000001b3 }
 /// Where the answer with this number lies; 0 when nothing was ever written near there. Behind the counters stands a word for every 64 answers: their 48 KB, made when the first
@@ -141,7 +160,7 @@ fn note_put(mut w: World, op: u64, dir: u64, rc: i64) needs { K, std.Unsafe } {
 fn note_lay(mut w: World, op: u64, n: u64, rc: i64) -> u64 needs { K, std.Unsafe } {
     let l: Vec<u64> = []
     for d in w.deps { if !l.contains(d) { l.push(d) } }
-    if l.len() > 20 { return 0 }
+    if l.len() > DEPS_MOST { return 0 }
     let me_ = r64(w.seats[w.who].page + S_WHO)
     let h = note_hash(0xcbf29ce484222325, me_)
     for i in 0..n { h = note_hash(h, w.noted[i].to_u64()) }
@@ -151,14 +170,14 @@ fn note_lay(mut w: World, op: u64, n: u64, rc: i64) -> u64 needs { K, std.Unsafe
     w64(e, s | 1)
     std.sync.fence(.SeqCst)
     w64(e + N_WHO, me_); w64(e + N_OP, op); w64(e + N_LEN, n); w64(e + N_RC, (0 - rc).to_u64()); w64(e + N_DEPS, l.len())
-    for i in 0..l.len() { w64(e + N_LIST + i * 16, l[i]); w64(e + N_LIST + i * 16 + 8, r64(w.names + l[i] * 8)) }
+    for i in 0..l.len() { w64(e + N_LIST + i * 8, l[i] << 46 | r64(w.names + l[i] * 8) & DEP_VAL) }
     if n > 0 { let _ = K.copy_in(e + N_PATH, w.noted, n) }
     e
 }
 
 /// The way to a folder. A program makes, renames and removes one name after the other in the same few folders, and each time the whole path was gone from its start. So each seat remembers where the last
-/// ones led: for which number of `who_asks`, the text up to the last name (its bytes eight in a word, zeros behind), the folder and its mount. It stands on every folder a name was looked up in on the way,
-/// as an answer does, but not on the folder it leads to: that one changes with every name. Whether the program may look into that is asked anew. A way with links or `..` in it is not remembered, nor one
+/// ones led: for which number of `who_asks`, the text up to the last name (its bytes eight in a word, zeros behind), the folder and its mount. It stands on every folder a name was looked up in on the way
+/// and on that name, as an answer does, but not on the folder it leads to. Whether the program may look into that is asked anew. A way with links or `..` in it is not remembered, nor one
 /// through /proc.
 pub struct Trail { who: u64 = 0, len: u64 = 0, text: Vec<u64> = [], dir: u32 = 0, m: u32 = 0, deps: Vec<(u64, u64)> = [] }
 const WAYS: u64 = 4
@@ -173,10 +192,10 @@ fn way_cut(mut w: World, start: u32, m: u32, path: [u8]) -> u64 needs { std.Unsa
     if i > PATH_MOST { 0 } else { i }
 }
 @inline fn way_place(w: World, cut: u64, c: u8) -> u64 { w.who * WAYS + (cut + c.to_u64()) % WAYS }
-/// A name that is not the last is looked up in `dir`.
-fn way_step(mut w: World, dir: u32) { w.way_deps.push(if dir & PROC != 0 { SQ_NONE } else { gen_node(dir) }) }
+/// `name`, which is not the last, is looked up in `dir`.
+fn way_step(mut w: World, dir: u32, name: [u8]) { if dir & PROC != 0 { w.way_deps.push(SQ_NONE) } else { w.way_deps.push(gen_way(dir)); w.way_deps.push(name_gen(w, dir, name)) } }
 fn way_keep(mut w: World, path: [u8], cut: u64, dir: u32, m: u32) needs { std.Unsafe } {
-    if dir & PROC != 0 || w.way_deps.len() > 20 || w.way_deps.contains(SQ_NONE) { return }
+    if dir & PROC != 0 || w.way_deps.len() > DEPS_MOST || w.way_deps.contains(SQ_NONE) { return }
     let i = way_place(w, cut, if cut > 1 { path[cut - 2] } else { 0 })
     while w.ways.len() <= i { w.ways.push(Trail {}) }
     let l: Vec<(u64, u64)> = []
@@ -218,7 +237,7 @@ fn way_keep(mut w: World, path: [u8], cut: u64, dir: u32, m: u32) needs { std.Un
     if ino != 0 && w.mounted { let nm = m; let top_ = ino; over(w, mut nm, mut top_); if nm != m || top_ != ino { return false } }
     let link = ino != 0 && w.kind_of(ino) == N_LINK
     if link && follow { return false }
-    if w.noting { w.noted = raw_bytes(b, n); for x in w.ways[k].deps { w.deps.push(x.0) }; note_dep(mut w, dir); w.hit_deps = w.deps.len(); w.hit_m = m; if ino != 0 { note_dep(mut w, ino); w.hit_dir = dir; w.hit_left = len; w.hit_ino = ino } else { w.miss_dir = dir; w.miss_left = len } }
+    if w.noting { w.noted = raw_bytes(b, n); for x in w.ways[k].deps { w.deps.push(x.0) }; note_way(mut w, dir); w.hit_deps = w.deps.len(); w.hit_m = m; note_bond(mut w, dir, w.noted[i..].to_vec()); if ino != 0 { note_dep(mut w, ino); w.hit_dir = dir; w.hit_left = len; w.hit_ino = ino } else { note_dep(mut w, dir); w.miss_dir = dir; w.miss_left = len } }
     if ino == 0 || !out.bare { out.name = raw_bytes(b + i, len) }
     w.by_task = false; w.start_m = 0; w.at_m = m
     out.slash = false; out.link = link; out.dir = dir; out.ino = ino; out.m = if ino == 0 { 0 } else { m }; out.dm = m; out.pm = m
@@ -256,7 +275,7 @@ fn same_bytes(a: u64, b: u64, n: u64) -> bool needs { std.Unsafe } { for i in 0.
     0 - rc.to_i64()
 }
 /// Whether nothing an answer stands on has changed.
-fn note_good(a: u64, e: u64) -> bool needs { std.Unsafe } { let k = r64(e + N_DEPS); if k > 20 { return false }; for j in 0..k { if r64(a + r64(e + N_LIST + j * 16) % N_GENS * 8) != r64(e + N_LIST + j * 16 + 8) { return false } }; true }
+fn note_good(a: u64, e: u64) -> bool needs { std.Unsafe } { let k = r64(e + N_DEPS); if k > DEPS_MOST { return false }; for j in 0..k { let x = r64(e + N_LIST + j * 8); if (r64(a + (x >> 46) % N_GENS * 8) ^ x) & DEP_VAL != 0 { return false } }; true }
 /// Where the answer to `op` for the path at `va` is, if it is still right; 0: nowhere. Whoever uses what is written there looks at its first word again after that: it has to be `was`.
 @overflow(wrap) fn note_find(page: u64, s: u64, a: u64, me_: u64, dir: u64, va: u64, op: u64, mut was: u64) -> u64 needs { K, std.Unsafe } {
     let t = page + S_PATH

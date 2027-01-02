@@ -82,6 +82,8 @@ fn World.node(mut w: World, ino: u32) -> Node needs { K, std.Unsafe } {
     if ino & PROC == 0 && w.nodes.get(ino.to_u64()).known { return w.nodes.get(ino.to_u64()).kind }
     w.node(ino).kind
 }
+/// Whether a folder is still the same as a part of a way: who may pass, where it lies, and whether all its names are known. Names that come and go change only its times and its list.
+@inline fn same_way(o: Node, n: Node) -> bool { o.mode == n.mode && o.uid == n.uid && o.gid == n.gid && o.acl == n.acl && o.parent == n.parent && o.nlink == n.nlink && o.loaded == n.loaded && o.known == n.known && o.ov == n.ov && o.same == n.same && o.pipe == n.pipe }
 fn World.set_node(mut w: World, ino: u32, n: Node) needs { K, std.Unsafe } {
     if w.rec_on && w.base_ino != 0 && ino & PROC == 0 && ino < w.base_ino {
         let o = w.nodes.get(ino.to_u64())
@@ -89,8 +91,8 @@ fn World.set_node(mut w: World, ino: u32, n: Node) needs { K, std.Unsafe } {
     }
     if n.disk != 0 && ino & PROC == 0 { disk_note(mut w, ino, n) }
     // a folder lends no pages, and no card speaks of it
-    if n.kind == N_DIR && n.ov == 0 && ino & PROC == 0 && w.nodes.get(ino.to_u64()).kind == N_DIR { gen_up(w, gen_node(ino)); w.nodes.put(mut w.heap, ino.to_u64(), n); return }
-    if ino & PROC == 0 { loan_look(mut w, ino, n); gen_up(w, gen_node(ino)); if w.cards != 0 { node_moves(w, ino, n) }; w.nodes.put(mut w.heap, ino.to_u64(), n) }
+    if n.kind == N_DIR && n.ov == 0 && ino & PROC == 0 && w.nodes.get(ino.to_u64()).kind == N_DIR { if !same_way(w.nodes.get(ino.to_u64()), n) { gen_up(w, gen_way(ino)) }; gen_up(w, gen_node(ino)); w.nodes.put(mut w.heap, ino.to_u64(), n); return }
+    if ino & PROC == 0 { loan_look(mut w, ino, n); node_up(w, ino); if w.cards != 0 { node_moves(w, ino, n) }; w.nodes.put(mut w.heap, ino.to_u64(), n) }
     if n.ov != 0 { ov_mirror(mut w, n) } }
 /// The same when nothing but `opens` is new: no answer about the file or its bytes stands on that.
 fn World.set_opens(mut w: World, ino: u32, n: Node) needs { K, std.Unsafe } { if ino & PROC != 0 || n.ov != 0 || w.rec_on || w.cards == 0 { w.set_node(ino, n) } else { if n.disk != 0 { disk_note(mut w, ino, n) }; w.nodes.put(mut w.heap, ino.to_u64(), n) } }
@@ -100,7 +102,7 @@ fn node_new(mut w: World, n: Node) -> u32 needs { K, std.Unsafe } {
     w.made += 1
     let m = n
     if m.btime == 0 { m.btime = if n.ctime != 0 { n.ctime } else { n.mtime } }
-    if w.spare_nodes.try_pop() is .Some(i) { m.gen = std.num.max(w.nodes.get(i.to_u64()).gen, w.gen_low).wrapping_add(1); gen_up(w, gen_node(i)); bytes_shut(w, i); w.nodes.put(mut w.heap, i.to_u64(), m); return i }
+    if w.spare_nodes.try_pop() is .Some(i) { m.gen = std.num.max(w.nodes.get(i.to_u64()).gen, w.gen_low).wrapping_add(1); node_up(w, i); bytes_shut(w, i); w.nodes.put(mut w.heap, i.to_u64(), m); return i }
     let i = std.num.max(w.nodes.len, 1)
     w.nodes.put(mut w.heap, i, m)
     i.to_u32()
@@ -200,7 +202,7 @@ fn enter_at(mut w: World, dir: u32, name: [u8], ino: u32, t: u64) needs { K, std
     let n = w.node(dir)
     n.seq += 1
     let a = w.heap.bytes(name)
-    sieve_in(w, dir, a, name.len()) // before the folder's counter moves
+    sieve_in(w, dir, a, name.len()) // before the folder's counter moves; the name's own moves here
     w.dents.put(mut w.heap, i, Dent { parent: dir, ino, next: head(w, h), sib: 0, name: a, len: name.len().to_u32(), seq: n.seq, prev: n.last })
     w.heads.put(mut w.heap, h, i.to_u32())
     if n.last != 0 { let l = w.dents.get(n.last.to_u64()); l.sib = i.to_u32(); w.dents.put(mut w.heap, n.last.to_u64(), l) } else { n.first = i.to_u32() }
@@ -237,6 +239,7 @@ fn leave_at(mut w: World, dir: u32, name: [u8], t: u64) needs { K, std.Unsafe } 
     if e.sib == 0 { n.last = e.prev } else { let q = w.dents.get(e.sib.to_u64()); q.prev = e.prev; w.dents.put(mut w.heap, e.sib.to_u64(), q) }
     if t != 0 { n.mtime = t; n.ctime = t }
     if n.by > 0 && folder_is(w, e.ino) { n.by -= 1 }
+    let _ = name_up(w, dir, e.name, e.len.to_u64())
     w.set_node(dir, n)
     if n.disk != 0 { disk_kid(mut w, n.disk, e.ino, false) }
 }
@@ -797,9 +800,9 @@ fn walk_own(mut w: World, start: u32, move path: Vec<u8>, follow: bool, mut out:
     let easy = w.tasks.len() == 0 || (w.procs[me(w)].own.user == 0 && w.procs[me(w)].euid == 0 && w.procs[me(w)].caps & 6 != 0)
     let cut = way_cut(mut w, start, m, rest) // where the last name begins, when the way there may be remembered
     while true {
-        note_dep(mut w, cur)
+        note_way(mut w, cur)
         while p < rest.len() && rest[p] == '/' { p += 1 }
-        if p >= rest.len() { out.dir = cur; out.name = []; out.ino = cur; out.m = m; out.dm = m; out.pm = m; w.at_m = m; return 0 }
+        if p >= rest.len() { note_dep(mut w, cur); out.dir = cur; out.name = []; out.ino = cur; out.m = m; out.dm = m; out.pm = m; w.at_m = m; return 0 }
         let q = p
         while q < rest.len() && rest[q] != '/' { q += 1 }
         if q - p > 255 { return -36 }
@@ -814,8 +817,8 @@ fn walk_own(mut w: World, start: u32, move path: Vec<u8>, follow: bool, mut out:
         if n.kind != N_DIR { return -20 }
         if !may(w, seen(w, m, cur, n), 1) && !user_lets(w, cur) { return -13 }
         }
-        if cut != 0 { if !last { way_step(mut w, cur) } else if links == 0 && q - name.len() == cut { way_keep(mut w, rest, cut, cur, m) } }
-        if name.len() == 1 && name[0] == '.' { if last { out.dir = cur; out.name = []; out.ino = cur; out.m = m; out.dm = m; out.pm = m; w.at_m = m; return 0 }; continue }
+        if cut != 0 { if !last { way_step(mut w, cur, name) } else if links == 0 && q - name.len() == cut { way_keep(mut w, rest, cut, cur, m) } }
+        if name.len() == 1 && name[0] == '.' { if last { note_dep(mut w, cur); out.dir = cur; out.name = []; out.ino = cur; out.m = m; out.dm = m; out.pm = m; w.at_m = m; return 0 }; continue }
         if name.len() == 2 && name[0] == '.' && name[1] == '.' {
             if w.rec_on { note_path(mut w, cur) }
             cut = 0
@@ -826,8 +829,8 @@ fn walk_own(mut w: World, start: u32, move path: Vec<u8>, follow: bool, mut out:
                 over(w, mut m, mut cur)
                 if w.rules & 1 != 0 && m != was { return -18 }
             } else if cur != up { cur = parent_of(w, cur) }
-            note_dep(mut w, cur)
-            if last { out.dir = cur; out.name = []; out.ino = cur; out.m = m; out.dm = m; out.pm = was; w.at_m = m; return 0 }
+            note_way(mut w, cur)
+            if last { note_dep(mut w, cur); out.dir = cur; out.name = []; out.ino = cur; out.m = m; out.dm = m; out.pm = was; w.at_m = m; return 0 }
             continue
         }
         if w.mounted { look_through(mut w, m) }
@@ -835,9 +838,8 @@ fn walk_own(mut w: World, start: u32, move path: Vec<u8>, follow: bool, mut out:
         let ino = lookup(mut w, cur, name)
         w.hold = false
         if w.disk_held { return -11 } // nothing has happened yet: whoever asked leaves with this, and `step` makes a wait of it
-        if w.noting { w.hit_deps = w.deps.len() } // what the way to this folder stood on
-        note_dep(mut w, ino)
-        if ino == 0 { let bad = look_rc(mut w); if bad != 0 { return bad } }
+        if w.noting { w.hit_deps = w.deps.len(); note_bond(mut w, cur, name) } // up to here what the way to this folder stood on
+        if ino == 0 { note_dep(mut w, cur); let bad = look_rc(mut w); if bad != 0 { return bad } }
         if w.mounted && m == 0 { m = first_mnt(w, cur); up_m = top_mnt(w) }
         if w.stopped.len() > 0 { return -5 }
         if ino == 0 {
@@ -847,9 +849,10 @@ fn walk_own(mut w: World, start: u32, move path: Vec<u8>, follow: bool, mut out:
             return 0
         }
         let nm = m
-        if w.mounted { over(w, mut nm, mut ino); note_dep(mut w, ino); if nm != m { if w.rules & 1 != 0 { return -18 }; look_through(mut w, nm) } }
+        if w.mounted { note_way(mut w, ino); over(w, mut nm, mut ino); if nm != m { if w.rules & 1 != 0 { return -18 }; look_through(mut w, nm) } }
         if w.rules & 1 != 0 && !w.mounted && ino & PROC != 0 && cur & PROC == 0 { return -18 }
         let kind = w.kind_of(ino)
+        if last || kind != N_DIR { note_dep(mut w, ino) } else { note_way(mut w, ino) }
         if kind == N_LINK && (!last || (if slash { !out.keep } else { follow })) {
             links += 1
             if links > 40 { return -40 }

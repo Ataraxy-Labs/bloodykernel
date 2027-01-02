@@ -229,7 +229,7 @@ fn ov_change(mut w: World, m: u32, mut ino: u32, empty: bool) -> i64 needs { K, 
     if by.uid != n.uid || by.gid != n.gid { let c = w.node(new); c.uid = by.uid; c.gid = by.gid; w.set_node(new, c) }
     enter(mut w, up, name, new)
     // the name means another file from here on, and no node of this folder says so by itself
-    gen_up(w, gen_node(e.parent)); gen_up(w, gen_node(ino)); opens_all(mut w)
+    let _ = name_up(w, e.parent, e.name, e.len.to_u64()); node_up(w, e.parent); node_up(w, ino); opens_all(mut w)
     e.ino = new
     w.dents.put(mut w.heap, d.to_u64(), e)
     let _ = w.overs[o].inns.insert(new, d)

@@ -42,10 +42,16 @@ fn sieve_fill(w: World) needs { std.Unsafe } {
 }
 /// The name of `n` bytes at `at_` comes into folder `dir`.
 fn sieve_in(w: World, dir: u32, at_: u64, n: u64) needs { std.Unsafe } {
+    if w.names == 0 { return }
+    let h = name_up(w, dir, at_, n)
     if w.sieve == 0 { return }
-    let h = sieve_0(dir.to_u64())
-    for i in 0..n { h = sieve_h(h, r8(at_ + i).to_u64()) }
     for b in [h & w.sieve_m, h >> 32 & w.sieve_m] { let p = w.sieve + b / 64 * 8; let v = r64(p); let x = v | 1u64 << b % 64; if x != v { w64(p, x) } }
+}
+/// That name comes, goes or means something else from here on: whatever went through it is void.
+fn name_up(w: World, dir: u32, at_: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let h = sieve_0(dir.to_u64())
+    if w.names != 0 { for i in 0..n { h = sieve_h(h, r8(at_ + i).to_u64()) }; gen_up(w, gen_name(h)) }
+    h
 }
 fn sieve_has(sieve: u64, m: u64, h: u64) -> bool needs { std.Unsafe } { let a = h & m; let b = h >> 32 & m; r64(sieve + a / 64 * 8) >> a % 64 & 1 != 0 && r64(sieve + b / 64 * 8) >> b % 64 & 1 != 0 }
 /// A path has just ended at a name that is not there. True: from now on the folder's door answers for it.
@@ -59,12 +65,13 @@ fn door_put(mut w: World, dir: u64) -> bool needs { K, std.Unsafe } {
     while i < n && w.noted[i] != '/' { h = sieve_h(h, w.noted[i].to_u64()); i += 1 }
     if i == from_ || sieve_has(w.sieve, w.sieve_m, h) { return false }
     let up = w.miss_dir
+    while w.deps.len() > w.hit_deps { let _ = w.deps.try_pop() }
     door_lay(mut w, from_, up)
 }
-/// The first `from_` bytes of the path lead to folder `up`, seen through mount `hit_m`.
+/// The first `from_` bytes of the path lead to folder `up`, seen through mount `hit_m`. `deps` is by now only what that stands on, so if it can't be remembered nothing of this path is.
 fn door_lay(mut w: World, from_: u64, up: u32) -> bool needs { K, std.Unsafe } {
     let e = note_lay(mut w, OP_DOOR, from_, 0)
-    if e == 0 { return false }
+    if e == 0 { w.deps.clear(); return false }
     w64(e + N_FACTS + O_INO, up.to_u64()); w64(e + N_FACTS + O_M, w.hit_m.to_u64())
     note_shown(e)
     true
