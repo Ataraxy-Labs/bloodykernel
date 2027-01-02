@@ -503,6 +503,7 @@ fn seat_hands(mut w: World, k: u64, t: u64, f: u64) -> u64 needs { K, std.Unsafe
     if w.tasks[i].state != 1 || w.tasks[i].on != 0 || w.tasks[i].trap || w.tasks[i].paged || w.tasks[i].vfork || !just_runs(w, i) || w.tasks[i].cpus != w.tasks[t].cpus || (w.tasks[i].rs != 0 && w.tasks[i].rs_cpu != k.to_u32() + 1) { return 2 }
     tick_take(mut w)
     if !stirred(w, i, turn_clock(w)) { return 2 }
+    near_join(mut w, i.to_u32()) // his time may have come, and nobody looked yet whose did. Whoever runs is in `near`, or the time of his next sleep is written down nowhere
     near_back(mut w, k)
     charge_left(mut w)
     sync_learn(mut w, t)

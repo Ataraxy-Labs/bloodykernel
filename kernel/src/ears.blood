@@ -249,6 +249,7 @@ fn near_join(mut w: World, i: u32) {
     let q = w.near.len() - 1
     while q > p { w.near[q] = w.near[q - 1]; q -= 1 }
     w.near[p] = i
+    w.near_made += 1
 }
 /// Where in `near` a round that begins at task `from_` starts, and how many are left of it once `from_` is reached again.
 /// Task `i` was woken by a call of its own kind (a futex). Nothing else about anybody has changed: it goes into `near`, and whoever looks for news (`still_at`) sees `wakes`.
@@ -258,10 +259,7 @@ fn woke_one(mut w: World, i: u64) {
     w.wakes += 1
     if w.many { w.seats[w.who].woke = i + 1 }
     if w.near_stir != w.stir { return } // `near` is made anew anyway
-    let n = w.near.len()
     near_join(mut w, i.to_u32())
-    if w.near.len() == n { return }
-    w.near_made += 1
 }
 fn near_at(w: World, from_: u64) -> u64 { let p: u64 = 0; let q = w.near.len(); while p < q { let m = (p + q) / 2; if w.near[m].to_u64() < from_ { p = m + 1 } else { q = m } }; p }
 /// After task `i` had its turn `near` was made anew: how many of a round that began at `start` are still to come.
