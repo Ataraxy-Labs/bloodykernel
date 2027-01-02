@@ -16,7 +16,9 @@ static __attribute__((always_inline)) inline void few(b *d, const b *s, u n) { /
 static int copy_on; static void copy_count(u n); // lock=say: how much each processor copies in pieces of more than 256 bytes
 static __attribute__((noinline)) void *many_bytes(void *d, const void *s, u n) { void *r = d; if (n > 1 << 19 && lazy_copy(d, s, n)) return r; if (copy_on) copy_count(n); __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n)::"memory"); return r; }
 void *memcpy(void *d, const void *s, u n) { if (n <= 128) { few(d, s, n); return d; } if (n <= 256) { b *x = d; const b *y = s; few(x, y, 128); few(x + 128, y + 128, n - 128); return d; }
-  if (n <= 2048 && !copy_on) { b *x = d; const b *y = s; v16 end = *(v16 *)(y + n - 16); for (u i = 0; i + 16 < n; i += 16) { v16 v = *(v16 *)(y + i); __asm__ volatile("" : "+x"(v)); *(v16 *)(x + i) = v; } *(v16 *)(x + n - 16) = end; return d; } // a program's registers, at each change of program: emulators do rep movsb byte by byte
+  if (n <= 2048 && !copy_on) { b *x = d; const b *y = s; v16 end = *(v16 *)(y + n - 16); u i = 0;
+    for (; i + 64 <= n; i += 64) { v16 p = *(v16 *)(y + i), q = *(v16 *)(y + i + 16), v = *(v16 *)(y + i + 32), w = *(v16 *)(y + i + 48); __asm__ volatile("" : "+x"(p), "+x"(q), "+x"(v), "+x"(w)); *(v16 *)(x + i) = p; *(v16 *)(x + i + 16) = q; *(v16 *)(x + i + 32) = v; *(v16 *)(x + i + 48) = w; }
+    for (; i + 16 < n; i += 16) { v16 v = *(v16 *)(y + i); __asm__ volatile("" : "+x"(v)); *(v16 *)(x + i) = v; } *(v16 *)(x + n - 16) = end; return d; } // a program's registers, at each change of program: emulators do rep movsb byte by byte
   return many_bytes(d, s, n); }
 void *memset(void *d, int c, u n) { void *r = d;
   if (n <= 256) { b *x = d; u w = (b)c * 0x0101010101010101ul; v16 v = {w, w};
