@@ -1,0 +1,19 @@
+reader after much else waits
+reader the other side came opened
+reader renamed waits
+reader the other side came by the new name opened
+reader removed waits
+reader another pipe by that name waits waits
+reader the other side came to the one removed opened waits
+the other pipe opened
+writer after much else waits
+writer the other side came opened
+writer renamed waits
+writer the other side came by the new name opened
+writer removed waits
+writer another pipe by that name waits waits
+writer the other side came to the one removed opened waits
+the other pipe opened
+met for a moment opened
+a signal and out left
+a signal and on ENOENT

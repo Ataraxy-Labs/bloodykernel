@@ -22,7 +22,7 @@ fn walled_in(w: World) -> bool { w.walls_on && (w.procs[me(w)].walls.len() > 0 |
 fn walled_fs(w: World) -> bool { w.walls_on && (w.procs[me(w)].walls.any({ q => q.fs != 0 }) || w.tasks[w.cur].walls.any({ q => q.fs != 0 })) }
 /// Opens a file, and writes down what the walls of whoever opened it say about cutting it, and about questions to a device, for whoever has it later.
 fn sys_openat(mut w: World, dir: u64, va: u64, flags: u32, mode: u32) -> i64 needs { K, std.Unsafe } {
-    let r = openat_go(mut w, dir, va, flags, mode)
+    let r = if open_waits(w, w.cur) { open_met(mut w, flags) } else { openat_go(mut w, dir, va, flags, mode) }
     if r >= 0 && w.walls_on && walled_in(w) {
         let f = open_of(w, r.to_u64())
         let ino = if f == 0 { 0 } else { w.files[f].ino }

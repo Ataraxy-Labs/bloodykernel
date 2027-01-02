@@ -71,6 +71,8 @@ const NO_EARS: u64 = 0xffffffffffffffff
 fn ears_for(mut w: World, nr: u64) -> Option<u64> needs { K, std.Unsafe } {
     if w.tracing || w.lr.on || w.fans.len() > 0 || w.uf_ranges.len() > 0 || w.saves.len() > 0 { return .None }
     let a = arg(w, 0)
+    // an open that waits at a named pipe: whoever opens the other side is a wide event. It heard every byte in any pipe before, and each .NET program has one (its debugger's)
+    if open_waits(w, w.cur) { return .Some(0) }
     if nr == 101 || nr == 115 || nr == 133 { return .Some(NO_EARS) }
     if nr == 260 || nr == 95 { return .Some(0) }
     // whoever waits in a ring waits for its answers, and each rings the ring's bell. What makes an answer possible is looked at by whoever brings it (ops_call)
@@ -266,7 +268,7 @@ fn sleeps_on(mut w: World, i: u64, now: u64) -> bool needs { K, std.Unsafe } {
     let from_ = held_from(w)
     let nr = w.tasks[i].regs[8]; let a = w.tasks[i].regs[0]; let b = w.tasks[i].regs[1]
     let ears: u64 = 0; let wide = false; let named = w.named_on
-    if nr == 22 || nr == 441 {
+    if w.tasks[i].opening != 0 { if !open_waits(w, i) || open_came(w, i) { return false } } else if nr == 22 || nr == 441 {
         let e = slot_of(w, p, a & 0xffffffff)
         if e == 0 || w.files[e].kind != F_EPOLL || w.files[e].opts.len() > 0 || w.files[e].list.len() == 0 || w.files[e].list.len() > 32 { return false }
         for j in 0..w.files[e].list.len() {

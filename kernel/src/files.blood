@@ -258,6 +258,18 @@ fn new_mode(w: World, up: Node, mode: u32) -> u32 {
     if up.mode & 0x400 != 0 && m & 0x408 == 0x408 && !in_group(w, up.gid) && !power_of(w, up, 4) { m = m & ~0x400u32 }
     if up.dacl != 0 { m } else { m & ~w.procs[me(w)].umask } // a folder with a list to hand on doesn't ask the umask
 }
+/// Whether task `t` lies in an open that waits for the other side of a named pipe. One in a ring is the ring's.
+@inline fn open_waits(w: World, t: u64) -> bool { w.tasks[t].opening != 0 && w.tasks[t].done == w.tasks[t].opening && !w.inner_call }
+/// Whether the other side of that pipe has come since, be it gone again.
+fn open_came(w: World, t: u64) -> bool { let f = w.tasks[t].opening; let q = w.files[f].a; (if w.files[f].kind == F_READ_END { w.pipes[q].met_w } else { w.pipes[q].met_r }) != w.tasks[t].futex }
+/// Such an open, asked again. It has found its pipe: whatever its name means by now, or whether it has one, is nothing to it.
+fn open_met(mut w: World, flags: u32) -> i64 needs { K, std.Unsafe } {
+    let t = w.cur
+    if !open_came(w, t) { return BLOCK }
+    let f = w.tasks[t].opening
+    w.tasks[t].opening = 0
+    fd_new(mut w, f, flags & O_CLOEXEC != 0, 0)
+}
 fn openat_go(mut w: World, dir: u64, va: u64, flags0: u32, mode: u32) -> i64 needs { K, std.Unsafe } {
     // whoever only wants the place neither makes nor empties anything, whatever else they say
     let flags = if flags0 & O_PATH != 0 { flags0 & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) } else { flags0 }
