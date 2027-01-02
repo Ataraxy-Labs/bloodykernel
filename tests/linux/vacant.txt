@@ -1,0 +1,6 @@
+the root, 8 MB ok
+the root, all of it ok
+a program after that ok
+in memory ok
+an overlay ok
+one that is only read ok

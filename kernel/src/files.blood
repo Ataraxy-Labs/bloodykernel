@@ -2457,14 +2457,27 @@ fn odd_statfs(mut w: World, va: u64, k: u8) -> i64 needs { K, std.Unsafe } {
     if to_user(mut w, va, s, 120) { 0 } else { -14 }
 }
 fn sys_statfs(mut w: World, va: u64, ino: u32) -> i64 needs { K, std.Unsafe } { let s = w.small + 512; fs_facts(mut w, s, ino); if to_user(mut w, va, s, 120) { 0 } else { -14 } }
+/// Room and files of a file system in memory. 0 is the root, which may have what there is.
+fn ram_facts(mut w: World, s: u64, b: u64) needs { K, std.Unsafe } {
+    if b == 0 { let n = ram_left(mut w); w64(s + 16, w.disks.total); w64(s + 24, n); w64(s + 32, n); w64(s + 40, 1048576); w64(s + 48, 1000000); return }
+    let x = w.sbs[b].room
+    let y = w.sbs[b].heads
+    w64(s + 16, x); w64(s + 24, less(x, w.sbs[b].used)); w64(s + 32, r64(s + 24)); w64(s + 40, y); w64(s + 48, less(y, w.sbs[b].files))
+}
 /// What statfs says of the file system the last path led into, put together at `s`.
 fn fs_facts(mut w: World, s: u64, ino: u32) needs { K, std.Unsafe } {
     let _ = K.fill(s, 0, 120)
     let proc_ = ino & PROC != 0
     let kind = if w.mounted && w.at_m != 0 { w.sbs[w.mnts[w.at_m.to_u64()].sb.to_u64()].kind.clone() } else if proc_ { "proc" } else { "overlay" }
-    w64(s, magic_of(kind)); w64(s + 8, 4096)
-    if !proc_ { w64(s + 16, 1048576); w64(s + 24, 786432); w64(s + 32, 786432); w64(s + 40, 1048576); w64(s + 48, 1000000) }
-    if kind == "tmpfs" || kind == "devtmpfs" || kind == "ramfs" { let b = w.mnts[w.at_m.to_u64()].sb.to_u64(); let x = w.sbs[b].room; let y = w.sbs[b].heads; w64(s + 16, x); w64(s + 24, if x == 0 { 0 } else { x - std.num.min(x, w.sbs[b].used) }); w64(s + 32, r64(s + 24)); w64(s + 40, y); w64(s + 48, if y == 0 { 0 } else { y - std.num.min(y, w.sbs[b].files) }) }
-    w64(s + 56, if proc_ { 0 } else { FSID }); w64(s + 64, 255); w64(s + 72, 4096); w64(s + 80, 4128)
+    w64(s, magic_of(kind)); w64(s + 8, 4096); w64(s + 72, 4096)
+    if kind == "tmpfs" || kind == "devtmpfs" || kind == "ramfs" { let b = w.mnts[w.at_m.to_u64()].sb.to_u64(); ram_facts(mut w, s, b) }
+    else if !proc_ {
+        // an overlay has the room of its top folder, or of the uppermost layer when it has none
+        let over = ov_of(w, w.at_m).to_u64()
+        let real = if over == 0 { 0 } else { let k = w.node(w.overs[over - 1].root).ov.to_u64() - 1; if w.folds[k].up != 0 { w.folds[k].up } else { w.folds[k].lows[0] } }
+        let d = disk_of(w, real)
+        if d != 0 { disk_facts(mut w, d - 1, s); w64(s, magic_of(kind)) } else { let b = if real == 0 || real & PROC != 0 { 0 } else { w.node(real).sb.to_u64() }; ram_facts(mut w, s, b) }
+    }
+    w64(s + 56, if proc_ { 0 } else { FSID }); w64(s + 64, 255); w64(s + 80, 4128)
     if w.mounted && w.at_m != 0 { let q = w.mnts[w.at_m.to_u64()]; w64(s + 80, 0x20 | (q.flags & 15).to_u64() | (if read_only(w, w.at_m) { 1 } else { 0 }) | (if q.flags & M_NOATIME != 0 { 0x400 } else { 0 }) | (if q.flags & M_NODIR != 0 { 0x800 } else { 0 }) | (if q.flags & (M_NOATIME | M_STRICT) == 0 { 0x1000 } else { 0 }) | (if q.flags & M_NOLINKS != 0 { 0x2000 } else { 0 })) }
 }

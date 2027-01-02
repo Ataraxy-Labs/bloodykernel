@@ -587,6 +587,7 @@ fn file_write(mut w: World, ino: u32, pos: u64, va: u64, n0: u64) -> i64 needs {
     while done < n {
         let k = std.num.min(n - done, PG - (pos + done) % PG)
         if !room_on(mut w, (pos + done) / PG, done) { break }
+        if ram_full(mut w, ino, (pos + done) / PG) { if done == 0 { return -28 }; break }
         let from_ = user(mut w, va + done, false)
         if from_ == 0 { break }
         let first = std.num.min(k, PG - (va + done) % PG)
@@ -647,6 +648,7 @@ fn file_lay(mut w: World, ino: u32, pos: u64, b: [u8], len: u64, src: u32, at_: 
     let done: u64 = 0
     while done < n {
         let k = std.num.min(n - done, PG - (pos + done) % PG)
+        if ram_full(mut w, ino, (pos + done) / PG) { if done == 0 { return -28 }; break }
         // where the bytes lie: found before the file grows, and nothing takes the page away before the call ends. 0 is a hole, which gets no page by being read
         let from_: u64 = 0
         if src != 0 {

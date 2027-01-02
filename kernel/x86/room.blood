@@ -95,6 +95,21 @@ fn room_on(mut w: World, i: u64, done: u64) -> bool needs { K, std.Unsafe } {
     if w.frames_made >= w.disks.tired { reclaim(mut w, keep * 3 - left, true); left = pages_left(w); if left < keep { w.disks.tired = w.frames_made + 1024 } }
     left >= keep / 3 || done == 0
 }
+/// What files that only memory holds leave for everybody else.
+@inline fn ram_keep(w: World) -> u64 { last_air(w) + 2048 }
+/// Whether page `i` of a file of the root, which only memory holds, would be one of the last there are: the file system is full then. Without this a program had to go for it.
+@inline fn ram_full(mut w: World, ino: u32, i: u64) -> bool needs { K, std.Unsafe } { room_near(w) && ram_over(mut w, ino, i) }
+fn ram_over(mut w: World, ino: u32, i: u64) -> bool needs { K, std.Unsafe } {
+    let n = w.node(ino)
+    if n.disk != 0 || n.sb != 0 || n.host != 0 || w.swaps.len() > 0 || (n.pages != 0 && i < n.room && pg(n, i) != 0) { return false }
+    let keep = ram_keep(w)
+    let left = pages_left(w)
+    if left < keep { left = squeeze(mut w, keep, true) }
+    if left < keep { reclaim(mut w, keep - left, true); left = pages_left(w) }
+    left < keep
+}
+/// How many pages more such files can have.
+fn ram_left(mut w: World) -> u64 needs { K, std.Unsafe } { less(pages_left(w) + K.kern_spares() + K.kern_loose() + files_in(mut w), ours_least(w) + ram_keep(w)) }
 /// Whether a long call has to end here with what it has: no program can be made to go in the middle of one.
 fn room_tight(w: World) -> bool needs { std.Unsafe } { pages_left(w) < reserve(w) }
 /// Asked wherever a call reaches for a page of the program that isn't there yet: has it taken more than one may while little is left? The page is then out of reach, the call ends with what
