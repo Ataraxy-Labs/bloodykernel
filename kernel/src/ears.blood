@@ -208,9 +208,8 @@ fn near_due(mut w: World, now: u64) {
 }
 /// `near` is in order, and has nobody twice.
 fn near_join(mut w: World, i: u32) {
-    let p = w.near.len()
-    while p > 0 && w.near[p - 1] > i { p -= 1 }
-    if p > 0 && w.near[p - 1] == i { return }
+    let p = near_at(w, i.to_u64())
+    if p < w.near.len() && w.near[p] == i { return }
     w.near.push(i)
     let q = w.near.len() - 1
     while q > p { w.near[q] = w.near[q - 1]; q -= 1 }
@@ -228,7 +227,7 @@ fn woke_one(mut w: World, i: u64) {
     if w.near.len() == n { return }
     w.near_made += 1
 }
-fn near_at(w: World, from_: u64) -> u64 { let p: u64 = 0; while p < w.near.len() && w.near[p].to_u64() < from_ { p += 1 }; p }
+fn near_at(w: World, from_: u64) -> u64 { let p: u64 = 0; let q = w.near.len(); while p < q { let m = (p + q) / 2; if w.near[m].to_u64() < from_ { p = m + 1 } else { q = m } }; p }
 /// After task `i` had its turn `near` was made anew: how many of a round that began at `start` are still to come.
 fn near_left(w: World, start: u64, i: u64) -> u64 {
     let n = w.tasks.len()

@@ -165,6 +165,7 @@ fn sys_futex_waitv(mut w: World, va: u64, n: u64, flags: u64, time: u64, clock_:
     w.tasks[t].many = all
     w.tasks[t].futex_mm = 0xffffffffffffffff; w.tasks[t].futex = 0; w.tasks[t].futex_bits = 0xffffffff; w.tasks[t].woken = false
     fut_note(mut w, t)
+    w.fut_many = true
     hold_on(mut w, wait, 0)
 }
 fn wake_many(mut w: World, k: (u64, u64), most: u64) -> u64 {

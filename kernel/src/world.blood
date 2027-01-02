@@ -62,7 +62,7 @@ pub struct World {
     host_fds: u64 = 0
     file_low: u64 = 1 // no open file before this one is free
     /// brief.blood: a bit for every place among the open files that is empty for good, one for every task that may wait for a word, and how many chains the names lie in
-    file_free: Vec<u64> = [], fut_may: Vec<u64> = [], heads_n: u64 = 262144
+    file_free: Vec<u64> = [], fut_may: Vec<u64> = [], fut_lines: Vec<FutLine> = [], fut_many: bool = false, heads_n: u64 = 262144
     places_on: bool = true, futs_on: bool = true, unshow_on: bool = true, kept_on: bool = true, sums_on: bool = true
     pipe_low: u64 = 0
     files: Vec<File>

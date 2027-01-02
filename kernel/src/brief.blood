@@ -38,6 +38,60 @@ fn fut_note(mut w: World, t: u64) {
     let b = fut_place(w.tasks[t].futex)
     fut_mark(mut w, a, t); fut_mark(mut w, b, t)
 }
+/// Those who wait for a word of one row, in the order they began: since when, and who. Whoever is woken, gives up or lies down anew leaves his place behind; it goes away when it comes to the
+/// front, or when the line is full. `head`: the first place that may still count. `full`: how long the line may get before it is looked through.
+struct FutLine { q: Vec<(u64, u64)> = [], head: u64 = 0, full: u64 = 32 }
+/// Whether the place belongs to somebody who still waits for a word of this row and was not woken.
+@inline fn fut_lives(w: World, row: u64, x: (u64, u64)) -> bool {
+    if x.1 >= w.tasks.len() { return false }
+    let i = x.1
+    w.tasks[i].since == x.0 && w.tasks[i].futex_bits != 0 && !w.tasks[i].woken && w.tasks[i].state != 2 && fut_row(w.tasks[i].futex_mm, w.tasks[i].futex) == row
+}
+/// Task `t` lies down at the end of the line of its word.
+fn fut_stand(mut w: World, t: u64) {
+    while w.fut_lines.len() < 64 { w.fut_lines.push(FutLine {}) }
+    let row = fut_row(w.tasks[t].futex_mm, w.tasks[t].futex)
+    if w.fut_lines[row].q.len() >= w.fut_lines[row].full {
+        let old = std.mem.take(mut w.fut_lines[row].q)
+        let q: Vec<(u64, u64)> = []
+        for k in w.fut_lines[row].head..old.len() { if fut_lives(w, row, old[k]) { q.push(old[k]) } }
+        w.fut_lines[row].full = std.num.max(q.len() * 2, 32); w.fut_lines[row].q = q; w.fut_lines[row].head = 0
+    }
+    w.fut_lines[row].q.push((w.tasks[t].since, t))
+}
+/// The first `most` of those who wait for word `k`, in their order.
+fn fut_mine(w: World, k: (u64, u64), most: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    let row = fut_row(k.0, k.1)
+    if row >= w.fut_lines.len() { return all }
+    for p in w.fut_lines[row].head..w.fut_lines[row].q.len() {
+        let x = w.fut_lines[row].q[p]
+        if all.len() >= most { break }
+        if fut_lives(w, row, x) && w.tasks[x.1].state == 1 && w.tasks[x.1].futex_mm == k.0 && w.tasks[x.1].futex == k.1 { all.push(x.1) }
+    }
+    all
+}
+/// Wakes the first `most` of those who wait for word `k`: nobody has to be looked for.
+fn fut_first(mut w: World, k: (u64, u64), most: u64, bits: u32) -> u64 needs { K, std.Unsafe } {
+    let n: u64 = 0
+    let row = fut_row(k.0, k.1)
+    if row >= w.fut_lines.len() { return 0 }
+    let p = w.fut_lines[row].head
+    let front = true
+    while n < most && p < w.fut_lines[row].q.len() {
+        let x = w.fut_lines[row].q[p]
+        p += 1
+        if !fut_lives(w, row, x) { if front { w.fut_lines[row].head = p }; continue }
+        let i = x.1
+        if w.tasks[i].state != 1 || w.tasks[i].futex_bits & bits == 0 || w.tasks[i].futex_mm != k.0 || w.tasks[i].futex != k.1 { front = false; continue }
+        if front { w.fut_lines[row].head = p }
+        if w.tasks[i].lent != 0 && owf_in(mut w, i) { continue } // somebody else's wake was his already
+        w.tasks[i].woken = true; woke_one(mut w, i)
+        if most == 1 { owf_note(mut w, i) }
+        n += 1
+    }
+    n
+}
 /// The next task from `from_` on that waits for a word of this row, or the number of tasks. Marks of those that do not any more go away here; nobody else takes them away.
 fn fut_next(mut w: World, row: u64, from_: u64) -> u64 {
     let k = from_ / 64

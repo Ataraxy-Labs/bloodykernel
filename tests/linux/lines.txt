@@ -1,0 +1,21 @@
+in the order they came: a b c d e
+two give up: b gave up d gave up
+and the rest in order: a c e f
+of the second kind 1
+woken: b
+of both 2
+['a', 'c']
+the rest: d e f
+moved 3
+one woken, two moved: a
+those at the other word: x y z b c
+who stayed: d
+there and back 3 3
+woken: a b c
+gone 100
+woken after them: a b c
+gone 100
+woken after them: a b c
+gone 100
+woken after them: a b c
+nobody is left 0 0
