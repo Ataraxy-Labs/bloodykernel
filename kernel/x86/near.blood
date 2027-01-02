@@ -235,7 +235,6 @@ fn near_more_pages(mut w: World, k: u64) -> bool needs { K, std.Unsafe } {
     if r64(w.seats[k].page + S_SPACE) != 0 { near_fill(mut w, w.seats[k].page + S_KEEP) }
     wash_open(mut w, k)
     wide_open(mut w, k)
-    turn_told(mut w, true)
     true
 }
 /// Before the program of this seat goes on: whether its faults may be answered without the lock, and what for.
