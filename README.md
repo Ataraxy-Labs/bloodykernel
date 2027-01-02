@@ -120,3 +120,7 @@ Known faults, all being worked on:
 Does a program behave differently than on Linux? [Open an issue](https://github.com/Ataraxy-Labs/bloodykernel/issues) with the smallest command that shows it. More in [CONTRIBUTING](CONTRIBUTING.md), and a map of the source in [docs](docs/README.md).
 
 MIT License. Linux is a trademark of Linus Torvalds, and this project has no connection to him.
+
+## Stars
+
+<a href="https://star-history.com/#Ataraxy-Labs/bloodykernel&Date"><picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=ataraxy-labs%2Fbloodykernel&type=Date&theme=dark"><img src="https://api.star-history.com/svg?repos=ataraxy-labs%2Fbloodykernel&type=Date" alt="Stars of Bloody Kernel over time" width="600"></picture></a>
